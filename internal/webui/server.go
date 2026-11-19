@@ -1,9 +1,11 @@
 package webui
 
 import (
+	"crypto/rand"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
-	"hash/fnv"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"path/filepath"
@@ -16,21 +18,10 @@ import (
 //go:embed static/*
 var embeddedStatic embed.FS
 
-// RibbonPalette provides curated low-glare theatrical ribbon accents per character.
-var ribbonPalette = []string{
-	"#d9822b", // warm cue amber
-	"#c4514b", // stage crimson
-	"#4d9387", // oxidized verdigris
-	"#c7983c", // antique brass
-	"#6e84b3", // slate cobalt
-	"#a96888", // dusty plum
-	"#789461", // moss bookcloth
-}
-
-func deriveRibbonColor(name string) string {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(name))
-	return ribbonPalette[int(h.Sum32())%len(ribbonPalette)]
+func newShortID() string {
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
 }
 
 // NewHandler wires embedded static UI + JSON API endpoints for both MyGo desktop & LAN browser modes.
@@ -82,8 +73,8 @@ func NewHandler(st *store.Store) http.Handler {
 			return
 		}
 		parsed.Summary.ID = id
-		// Omit bulky rawJson on UI detail fetch to keep response sub-millisecond
 		parsed.RawJSON = nil
+
 		greetings := make([]string, 0, 1+len(parsed.AltGreetings))
 		if strings.TrimSpace(parsed.FirstMessage) != "" {
 			greetings = append(greetings, parsed.FirstMessage)
@@ -94,10 +85,9 @@ func NewHandler(st *store.Store) http.Handler {
 			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"card":        parsed,
-			"greetings":   greetings,
-			"hasPortrait": strings.ToLower(filepath.Ext(filePath)) == ".png",
-			"ribbonColor": deriveRibbonColor(parsed.Summary.Name),
+			"card":      parsed,
+			"greetings": greetings,
+			"hasAvatar": strings.ToLower(filepath.Ext(filePath)) == ".png",
 		})
 	})
 
@@ -119,6 +109,137 @@ func NewHandler(st *store.Store) http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"stats": stats, "indexed": len(summaries)})
+	})
+
+	// Sessions (Codex/CC Desktop "Threads" under each Card project)
+	mux.HandleFunc("GET /api/sessions", func(w http.ResponseWriter, r *http.Request) {
+		sessions, err := st.ListSessions(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
+	})
+
+	mux.HandleFunc("POST /api/sessions", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			CardID        string `json:"cardId"`
+			Title         string `json:"title"`
+			GreetingIndex int    `json:"greetingIndex"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.CardID) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing cardId"})
+			return
+		}
+		filePath, err := st.GetCardPath(r.Context(), req.CardID)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "card not found"})
+			return
+		}
+		parsed, err := card.ParseFile(filePath)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		greetings := make([]string, 0, 1+len(parsed.AltGreetings))
+		if strings.TrimSpace(parsed.FirstMessage) != "" {
+			greetings = append(greetings, parsed.FirstMessage)
+		}
+		for _, g := range parsed.AltGreetings {
+			if strings.TrimSpace(g) != "" {
+				greetings = append(greetings, g)
+			}
+		}
+		opening := ""
+		if len(greetings) > 0 {
+			idx := req.GreetingIndex
+			if idx < 0 || idx >= len(greetings) {
+				idx = 0
+			}
+			opening = greetings[idx]
+		}
+		title := strings.TrimSpace(req.Title)
+		if title == "" {
+			title = fmt.Sprintf("开场白 #%d", req.GreetingIndex+1)
+		}
+		sess, err := st.CreateSession(r.Context(), newShortID(), req.CardID, title, opening, "{}")
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		turns, _ := st.ListTurns(r.Context(), sess.ID)
+		writeJSON(w, http.StatusOK, map[string]any{"session": sess, "turns": turns})
+	})
+
+	mux.HandleFunc("GET /api/sessions/detail", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimSpace(r.URL.Query().Get("id"))
+		if id == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing id"})
+			return
+		}
+		sess, err := st.GetSession(r.Context(), id)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "session not found"})
+			return
+		}
+		turns, err := st.ListTurns(r.Context(), id)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"session": sess, "turns": turns})
+	})
+
+	mux.HandleFunc("POST /api/sessions/turn", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			SessionID string `json:"sessionId"`
+			Role      string `json:"role"`
+			Content   string `json:"content"`
+			StateJSON string `json:"stateJson"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.SessionID == "" || strings.TrimSpace(req.Content) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid payload"})
+			return
+		}
+		role := req.Role
+		if role == "" {
+			role = "user"
+		}
+		turn, err := st.AppendTurn(r.Context(), req.SessionID, role, req.Content, req.StateJSON)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"turn": turn})
+	})
+
+	mux.HandleFunc("POST /api/sessions/vars", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			SessionID string `json:"sessionId"`
+			VarsJSON  string `json:"varsJson"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.SessionID == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid payload"})
+			return
+		}
+		if err := st.UpdateSessionVars(r.Context(), req.SessionID, req.VarsJSON); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("DELETE /api/sessions", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimSpace(r.URL.Query().Get("id"))
+		if id == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing id"})
+			return
+		}
+		if err := st.DeleteSession(r.Context(), id); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
 	subFS, _ := fs.Sub(embeddedStatic, "static")

@@ -22,7 +22,9 @@ type Store struct {
 type Session struct {
 	ID        string `json:"id"`
 	CardID    string `json:"cardId"`
+	CardName  string `json:"cardName"`
 	Title     string `json:"title"`
+	VarsJSON  string `json:"varsJson"`
 	CreatedAt int64  `json:"createdAt"`
 	UpdatedAt int64  `json:"updatedAt"`
 }
@@ -177,5 +179,127 @@ func (s *Store) GetCardPath(ctx context.Context, id string) (string, error) {
 	var p string
 	err := s.db.QueryRowContext(ctx, `SELECT file_path FROM card_index WHERE id = ?`, id).Scan(&p)
 	return p, err
+}
+
+// ListSessions returns all threads ordered by most recently active, joined with card name.
+func (s *Store) ListSessions(ctx context.Context) ([]Session, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT s.id, s.card_id, COALESCE(c.name, ''), s.title, s.vars_json, s.created_at, s.updated_at
+		FROM sessions s
+		LEFT JOIN card_index c ON c.id = s.card_id
+		ORDER BY s.updated_at DESC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Session, 0)
+	for rows.Next() {
+		var item Session
+		if err := rows.Scan(&item.ID, &item.CardID, &item.CardName, &item.Title, &item.VarsJSON, &item.CreatedAt, &item.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// CreateSession creates an isolated thread under a card and optionally seeds the opening turn.
+func (s *Store) CreateSession(ctx context.Context, id, cardID, title, openingText, initialVarsJSON string) (*Session, error) {
+	now := time.Now().UnixMilli()
+	if initialVarsJSON == "" {
+		initialVarsJSON = "{}"
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO sessions (id, card_id, title, vars_json, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+	`, id, cardID, title, initialVarsJSON, now, now); err != nil {
+		return nil, err
+	}
+	if openingText != "" {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO turns (session_id, role, content, state_json, created_at)
+			VALUES (?, 'assistant', ?, '', ?)
+		`, id, openingText, now); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return s.GetSession(ctx, id)
+}
+
+func (s *Store) GetSession(ctx context.Context, id string) (*Session, error) {
+	var item Session
+	err := s.db.QueryRowContext(ctx, `
+		SELECT s.id, s.card_id, COALESCE(c.name, ''), s.title, s.vars_json, s.created_at, s.updated_at
+		FROM sessions s
+		LEFT JOIN card_index c ON c.id = s.card_id
+		WHERE s.id = ?
+	`, id).Scan(&item.ID, &item.CardID, &item.CardName, &item.Title, &item.VarsJSON, &item.CreatedAt, &item.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &item, nil
+}
+
+func (s *Store) ListTurns(ctx context.Context, sessionID string) ([]Turn, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, session_id, role, content, state_json, created_at
+		FROM turns WHERE session_id = ? ORDER BY id ASC
+	`, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Turn, 0)
+	for rows.Next() {
+		var t Turn
+		if err := rows.Scan(&t.ID, &t.SessionID, &t.Role, &t.Content, &t.StateJSON, &t.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) AppendTurn(ctx context.Context, sessionID, role, content, stateJSON string) (*Turn, error) {
+	now := time.Now().UnixMilli()
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO turns (session_id, role, content, state_json, created_at)
+		VALUES (?, ?, ?, ?, ?)
+	`, sessionID, role, content, stateJSON, now)
+	if err != nil {
+		return nil, err
+	}
+	_, _ = s.db.ExecContext(ctx, `UPDATE sessions SET updated_at = ? WHERE id = ?`, now, sessionID)
+	id, _ := res.LastInsertId()
+	return &Turn{
+		ID:        id,
+		SessionID: sessionID,
+		Role:      role,
+		Content:   content,
+		StateJSON: stateJSON,
+		CreatedAt: now,
+	}, nil
+}
+
+func (s *Store) UpdateSessionVars(ctx context.Context, sessionID, varsJSON string) error {
+	now := time.Now().UnixMilli()
+	_, err := s.db.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, updated_at = ? WHERE id = ?`, varsJSON, now, sessionID)
+	return err
+}
+
+func (s *Store) DeleteSession(ctx context.Context, sessionID string) error {
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM turns WHERE session_id = ?`, sessionID)
+	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, sessionID)
+	return err
 }
 

@@ -50,18 +50,42 @@ type CardSummary struct {
 	HasTavernHelper bool     `json:"hasTavernHelper"`
 }
 
+// RegexRule represents a card-embedded SillyTavern regex_script item.
+type RegexRule struct {
+	ID            string `json:"id,omitempty"`
+	ScriptName    string `json:"scriptName"`
+	FindRegex     string `json:"findRegex"`
+	ReplaceString string `json:"replaceString"`
+	MarkdownOnly  bool   `json:"markdownOnly"`
+	PromptOnly    bool   `json:"promptOnly"`
+	Disabled      bool   `json:"disabled"`
+}
+
+// LoreEntrySummary represents a normalized worldbook entry for inspector & agent lore lookup.
+type LoreEntrySummary struct {
+	UID        any      `json:"uid,omitempty"`
+	Comment    string   `json:"comment"`
+	Keys       []string `json:"keys,omitempty"`
+	Constant   bool     `json:"constant"`
+	Enabled    bool     `json:"enabled"`
+	CharLength int      `json:"charLength"`
+	Preview    string   `json:"preview,omitempty"`
+}
+
 // ParsedCard contains both fast summary metadata and full normalized CCv1/V2/V3 payload.
 type ParsedCard struct {
-	Summary          CardSummary     `json:"summary"`
-	Description      string          `json:"description"`
-	Personality      string          `json:"personality"`
-	Scenario         string          `json:"scenario"`
-	FirstMessage     string          `json:"firstMessage"`
-	AltGreetings     []string        `json:"altGreetings,omitempty"`
-	MesExample       string          `json:"mesExample,omitempty"`
-	SystemPrompt     string          `json:"systemPrompt,omitempty"`
-	PostHistoryInstr string          `json:"postHistoryInstructions,omitempty"`
-	RawJSON          json.RawMessage `json:"rawJson,omitempty"`
+	Summary          CardSummary        `json:"summary"`
+	Description      string             `json:"description"`
+	Personality      string             `json:"personality"`
+	Scenario         string             `json:"scenario"`
+	FirstMessage     string             `json:"firstMessage"`
+	AltGreetings     []string           `json:"altGreetings,omitempty"`
+	MesExample       string             `json:"mesExample,omitempty"`
+	SystemPrompt     string             `json:"systemPrompt,omitempty"`
+	PostHistoryInstr string             `json:"postHistoryInstructions,omitempty"`
+	RegexScripts     []RegexRule        `json:"regexScripts,omitempty"`
+	LoreEntries      []LoreEntrySummary `json:"loreEntries,omitempty"`
+	RawJSON          json.RawMessage    `json:"rawJson,omitempty"`
 }
 
 // ParseFile parses a .png (tEXt/zTXt/iTXt chara/ccv3), .json, or .charx file.
@@ -337,7 +361,7 @@ func ParseCardBytes(rawJSON []byte, filePath string, fileSize int64, mtimeNs int
 
 	// Inspect embedded character_book
 	if rawBook, ok := dataMap["character_book"]; ok && len(rawBook) > 2 {
-		inspectWorldbook(rawBook, &sum)
+		pc.LoreEntries = inspectWorldbook(rawBook, &sum)
 	}
 
 	// Inspect extensions (regex_scripts, external world, both new & legacy TavernHelper keys)
@@ -346,9 +370,10 @@ func ParseCardBytes(rawJSON []byte, filePath string, fileSize int64, mtimeNs int
 		if json.Unmarshal(rawExt, &extMap) == nil {
 			_ = json.Unmarshal(extMap["world"], &sum.ExternalWorld)
 			if rsRaw, ok := extMap["regex_scripts"]; ok {
-				var rsList []map[string]any
-				if json.Unmarshal(rsRaw, &rsList) == nil && len(rsList) > 0 {
-					sum.RegexCount = len(rsList)
+				var rules []RegexRule
+				if json.Unmarshal(rsRaw, &rules) == nil && len(rules) > 0 {
+					pc.RegexScripts = rules
+					sum.RegexCount = len(rules)
 					rsStr := strings.ToLower(string(rsRaw))
 					if strings.Contains(rsStr, "<!doctype html") || strings.Contains(rsStr, "<html") || strings.Contains(rsStr, "<div") || strings.Contains(rsStr, "<style") {
 						sum.HasRegexHTML = true
@@ -372,32 +397,86 @@ func ParseCardBytes(rawJSON []byte, filePath string, fileSize int64, mtimeNs int
 	return &pc, nil
 }
 
-func inspectWorldbook(rawBook json.RawMessage, sum *CardSummary) {
+func inspectWorldbook(rawBook json.RawMessage, sum *CardSummary) []LoreEntrySummary {
 	var book struct {
 		Entries json.RawMessage `json:"entries"`
 	}
 	if json.Unmarshal(rawBook, &book) != nil || len(book.Entries) == 0 {
-		return
+		return nil
 	}
+	var rawItems []json.RawMessage
 	if book.Entries[0] == '[' {
-		var arr []json.RawMessage
-		if json.Unmarshal(book.Entries, &arr) == nil && len(arr) > 0 {
-			sum.HasWorldbook = true
-			sum.LoreEntryCount = len(arr)
-		}
+		_ = json.Unmarshal(book.Entries, &rawItems)
 	} else if book.Entries[0] == '{' {
 		var mp map[string]json.RawMessage
-		if json.Unmarshal(book.Entries, &mp) == nil && len(mp) > 0 {
-			sum.HasWorldbook = true
-			sum.LoreEntryCount = len(mp)
+		if json.Unmarshal(book.Entries, &mp) == nil {
+			for _, v := range mp {
+				rawItems = append(rawItems, v)
+			}
 		}
 	}
-	if sum.HasWorldbook {
-		if bytes.Contains(rawBook, []byte("<%")) {
-			sum.HasEJS = true
-		}
-		if bytes.Contains(rawBook, []byte("stat_data")) || bytes.Contains(rawBook, []byte("[InitVar]")) || bytes.Contains(rawBook, []byte("<status_current_variables>")) {
-			sum.HasMVU = true
-		}
+	if len(rawItems) == 0 {
+		return nil
 	}
+	sum.HasWorldbook = true
+	sum.LoreEntryCount = len(rawItems)
+	if bytes.Contains(rawBook, []byte("<%")) {
+		sum.HasEJS = true
+	}
+	if bytes.Contains(rawBook, []byte("stat_data")) || bytes.Contains(rawBook, []byte("[InitVar]")) || bytes.Contains(rawBook, []byte("<status_current_variables>")) {
+		sum.HasMVU = true
+	}
+
+	out := make([]LoreEntrySummary, 0, min(len(rawItems), 200))
+	for i, raw := range rawItems {
+		if i >= 200 {
+			break
+		}
+		var item struct {
+			UID      any      `json:"uid"`
+			ID       any      `json:"id"`
+			Comment  string   `json:"comment"`
+			Name     string   `json:"name"`
+			Keys     []string `json:"keys"`
+			Key      []string `json:"key"`
+			Constant bool     `json:"constant"`
+			Enabled  *bool    `json:"enabled"`
+			Disable  bool     `json:"disable"`
+			Content  string   `json:"content"`
+		}
+		if json.Unmarshal(raw, &item) != nil {
+			continue
+		}
+		title := strings.TrimSpace(item.Comment)
+		if title == "" {
+			title = strings.TrimSpace(item.Name)
+		}
+		keys := item.Keys
+		if len(keys) == 0 {
+			keys = item.Key
+		}
+		enabled := !item.Disable
+		if item.Enabled != nil {
+			enabled = *item.Enabled
+		}
+		uid := item.UID
+		if uid == nil {
+			uid = item.ID
+		}
+		runes := []rune(strings.TrimSpace(item.Content))
+		preview := string(runes)
+		if len(runes) > 180 {
+			preview = string(runes[:180]) + "…"
+		}
+		out = append(out, LoreEntrySummary{
+			UID:        uid,
+			Comment:    title,
+			Keys:       keys,
+			Constant:   item.Constant,
+			Enabled:    enabled,
+			CharLength: len(runes),
+			Preview:    preview,
+		})
+	}
+	return out
 }

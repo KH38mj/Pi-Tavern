@@ -1,348 +1,540 @@
-// Pi-Tavern · Cue Desk & Prompt Book Client Runtime
 (() => {
-  const ROW_PITCH = 74; // 68px slip height + 6px vertical rhythm
-  const OVERSCAN = 5;
+  'use strict';
 
-  const RIBBONS = [
-    "#d9822b",
-    "#c4514b",
-    "#4d9387",
-    "#c7983c",
-    "#6e84b3",
-    "#a96888",
-    "#789461",
-  ];
+  function init() {
+    const $ = id => document.getElementById(id);
+    const shell = $('appShell');
+    const modal = $('cardLibraryModal');
+    const viewport = $('libVirtualViewport');
+    const spacer = $('libVirtualSpacer');
+    const dock = $('artifactFrame');
+    const ROW_H = 56;
+    const sandbox = 'allow-scripts allow-forms allow-modals';
+    const bridge = `<script>(()=>{try{window.localStorage.getItem('_pt')}catch{const mk=()=>{const m=new Map();return{getItem:k=>m.has(String(k))?m.get(String(k)):null,setItem:(k,v)=>{m.set(String(k),String(v))},removeItem:k=>{m.delete(String(k))},clear:()=>m.clear(),key:i=>[...m.keys()][i]??null,get length(){return m.size}}};try{Object.defineProperty(window,'localStorage',{value:mk()});Object.defineProperty(window,'sessionStorage',{value:mk()})}catch{}}window.triggerSlash=(cmd)=>parent.postMessage({type:'pi-tavern-slash',cmd},'*');window.sendTavernMessage=(txt)=>parent.postMessage({type:'pi-tavern-send',text:txt},'*');window.toastr=window.toastr||{info:console.log,success:console.log,warning:console.warn,error:console.error};})();<\/script>`;
+    const collapsed = new Set();
+    const greetingIndices = new Map();
+    let cards = [], sessions = [], filtered = [], filter = 'all';
+    let active = null, detail = null, greetings = [], turns = [], greeting = 0;
+    let prevVars = {}, currVars = {}, rules = [];
+    let generation = 0, sending = false, inline = false, inlineFrame = null;
+    let artifact = null, frameTurn = null, animation = 0, modalOpener = null;
+    let scanBusy = false, varsBusy = false;
 
-  const state = {
-    allCards: [],
-    filteredCards: [],
-    activeFilter: "all",
-    query: "",
-    selectedId: null,
-    selectedDetail: null,
-    greetingIndex: 0,
-    localTurns: [],
-  };
-
-  const els = {
-    desk: document.getElementById("cueDesk"),
-    shelfTally: document.getElementById("shelfTally"),
-    dirInput: document.getElementById("dirInput"),
-    scanBtn: document.getElementById("scanBtn"),
-    searchInput: document.getElementById("searchInput"),
-    benchStrip: document.getElementById("benchStrip"),
-    filterStrip: document.getElementById("filterStrip"),
-    virtualShelf: document.getElementById("virtualShelf"),
-    virtualSpacer: document.getElementById("virtualSpacer"),
-    playbillTitle: document.getElementById("playbillTitle"),
-    playbillSub: document.getElementById("playbillSub"),
-    routeRail: document.getElementById("routeRail"),
-    scriptColumn: document.getElementById("scriptColumn"),
-    promptInput: document.getElementById("promptInput"),
-    sendCueBtn: document.getElementById("sendCueBtn"),
-    portraitMount: document.getElementById("portraitMount"),
-    dialSpec: document.getElementById("dialSpec"),
-    dialLore: document.getElementById("dialLore"),
-    dialGreetings: document.getElementById("dialGreetings"),
-    dialSandbox: document.getElementById("dialSandbox"),
-    synopsisBox: document.getElementById("synopsisBox"),
-  };
-
-  function hashRibbon(name) {
-    let h = 2166136261;
-    const str = String(name || "");
-    for (let i = 0; i < str.length; i++) {
-      h ^= str.charCodeAt(i);
-      h = Math.imul(h, 16777619);
+    function node(tag, cls, text) {
+      const e = document.createElement(tag);
+      if (cls) e.className = cls;
+      if (text != null) e.textContent = text;
+      return e;
     }
-    return RIBBONS[Math.abs(h) % RIBBONS.length];
-  }
-
-  function escapeHTML(str) {
-    return String(str || "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
-  }
-
-  function applyFilters() {
-    const q = state.query.trim().toLowerCase();
-    const f = state.activeFilter;
-    state.filteredCards = state.allCards.filter((c) => {
-      if (f === "lore" && !c.hasWorldbook && !c.externalWorld) return false;
-      if (f === "ejs" && !c.hasEjs) return false;
-      if (f === "mvu" && !c.hasMvu) return false;
-      if (f === "html" && !c.hasRegexHtml) return false;
-      if (!q) return true;
-      const hay = `${c.name || ""} ${c.creator || ""} ${(c.tags || []).join(" ")}`.toLowerCase();
-      return hay.includes(q);
-    });
-    els.shelfTally.textContent = `${state.filteredCards.length} / ${state.allCards.length}`;
-    renderVirtualShelf();
-  }
-
-  function renderVirtualShelf() {
-    const total = state.filteredCards.length;
-    els.virtualSpacer.style.height = `${Math.max(total * ROW_PITCH + 12, 80)}px`;
-
-    if (total === 0) {
-      els.virtualSpacer.innerHTML =
-        `<div style="padding:24px 16px;font-size:12px;color:var(--ink-muted)">` +
-        `卡匣尚空：在上方填入角色卡目录点击「并发入匣」，0.2 秒即可挂载整套收藏。</div>`;
-      return;
+    function button(cls, text, action, label) {
+      const b = node('button', cls, text);
+      b.type = 'button';
+      if (label) b.setAttribute('aria-label', label);
+      b.addEventListener('click', e => { e.stopPropagation(); run(action); });
+      return b;
     }
-
-    const scrollTop = els.virtualShelf.scrollTop;
-    const viewH = els.virtualShelf.clientHeight || 640;
-    const startIdx = Math.max(0, Math.floor(scrollTop / ROW_PITCH) - OVERSCAN);
-    const endIdx = Math.min(total, Math.ceil((scrollTop + viewH) / ROW_PITCH) + OVERSCAN);
-
-    const frag = [];
-    for (let i = startIdx; i < endIdx; i++) {
-      const c = state.filteredCards[i];
-      const top = 6 + i * ROW_PITCH;
-      const ribbon = hashRibbon(c.name);
-      const isPng = String(c.filePath || "").toLowerCase().endsWith(".png");
-      const selected = c.id === state.selectedId ? " selected" : "";
-      const initial = escapeHTML((c.name || "?").trim().slice(0, 1));
-
-      const media = isPng
-        ? `<img class="slip-thumb" loading="lazy" decoding="async" src="/api/cards/avatar?id=${encodeURIComponent(c.id)}" alt="" />`
-        : `<div class="slip-monogram">${initial}</div>`;
-
-      const badges = [];
-      badges.push(`<span class="flag-chip">${escapeHTML(c.spec || "card")}</span>`);
-      if (c.hasWorldbook || c.externalWorld) {
-        badges.push(`<span class="flag-chip accent">WB:${c.loreEntryCount || "外链"}</span>`);
-      }
-      if (c.hasMvu) badges.push(`<span class="flag-chip accent">MVU</span>`);
-      if (c.hasEjs) badges.push(`<span class="flag-chip">EJS</span>`);
-      if (c.hasRegexHtml) badges.push(`<span class="flag-chip">HTML</span>`);
-
-      frag.push(
-        `<button type="button" class="cast-slip${selected}" data-id="${escapeHTML(c.id)}" ` +
-          `style="top:${top}px;--slip-ribbon:${ribbon}">` +
-          `<span class="slip-bookmark" aria-hidden="true"></span>` +
-          media +
-          `<div class="slip-meta">` +
-            `<div class="slip-name">${escapeHTML(c.name || "未命名卡匣")}</div>` +
-            `<div class="slip-flags">${badges.join("")}</div>` +
-          `</div>` +
-        `</button>`
-      );
-    }
-    els.virtualSpacer.innerHTML = frag.join("");
-  }
-
-  async function selectCard(id) {
-    if (!id) return;
-    state.selectedId = id;
-    state.greetingIndex = 0;
-    state.localTurns = [];
-    renderVirtualShelf();
-
-    try {
-      const res = await fetch(`/api/cards/detail?id=${encodeURIComponent(id)}`);
-      if (!res.ok) return;
-      const data = await res.json();
-      state.selectedDetail = data;
-
-      const ribbon = data.ribbonColor || hashRibbon(data.card?.summary?.name);
-      els.desk.style.setProperty("--role-ribbon", ribbon);
-
-      renderStage();
-      renderLedger();
-    } catch (err) {
-      console.error("selectCard error", err);
-    }
-  }
-
-  function renderStage() {
-    const detail = state.selectedDetail;
-    if (!detail || !detail.card) return;
-    const sum = detail.card.summary;
-    const greetings = detail.greetings || [];
-
-    els.playbillTitle.textContent = sum.name || "未命名剧目";
-    const metaParts = [
-      `规格 ${sum.spec}`,
-      sum.creator ? `作者 ${sum.creator}` : null,
-      sum.externalWorld ? `关联网页世界书《${sum.externalWorld}》` : null,
-    ].filter(Boolean);
-    els.playbillSub.textContent = metaParts.join(" · ");
-
-    if (greetings.length > 1) {
-      els.routeRail.innerHTML = greetings
-        .map((_, idx) => {
-          const cls = idx === state.greetingIndex ? "route-node active" : "route-node";
-          const code = String(idx + 1).padStart(2, "0");
-          return `<button type="button" class="${cls}" data-gidx="${idx}">开局 ${code}</button>`;
-        })
-        .join("");
-    } else {
-      els.routeRail.innerHTML = `<span class="route-node active">单轨开局 01</span>`;
-    }
-
-    const openingRaw = greetings[state.greetingIndex] || "（该角色卡未内置开场白，可直接从下方场记舱发令开演）";
-    const hasEmbeddedHtml = /<!doctype html|<html|<style|<div/i.test(openingRaw) || sum.hasRegexHtml;
-
-    const entries = [];
-    entries.push(
-      `<article class="cue-entry">` +
-        `<div class="cue-gutter">CUE 01<br/>OPEN</div>` +
-        `<div>` +
-          `<span class="cue-speaker">${escapeHTML(sum.name)}</span>` +
-          `<div class="cue-prose">${escapeHTML(openingRaw)}</div>` +
-          (hasEmbeddedHtml
-            ? `<div class="sleeping-prop">` +
-                `<span>检测到卡片内嵌前端面板 (${sum.regexCount || 1} 组规则) · 历史楼层自动休眠保帧已就绪</span>` +
-                `<span>SANDBOX READY</span>` +
-              `</div>`
-            : "") +
-        `</div>` +
-      `</article>`
-    );
-
-    state.localTurns.forEach((turn, idx) => {
-      const cueNo = String(idx + 2).padStart(2, "0");
-      entries.push(
-        `<article class="cue-entry">` +
-          `<div class="cue-gutter">CUE ${cueNo}<br/>${turn.role === "user" ? "LEAD" : "CAST"}</div>` +
-          `<div>` +
-            `<span class="cue-speaker">${escapeHTML(turn.speaker)}</span>` +
-            `<div class="cue-prose">${escapeHTML(turn.text)}</div>` +
-          `</div>` +
-        `</article>`
-      );
-    });
-
-    els.scriptColumn.innerHTML = entries.join("");
-  }
-
-  function renderLedger() {
-    const detail = state.selectedDetail;
-    if (!detail || !detail.card) return;
-    const sum = detail.card.summary;
-
-    if (detail.hasPortrait) {
-      els.portraitMount.innerHTML =
-        `<img class="portrait-img" src="/api/cards/avatar?id=${encodeURIComponent(sum.id)}" alt="${escapeHTML(sum.name)}" />`;
-    } else {
-      els.portraitMount.innerHTML =
-        `<div class="portrait-placeholder">JSON 纯文本卡匣 · 无内嵌 PNG 立绘</div>`;
-    }
-
-    els.dialSpec.textContent = sum.spec || "v2";
-    els.dialLore.textContent = sum.hasWorldbook
-      ? `${sum.loreEntryCount} 词条`
-      : sum.externalWorld
-      ? `外链《${sum.externalWorld}》`
-      : "无常驻词条";
-    els.dialGreetings.textContent = `${Math.max(1, (detail.greetings || []).length)} 条轨道`;
-
-    const engines = [];
-    if (sum.hasMvu) engines.push("MVU");
-    if (sum.hasEjs) engines.push("EJS");
-    if (sum.hasTavernHelper) engines.push("Helper");
-    if (sum.hasRegexHtml) engines.push("Iframe");
-    els.dialSandbox.textContent = engines.length ? engines.join("+") : "纯文本流";
-
-    const desc = (detail.card.personality || detail.card.scenario || detail.card.description || "").trim();
-    els.synopsisBox.textContent = desc
-      ? desc.slice(0, 900) + (desc.length > 900 ? "\n…" : "")
-      : "（卡内未填写公开场景摘要）";
-  }
-
-  async function loadShelf() {
-    const t0 = performance.now();
-    const res = await fetch("/api/cards");
-    const data = await res.json();
-    const ms = (performance.now() - t0).toFixed(1);
-    state.allCards = data.cards || [];
-    els.benchStrip.textContent = `SQLite 书架读取 ${state.allCards.length} 张 · ${ms} ms`;
-    applyFilters();
-    if (!state.selectedId && state.filteredCards.length > 0) {
-      selectCard(state.filteredCards[0].id);
-    }
-  }
-
-  async function triggerScan() {
-    const dir = els.dirInput.value.trim();
-    if (!dir) return;
-    els.scanBtn.disabled = true;
-    els.benchStrip.textContent = "正在多协程跳过 IDAT 像素块极速解析卡匣…";
-    try {
-      const res = await fetch("/api/cards/scan", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ dir }),
+    function run(fn) {
+      Promise.resolve().then(fn).catch(err => {
+        $('cacheStatusBadge').textContent = `错误：${err.message}`;
+        if (!modal.hidden) $('scanStatusText').textContent = err.message;
       });
-      const data = await res.json();
-      if (data.error) {
-        els.benchStrip.textContent = `扫描异常: ${data.error}`;
-      } else {
-        await loadShelf();
-        els.benchStrip.textContent =
-          `扫描 ${data.stats.totalFiles} 文件 · 入匣 ${data.indexed} 张 · ${data.stats.durationMs.toFixed(1)} ms`;
-      }
-    } finally {
-      els.scanBtn.disabled = false;
     }
+    function on(id, event, fn) {
+      $(id).addEventListener(event, e => run(() => fn(e)));
+    }
+    async function api(path, body, method = body === undefined ? 'GET' : 'POST') {
+      const res = await fetch(`/api/${path}`, {
+        method,
+        headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body)
+      });
+      if (!res.ok) throw new Error(`${path.split('?')[0]}：HTTP ${res.status}`);
+      return res.json();
+    }
+    const query = id => `?id=${encodeURIComponent(id)}`;
+    const lower = value => String(value ?? '').toLocaleLowerCase();
+    const matches = (values, term) => values.some(v => lower(v).includes(term));
+    const recent = () => [...sessions].sort((a, b) =>
+      (Date.parse(b.updatedAt || b.createdAt) || 0) - (Date.parse(a.updatedAt || a.createdAt) || 0));
+    function upsert(s) {
+      sessions = [s, ...sessions.filter(item => item.id !== s.id)];
+    }
+    function tree() {
+      const groups = new Map();
+      for (const s of recent()) {
+        if (!groups.has(s.cardId)) groups.set(s.cardId, []);
+        groups.get(s.cardId).push(s);
+      }
+      if (groups.size < 3) {
+        const featured = cards.filter(c => !groups.has(c.id)).sort((a, b) =>
+          Number(!!(b.hasRegexHtml || b.hasWorldbook)) - Number(!!(a.hasRegexHtml || a.hasWorldbook)));
+        featured.slice(0, 6).forEach(c => groups.set(c.id, []));
+      }
+      const term = lower($('sidebarSearch').value.trim());
+      const frag = document.createDocumentFragment();
+      const names = new Map(cards.map(c => [c.id, c.name]));
+      for (const [id, items] of groups) {
+        const name = names.get(id) || items[0]?.cardName || id;
+        const visible = items.filter(s => matches([name, s.title], term));
+        if (!visible.length && !matches([name], term)) continue;
+        const group = node('section', 'project-group');
+        const head = node('div', 'project-header');
+        const icon = node('span', 'project-icon', [...name][0]);
+        icon.style.cssText = 'width:18px;height:18px;flex:none';
+        const toggle = () => {
+          if (!items.length) return create(id);
+          if (!collapsed.delete(id)) collapsed.add(id);
+          tree();
+        };
+        const title = button('project-name', name, toggle);
+        title.setAttribute('aria-expanded', String(!!term || !collapsed.has(id)));
+        head.append(icon, title, button('btn-project-add', '+', () => create(id), `新建 ${name} 会话`));
+        head.addEventListener('click', () => run(toggle));
+        const list = node('div', 'thread-list');
+        list.hidden = !term && collapsed.has(id);
+        for (const s of visible) {
+          const item = node('div', `thread-item${active?.id === s.id ? ' is-active' : ''}`);
+          item.append(button('thread-title', s.title || name, () => select(s.id)),
+            button('btn-thread-del', '×', () => remove(s), '删除会话'));
+          item.addEventListener('click', () => run(() => select(s.id)));
+          list.append(item);
+        }
+        group.append(head, list);
+        frag.append(group);
+      }
+      $('projectTree').replaceChildren(frag);
+    }
+    async function remove(s) {
+      if (!window.confirm(`删除「${s.title || s.cardName}」？`)) return;
+      await api(`sessions${query(s.id)}`, undefined, 'DELETE');
+      sessions = sessions.filter(item => item.id !== s.id);
+      greetingIndices.delete(s.id);
+      if (active?.id === s.id) {
+        clear();
+        if (sessions.length) await select(recent()[0].id);
+      }
+      tree();
+    }
+    function openModal(scan = false) {
+      if (modal.hidden) modalOpener = document.activeElement;
+      modal.hidden = false;
+      applyFilter();
+      $(scan ? 'scanDirInput' : 'libSearchInput').focus();
+    }
+    function closeModal() {
+      if (modal.hidden) return;
+      modal.hidden = true;
+      modalOpener?.focus();
+    }
+    function applyFilter() {
+      const term = lower($('libSearchInput').value.trim());
+      const key = { lore: 'hasWorldbook', mvu: 'hasMvu', ejs: 'hasEjs', html: 'hasRegexHtml' }[filter];
+      filtered = cards.filter(c => (!key || c[key]) && matches([c.name, c.creator, c.filePath, ...(c.tags || [])], term));
+      $('libraryCountBadge').textContent = cards.length;
+      spacer.style.position = 'relative';
+      spacer.style.height = `${filtered.length * ROW_H}px`;
+      viewport.scrollTop = 0;
+      schedule();
+    }
+    function schedule() {
+      if (!animation) animation = requestAnimationFrame(renderSlice);
+    }
+    function renderSlice() {
+      animation = 0;
+      if (modal.hidden) return;
+      const top = viewport.scrollTop;
+      const start = Math.max(0, Math.floor(top / ROW_H) - 6);
+      const end = Math.min(filtered.length, Math.ceil((top + viewport.clientHeight) / ROW_H) + 6);
+      const frag = document.createDocumentFragment();
+      for (let i = start; i < end; i++) {
+        const c = filtered[i];
+        const row = node('div', 'lib-row');
+        row.style.cssText = `position:absolute;inset-inline:0;top:${i * ROW_H}px;height:${ROW_H}px;box-sizing:border-box`;
+        const avatar = node('span', 'lib-avatar', [...c.name][0]);
+        if (/\.png$/i.test(c.filePath)) {
+          const img = node('img', 'lib-avatar');
+          img.alt = '';
+          img.onload = () => avatar.replaceChildren(img);
+          img.src = `/api/cards/avatar${query(c.id)}`;
+        }
+        const info = node('div', 'lib-info');
+        info.append(node('div', 'lib-title', c.name), node('div', 'lib-meta', [c.creator, c.spec].filter(Boolean).join(' · ')));
+        row.append(avatar, info, node('div', 'lib-tags', (c.tags || []).join(' · ')),
+          button('btn-start-card', '开始', () => create(c.id)));
+        row.addEventListener('click', () => run(() => create(c.id)));
+        frag.append(row);
+      }
+      spacer.replaceChildren(frag);
+    }
+    async function scan() {
+      if (scanBusy) return;
+      scanBusy = $('btnRunScan').disabled = true;
+      $('scanStatusText').textContent = '正在扫描…';
+      try {
+        const { stats, indexed } = await api('cards/scan', { dir: $('scanDirInput').value.trim() });
+        cards = (await api('cards')).cards || [];
+        applyFilter();
+        tree();
+        $('scanStatusText').textContent = `已索引 ${indexed} 项 · ${stats.elapsedMs} ms`;
+      } finally { scanBusy = $('btnRunScan').disabled = false; }
+    }
+
+    function tab(name) {
+      shell.classList.remove('right-collapsed');
+      for (const b of document.querySelectorAll('.tab-btn[data-tab]')) {
+        const selected = b.dataset.tab === name;
+        b.classList.toggle('is-active', selected);
+        b.classList.toggle('active', selected);
+        b.setAttribute('aria-selected', String(selected));
+        const panel = $(`panel${b.dataset.tab[0].toUpperCase()}${b.dataset.tab.slice(1)}`);
+        panel.hidden = !selected;
+        panel.classList.toggle('is-active', selected);
+        panel.classList.toggle('active', selected);
+      }
+    }
+    function compile(list) {
+      const out = [];
+      for (const rule of list || []) {
+        if (rule.disabled || rule.promptOnly || !rule.findRegex) continue;
+        try {
+          const raw = rule.findRegex;
+          const m = raw.startsWith('/') && /^\/([\s\S]*)\/([a-z]*)$/i.exec(raw);
+          if (raw.startsWith('/') && !m) continue;
+          const tpl = String(rule.replaceString ?? '');
+          out.push([new RegExp(m ? m[1] : raw, m ? m[2] : ''), tpl]);
+        } catch { /* Invalid patterns do not invalidate the rest of the card. */ }
+      }
+      return out;
+    }
+    function safeReplace(input, re, tpl) {
+      return input.replace(re, (match, ...rest) => {
+        const groups = rest.slice(0, -2);
+        return tpl
+          .replace(/\{\{match\}\}/gi, () => match)
+          .replace(/\$(\d)/g, (tok, d) => {
+            const idx = Number(d) - 1;
+            return idx >= 0 && idx < groups.length && groups[idx] !== undefined ? groups[idx] : tok;
+          });
+      });
+    }
+    function extract(content) {
+      let text = String(content ?? '');
+      for (const [re, tpl] of rules) text = safeReplace(text, re, tpl);
+      const payloads = [];
+      const pattern = /```html[ \t]*\r?\n?([\s\S]*?)```|(?:<!doctype\s+html\b[^>]*>[\s\S]*?|<html\b[^>]*>)[\s\S]*?<\/html\s*>/gi;
+      text = text.replace(pattern, (whole, fenced) => {
+        payloads.push(fenced ?? whole);
+        return '\n';
+      });
+      if (/<style\b/i.test(text) && /<div\b/i.test(text)) {
+        const start = text.search(/<(?:style|div)\b/i);
+        const ends = [...text.matchAll(/<\/(?:style|div|script)\s*>/gi)];
+        const last = ends.at(-1);
+        if (last && last.index > start) {
+          const end = last.index + last[0].length;
+          payloads.push(text.slice(start, end));
+          text = text.slice(0, start) + text.slice(end);
+        }
+      }
+      return { text: text.trim(), payloads };
+    }
+    function withBridge(html) {
+      const head = /<head(?:\s[^>]*)?>/i;
+      if (head.test(html)) return html.replace(head, m => m + bridge);
+      const root = /<html(?:\s[^>]*)?>/i;
+      if (root.test(html)) return html.replace(root, m => `${m}<head>${bridge}</head>`);
+      return html.replace(/^(?:\s*<!doctype[^>]*>)?/i, m => m + bridge);
+    }
+    function canvas(reveal = false) {
+      inlineFrame?.remove();
+      inlineFrame = null;
+      frameTurn = null;
+      dock.removeAttribute('srcdoc');
+      dock.hidden = !artifact || inline;
+      $('canvasLiveDot').classList.toggle('is-live', !!artifact);
+      $('canvasLiveDot').classList.toggle('active', !!artifact);
+      $('canvasEmptyState').hidden = !!artifact && !inline;
+      $('canvasTitle').textContent = artifact ? `${detail.summary.name} · 前端面板` : '画布';
+      $('btnCanvasInlineToggle').setAttribute('aria-pressed', String(inline));
+      $('btnCanvasInlineToggle').textContent = inline ? '停靠到右侧' : '内联显示';
+      if (!artifact) return;
+      let frame = dock;
+      if (inline) {
+        inlineFrame = frame = node('iframe', 'artifact-frame inline-artifact');
+        ($('messageList').lastElementChild || artifact.row).append(frame);
+      } else if (reveal) tab('canvas');
+      frame.title = $('canvasTitle').textContent;
+      frame.setAttribute('sandbox', sandbox);
+      frame.referrerPolicy = 'no-referrer';
+      frame.srcdoc = withBridge(artifact.html);
+      frameTurn = active.id;
+    }
+    function renderTurn(t) {
+      const user = t.role === 'user';
+      const row = node('article', `msg-row msg-${user ? 'user' : 'assistant'}`);
+      const { text, payloads } = extract(t.content);
+      row.append(node('div', 'msg-meta', user ? '你' : detail.summary.name), node('div', 'msg-prose', text));
+      if (user) {
+        const haystack = lower(t.content);
+        const hits = (detail.loreEntries || []).filter(e => e.enabled !== false &&
+          (e.keys || []).some(k => k && haystack.includes(lower(k))));
+        if (hits.length) {
+          const trace = node('details', 'tool-trace');
+          const body = node('div', 'tool-trace-body');
+          for (const e of hits) body.append(node('strong', '', e.comment || `#${e.uid}`), node('p', '', e.preview));
+          trace.append(node('summary', 'tool-trace-summary', `查阅世界书 · 命中 ${hits.length} 条词条`), body);
+          row.append(trace);
+        }
+      }
+      for (const html of payloads) {
+        const a = { row, html };
+        row.append(button('artifact-chip', '前端面板已就绪 · 在右侧画布查看', () => {
+          artifact = a;
+          inline = false;
+          canvas(true);
+        }));
+        artifact = a;
+      }
+      $('messageList').append(row);
+      return payloads.length > 0;
+    }
+    const bottom = () => { $('messageViewport').scrollTop = $('messageViewport').scrollHeight; };
+
+    function objectJSON(raw) {
+      const obj = JSON.parse(raw || '{}');
+      if (!obj || Array.isArray(obj) || typeof obj !== 'object') throw new Error('变量必须是 JSON 对象');
+      return obj;
+    }
+    function diff() {
+      const frag = document.createDocumentFragment();
+      const visit = (a, b, path) => {
+        for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) {
+          const key = path ? `${path}.${k}` : k;
+          const before = Object.hasOwn(a, k), after = Object.hasOwn(b, k);
+          const x = before ? a[k] : undefined, y = after ? b[k] : undefined;
+          if (JSON.stringify(x) === JSON.stringify(y)) continue;
+          if (x && y && [x, y].every(v => typeof v === 'object' && !Array.isArray(v))) visit(x, y, key);
+          else {
+            if (before) frag.append(node('div', 'diff-line diff-del', `- ${key}: ${JSON.stringify(x)}`));
+            if (after) frag.append(node('div', 'diff-line diff-add', `+ ${key}: ${JSON.stringify(y)}`));
+          }
+        }
+      };
+      visit(prevVars, currVars, '');
+      if (!frag.childNodes.length) frag.append(node('div', 'diff-line diff-mod', '无变更'));
+      $('varsDiffView').replaceChildren(frag);
+      $('varsEditor').value = JSON.stringify(currVars, null, 2);
+    }
+    async function saveVars() {
+      if (!active || varsBusy) return;
+      const id = active.id, next = objectJSON($('varsEditor').value);
+      const varsJson = JSON.stringify(next);
+      varsBusy = $('btnApplyVars').disabled = true;
+      try {
+        await api('sessions/vars', { sessionId: id, varsJson });
+        if (active?.id !== id) return;
+        active.varsJson = varsJson;
+        prevVars = currVars;
+        currVars = next;
+        diff();
+      } finally { varsBusy = $('btnApplyVars').disabled = false; }
+    }
+    function lore() {
+      const q = lower($('loreFilterInput').value.trim());
+      const list = $('inspectorLoreList');
+      list.replaceChildren();
+      for (const e of detail?.loreEntries || []) {
+        if (!matches([e.comment, e.preview, ...(e.keys || [])], q)) continue;
+        const item = node('div', 'lore-item');
+        item.append(node('span', e.constant ? 'badge-const' : 'badge-key', e.constant ? '[常驻]' : '[关键词]'),
+          node('strong', '', e.comment || `#${e.uid}`), node('small', '', ` ${e.charLength ?? 0} 字 · ${(e.keys || []).join(', ')}`),
+          node('p', '', e.preview));
+        list.append(item);
+      }
+    }
+    function inspector() {
+      $('inspectorMeta').textContent = detail ? JSON.stringify(detail.summary, null, 2) : '';
+      const prompts = $('inspectorPrompts'), regex = $('inspectorRegexList');
+      prompts.replaceChildren();
+      regex.replaceChildren();
+      if (detail) {
+        for (const key of ['description', 'personality', 'scenario', 'systemPrompt', 'firstMessage']) {
+          if (detail[key]) prompts.append(node('strong', '', key), node('p', '', detail[key]));
+        }
+        for (const r of detail.regexScripts || []) regex.append(node('div', 'regex-item',
+          `${r.disabled ? '[禁用] ' : ''}${r.scriptName || 'Regex'} · ${r.findRegex}`));
+      }
+      lore();
+    }
+    function chrome() {
+      $('breadcrumbCard').textContent = detail?.summary.name || 'Pi-Tavern';
+      $('breadcrumbThread').textContent = active?.title || '工作台';
+      $('emptyWorkspace').hidden = !!active;
+      $('greetingSwitcher').hidden = !greetings.length;
+      $('greetingLabel').textContent = `开场白 ${greetings.length ? greeting + 1 : 0} / ${greetings.length}`;
+      $('btnPrevGreeting').disabled = $('btnNextGreeting').disabled = greetings.length < 2;
+      $('btnSend').disabled = !active || sending;
+    }
+    function clear() {
+      generation++;
+      active = detail = artifact = null;
+      greetings = turns = [];
+      prevVars = currVars = {};
+      greeting = 0;
+      $('messageList').replaceChildren();
+      $('composerInput').value = '';
+      chrome(); canvas(); inspector(); diff(); tree();
+    }
+    async function select(id, loaded, index, token = ++generation) {
+      const data = loaded || await api(`sessions/detail${query(id)}`);
+      if (token !== generation) return;
+      const result = await api(`cards/detail${query(data.session.cardId)}`);
+      if (token !== generation) return;
+      active = data.session;
+      upsert(active);
+      detail = result.card;
+      turns = data.turns || [];
+      greetings = result.greetings || [detail.firstMessage, ...(detail.altGreetings || [])].filter(Boolean);
+      greeting = index ?? greetingIndices.get(id) ?? active.greetingIndex ?? greetings.indexOf(turns.find(t => t.role === 'assistant')?.content);
+      greeting = Math.max(0, Math.min(greeting, greetings.length - 1));
+      greetingIndices.set(id, greeting);
+      rules = compile(detail.regexScripts);
+      try { currVars = objectJSON(active.varsJson); } catch { currVars = {}; }
+      prevVars = structuredClone(currVars);
+      artifact = null;
+      $('messageList').replaceChildren();
+      $('composerInput').value = '';
+      for (const t of turns) renderTurn(t);
+      chrome(); inspector(); diff(); tree(); canvas(true); bottom();
+      $('cacheStatusBadge').textContent = '已就绪';
+    }
+    async function create(cardId, index = 0) {
+      const token = ++generation;
+      const name = cards.find(c => c.id === cardId)?.name || detail?.summary.name || cardId;
+      const data = await api('sessions', { cardId, title: `${name} · 开场白 ${index + 1}`, greetingIndex: index });
+      upsert(data.session);
+      greetingIndices.set(data.session.id, index);
+      collapsed.delete(cardId);
+      tree();
+      if (token === generation) {
+        closeModal();
+        await select(data.session.id, data, index, token);
+      }
+    }
+    function switchGreeting(delta) {
+      if (!active || greetings.length < 2) return;
+      const i = (greeting + delta + greetings.length) % greetings.length;
+      const s = recent().find(s => s.cardId === active.cardId && (greetingIndices.get(s.id) ?? s.greetingIndex) === i);
+      return s ? select(s.id, null, i) : create(active.cardId, i);
+    }
+    async function send(content, fromComposer = false) {
+      const text = content.trim();
+      if (!text || !active || sending) return;
+      sending = true;
+      const id = active.id;
+      chrome();
+      try {
+        const { turn } = await api('sessions/turn', { sessionId: id, role: 'user', content: text, stateJson: '' });
+        if (id !== active?.id) return;
+        if (!turns.some(t => t.id === turn.id)) {
+          turns.push(turn);
+          if (renderTurn(turn)) canvas(true);
+          else if (inlineFrame) $('messageList').lastElementChild.append(inlineFrame);
+        }
+        active.updatedAt = turn.createdAt || new Date().toISOString();
+        upsert(active);
+        if (fromComposer && $('composerInput').value === content) $('composerInput').value = '';
+        tree(); bottom();
+      } finally { sending = false; chrome(); }
+    }
+    window.addEventListener('message', e => {
+      const frame = inline ? inlineFrame : dock;
+      if (!artifact || !active || frameTurn !== active.id || !frame || e.origin !== 'null' || e.source !== frame.contentWindow) return;
+      const d = e.data;
+      if (d?.type === 'pi-tavern-send' && typeof d.text === 'string') run(() => send(d.text));
+      if (d?.type === 'pi-tavern-slash' && typeof d.cmd === 'string') {
+        const m = /^\/send\s+([\s\S]+)$/i.exec(d.cmd.trim());
+        if (m) run(() => send(m[1]));
+      }
+    });
+    $('composerForm').addEventListener('submit', e => {
+      e.preventDefault();
+      run(() => send($('composerInput').value, true));
+    });
+    $('composerInput').addEventListener('keydown', e => {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        $('composerForm').requestSubmit();
+      }
+    });
+    for (const id of ['btnNewThread', 'btnOpenLibrary', 'btnEmptyPickCard']) on(id, 'click', () => openModal());
+    for (const id of ['btnImportDir', 'btnEmptyScanDir']) on(id, 'click', () => openModal(true));
+    on('modalCloseBtn', 'click', closeModal);
+    modal.addEventListener('click', e => { if (e.target === modal) closeModal(); });
+    on('sidebarSearch', 'input', tree);
+    on('libSearchInput', 'input', applyFilter);
+    on('loreFilterInput', 'input', lore);
+    on('btnRunScan', 'click', scan);
+    on('btnApplyVars', 'click', saveVars);
+    on('btnPrevGreeting', 'click', () => switchGreeting(-1));
+    on('btnNextGreeting', 'click', () => switchGreeting(1));
+    on('btnCanvasReload', 'click', () => canvas(true));
+    on('btnCanvasInlineToggle', 'click', () => { inline = !inline; canvas(true); bottom(); });
+    on('btnToggleLeft', 'click', () => shell.classList.toggle('left-collapsed'));
+    on('btnToggleRight', 'click', () => shell.classList.toggle('right-collapsed'));
+    on('btnCloseRight', 'click', () => shell.classList.add('right-collapsed'));
+    try { shell.dataset.theme = localStorage.getItem('pi-tavern-theme') === 'light' ? 'light' : 'dark'; } catch { shell.dataset.theme = 'dark'; }
+    on('btnThemeToggle', 'click', () => {
+      shell.dataset.theme = shell.dataset.theme === 'dark' ? 'light' : 'dark';
+      try { localStorage.setItem('pi-tavern-theme', shell.dataset.theme); } catch { /* Persistence unavailable. */ }
+    });
+    for (const b of document.querySelectorAll('.tab-btn[data-tab]')) b.addEventListener('click', () => tab(b.dataset.tab));
+    for (const b of $('libFilterBar').querySelectorAll('.filter-chip')) b.addEventListener('click', () => {
+      filter = b.dataset.filter;
+      for (const c of $('libFilterBar').querySelectorAll('.filter-chip')) {
+        c.classList.toggle('is-active', c === b);
+        c.classList.toggle('active', c === b);
+        c.setAttribute('aria-pressed', String(c === b));
+      }
+      applyFilter();
+    });
+    viewport.addEventListener('scroll', schedule, { passive: true });
+    new ResizeObserver(schedule).observe(viewport);
+    document.addEventListener('keydown', e => {
+      if (e.isComposing) return;
+      if (e.key === 'Escape') closeModal();
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      if (lower(e.key) === 'k') { e.preventDefault(); openModal(); }
+      if (lower(e.key) === 'b') { e.preventDefault(); shell.classList.toggle('left-collapsed'); }
+    });
+    const resizer = $('rightResizer');
+    resizer.style.touchAction = 'none';
+    resizer.addEventListener('pointerdown', e => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      resizer.setPointerCapture(e.pointerId);
+    });
+    resizer.addEventListener('pointermove', e => {
+      if (!resizer.hasPointerCapture(e.pointerId)) return;
+      const box = shell.getBoundingClientRect();
+      const width = `${Math.min(box.width * 0.75, Math.max(240, box.right - e.clientX))}px`;
+      shell.style.setProperty('--right-width', width);
+      shell.style.setProperty('--right-pane-width', width);
+      $('rightPane').style.width = width;
+      $('rightPane').style.flexBasis = width;
+    });
+    clear();
+    run(async () => {
+      const [library, history] = await Promise.all([api('cards'), api('sessions')]);
+      cards = library.cards || [];
+      sessions = history.sessions || [];
+      applyFilter();
+      tree();
+      if (sessions.length) await select(recent()[0].id);
+      else if (cards.length) await create((cards.find(c => c.hasRegexHtml) || cards[0]).id);
+    });
   }
 
-  // Event bindings
-  els.virtualShelf.addEventListener("scroll", () => {
-    window.requestAnimationFrame(renderVirtualShelf);
-  }, { passive: true });
-
-  els.virtualSpacer.addEventListener("click", (e) => {
-    const btn = e.target.closest(".cast-slip");
-    if (btn && btn.dataset.id) {
-      selectCard(btn.dataset.id);
-    }
-  });
-
-  els.routeRail.addEventListener("click", (e) => {
-    const btn = e.target.closest(".route-node[data-gidx]");
-    if (!btn) return;
-    state.greetingIndex = Number(btn.dataset.gidx) || 0;
-    renderStage();
-  });
-
-  els.filterStrip.addEventListener("click", (e) => {
-    const pill = e.target.closest(".filter-pill");
-    if (!pill) return;
-    state.activeFilter = pill.dataset.filter || "all";
-    els.filterStrip.querySelectorAll(".filter-pill").forEach((el) => {
-      el.classList.toggle("active", el === pill);
-    });
-    els.virtualShelf.scrollTop = 0;
-    applyFilters();
-  });
-
-  els.searchInput.addEventListener("input", () => {
-    state.query = els.searchInput.value;
-    els.virtualShelf.scrollTop = 0;
-    applyFilters();
-  });
-
-  els.scanBtn.addEventListener("click", triggerScan);
-  els.dirInput.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") triggerScan();
-  });
-
-  els.sendCueBtn.addEventListener("click", () => {
-    const txt = els.promptInput.value.trim();
-    if (!txt) return;
-    state.localTurns.push({ role: "user", speaker: "PLAYER", text: txt });
-    els.promptInput.value = "";
-    renderStage();
-  });
-
-  window.addEventListener("resize", () => {
-    window.requestAnimationFrame(renderVirtualShelf);
-  });
-
-  loadShelf();
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init, { once: true });
+  else init();
 })();

@@ -1,149 +1,241 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Pi-Tavern · Cue Desk &amp; Prompt Book</title>
-  <link rel="stylesheet" href="/styles.css" />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Pi-Tavern</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script type="module" src="./app.js"></script>
 </head>
 <body>
-<!--
-THESIS: An offstage stage-manager's prompt book and cue desk that replaces bloated DOM tavering with virtualized slips, a 68ch low-glare script well, and structured cue dials.
-OWN-WORLD: Matte walnut (#121110), bookcloth wings (#181614), warm slate script stock (#1f1c19), cue-lamp amber (#d9822b), per-character ribbon rule, and 1.333x type hierarchy.
-STORY: Load hundreds of PNG/JSON character cards in ~240ms, switch multi-greeting routes along a crisp rail, and read long-form scenes without iframe or regex lag.
-FIRST VIEWPORT: 3-column desk — left virtualized cast-slip drawer with portraits, center 68ch playbill & script stream with prompt dock, right portrait plate & cue telemetry dials.
-FORM: Candidate 6 (Stage Manager's Prompt Book & Cue Desk), seed c4f2e7e9.
-FINISH: unreviewed and undocumented is unfinished; this build ends with the finish review, the verdict, and DESIGN.md
--->
-  <div class="cue-desk" id="cueDesk">
-    <aside class="cast-wing" aria-label="演员定妆卡匣">
-      <header class="wing-masthead">
-        <div class="brand-mark">
-          <span class="lamp-dot" aria-hidden="true"></span>
-          <h1 class="brand-title">Pi-Tavern</h1>
-        </div>
-        <span class="shelf-tally" id="shelfTally">0 / 0</span>
+  <div id="appShell" class="app-shell" data-theme="dark">
+    <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true" focusable="false" style="position:absolute;overflow:hidden">
+      <defs>
+        <g id="icon-compose" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6"/>
+          <path d="m10 14 1-4 7-7 3 3-7 7-4 1Z"/>
+        </g>
+        <g id="icon-plus" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></g>
+        <g id="icon-folder" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M3 8V6a1 1 0 0 1 1-1h5l2 3h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V8Z"/></g>
+        <g id="icon-library" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><rect x="3" y="5" width="4" height="14" rx="1"/><rect x="9" y="5" width="4" height="14" rx="1"/><path d="m15 6 4-1 3 13-4 1z"/></g>
+        <g id="icon-theme" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="8"/><path d="M12 4v16a8 8 0 0 0 0-16Z" fill="currentColor" stroke="none"/></g>
+        <g id="icon-panel" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></g>
+        <g id="icon-prev" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m14 6-6 6 6 6"/></g>
+        <g id="icon-close" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="m6 6 12 12M18 6 6 18"/></g>
+        <g id="icon-send" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5m-6 6 6-6 6 6"/></g>
+        <g id="icon-reload" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 5v5h-5m4.6-.8A8 8 0 1 0 20 15"/></g>
+      </defs>
+    </svg>
+
+    <aside id="leftSidebar" class="left-sidebar" aria-label="会话侧栏">
+      <header class="sidebar-header">
+        <button type="button" id="btnNewThread" aria-haspopup="dialog" aria-controls="cardLibraryModal">
+          <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-compose"/></svg>
+          新建会话
+        </button>
+        <input id="sidebarSearch" type="search" placeholder="搜索卡片或会话" aria-label="搜索卡片或会话" autocomplete="off">
       </header>
-
-      <section class="scan-tray" aria-label="卡匣目录挂载">
-        <div class="input-row">
-          <input
-            id="dirInput"
-            class="desk-input"
-            type="text"
-            placeholder="输入角色卡目录路径并发挂载…"
-            aria-label="角色卡目录路径"
-          />
-          <button id="scanBtn" class="cue-btn primary" type="button">
-            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
-              <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h7" stroke-linecap="round"/>
-            </svg>
-            入匣
-          </button>
-        </div>
-
-        <input
-          id="searchInput"
-          class="desk-input"
-          type="search"
-          placeholder="检索角色名、作者或标签…"
-          aria-label="检索卡匣"
-        />
-
-        <div class="filter-strip" id="filterStrip" role="tablist" aria-label="能力筛选">
-          <button type="button" class="filter-pill active" data-filter="all">全部</button>
-          <button type="button" class="filter-pill" data-filter="lore">世界书</button>
-          <button type="button" class="filter-pill" data-filter="mvu">MVU变量</button>
-          <button type="button" class="filter-pill" data-filter="ejs">EJS模板</button>
-          <button type="button" class="filter-pill" data-filter="html">HTML面板</button>
-        </div>
-
-        <div class="bench-strip" id="benchStrip">就绪 · 物理隔离存储已挂载</div>
-      </section>
-
-      <div class="virtual-shelf" id="virtualShelf" role="listbox" aria-label="角色卡列表">
-        <div class="virtual-spacer" id="virtualSpacer"></div>
-      </div>
+      <nav id="projectTree" class="project-tree" aria-label="会话列表"></nav>
+      <footer class="sidebar-footer">
+        <button id="btnOpenLibrary" type="button" aria-haspopup="dialog" aria-controls="cardLibraryModal">
+          <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-library"/></svg>
+          卡片库 <span id="libraryCountBadge">0</span>
+        </button>
+        <button id="btnImportDir" type="button" aria-haspopup="dialog" aria-controls="cardLibraryModal">
+          <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-folder"/></svg>
+          导入目录
+        </button>
+        <button id="btnThemeToggle" type="button" aria-label="切换主题" title="切换主题">
+          <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-theme"/></svg>
+        </button>
+      </footer>
     </aside>
 
-    <main class="prompt-stage">
-      <header class="playbill-bar">
-        <div>
-          <h2 class="playbill-title" id="playbillTitle">选择左侧演员卡匣登台</h2>
-          <p class="playbill-sub" id="playbillSub">120Hz 虚拟滚动剧本流 · 历史 iframe 自动休眠 · Prefix-Cache 锁定就绪</p>
+    <main id="centerPane" class="center-pane">
+      <header class="topbar">
+        <button type="button" id="btnToggleLeft" aria-label="切换会话侧栏" title="切换会话侧栏" aria-controls="leftSidebar">
+          <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-panel"/></svg>
+        </button>
+        <div class="breadcrumb" aria-label="当前会话">
+          <span id="breadcrumbCard">工作区</span>
+          <span aria-hidden="true">/</span>
+          <span id="breadcrumbThread">未选择会话</span>
         </div>
-        <nav class="route-rail" id="routeRail" aria-label="多开局轨道切换"></nav>
-      </header>
-
-      <section class="script-scroll" id="scriptScroll" aria-label="剧本正文舞台">
-        <div class="script-column" id="scriptColumn">
-          <article class="cue-entry">
-            <div class="cue-gutter">CUE 00<br/>READY</div>
-            <div>
-              <span class="cue-speaker">STAGE DESK</span>
-              <div class="cue-prose">欢迎来到侧幕场记台。在左上角填入角色卡文件夹路径点击「入匣」，即可在 0.25 秒内挂载数百张跨时代 PNG/JSON 角色卡、切换多轨开场白并预览原画立绘。</div>
-            </div>
-          </article>
-        </div>
-      </section>
-
-      <footer class="prompt-dock">
-        <div class="dock-inner">
-          <textarea
-            id="promptInput"
-            class="prompt-textarea"
-            rows="2"
-            placeholder="写下你的行动或台词（Agent 对话流与工具结算将在下一阶段接入）…"
-            aria-label="场记输入舱"
-          ></textarea>
-          <button id="sendCueBtn" class="cue-btn primary" type="button">
-            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
-              <path d="M2.5 8h10.5M9 4l4 4-4 4" stroke-linecap="round" stroke-linejoin="round"/>
-            </svg>
-            递词
+        <div id="greetingSwitcher" role="group" aria-label="选择开场白">
+          <button id="btnPrevGreeting" type="button" aria-label="上一个开场白">
+            <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-prev"/></svg>
+          </button>
+          <span id="greetingLabel">开场白 1 / 1</span>
+          <button id="btnNextGreeting" type="button" aria-label="下一个开场白">
+            <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-prev" transform="rotate(180 12 12)"/></svg>
           </button>
         </div>
-      </footer>
+        <button type="button" id="btnToggleRight" aria-label="切换详情面板" title="切换详情面板" aria-controls="rightPane">
+          <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-panel" transform="rotate(180 12 12)"/></svg>
+        </button>
+      </header>
+      <div id="messageViewport" class="message-viewport">
+        <div id="messageList" class="message-list" role="log" aria-label="会话消息"></div>
+        <section id="emptyWorkspace" class="empty-workspace">
+          <h1>新建会话</h1>
+          <p>选择一张卡片，或从本地目录导入。</p>
+          <div class="empty-actions">
+            <button id="btnEmptyPickCard" type="button" aria-haspopup="dialog" aria-controls="cardLibraryModal">卡片库</button>
+            <button id="btnEmptyScanDir" type="button" aria-haspopup="dialog" aria-controls="cardLibraryModal">导入目录</button>
+          </div>
+        </section>
+      </div>
+      <form id="composerForm" class="composer-box">
+        <textarea id="composerInput" name="content" rows="2" placeholder="输入消息" aria-label="消息内容" required></textarea>
+        <div class="composer-toolbar">
+          <select id="modelSelect" aria-label="选择模型">
+            <option value="gemini-4-carbon">gemini-4-carbon</option>
+            <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
+            <option value="gpt-6.2-sol">gpt-6.2-sol</option>
+            <option value="claude-fable-5.1">claude-fable-5.1</option>
+          </select>
+          <span id="cacheStatusBadge" role="status">未缓存</span>
+          <button id="btnSend" type="submit">
+            <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-send"/></svg>
+            发送
+          </button>
+        </div>
+      </form>
     </main>
 
-    <aside class="ledger-wing" aria-label="场记状态与设定拨盘">
-      <div class="portrait-frame" id="portraitMount">
-        <div class="portrait-placeholder">待选定角色定妆立绘</div>
-      </div>
-
-      <section class="ledger-section">
-        <h3 class="ledger-heading">场记刻度盘</h3>
-        <div class="dial-grid">
-          <div class="dial-cell">
-            <div class="dial-label">前缀缓存滑窗</div>
-            <div class="dial-value ok">2,049 tok</div>
-          </div>
-          <div class="dial-cell">
-            <div class="dial-label">卡片规格</div>
-            <div class="dial-value" id="dialSpec">—</div>
-          </div>
-          <div class="dial-cell">
-            <div class="dial-label">双轨世界书</div>
-            <div class="dial-value" id="dialLore">—</div>
-          </div>
-          <div class="dial-cell">
-            <div class="dial-label">开局轨道数</div>
-            <div class="dial-value" id="dialGreetings">—</div>
-          </div>
-          <div class="dial-cell" style="grid-column: span 2;">
-            <div class="dial-label">内嵌遗产引擎识别</div>
-            <div class="dial-value" id="dialSandbox">—</div>
-          </div>
+    <div id="rightResizer" class="pane-resizer" role="separator" aria-orientation="vertical" aria-controls="rightPane" aria-label="调整详情面板宽度"></div>
+    <aside id="rightPane" class="right-pane" aria-label="会话详情">
+      <header class="right-header">
+        <div class="tab-bar" role="tablist" aria-label="详情视图">
+          <button type="button" class="tab-btn is-active" data-tab="canvas" role="tab" aria-controls="panelCanvas" aria-selected="true"><span id="canvasLiveDot" class="live-dot" aria-hidden="true"></span>前端画布</button>
+          <button type="button" class="tab-btn" data-tab="diff" role="tab" aria-controls="panelDiff" aria-selected="false">变量 Diff</button>
+          <button type="button" class="tab-btn" data-tab="inspector" role="tab" aria-controls="panelInspector" aria-selected="false">设定与世界书</button>
         </div>
+        <button type="button" id="btnCloseRight" aria-label="关闭详情面板">
+          <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-close"/></svg>
+        </button>
+      </header>
+      <section id="panelCanvas" class="tab-panel is-active" role="tabpanel" aria-label="前端画布">
+        <div class="canvas-toolbar">
+          <span id="canvasTitle">画布预览</span>
+          <button type="button" id="btnCanvasInlineToggle" aria-pressed="false">内嵌显示</button>
+          <button type="button" id="btnCanvasReload" aria-label="刷新画布" title="刷新画布">
+            <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-reload"/></svg>
+          </button>
+        </div>
+        <iframe id="artifactFrame" class="artifact-frame" sandbox="allow-scripts allow-forms allow-modals" title="画布预览" hidden></iframe>
+        <div id="canvasEmptyState" class="empty-hint">暂无画布内容</div>
       </section>
-
-      <section class="ledger-section">
-        <h3 class="ledger-heading">场幕提要</h3>
-        <div class="synopsis-box" id="synopsisBox">选定角色卡后在此展示性格与背景提要。常驻蓝灯词条将锚定于会话前缀 Token-0，动态词条经由 card_lore 工具按需检索。</div>
+      <section id="panelDiff" class="tab-panel" role="tabpanel" aria-label="变量 Diff" hidden>
+        <h2>变量变更</h2>
+        <div id="varsDiffView" class="diff-view" aria-live="polite">暂无变更</div>
+        <label for="varsEditor">会话变量</label>
+        <textarea id="varsEditor" class="vars-editor" rows="10" spellcheck="false">{}</textarea>
+        <button id="btnApplyVars" type="button">应用变量</button>
+      </section>
+      <section id="panelInspector" class="tab-panel" role="tabpanel" aria-label="设定与世界书" hidden>
+        <h2>卡片信息</h2>
+        <div id="inspectorMeta"></div>
+        <h2>角色设定</h2>
+        <div id="inspectorPrompts"></div>
+        <h2>世界书</h2>
+        <input id="loreFilterInput" type="search" aria-label="搜索世界书条目" placeholder="搜索世界书条目" autocomplete="off">
+        <div id="inspectorLoreList"></div>
+        <h2>正则脚本</h2>
+        <div id="inspectorRegexList"></div>
       </section>
     </aside>
-  </div>
 
-  <script src="/app.js"></script>
+    <div id="cardLibraryModal" class="modal-backdrop" hidden>
+      <section class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="libraryHeading">
+        <header class="modal-header">
+          <h2 id="libraryHeading">卡片库</h2>
+          <button type="button" id="modalCloseBtn" aria-label="关闭卡片库">
+            <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-close"/></svg>
+          </button>
+        </header>
+        <div class="scan-bar">
+          <input type="text" id="scanDirInput" placeholder="输入卡片目录路径" aria-label="卡片目录路径" spellcheck="false">
+          <button type="button" id="btnRunScan">扫描目录</button>
+          <span id="scanStatusText" role="status"></span>
+        </div>
+        <div class="library-toolbar">
+          <input id="libSearchInput" type="search" placeholder="搜索名称、作者或标签" aria-label="搜索卡片" autocomplete="off">
+          <div id="libFilterBar" role="group" aria-label="筛选卡片">
+            <button type="button" class="filter-chip is-active" data-filter="all" aria-pressed="true">全部</button>
+            <button type="button" class="filter-chip" data-filter="lore" aria-pressed="false">世界书</button>
+            <button type="button" class="filter-chip" data-filter="mvu" aria-pressed="false">变量更新</button>
+            <button type="button" class="filter-chip" data-filter="ejs" aria-pressed="false">动态模板</button>
+            <button type="button" class="filter-chip" data-filter="html" aria-pressed="false">前端画布</button>
+          </div>
+        </div>
+        <div id="libVirtualViewport" class="lib-viewport" aria-label="卡片列表" tabindex="0">
+          <div id="libVirtualSpacer" class="lib-spacer" style="position:relative"></div>
+        </div>
+      </section>
+    </div>
+
+    <template id="projectGroupTemplate">
+      <section class="project-group">
+        <div class="project-header">
+          <button type="button" class="project-toggle" aria-expanded="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-folder"/></svg>
+            <span class="project-name"></span>
+          </button>
+          <button type="button" class="btn-project-add" aria-label="新建会话">
+            <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-plus"/></svg>
+          </button>
+        </div>
+        <div class="thread-list"></div>
+      </section>
+    </template>
+    <template id="activeThreadTemplate">
+      <div class="thread-item is-active">
+        <button type="button" class="thread-title" aria-current="true"></button>
+        <button type="button" class="btn-thread-del" aria-label="删除会话">
+          <svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-close"/></svg>
+        </button>
+      </div>
+    </template>
+    <template id="userMessageTemplate">
+      <article class="msg-row msg-user"><header class="msg-meta">你</header><div class="msg-prose"></div></article>
+    </template>
+    <template id="assistantMessageTemplate">
+      <article class="msg-row msg-assistant">
+        <header class="msg-meta">助手</header>
+        <div class="msg-prose"></div>
+        <details class="tool-trace">
+          <summary class="tool-trace-summary">工具调用</summary>
+          <div class="tool-trace-body"></div>
+        </details>
+        <button type="button" class="artifact-chip">打开画布</button>
+      </article>
+    </template>
+    <template id="diffLinesTemplate">
+      <div class="diff-line diff-add"></div>
+      <div class="diff-line diff-del"></div>
+      <div class="diff-line diff-mod"></div>
+    </template>
+    <template id="loreItemTemplate">
+      <article class="lore-item">
+        <h3 class="lore-title"></h3>
+        <span class="badge-const">常驻</span>
+        <span class="badge-key"></span>
+        <p class="lore-preview"></p>
+      </article>
+    </template>
+    <template id="libraryRowTemplate">
+      <article class="lib-row" style="position:absolute;inset-inline:0;top:0;height:56px;box-sizing:border-box">
+        <span class="lib-avatar" aria-hidden="true"></span>
+        <div class="lib-info">
+          <div class="lib-title"></div>
+          <div class="lib-meta"></div>
+        </div>
+        <div class="lib-tags"></div>
+        <button type="button" class="btn-start-card">新建会话</button>
+      </article>
+    </template>
+  </div>
 </body>
 </html>
