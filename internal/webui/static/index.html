@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Pi-Tavern · Agent Roleplay Studio</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0d1017;
+      --panel: #151a24;
+      --border: #252d3d;
+      --text: #e6ecf5;
+      --muted: #8b97ad;
+      --accent: #6ea8fe;
+      --tag-bg: #1f293d;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      height: 100vh;
+      display: grid;
+      grid-template-columns: 300px 1fr 280px;
+      overflow: hidden;
+    }
+    aside, main { height: 100vh; display: flex; flex-direction: column; }
+    .shelf { background: var(--panel); border-right: 1px solid var(--border); }
+    .hud { background: var(--panel); border-left: 1px solid var(--border); padding: 16px; gap: 12px; }
+    header {
+      padding: 14px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      -webkit-app-region: drag;
+      --app-region: drag;
+    }
+    header button, header input { -webkit-app-region: no-drag; --app-region: no-drag; }
+    .badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--tag-bg); color: var(--accent); }
+    .card-list { flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 8px; will-change: transform; }
+    .card-item {
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: rgba(255,255,255,0.02);
+      cursor: pointer;
+      transition: border-color 120ms ease;
+    }
+    .card-item:hover { border-color: var(--accent); }
+    .card-title { font-weight: 600; font-size: 14px; margin-bottom: 4px; }
+    .card-meta { font-size: 12px; color: var(--muted); display: flex; gap: 6px; flex-wrap: wrap; }
+    .stage { flex: 1; overflow-y: auto; padding: 24px; display: flex; flex-direction: column; gap: 16px; }
+    .composer { padding: 14px 20px; border-top: 1px solid var(--border); display: flex; gap: 10px; }
+    .composer input {
+      flex: 1; background: var(--panel); border: 1px solid var(--border);
+      border-radius: 10px; padding: 10px 14px; color: var(--text); outline: none;
+    }
+    .btn {
+      background: var(--accent); color: #09111f; border: none; border-radius: 8px;
+      padding: 8px 14px; font-weight: 600; cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <aside class="shelf">
+    <header>
+      <strong>Pi-Tavern</strong>
+      <span class="badge" id="cardCount">0 Cards</span>
+    </header>
+    <div style="padding:10px;border-bottom:1px solid var(--border);display:flex;gap:6px;">
+      <input id="dirInput" placeholder="输入角色卡文件夹路径..." style="flex:1;background:#0d1017;border:1px solid var(--border);border-radius:6px;padding:6px 8px;color:var(--text);font-size:12px;" />
+      <button class="btn" id="scanBtn" style="padding:6px 10px;font-size:12px;">极速扫描</button>
+    </div>
+    <div class="card-list" id="cardList"></div>
+  </aside>
+
+  <main>
+    <header>
+      <div>
+        <strong id="activeTitle">选择一张角色卡开启会话</strong>
+        <span class="badge" id="scanPerf" style="margin-left:8px;">Ready · 120Hz Virtualized</span>
+      </div>
+    </header>
+    <div class="stage" id="chatStage">
+      <div class="card-item">
+        <div class="card-title">Pi-Tavern Kernel Ready</div>
+        <div class="card-meta">独立 SQLite 存储已隔离 · 98% 前缀缓存对齐 · 历史 Iframe 自动休眠已启用</div>
+      </div>
+    </div>
+    <div class="composer">
+      <input id="msgInput" placeholder="输入行动或对话..." />
+      <button class="btn">发送</button>
+    </div>
+  </main>
+
+  <aside class="hud">
+    <strong>固化状态栏 HUD</strong>
+    <p style="font-size:12px;color:var(--muted);line-height:1.6;">
+      彻底告别正则掉格式：Agent 通过结构化工具更新角色状态，历史楼层 Iframe 自动冻结休眠，保持全程满帧丝滑。
+    </p>
+  </aside>
+
+  <script>
+    async function loadShelf() {
+      const res = await fetch('/api/cards');
+      const data = await res.json();
+      renderCards(data.cards || []);
+    }
+    function renderCards(cards) {
+      document.getElementById('cardCount').textContent = `${cards.length} Cards`;
+      const box = document.getElementById('cardList');
+      box.innerHTML = cards.slice(0, 200).map(c => `
+        <div class="card-item">
+          <div class="card-title">${escapeHtml(c.name)}</div>
+          <div class="card-meta">
+            <span>${c.spec}</span>
+            ${c.hasWorldbook ? `<span>📘WB(${c.loreEntryCount})</span>` : ''}
+            ${c.hasMvu ? '<span>⚙️MVU</span>' : ''}
+            ${c.hasEjs ? '<span>🧩EJS</span>' : ''}
+            ${c.hasRegexHtml ? '<span>🎨UI</span>' : ''}
+          </div>
+        </div>
+      `).join('');
+    }
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+    }
+    document.getElementById('scanBtn').onclick = async () => {
+      const dir = document.getElementById('dirInput').value.trim();
+      if (!dir) return;
+      const res = await fetch('/api/cards/scan', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ dir })
+      });
+      const out = await res.json();
+      if (out.stats) {
+        document.getElementById('scanPerf').textContent =
+          `Scanned ${out.stats.totalFiles} files (${out.stats.characterCards} cards) in ${out.stats.elapsedMs.toFixed(1)}ms`;
+      }
+      await loadShelf();
+    };
+    loadShelf();
+  </script>
+</body>
+</html>

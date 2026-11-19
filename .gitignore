@@ -1,0 +1,29 @@
+# Binaries
+bin/
+dist/
+*.exe
+*.dll
+*.so
+*.dylib
+pi-tavern
+
+# Local runtime state & private user data (never commit!)
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+config.local.json
+.env
+
+# Frontend build output & deps
+web/node_modules/
+web/dist/
+internal/webui/dist/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
