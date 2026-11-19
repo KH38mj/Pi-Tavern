@@ -11,10 +11,10 @@
     const dock = $('artifactFrame');
     const ROW_H = 56;
     const sandbox = 'allow-scripts allow-forms allow-modals';
-    const bridge = `<script>(()=>{try{window.localStorage.getItem('_pt')}catch{const mk=()=>{const m=new Map();return{getItem:k=>m.has(String(k))?m.get(String(k)):null,setItem:(k,v)=>{m.set(String(k),String(v))},removeItem:k=>{m.delete(String(k))},clear:()=>m.clear(),key:i=>[...m.keys()][i]??null,get length(){return m.size}}};try{Object.defineProperty(window,'localStorage',{value:mk()});Object.defineProperty(window,'sessionStorage',{value:mk()})}catch{}}window.triggerSlash=(cmd)=>parent.postMessage({type:'pi-tavern-slash',cmd},'*');window.sendTavernMessage=(txt)=>parent.postMessage({type:'pi-tavern-send',text:txt},'*');window.toastr=window.toastr||{info:console.log,success:console.log,warning:console.warn,error:console.error};})();<\/script>`;
+    const makeBridge = varsObj => `<script>(()=>{try{window.localStorage.getItem('_pt')}catch{const mk=()=>{const m=new Map();return{getItem:k=>m.has(String(k))?m.get(String(k)):null,setItem:(k,v)=>{m.set(String(k),String(v))},removeItem:k=>{m.delete(String(k))},clear:()=>m.clear(),key:i=>[...m.keys()][i]??null,get length(){return m.size}}};try{Object.defineProperty(window,'localStorage',{value:mk()});Object.defineProperty(window,'sessionStorage',{value:mk()})}catch{}}window.__ptVars=${JSON.stringify(varsObj||{}).replace(/</g,'\\u003c')};const listeners=new Map();window.eventOn=(ev,fn)=>{if(!listeners.has(ev))listeners.set(ev,[]);listeners.get(ev).push(fn)};window.eventEmit=(ev,...args)=>{for(const fn of listeners.get(ev)||[]){try{fn(...args)}catch{}}};window.getVariables=()=>structuredClone(window.__ptVars||{});window.getvar=(k,o)=>{const root=window.__ptVars||{};if(!k||k==='stat_data')return root.stat_data??root??o?.defaults;const parts=String(k).replace(/^stat_data\\./,'').split('.').filter(Boolean);let c=root.stat_data??root;for(const p of parts){if(c==null||typeof c!=='object')return o?.defaults;c=c[p]}return c===undefined?o?.defaults:c};window.insertOrAssignVariables=patch=>{Object.assign(window.__ptVars.stat_data||(window.__ptVars),patch||{});parent.postMessage({type:'pi-tavern-vars',vars:window.__ptVars},'*');return window.__ptVars};window.updateVariablesWith=fn=>{const next=fn(structuredClone(window.__ptVars||{}));if(next&&typeof next==='object'){window.__ptVars=next;parent.postMessage({type:'pi-tavern-vars',vars:window.__ptVars},'*')}return window.__ptVars};window.addEventListener('message',e=>{if(e.data?.type==='pi-tavern-sync-vars'){window.__ptVars=e.data.vars||{};window.eventEmit('mag_variable_updated',window.__ptVars)}});window.triggerSlash=(cmd)=>parent.postMessage({type:'pi-tavern-slash',cmd},'*');window.sendTavernMessage=(txt)=>parent.postMessage({type:'pi-tavern-send',text:txt},'*');window.toastr=window.toastr||{info:console.log,success:console.log,warning:console.warn,error:console.error};})();<\/script>`;
     const collapsed = new Set();
     const greetingIndices = new Map();
-    let cards = [], sessions = [], filtered = [], filter = 'all';
+    let cards = [], sessions = [], presets = [], filtered = [], filter = 'all';
     let active = null, detail = null, greetings = [], turns = [], greeting = 0;
     let prevVars = {}, currVars = {}, rules = [], settings = null;
     let generation = 0, sending = false, abortCtrl = null, inline = false, inlineFrame = null;
@@ -291,7 +291,8 @@
     function extract(content) {
       let text = String(content ?? '')
         .replace(/\{\{user\}\}|<user>/gi, () => settings?.userName || 'Player')
-        .replace(/\{\{char\}\}|<char>/gi, () => detail?.summary?.name || '');
+        .replace(/\{\{char\}\}|<char>/gi, () => detail?.summary?.name || '')
+        .replace(/<UpdateVariables?>[\s\S]*?<\/UpdateVariables?>/gi, '');
       for (const [re, tpl] of rules) text = safeReplace(text, re, tpl);
       const payloads = [];
       const pattern = /```html[ \t]*\r?\n?([\s\S]*?)```|(?:<!doctype\s+html\b[^>]*>[\s\S]*?|<html\b[^>]*>)[\s\S]*?<\/html\s*>/gi;
@@ -312,11 +313,18 @@
       return { text: text.trim(), payloads };
     }
     function withBridge(html) {
+      const b = makeBridge(currVars);
       const head = /<head(?:\s[^>]*)?>/i;
-      if (head.test(html)) return html.replace(head, m => m + bridge);
+      if (head.test(html)) return html.replace(head, m => m + b);
       const root = /<html(?:\s[^>]*)?>/i;
-      if (root.test(html)) return html.replace(root, m => `${m}<head>${bridge}</head>`);
-      return html.replace(/^(?:\s*<!doctype[^>]*>)?/i, m => m + bridge);
+      if (root.test(html)) return html.replace(root, m => `${m}<head>${b}</head>`);
+      return html.replace(/^(?:\s*<!doctype[^>]*>)?/i, m => m + b);
+    }
+    function syncCanvasVars() {
+      const frame = inline ? inlineFrame : dock;
+      if (frame?.contentWindow && !frame.hidden) {
+        try { frame.contentWindow.postMessage({ type: 'pi-tavern-sync-vars', vars: currVars }, '*'); } catch {}
+      }
     }
     function canvas(reveal = false) {
       inlineFrame?.remove();
@@ -349,20 +357,64 @@
       trace.append(node('summary', 'tool-trace-summary', title), body);
       return trace;
     }
+    async function switchSwipe(turnId, nextIdx) {
+      const res = await api('turns/swipe', { id: turnId, index: nextIdx });
+      if (!res?.turn || !active) return;
+      const idx = turns.findIndex(x => x.id === turnId);
+      if (idx !== -1) turns[idx] = res.turn;
+      await select(active.id, { session: active, turns }, greeting);
+    }
+    async function forkFromTurn(turnId) {
+      if (!active) return;
+      const res = await api('sessions/fork', { sessionId: active.id, upToTurnId: turnId });
+      if (!res?.session) return;
+      upsert(res.session);
+      collapsed.delete(res.session.cardId);
+      tree();
+      await select(res.session.id, res);
+    }
+    async function deleteTurnItem(turnId) {
+      if (!active) return;
+      const res = await fetch(`/api/turns?id=${encodeURIComponent(turnId)}`, { method: 'DELETE' });
+      if (!res.ok) return;
+      await select(active.id);
+    }
+    function startEditTurn(row, proseEl, t) {
+      if (row.querySelector('.turn-edit-area')) return;
+      const area = node('textarea', 'turn-edit-area');
+      area.value = t.content;
+      const bar = node('div', 'msg-actions');
+      bar.append(
+        button('', '保存修改', async () => {
+          const res = await fetch('/api/turns', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id: t.id, content: area.value })
+          });
+          if (res.ok && active) await select(active.id);
+        }),
+        button('', '取消', () => { area.remove(); bar.remove(); proseEl.hidden = false; })
+      );
+      proseEl.hidden = true;
+      proseEl.after(area, bar);
+      area.focus();
+    }
     function renderTurn(t, isLatestAssistant = false) {
       const user = t.role === 'user';
       const row = node('article', `msg-row msg-${user ? 'user' : 'assistant'}`);
       const { text, payloads } = extract(t.content);
       row.append(node('div', 'msg-meta', user ? (settings?.userName || '你') : detail.summary.name));
+      let st = null;
       if (!user && t.stateJson) {
         try {
-          const st = JSON.parse(t.stateJson);
+          st = JSON.parse(t.stateJson);
           for (const tr of st?.traces || []) {
             row.append(makeTraceNode(tr.title || tr.toolName, tr.detail || ''));
           }
         } catch { /* Ignore non-trace stateJson */ }
       }
-      row.append(node('div', 'msg-prose', text));
+      const proseEl = node('div', 'msg-prose', text);
+      row.append(proseEl);
       for (const html of payloads) {
         const a = { row, html };
         row.append(button('artifact-chip', '前端面板已就绪 · 在右侧画布查看', () => {
@@ -372,11 +424,28 @@
         }));
         artifact = a;
       }
-      if (!user && isLatestAssistant) {
-        const actions = node('div', 'msg-actions');
-        actions.append(button('', '↻ 重新生成', () => send('', false, true)));
-        row.append(actions);
+      const actions = node('div', 'msg-actions');
+      if (!user && st?.swipes?.length > 1) {
+        const curIdx = st.swipeIndex ?? (st.swipes.length - 1);
+        const pill = node('span', 'swipe-pill');
+        pill.append(
+          button('', '‹', () => switchSwipe(t.id, curIdx - 1)),
+          node('span', '', `${curIdx + 1} / ${st.swipes.length}`),
+          button('', '›', () => switchSwipe(t.id, curIdx + 1))
+        );
+        actions.append(pill);
       }
+      if (!user && isLatestAssistant) {
+        actions.append(button('', '↻ 重新生成', () => send('', false, true)));
+      }
+      if (t.id) {
+        actions.append(
+          button('', '编辑', () => startEditTurn(row, proseEl, t)),
+          button('', '从此处分支', () => forkFromTurn(t.id)),
+          button('', '删除', () => deleteTurnItem(t.id))
+        );
+      }
+      if (actions.childNodes.length) row.append(actions);
       $('messageList').append(row);
       return payloads.length > 0;
     }
@@ -406,6 +475,7 @@
       if (!frag.childNodes.length) frag.append(node('div', 'diff-line diff-mod', '无变更'));
       $('varsDiffView').replaceChildren(frag);
       $('varsEditor').value = JSON.stringify(currVars, null, 2);
+      syncCanvasVars();
     }
     async function saveVars() {
       if (!active || varsBusy) return;
@@ -526,10 +596,24 @@
         sel.value = list.includes(cur) ? cur : list[0];
       }
     }
+    function renderPresetSelect(activeName) {
+      const sel = $('cfgPresetSelect');
+      if (!sel) return;
+      const blank = node('option', '', '-- 自定义 / 未选预设 --');
+      blank.value = '';
+      sel.replaceChildren(blank, ...presets.map(p => {
+        const opt = node('option', '', p.name);
+        opt.value = p.name;
+        return opt;
+      }));
+      sel.value = presets.some(p => p.name === activeName) ? activeName : '';
+    }
     async function loadSettings() {
-      const res = await api('settings');
+      const [res, pres] = await Promise.all([api('settings'), api('presets').catch(() => ({ presets: [] }))]);
       settings = res.settings || {};
+      presets = pres.presets || [];
       populateModelSelects(settings.models, settings.defaultModel);
+      renderPresetSelect(settings.activePresetName || '');
       $('cfgProviderType').value = settings.providerType || 'openai';
       $('cfgBaseUrl').value = settings.baseUrl || '';
       $('cfgApiKey').value = '';
@@ -537,6 +621,7 @@
       $('cfgTemperature').value = settings.temperature ?? 0.85;
       $('cfgUserName').value = settings.userName || 'Player';
       $('cfgUserPersona').value = settings.userPersona || '';
+      $('cfgStylePrompt').value = settings.stylePrompt || '';
       $('cfgZhuyinCodec').checked = !!settings.enableZhuyinCodec;
     }
     function openSettings() {
@@ -568,6 +653,8 @@
         temperature: Number($('cfgTemperature').value) || 0.85,
         userName: $('cfgUserName').value.trim() || 'Player',
         userPersona: $('cfgUserPersona').value,
+        activePresetName: $('cfgPresetSelect').value,
+        stylePrompt: $('cfgStylePrompt').value,
         enableZhuyinCodec: $('cfgZhuyinCodec').checked
       };
       const res = await api('settings', payload);
@@ -575,6 +662,20 @@
       populateModelSelects(settings.models, settings.defaultModel);
       $('settingsStatusText').textContent = '设置已保存';
       setTimeout(closeSettings, 350);
+    }
+    async function uploadPresets(fileList) {
+      if (!fileList?.length) return;
+      const fd = new FormData();
+      for (const f of fileList) fd.append('files', f, f.name);
+      const res = await fetch('/api/presets/upload', { method: 'POST', body: fd });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data?.error || '预设导入失败');
+      presets = data.presets || [];
+      settings = data.settings || settings;
+      renderPresetSelect(settings.activePresetName || '');
+      $('cfgStylePrompt').value = settings.stylePrompt || '';
+      $('cfgTemperature').value = settings.temperature ?? 0.85;
+      $('settingsStatusText').textContent = `已导入并应用预设：${settings.activePresetName}`;
     }
     async function send(content, fromComposer = false, regenerate = false) {
       if (sending) {
@@ -592,8 +693,8 @@
       chrome();
       $('cacheStatusBadge').textContent = '思考与生成中…';
 
+      // On regenerate, hide the old bubble temporarily until the new swipe candidate arrives
       if (regenerate && turns.length > 1 && turns.at(-1).role === 'assistant') {
-        turns.pop();
         $('messageList').lastElementChild?.remove();
       }
       if (fromComposer && $('composerInput').value === content) $('composerInput').value = '';
@@ -671,11 +772,14 @@
               if (rafPending) { cancelAnimationFrame(rafPending); rafPending = 0; }
               assistRow?.remove();
               assistRow = null;
-              turns.push(ev.turn);
-              // Remove old regenerate buttons before rendering new latest turn
-              for (const oldAct of $('messageList').querySelectorAll('.msg-actions')) oldAct.remove();
-              if (renderTurn(ev.turn, true)) canvas(true);
-              else if (inlineFrame) $('messageList').lastElementChild?.append(inlineFrame);
+              const existIdx = turns.findIndex(x => x.id === ev.turn.id);
+              if (existIdx !== -1) turns[existIdx] = ev.turn;
+              else turns.push(ev.turn);
+              // Re-render message list cleanly so latest turn actions & swipe counter (< 2 / 2 >) are exact
+              $('messageList').replaceChildren();
+              const lastAssistIdx = turns.findLastIndex(t => t.role === 'assistant');
+              turns.forEach((t, idx) => renderTurn(t, idx === lastAssistIdx && idx > 0));
+              if (artifact) canvas(true);
               active.updatedAt = ev.turn.createdAt || Date.now();
               upsert(active);
               tree();
@@ -704,6 +808,14 @@
       if (!artifact || !active || frameTurn !== active.id || !frame || e.origin !== 'null' || e.source !== frame.contentWindow) return;
       const d = e.data;
       if (d?.type === 'pi-tavern-send' && typeof d.text === 'string') run(() => send(d.text));
+      if (d?.type === 'pi-tavern-vars' && d.vars && typeof d.vars === 'object') {
+        const varsJson = JSON.stringify(d.vars);
+        active.varsJson = varsJson;
+        prevVars = currVars;
+        currVars = d.vars;
+        diff();
+        run(() => api('sessions/vars', { sessionId: active.id, varsJson }));
+      }
       if (d?.type === 'pi-tavern-slash' && typeof d.cmd === 'string') {
         const m = /^\/send\s+([\s\S]+)$/i.exec(d.cmd.trim());
         if (m) run(() => send(m[1]));
@@ -753,6 +865,15 @@
     settingsModal.addEventListener('click', e => { if (e.target === settingsModal) closeSettings(); });
     on('btnFetchModels', 'click', fetchUpstreamModels);
     on('btnSaveSettings', 'click', saveSettingsForm);
+    on('btnImportPreset', 'click', () => $('presetFileInput').click());
+    on('presetFileInput', 'change', e => { const files = e.target.files; run(() => uploadPresets(files)); e.target.value = ''; });
+    on('cfgPresetSelect', 'change', e => {
+      const found = presets.find(p => p.name === e.target.value);
+      if (found) {
+        $('cfgStylePrompt').value = found.stylePrompt;
+        if (found.temperature > 0) $('cfgTemperature').value = found.temperature;
+      }
+    });
     for (const chip of settingsModal.querySelectorAll('[data-preset]')) {
       chip.addEventListener('click', () => {
         const p = chip.dataset.preset;

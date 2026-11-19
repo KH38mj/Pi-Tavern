@@ -305,7 +305,17 @@
           </label>
           <label class="field-item field-wide">
             <span>玩家人设 (Persona，注入固定缓存前缀)</span>
-            <textarea id="cfgUserPersona" rows="3" placeholder="可选：简述你的外貌、身份或偏好设定"></textarea>
+            <textarea id="cfgUserPersona" rows="2" placeholder="可选：简述你的外貌、身份或偏好设定"></textarea>
+          </label>
+          <label class="field-item field-wide">
+            <div class="inline-field-row" style="justify-content:space-between">
+              <span>写作风格与酒馆预设 (.json)</span>
+              <div class="inline-field-row">
+                <select id="cfgPresetSelect" aria-label="已导入预设"><option value="">-- 自定义 / 未选预设 --</option></select>
+                <button type="button" id="btnImportPreset">导入预设 .json</button>
+              </div>
+            </div>
+            <textarea id="cfgStylePrompt" rows="3" placeholder="可选：全局写作要求或从酒馆预设 .json 自动提取的非占位提示词"></textarea>
           </label>
         </div>
         <footer class="settings-footer">
@@ -317,6 +327,7 @@
 
     <input id="fallbackFileInput" type="file" accept=".png,.json,.charx" multiple hidden>
     <input id="fallbackDirInput" type="file" webkitdirectory directory multiple hidden>
+    <input id="presetFileInput" type="file" accept=".json" multiple hidden>
     <div id="dropOverlay" class="drop-overlay" hidden>
       <div class="drop-card">
         <svg width="28" height="28" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-upload"/></svg>

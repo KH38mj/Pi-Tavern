@@ -126,7 +126,7 @@ func TestEngineStreamingWithToolLoop(t *testing.T) {
 		gotVars   string
 		gotCache  float64
 	)
-	err = eng.RunTurn(context.Background(), sess.ID, "", func(ev StreamEvent) {
+	err = eng.RunTurn(context.Background(), sess.ID, "", false, func(ev StreamEvent) {
 		switch ev.Type {
 		case "delta":
 			gotText.WriteString(ev.Delta)

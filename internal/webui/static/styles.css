@@ -1536,6 +1536,38 @@ body {
   color: var(--muted);
 }
 
+.msg-row .msg-actions {
+  opacity: 0.65;
+  transition: opacity 120ms ease;
+}
+
+.msg-row:hover .msg-actions,
+.msg-row:focus-within .msg-actions {
+  opacity: 1;
+}
+
+.swipe-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+  font-size: 0.75rem;
+  color: var(--secondary);
+}
+
+.turn-edit-area {
+  width: 100%;
+  min-height: 88px;
+  margin-top: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  background: var(--rail);
+  color: var(--text);
+  font: inherit;
+  resize: vertical;
+}
+
 .msg-prose {
   white-space: pre-wrap;
 }

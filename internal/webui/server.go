@@ -15,10 +15,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"github.com/pi-tavern/pi-tavern/internal/agent"
 	"github.com/pi-tavern/pi-tavern/internal/card"
+	"github.com/pi-tavern/pi-tavern/internal/lorevm"
 	"github.com/pi-tavern/pi-tavern/internal/store"
 )
 
@@ -414,9 +416,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		}
 
 		var userTurn *store.Turn
-		if req.Regenerate {
-			_ = st.DeleteLastAssistantTurn(r.Context(), req.SessionID)
-		} else if strings.TrimSpace(req.Content) != "" {
+		if !req.Regenerate && strings.TrimSpace(req.Content) != "" {
 			ut, err := st.AppendTurn(r.Context(), req.SessionID, "user", strings.TrimSpace(req.Content), "")
 			if err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
@@ -448,7 +448,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			sendSSE(map[string]any{"type": "user_turn", "turn": userTurn})
 		}
 
-		err := eng.RunTurn(r.Context(), req.SessionID, req.Model, func(ev agent.StreamEvent) {
+		err := eng.RunTurn(r.Context(), req.SessionID, req.Model, req.Regenerate, func(ev agent.StreamEvent) {
 			sendSSE(ev)
 		})
 		if err != nil {
@@ -508,7 +508,13 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		if title == "" {
 			title = fmt.Sprintf("开场白 #%d", req.GreetingIndex+1)
 		}
-		sess, err := st.CreateSession(r.Context(), newShortID(), req.CardID, title, opening, "{}")
+		initVarsJSON := "{}"
+		if initMap, ok := lorevm.ExtractInitVars(parsed.LoreEntries); ok {
+			if b, err := json.Marshal(initMap); err == nil {
+				initVarsJSON = string(b)
+			}
+		}
+		sess, err := st.CreateSession(r.Context(), newShortID(), req.CardID, title, opening, initVarsJSON)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
@@ -585,6 +591,137 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+
+	// Floor (Turn) micro-operations: Edit, Delete/Truncate, Multi-version Swipe, and Fork Branch
+	mux.HandleFunc("PUT /api/turns", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID      int64  `json:"id"`
+			Content string `json:"content"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ID <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid turn id"})
+			return
+		}
+		turn, err := st.UpdateTurnContent(r.Context(), req.ID, req.Content)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"turn": turn})
+	})
+
+	mux.HandleFunc("DELETE /api/turns", func(w http.ResponseWriter, r *http.Request) {
+		id, _ := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("id")), 10, 64)
+		if id <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid id"})
+			return
+		}
+		trunc := r.URL.Query().Get("truncate") == "1"
+		if err := st.DeleteTurn(r.Context(), id, trunc); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("POST /api/turns/swipe", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID    int64 `json:"id"`
+			Index int   `json:"index"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ID <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid payload"})
+			return
+		}
+		turn, err := st.SwitchTurnSwipe(r.Context(), req.ID, req.Index)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"turn": turn})
+	})
+
+	mux.HandleFunc("POST /api/sessions/fork", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			SessionID  string `json:"sessionId"`
+			UpToTurnID int64  `json:"upToTurnId"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.SessionID) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing sessionId"})
+			return
+		}
+		forked, err := st.ForkSession(r.Context(), newShortID(), req.SessionID, req.UpToTurnID)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		turns, _ := st.ListTurns(r.Context(), forked.ID)
+		writeJSON(w, http.StatusOK, map[string]any{"session": forked, "turns": turns})
+	})
+
+	// SillyTavern Preset (.json) management
+	mux.HandleFunc("GET /api/presets", func(w http.ResponseWriter, r *http.Request) {
+		list, err := st.ListPresets(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"presets": list})
+	})
+
+	mux.HandleFunc("POST /api/presets/upload", func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(32 << 20); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		files := r.MultipartForm.File["files"]
+		var savedList []*store.SavedPreset
+		for _, fh := range files {
+			f, err := fh.Open()
+			if err != nil {
+				continue
+			}
+			raw, _ := io.ReadAll(f)
+			f.Close()
+			baseName := strings.TrimSuffix(filepath.Base(fh.Filename), filepath.Ext(fh.Filename))
+			parsed, err := card.ParsePresetBytes(raw, baseName)
+			if err != nil {
+				continue
+			}
+			sp, err := st.UpsertPreset(r.Context(), parsed.Name, parsed.StylePrompt, parsed.Temperature)
+			if err == nil {
+				savedList = append(savedList, sp)
+			}
+		}
+		if len(savedList) == 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "未识别到有效的酒馆预设 (.json)"})
+			return
+		}
+		first := savedList[0]
+		cfg, _ := st.GetSettings(r.Context(), true)
+		cfg.ActivePresetName = first.Name
+		cfg.StylePrompt = first.StylePrompt
+		if first.Temperature > 0 {
+			cfg.Temperature = first.Temperature
+		}
+		updatedCfg, _ := st.SaveSettings(r.Context(), cfg)
+		allPresets, _ := st.ListPresets(r.Context())
+		writeJSON(w, http.StatusOK, map[string]any{
+			"imported": savedList,
+			"presets":  allPresets,
+			"settings": updatedCfg,
+		})
+	})
+
+	mux.HandleFunc("DELETE /api/presets", func(w http.ResponseWriter, r *http.Request) {
+		name := strings.TrimSpace(r.URL.Query().Get("name"))
+		if name == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing name"})
+			return
+		}
+		_ = st.DeletePreset(r.Context(), name)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 

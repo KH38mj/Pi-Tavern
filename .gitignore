@@ -1,29 +1,23 @@
-# Binaries
-bin/
-dist/
-*.exe
-*.dll
-*.so
-*.dylib
-pi-tavern
-
-# Local runtime state & private user data (never commit!)
+# Runtime isolated storage & private credentials
 data/
 *.db
 *.db-shm
 *.db-wal
-*.sqlite
-*.sqlite3
-config.local.json
-.env
 
-# Frontend build output & deps
+# Compiled binaries & Windows resources
+bin/
+dist/
+*.exe
+*.syso
+
+# Design review / CDP temporary captures
+.impeccable/
+
+# Frontend dev caches
 web/node_modules/
 web/dist/
-internal/webui/dist/
 
-# OS / IDE / Design review scratch
-.impeccable/
+# OS & editor files
 .DS_Store
 Thumbs.db
 .vscode/

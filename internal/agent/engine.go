@@ -16,6 +16,7 @@ import (
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
 	"github.com/pi-tavern/pi-tavern/internal/gateway"
+	"github.com/pi-tavern/pi-tavern/internal/lorevm"
 	"github.com/pi-tavern/pi-tavern/internal/store"
 )
 
@@ -76,8 +77,8 @@ type toolFunction struct {
 
 var htmlStripPattern = regexp.MustCompile("(?is)```html[ \\t]*\\r?\\n?[\\s\\S]*?```|<!doctype\\s+html\\b[^>]*>[\\s\\S]*?</html\\s*>")
 
-// RunTurn executes a full Agent turn (up to 4 tool hops + streaming prose) and saves the final assistant Turn.
-func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride string, emit func(StreamEvent)) error {
+// RunTurn executes a full Agent turn (up to 4 tool hops + streaming prose) and saves/swipes the final assistant Turn.
+func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride string, regenerate bool, emit func(StreamEvent)) error {
 	sess, err := e.store.GetSession(ctx, sessionID)
 	if err != nil {
 		return fmt.Errorf("加载会话失败: %w", err)
@@ -111,15 +112,26 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 	if err != nil {
 		return err
 	}
+	promptTurns := turns
+	if regenerate && len(promptTurns) > 1 && promptTurns[len(promptTurns)-1].Role == "assistant" {
+		promptTurns = promptTurns[:len(promptTurns)-1]
+	}
+	lastUserMsg := ""
+	for i := len(promptTurns) - 1; i >= 0; i-- {
+		if promptTurns[i].Role == "user" {
+			lastUserMsg = promptTurns[i].Content
+			break
+		}
+	}
 
-	sysPrompt := buildStableSystemPrompt(parsedCard, cfg, sess.VarsJSON)
+	sysPrompt := buildStableSystemPrompt(parsedCard, cfg, sess.VarsJSON, lastUserMsg)
 	if cfg.EnableZhuyinCodec {
 		sysPrompt = gateway.EncodeNaturalText(sysPrompt)
 	}
 
-	msgs := make([]chatMsg, 0, len(turns)+4)
+	msgs := make([]chatMsg, 0, len(promptTurns)+4)
 	msgs = append(msgs, chatMsg{Role: "system", Content: sysPrompt})
-	for _, t := range turns {
+	for _, t := range promptTurns {
 		cleaned := cleanTurnForPrompt(t.Content, parsedCard.RegexScripts, cfg.UserName, parsedCard.Summary.Name)
 		if strings.TrimSpace(cleaned) == "" {
 			continue
@@ -215,7 +227,7 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 			ToolCalls: calls,
 		})
 		for _, tc := range calls {
-			resText, trace, nextVars := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, currVarsJSON, tc)
+			resText, trace, nextVars := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, currVarsJSON, lastUserMsg, cfg.UserName, tc)
 			if nextVars != "" && nextVars != currVarsJSON {
 				currVarsJSON = nextVars
 				emit(StreamEvent{Type: "vars_updated", VarsJSON: currVarsJSON})
@@ -248,13 +260,44 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 		return errors.New("上游返回了空响应（未生成正文）")
 	}
 
-	stateStr := ""
-	if len(traces) > 0 {
-		if b, err := json.Marshal(map[string]any{"traces": traces}); err == nil {
-			stateStr = string(b)
+	// Auto-settle legacy MVU <UpdateVariable> blocks if emitted by card instructions
+	if strings.Contains(strings.ToLower(finalText), "<updatevariable") {
+		var currMap map[string]any
+		_ = json.Unmarshal([]byte(currVarsJSON), &currMap)
+		if nextMap, changed := lorevm.ApplyUpdateVariableBlocks(finalText, currMap); changed {
+			if nextBytes, err := json.Marshal(nextMap); err == nil {
+				currVarsJSON = string(nextBytes)
+				_ = e.store.UpdateSessionVars(ctx, sessionID, currVarsJSON)
+				emit(StreamEvent{Type: "vars_updated", VarsJSON: currVarsJSON})
+				pretty, _ := json.MarshalIndent(nextMap, "", "  ")
+				tr := TraceRecord{
+					ToolName: "mvu_settle",
+					Title:    "MVU 脚本变量自动结算",
+					Detail:   string(pretty),
+				}
+				traces = append(traces, tr)
+				emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+			}
 		}
 	}
-	saved, err := e.store.AppendTurn(ctx, sessionID, "assistant", finalText, stateStr)
+
+	var tracesRaw json.RawMessage
+	if len(traces) > 0 {
+		tracesRaw, _ = json.Marshal(traces)
+	}
+
+	var saved *store.Turn
+	if regenerate {
+		saved, err = e.store.AppendTurnSwipe(ctx, sessionID, finalText, tracesRaw)
+	} else {
+		stateStr := ""
+		if len(tracesRaw) > 0 {
+			if b, err := json.Marshal(store.TurnState{Traces: tracesRaw}); err == nil {
+				stateStr = string(b)
+			}
+		}
+		saved, err = e.store.AppendTurn(ctx, sessionID, "assistant", finalText, stateStr)
+	}
 	if err != nil {
 		return err
 	}
@@ -348,7 +391,7 @@ func (e *Engine) FetchModels(ctx context.Context, cfg store.AppSettings) ([]stri
 	return out, nil
 }
 
-func buildStableSystemPrompt(pc *card.ParsedCard, cfg store.AppSettings, varsJSON string) string {
+func buildStableSystemPrompt(pc *card.ParsedCard, cfg store.AppSettings, varsJSON string, lastUserMsg string) string {
 	charName := pc.Summary.Name
 	userName := strings.TrimSpace(cfg.UserName)
 	if userName == "" {
@@ -362,6 +405,15 @@ func buildStableSystemPrompt(pc *card.ParsedCard, cfg store.AppSettings, varsJSO
 		return strings.TrimSpace(s)
 	}
 
+	var varsMap map[string]any
+	_ = json.Unmarshal([]byte(varsJSON), &varsMap)
+	evalCtx := lorevm.EvalContext{
+		Vars:            varsMap,
+		LastUserMessage: lastUserMsg,
+		UserName:        userName,
+		CharName:        charName,
+	}
+
 	var b strings.Builder
 	b.WriteString("[PI_TAVERN_CARD_MODE]\n")
 	if sp := rep(pc.SystemPrompt); sp != "" {
@@ -369,6 +421,9 @@ func buildStableSystemPrompt(pc *card.ParsedCard, cfg store.AppSettings, varsJSO
 		b.WriteString("\n\n")
 	} else {
 		fmt.Fprintf(&b, "你正在扮演角色「%s」，与玩家「%s」进行沉浸式互动叙事。请严格保持角色性格、口吻与世界观设定，切勿跳出角色解释规则。\n\n", charName, userName)
+	}
+	if style := rep(cfg.StylePrompt); style != "" {
+		fmt.Fprintf(&b, "<writing_style_preset>\n%s\n</writing_style_preset>\n\n", style)
 	}
 
 	if d := rep(pc.Description); d != "" {
@@ -397,7 +452,17 @@ func buildStableSystemPrompt(pc *card.ParsedCard, cfg store.AppSettings, varsJSO
 		if !entry.Enabled || !entry.Constant {
 			continue
 		}
-		clean := stripEJSPrivateNoise(rep(entry.Content))
+		rawEntry := rep(entry.Content)
+		var clean string
+		if lorevm.HasEJS(rawEntry) {
+			if rendered, err := lorevm.EvalEJS(rawEntry, evalCtx); err == nil {
+				clean = strings.TrimSpace(rendered)
+			} else {
+				clean = stripEJSPrivateNoise(rawEntry)
+			}
+		} else {
+			clean = rawEntry
+		}
 		if clean == "" {
 			continue
 		}
@@ -495,7 +560,7 @@ func compileTavernRegex(expr string) (*regexp.Regexp, bool) {
 	return re, true
 }
 
-func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *card.ParsedCard, currVarsJSON string, tc toolCall) (string, TraceRecord, string) {
+func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *card.ParsedCard, currVarsJSON, lastUserMsg, userName string, tc toolCall) (string, TraceRecord, string) {
 	name := tc.Function.Name
 	switch name {
 	case "card_lore":
@@ -554,6 +619,14 @@ func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *
 				Detail:   "未检索到匹配词条",
 			}, ""
 		}
+		var varsMap map[string]any
+		_ = json.Unmarshal([]byte(currVarsJSON), &varsMap)
+		evalCtx := lorevm.EvalContext{
+			Vars:            varsMap,
+			LastUserMessage: lastUserMsg,
+			UserName:        userName,
+			CharName:        pc.Summary.Name,
+		}
 		var sb strings.Builder
 		var names []string
 		for _, h := range hits {
@@ -562,7 +635,16 @@ func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *
 				title = fmt.Sprintf("#%v", h.e.UID)
 			}
 			names = append(names, title)
-			body := stripEJSPrivateNoise(h.e.Content)
+			var body string
+			if lorevm.HasEJS(h.e.Content) {
+				if rendered, err := lorevm.EvalEJS(h.e.Content, evalCtx); err == nil {
+					body = rendered
+				} else {
+					body = stripEJSPrivateNoise(h.e.Content)
+				}
+			} else {
+				body = h.e.Content
+			}
 			if body == "" {
 				body = h.e.Preview
 			}

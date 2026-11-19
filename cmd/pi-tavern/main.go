@@ -1,0 +1,152 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"time"
+
+	"github.com/egoist/mygo"
+	"github.com/pi-tavern/pi-tavern/internal/card"
+	"github.com/pi-tavern/pi-tavern/internal/store"
+	"github.com/pi-tavern/pi-tavern/internal/webui"
+)
+
+func main() {
+	var (
+		dataDir   = flag.String("data-dir", "./data", "Isolated directory for SQLite DB, cards, sessions, and memories")
+		webAddr   = flag.String("web", "", "Run in headless HTTP/LAN server mode (e.g. 127.0.0.1:4329 or 0.0.0.0:4329) instead of opening desktop window")
+		benchScan = flag.String("bench-scan", "", "Benchmark concurrent card scan + SQLite index on a directory and exit")
+	)
+	flag.Parse()
+
+	dbPath := filepath.Join(*dataDir, "pi-tavern.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		log.Fatalf("open isolated store: %v", err)
+	}
+	defer st.Close()
+
+	if *benchScan != "" {
+		ctx := context.Background()
+		summaries, stats, err := card.ScanDirectory(ctx, *benchScan, 0)
+		if err != nil {
+			log.Fatalf("scan directory: %v", err)
+		}
+		t0 := time.Now()
+		if err := st.UpsertCardSummaries(ctx, summaries); err != nil {
+			log.Fatalf("upsert summaries: %v", err)
+		}
+		dbWriteMs := float64(time.Since(t0).Microseconds()) / 1000.0
+
+		t1 := time.Now()
+		listed, err := st.ListCards(ctx)
+		if err != nil {
+			log.Fatalf("list cards: %v", err)
+		}
+		dbReadMs := float64(time.Since(t1).Microseconds()) / 1000.0
+
+		out, _ := json.MarshalIndent(map[string]any{
+			"scanStats":     stats,
+			"sqliteWriteMs": dbWriteMs,
+			"sqliteReadMs":  dbReadMs,
+			"shelfCount":    len(listed),
+		}, "", "  ")
+		fmt.Println(string(out))
+		os.Exit(0)
+	}
+
+	// Headless / LAN Web Server Mode (automatically falls back to browser file/folder picker & drag-drop)
+	if *webAddr != "" {
+		handler := webui.NewHandlerWithOptions(st, webui.Options{
+			DataDir: *dataDir,
+		})
+		log.Printf("Pi-Tavern listening on http://%s (isolated data: %s)", *webAddr, *dataDir)
+		if err := http.ListenAndServe(*webAddr, handler); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+
+	// Native MyGo Desktop Mode (system WebView + native Win32/AppKit/GTK folder & file dialogs!)
+	var mainWin atomic.Pointer[mygo.Window]
+
+	handler := webui.NewHandlerWithOptions(st, webui.Options{
+		DataDir: *dataDir,
+		PickDirectory: func() (string, error) {
+			paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+				Parent:      mainWin.Load(),
+				Title:       "选择角色卡文件夹",
+				ButtonLabel: "挂载目录",
+				Directory:   true,
+			})
+			if err != nil {
+				if errors.Is(err, mygo.ErrCanceled) {
+					return "", nil
+				}
+				return "", err
+			}
+			if len(paths) == 0 {
+				return "", nil
+			}
+			return paths[0], nil
+		},
+		PickFiles: func() ([]string, error) {
+			paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+				Parent:      mainWin.Load(),
+				Title:       "选择要导入的角色卡",
+				ButtonLabel: "导入卡片",
+				Multiple:    true,
+				Filters: []mygo.FileFilter{
+					{Name: "角色卡 (.png, .json, .charx)", Extensions: []string{"png", "json", "charx"}},
+				},
+			})
+			if err != nil {
+				if errors.Is(err, mygo.ErrCanceled) {
+					return nil, nil
+				}
+				return nil, err
+			}
+			return paths, nil
+		},
+	})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		log.Fatalf("bind loopback server: %v", err)
+	}
+	go func() {
+		_ = http.Serve(ln, handler)
+	}()
+	localURL := "http://" + ln.Addr().String()
+
+	mygo.App.SetName("Pi-Tavern")
+	mygo.App.SetVersion("0.1.0")
+	mygo.App.OnWindowAllClosed(func() {
+		mygo.App.Quit()
+	})
+	mygo.App.WhenReady(func() {
+		w := mygo.NewWindow(mygo.WindowOptions{
+			Title:           "Pi-Tavern",
+			URL:             localURL,
+			Width:           1480,
+			Height:          900,
+			MinWidth:        960,
+			MinHeight:       640,
+			BackgroundColor: "#0d0d0f",
+			StateKey:        "main",
+		})
+		mainWin.Store(w)
+	})
+	if err := mygo.App.Run(); err != nil {
+		log.Fatal(err)
+	}
+}

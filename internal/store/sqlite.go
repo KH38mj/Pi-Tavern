@@ -121,6 +121,13 @@ func (s *Store) migrate() error {
 		key TEXT PRIMARY KEY,
 		value TEXT NOT NULL
 	);
+
+	CREATE TABLE IF NOT EXISTS presets (
+		name TEXT PRIMARY KEY,
+		style_prompt TEXT NOT NULL,
+		temperature REAL NOT NULL DEFAULT 0.85,
+		updated_at INTEGER NOT NULL
+	);
 	`
 	_, err := s.db.Exec(schema)
 	return err
@@ -367,6 +374,8 @@ type AppSettings struct {
 	Models               []string `json:"models"`
 	UserName             string   `json:"userName"`
 	UserPersona          string   `json:"userPersona"`
+	StylePrompt          string   `json:"stylePrompt"`
+	ActivePresetName     string   `json:"activePresetName"`
 	EnableZhuyinCodec    bool     `json:"enableZhuyinCodec"`
 	Temperature          float64  `json:"temperature"`
 	ConstantLoreMaxChars int      `json:"constantLoreMaxChars"`
@@ -491,6 +500,236 @@ func (s *Store) DeleteLastAssistantTurn(ctx context.Context, sessionID string) e
 			SELECT id FROM turns WHERE session_id = ? AND role = 'assistant' ORDER BY id DESC LIMIT 1
 		)
 	`, sessionID)
+	return err
+}
+
+// SwipeCandidate stores one generated alternative inside Turn.StateJSON.
+type SwipeCandidate struct {
+	Content   string          `json:"content"`
+	Traces    json.RawMessage `json:"traces,omitempty"`
+	CreatedAt int64           `json:"createdAt"`
+}
+
+type TurnState struct {
+	Traces     json.RawMessage  `json:"traces,omitempty"`
+	Swipes     []SwipeCandidate `json:"swipes,omitempty"`
+	SwipeIndex int              `json:"swipeIndex"`
+}
+
+func (s *Store) GetTurn(ctx context.Context, turnID int64) (*Turn, error) {
+	var t Turn
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, session_id, role, content, state_json, created_at FROM turns WHERE id = ?
+	`, turnID).Scan(&t.ID, &t.SessionID, &t.Role, &t.Content, &t.StateJSON, &t.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+func (s *Store) UpdateTurnContent(ctx context.Context, turnID int64, content string) (*Turn, error) {
+	t, err := s.GetTurn(ctx, turnID)
+	if err != nil {
+		return nil, err
+	}
+	var st TurnState
+	if t.StateJSON != "" {
+		_ = json.Unmarshal([]byte(t.StateJSON), &st)
+	}
+	if len(st.Swipes) > 0 && st.SwipeIndex >= 0 && st.SwipeIndex < len(st.Swipes) {
+		st.Swipes[st.SwipeIndex].Content = content
+		if b, err := json.Marshal(st); err == nil {
+			t.StateJSON = string(b)
+		}
+	}
+	_, err = s.db.ExecContext(ctx, `UPDATE turns SET content = ?, state_json = ? WHERE id = ?`, content, t.StateJSON, turnID)
+	if err != nil {
+		return nil, err
+	}
+	t.Content = content
+	return t, nil
+}
+
+func (s *Store) DeleteTurn(ctx context.Context, turnID int64, truncateAfter bool) error {
+	t, err := s.GetTurn(ctx, turnID)
+	if err != nil {
+		return err
+	}
+	if truncateAfter {
+		_, err = s.db.ExecContext(ctx, `DELETE FROM turns WHERE session_id = ? AND id >= ?`, t.SessionID, turnID)
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `DELETE FROM turns WHERE id = ?`, turnID)
+	return err
+}
+
+// AppendTurnSwipe preserves previous assistant candidate(s) and appends a newly regenerated candidate.
+func (s *Store) AppendTurnSwipe(ctx context.Context, sessionID, content string, tracesRaw json.RawMessage) (*Turn, error) {
+	var last Turn
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, session_id, role, content, state_json, created_at
+		FROM turns WHERE session_id = ? ORDER BY id DESC LIMIT 1
+	`, sessionID).Scan(&last.ID, &last.SessionID, &last.Role, &last.Content, &last.StateJSON, &last.CreatedAt)
+	if err != nil || last.Role != "assistant" {
+		stateStr := ""
+		if len(tracesRaw) > 0 {
+			b, _ := json.Marshal(TurnState{Traces: tracesRaw})
+			stateStr = string(b)
+		}
+		return s.AppendTurn(ctx, sessionID, "assistant", content, stateStr)
+	}
+
+	var st TurnState
+	if last.StateJSON != "" {
+		_ = json.Unmarshal([]byte(last.StateJSON), &st)
+	}
+	if len(st.Swipes) == 0 {
+		st.Swipes = append(st.Swipes, SwipeCandidate{
+			Content:   last.Content,
+			Traces:    st.Traces,
+			CreatedAt: last.CreatedAt,
+		})
+	}
+	now := time.Now().UnixMilli()
+	st.Swipes = append(st.Swipes, SwipeCandidate{
+		Content:   content,
+		Traces:    tracesRaw,
+		CreatedAt: now,
+	})
+	st.SwipeIndex = len(st.Swipes) - 1
+	st.Traces = tracesRaw
+	stateBytes, _ := json.Marshal(st)
+
+	_, err = s.db.ExecContext(ctx, `
+		UPDATE turns SET content = ?, state_json = ? WHERE id = ?
+	`, content, string(stateBytes), last.ID)
+	if err != nil {
+		return nil, err
+	}
+	_, _ = s.db.ExecContext(ctx, `UPDATE sessions SET updated_at = ? WHERE id = ?`, now, sessionID)
+	last.Content = content
+	last.StateJSON = string(stateBytes)
+	return &last, nil
+}
+
+func (s *Store) SwitchTurnSwipe(ctx context.Context, turnID int64, targetIdx int) (*Turn, error) {
+	t, err := s.GetTurn(ctx, turnID)
+	if err != nil {
+		return nil, err
+	}
+	var st TurnState
+	if t.StateJSON != "" {
+		_ = json.Unmarshal([]byte(t.StateJSON), &st)
+	}
+	if len(st.Swipes) == 0 {
+		return t, nil
+	}
+	n := len(st.Swipes)
+	idx := ((targetIdx % n) + n) % n
+	st.SwipeIndex = idx
+	cand := st.Swipes[idx]
+	st.Traces = cand.Traces
+	stateBytes, _ := json.Marshal(st)
+	_, err = s.db.ExecContext(ctx, `UPDATE turns SET content = ?, state_json = ? WHERE id = ?`, cand.Content, string(stateBytes), turnID)
+	if err != nil {
+		return nil, err
+	}
+	t.Content = cand.Content
+	t.StateJSON = string(stateBytes)
+	return t, nil
+}
+
+func (s *Store) ForkSession(ctx context.Context, newID, srcSessionID string, upToTurnID int64) (*Session, error) {
+	src, err := s.GetSession(ctx, srcSessionID)
+	if err != nil {
+		return nil, err
+	}
+	turns, err := s.ListTurns(ctx, srcSessionID)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UnixMilli()
+	title := src.Title + " · 分支"
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO sessions (id, card_id, title, vars_json, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+	`, newID, src.CardID, title, src.VarsJSON, now, now)
+	if err != nil {
+		return nil, err
+	}
+	for _, t := range turns {
+		if upToTurnID > 0 && t.ID > upToTurnID {
+			break
+		}
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO turns (session_id, role, content, state_json, created_at)
+			VALUES (?, ?, ?, ?, ?)
+		`, newID, t.Role, t.Content, t.StateJSON, t.CreatedAt)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &Session{
+		ID:        newID,
+		CardID:    src.CardID,
+		Title:     title,
+		VarsJSON:  src.VarsJSON,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}, nil
+}
+
+type SavedPreset struct {
+	Name        string  `json:"name"`
+	StylePrompt string  `json:"stylePrompt"`
+	Temperature float64 `json:"temperature"`
+	UpdatedAt   int64   `json:"updatedAt"`
+}
+
+func (s *Store) UpsertPreset(ctx context.Context, name, stylePrompt string, temp float64) (*SavedPreset, error) {
+	now := time.Now().UnixMilli()
+	if temp <= 0 {
+		temp = 0.85
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO presets (name, style_prompt, temperature, updated_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT(name) DO UPDATE SET style_prompt=excluded.style_prompt, temperature=excluded.temperature, updated_at=excluded.updated_at
+	`, name, stylePrompt, temp, now)
+	if err != nil {
+		return nil, err
+	}
+	return &SavedPreset{Name: name, StylePrompt: stylePrompt, Temperature: temp, UpdatedAt: now}, nil
+}
+
+func (s *Store) ListPresets(ctx context.Context) ([]SavedPreset, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT name, style_prompt, temperature, updated_at FROM presets ORDER BY updated_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]SavedPreset, 0)
+	for rows.Next() {
+		var p SavedPreset
+		if err := rows.Scan(&p.Name, &p.StylePrompt, &p.Temperature, &p.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeletePreset(ctx context.Context, name string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM presets WHERE name = ?`, name)
 	return err
 }
 

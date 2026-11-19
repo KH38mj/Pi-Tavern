@@ -512,7 +512,7 @@ func inspectWorldbook(rawBook json.RawMessage, sum *CardSummary) []LoreEntrySumm
 			Enabled:    enabled,
 			CharLength: len(runes),
 			Preview:    preview,
-			Content:    strings.TrimSpace(item.Content),
+			Content:    strings.Trim(item.Content, "\r\n"),
 		})
 	}
 	return out
