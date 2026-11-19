@@ -534,6 +534,19 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "session not found"})
 			return
 		}
+		// Auto-hydrate [InitVar] for existing sessions that were created with empty "{}" vars
+		if strings.TrimSpace(sess.VarsJSON) == "" || strings.TrimSpace(sess.VarsJSON) == "{}" {
+			if cardPath, err := st.GetCardPath(r.Context(), sess.CardID); err == nil {
+				if parsed, err := card.ParseFile(cardPath); err == nil {
+					if initMap, ok := lorevm.ExtractInitVars(parsed.LoreEntries); ok {
+						if b, err := json.Marshal(initMap); err == nil {
+							sess.VarsJSON = string(b)
+							_ = st.UpdateSessionVars(r.Context(), sess.ID, sess.VarsJSON)
+						}
+					}
+				}
+			}
+		}
 		turns, err := st.ListTurns(r.Context(), id)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})

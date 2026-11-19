@@ -11,7 +11,101 @@
     const dock = $('artifactFrame');
     const ROW_H = 56;
     const sandbox = 'allow-scripts allow-forms allow-modals';
-    const makeBridge = varsObj => `<script>(()=>{try{window.localStorage.getItem('_pt')}catch{const mk=()=>{const m=new Map();return{getItem:k=>m.has(String(k))?m.get(String(k)):null,setItem:(k,v)=>{m.set(String(k),String(v))},removeItem:k=>{m.delete(String(k))},clear:()=>m.clear(),key:i=>[...m.keys()][i]??null,get length(){return m.size}}};try{Object.defineProperty(window,'localStorage',{value:mk()});Object.defineProperty(window,'sessionStorage',{value:mk()})}catch{}}window.__ptVars=${JSON.stringify(varsObj||{}).replace(/</g,'\\u003c')};const listeners=new Map();window.eventOn=(ev,fn)=>{if(!listeners.has(ev))listeners.set(ev,[]);listeners.get(ev).push(fn)};window.eventEmit=(ev,...args)=>{for(const fn of listeners.get(ev)||[]){try{fn(...args)}catch{}}};window.getVariables=()=>structuredClone(window.__ptVars||{});window.getvar=(k,o)=>{const root=window.__ptVars||{};if(!k||k==='stat_data')return root.stat_data??root??o?.defaults;const parts=String(k).replace(/^stat_data\\./,'').split('.').filter(Boolean);let c=root.stat_data??root;for(const p of parts){if(c==null||typeof c!=='object')return o?.defaults;c=c[p]}return c===undefined?o?.defaults:c};window.insertOrAssignVariables=patch=>{Object.assign(window.__ptVars.stat_data||(window.__ptVars),patch||{});parent.postMessage({type:'pi-tavern-vars',vars:window.__ptVars},'*');return window.__ptVars};window.updateVariablesWith=fn=>{const next=fn(structuredClone(window.__ptVars||{}));if(next&&typeof next==='object'){window.__ptVars=next;parent.postMessage({type:'pi-tavern-vars',vars:window.__ptVars},'*')}return window.__ptVars};window.addEventListener('message',e=>{if(e.data?.type==='pi-tavern-sync-vars'){window.__ptVars=e.data.vars||{};window.eventEmit('mag_variable_updated',window.__ptVars)}});window.triggerSlash=(cmd)=>parent.postMessage({type:'pi-tavern-slash',cmd},'*');window.sendTavernMessage=(txt)=>parent.postMessage({type:'pi-tavern-send',text:txt},'*');window.toastr=window.toastr||{info:console.log,success:console.log,warning:console.warn,error:console.error};})();<\/script>`;
+    const frameStorageMap = new Map();
+    const makeBridge = (varsObj, storeSeed, msgCount, metaObj) => `<script>(()=>{
+      const seed=${JSON.stringify(storeSeed||{}).replace(/</g,'\\u003c')};
+      const mk=(sync)=>{
+        const m=new Map(Object.entries(sync?seed:{}));
+        const push=()=>{if(sync)parent.postMessage({type:'pi-tavern-storage',entries:Object.fromEntries(m)},'*')};
+        return{getItem:k=>m.has(String(k))?m.get(String(k)):null,setItem:(k,v)=>{m.set(String(k),String(v));push()},removeItem:k=>{m.delete(String(k));push()},clear:()=>{m.clear();push()},key:i=>[...m.keys()][i]??null,get length(){return m.size}};
+      };
+      try{window.localStorage.getItem('_pt')}catch{try{Object.defineProperty(window,'localStorage',{value:mk(true)});Object.defineProperty(window,'sessionStorage',{value:mk(false)})}catch{}}
+      window.__ptVars=${JSON.stringify(varsObj||{stat_data:{}}).replace(/</g,'\\u003c')};
+      if(!window.__ptVars.stat_data)window.__ptVars={stat_data:structuredClone(window.__ptVars)};
+      window.__ptMeta=${JSON.stringify(metaObj||{user:'Player',char:'Character',sessionId:''}).replace(/</g,'\\u003c')};
+      window.__ptMsgCount=${Number(msgCount)||1};
+      let reqSeq=0;
+      const pending=new Map();
+      const askParent=(payload)=>new Promise(resolve=>{
+        const reqId='pt_'+(++reqSeq)+'_'+Date.now();
+        const timer=setTimeout(()=>{pending.delete(reqId);resolve(null)},4000);
+        pending.set(reqId,(res)=>{clearTimeout(timer);resolve(res)});
+        parent.postMessage({...payload,reqId},'*');
+      });
+      const listeners=new Map();
+      window.eventOn=(ev,fn)=>{if(!listeners.has(ev))listeners.set(ev,[]);listeners.get(ev).push(fn);return{stop:()=>{}}};
+      window.eventEmit=(ev,...args)=>{for(const fn of listeners.get(ev)||[]){try{fn(...args)}catch{}}};
+      window.getCurrentMessageId=()=>Math.max(0,window.__ptMsgCount-1);
+      window.getLastMessageId=()=>Math.max(0,window.__ptMsgCount-1);
+      window.substitudeMacros=s=>String(s??'').replace(/\\{\\{user\\}\\}|<user>/gi,window.__ptMeta.user).replace(/\\{\\{char\\}\\}|<char>/gi,window.__ptMeta.char);
+      window.substituteMacros=window.substitudeMacros;
+      window.getVariables=()=>structuredClone(window.__ptVars||{});
+      window.replaceVariables=(next)=>{
+        if(next&&typeof next==='object'){window.__ptVars=next.stat_data?structuredClone(next):{stat_data:structuredClone(next)}}
+        return askParent({type:'pi-tavern-vars',vars:window.__ptVars}).then(()=>window.__ptVars);
+      };
+      window.getvar=(k,o)=>{const root=window.__ptVars||{};if(!k||k==='stat_data')return root.stat_data??root??o?.defaults;const parts=String(k).replace(/^stat_data\\./,'').split('.').filter(Boolean);let c=root.stat_data??root;for(const p of parts){if(c==null||typeof c!=='object')return o?.defaults;c=c[p]}return c===undefined?o?.defaults:c};
+      window.insertOrAssignVariables=patch=>{Object.assign(window.__ptVars.stat_data||(window.__ptVars.stat_data={}),patch||{});askParent({type:'pi-tavern-vars',vars:window.__ptVars});return window.__ptVars};
+      window.updateVariablesWith=fn=>{const next=fn(structuredClone(window.__ptVars||{}));if(next&&typeof next==='object'){window.__ptVars=next;askParent({type:'pi-tavern-vars',vars:window.__ptVars})}return window.__ptVars};
+      window.createChatMessages=(msgs,opts)=>{
+        const arr=Array.isArray(msgs)?msgs:[msgs];
+        window.__ptMsgCount+=arr.length;
+        return askParent({type:'pi-tavern-create-msgs',msgs:arr,refresh:opts?.refresh});
+      };
+      window.setChatMessages=(msgs)=>askParent({type:'pi-tavern-set-msgs',msgs:Array.isArray(msgs)?msgs:[msgs]});
+      window.getChatMessages=()=>[];
+      window.deleteChatMessages=()=>Promise.resolve();
+      window.triggerSlash=(cmd)=>askParent({type:'pi-tavern-slash',cmd:String(cmd??'')});
+      window.triggerSlashWithResult=window.triggerSlash;
+      window.generate=(opts)=>{
+        if(opts&&typeof opts==='object'&&opts.user_input)return askParent({type:'pi-tavern-send',text:String(opts.user_input)});
+        return askParent({type:'pi-tavern-trigger'});
+      };
+      window.generateRaw=window.generate;
+      window.stopGeneration=()=>askParent({type:'pi-tavern-stop'});
+      window.sendTavernMessage=(txt)=>askParent({type:'pi-tavern-send',text:String(txt??'')});
+      window.Mvu={
+        events:{VARIABLE_UPDATE_ENDED:'mag_variable_updated',VARIABLE_INITIALIZED:'mag_variable_initialized'},
+        get data(){return window.__ptVars},
+        get variables(){return window.__ptVars},
+        getMvuData:()=>structuredClone(window.__ptVars||{stat_data:{}}),
+        replaceMvuData:(nextData)=>{
+          if(nextData&&typeof nextData==='object')window.__ptVars=structuredClone(nextData);
+          return askParent({type:'pi-tavern-vars',vars:window.__ptVars}).then(()=>{window.eventEmit('mag_variable_updated',window.__ptVars);return window.__ptVars});
+        },
+        getMvuVariable:(p,o)=>window.getvar(p,o),
+        getVariables:()=>structuredClone(window.__ptVars||{}),
+        parseMessage:()=>Promise.resolve(false),
+        isDuringExtraAnalysis:()=>false
+      };
+      window.TavernHelper={
+        builtin:{},
+        createChatMessages:window.createChatMessages,
+        setChatMessages:window.setChatMessages,
+        getChatMessages:window.getChatMessages,
+        deleteChatMessages:window.deleteChatMessages,
+        triggerSlash:window.triggerSlash,
+        triggerSlashWithResult:window.triggerSlashWithResult,
+        getVariables:window.getVariables,
+        replaceVariables:window.replaceVariables,
+        insertOrAssignVariables:window.insertOrAssignVariables,
+        updateVariablesWith:window.updateVariablesWith,
+        generate:window.generate,
+        generateRaw:window.generateRaw,
+        stopGeneration:window.stopGeneration,
+        substitudeMacros:window.substitudeMacros,
+        substituteMacros:window.substituteMacros,
+        errorCatched:fn=>fn,
+        getLorebooks:()=>[],getCharWorldbookNames:()=>({primary:'',additional:[]}),getCurrentCharPrimaryLorebook:()=>'',getGlobalWorldbookNames:()=>[],getWorldbook:()=>Promise.resolve([]),getLorebookEntries:()=>Promise.resolve([]),setLorebookEntries:()=>Promise.resolve(),createLorebookEntries:()=>Promise.resolve([]),deleteLorebookEntries:()=>Promise.resolve(),updateWorldbookWith:()=>Promise.resolve([]),updateWorldInfo:()=>Promise.resolve(),getPreset:()=>({})
+      };
+      window.SillyTavern={getContext:()=>({chatId:window.__ptMeta.sessionId,name1:window.__ptMeta.user,name2:window.__ptMeta.char,substitudeMacros:window.substitudeMacros,substituteMacros:window.substituteMacros,generateQuietPrompt:(p)=>window.generate({user_input:p})})};
+      window.addEventListener('message',e=>{
+        const d=e.data;
+        if(d?.type==='pi-tavern-ack'&&d.reqId&&pending.has(d.reqId)){const fn=pending.get(d.reqId);pending.delete(d.reqId);fn(d.result)}
+        if(d?.type==='pi-tavern-sync-vars'){window.__ptVars=d.vars||{stat_data:{}};window.__ptMsgCount=d.msgCount||window.__ptMsgCount;window.eventEmit('mag_variable_updated',window.__ptVars)}
+      });
+      window.toastr=window.toastr||{info:console.log,success:console.log,warning:console.warn,error:console.error};
+    })();<\/script>`;
     const collapsed = new Set();
     const greetingIndices = new Map();
     let cards = [], sessions = [], presets = [], filtered = [], filter = 'all';
@@ -313,7 +407,13 @@
       return { text: text.trim(), payloads };
     }
     function withBridge(html) {
-      const b = makeBridge(currVars);
+      const storeSeed = active ? (frameStorageMap.get(active.id) || {}) : {};
+      const meta = {
+        user: settings?.userName || 'Player',
+        char: detail?.summary?.name || 'Character',
+        sessionId: active?.id || ''
+      };
+      const b = makeBridge(currVars, storeSeed, turns.length, meta);
       const head = /<head(?:\s[^>]*)?>/i;
       if (head.test(html)) return html.replace(head, m => m + b);
       const root = /<html(?:\s[^>]*)?>/i;
@@ -323,7 +423,7 @@
     function syncCanvasVars() {
       const frame = inline ? inlineFrame : dock;
       if (frame?.contentWindow && !frame.hidden) {
-        try { frame.contentWindow.postMessage({ type: 'pi-tavern-sync-vars', vars: currVars }, '*'); } catch {}
+        try { frame.contentWindow.postMessage({ type: 'pi-tavern-sync-vars', vars: currVars, msgCount: turns.length }, '*'); } catch {}
       }
     }
     function canvas(reveal = false) {
@@ -677,13 +777,13 @@
       $('cfgTemperature').value = settings.temperature ?? 0.85;
       $('settingsStatusText').textContent = `已导入并应用预设：${settings.activePresetName}`;
     }
-    async function send(content, fromComposer = false, regenerate = false) {
+    async function send(content, fromComposer = false, regenerate = false, triggerExisting = false) {
       if (sending) {
-        abortCtrl?.abort();
+        if (!triggerExisting) abortCtrl?.abort();
         return;
       }
       const text = String(content ?? '').trim();
-      if ((!text && !regenerate) || !active) return;
+      if ((!text && !regenerate && !triggerExisting) || !active) return;
 
       sending = true;
       abortCtrl = new AbortController();
@@ -693,6 +793,11 @@
       chrome();
       $('cacheStatusBadge').textContent = '思考与生成中…';
 
+      // Optimistically render user bubble immediately when typing from composer or /send
+      if (!regenerate && !triggerExisting && text) {
+        renderTurn({ role: 'user', content: text });
+        bottom();
+      }
       // On regenerate, hide the old bubble temporarily until the new swipe candidate arrives
       if (regenerate && turns.length > 1 && turns.at(-1).role === 'assistant') {
         $('messageList').lastElementChild?.remove();
@@ -721,7 +826,7 @@
         const res = await fetch('/api/chat/stream', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ sessionId: id, content: regenerate ? '' : text, model, regenerate }),
+          body: JSON.stringify({ sessionId: id, content: (regenerate || triggerExisting) ? '' : text, model, regenerate }),
           signal: abortCtrl.signal
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -772,14 +877,18 @@
               if (rafPending) { cancelAnimationFrame(rafPending); rafPending = 0; }
               assistRow?.remove();
               assistRow = null;
+              const prevArtifactHtml = artifact?.html || null;
               const existIdx = turns.findIndex(x => x.id === ev.turn.id);
               if (existIdx !== -1) turns[existIdx] = ev.turn;
               else turns.push(ev.turn);
-              // Re-render message list cleanly so latest turn actions & swipe counter (< 2 / 2 >) are exact
+              // Fetch latest turns so newly created user turn IDs are synced cleanly
+              const refreshed = await api(`sessions/detail?id=${encodeURIComponent(id)}`).catch(() => null);
+              if (refreshed?.turns) turns = refreshed.turns;
               $('messageList').replaceChildren();
               const lastAssistIdx = turns.findLastIndex(t => t.role === 'assistant');
               turns.forEach((t, idx) => renderTurn(t, idx === lastAssistIdx && idx > 0));
-              if (artifact) canvas(true);
+              if (artifact && artifact.html !== prevArtifactHtml) canvas(true);
+              else syncCanvasVars();
               active.updatedAt = ev.turn.createdAt || Date.now();
               upsert(active);
               tree();
@@ -803,22 +912,91 @@
         chrome();
       }
     }
+    let autoTriggerTimer = 0;
     window.addEventListener('message', e => {
       const frame = inline ? inlineFrame : dock;
       if (!artifact || !active || frameTurn !== active.id || !frame || e.origin !== 'null' || e.source !== frame.contentWindow) return;
       const d = e.data;
-      if (d?.type === 'pi-tavern-send' && typeof d.text === 'string') run(() => send(d.text));
+      const ack = result => {
+        if (d?.reqId) {
+          try { frame.contentWindow.postMessage({ type: 'pi-tavern-ack', reqId: d.reqId, result: result ?? true }, '*'); } catch {}
+        }
+      };
+      if (d?.type === 'pi-tavern-storage' && d.entries && typeof d.entries === 'object') {
+        frameStorageMap.set(active.id, d.entries);
+        return;
+      }
+      if (d?.type === 'pi-tavern-stop') {
+        if (sending) abortCtrl?.abort();
+        ack(true);
+        return;
+      }
+      if (d?.type === 'pi-tavern-send' && typeof d.text === 'string') {
+        clearTimeout(autoTriggerTimer);
+        ack(true);
+        run(() => send(d.text));
+        return;
+      }
       if (d?.type === 'pi-tavern-vars' && d.vars && typeof d.vars === 'object') {
         const varsJson = JSON.stringify(d.vars);
         active.varsJson = varsJson;
         prevVars = currVars;
         currVars = d.vars;
         diff();
-        run(() => api('sessions/vars', { sessionId: active.id, varsJson }));
+        run(async () => {
+          await api('sessions/vars', { sessionId: active.id, varsJson });
+          ack(currVars);
+        });
+        return;
+      }
+      if (d?.type === 'pi-tavern-create-msgs' && Array.isArray(d.msgs)) {
+        run(async () => {
+          let addedUser = false;
+          for (const m of d.msgs) {
+            const role = m?.role === 'assistant' || m?.role === 'system' ? m.role : 'user';
+            const content = String(m?.message ?? m?.mes ?? m?.content ?? '').trim();
+            if (!content) continue;
+            const res = await api('sessions/turn', { sessionId: active.id, role, content });
+            if (res?.turn) {
+              turns.push(res.turn);
+              renderTurn(res.turn, false);
+              bottom();
+              if (role === 'user') addedUser = true;
+            }
+          }
+          ack(true);
+          // Fallback: if card doesn't explicitly call /trigger within 400ms after creating a user turn, auto-generate
+          if (addedUser) {
+            clearTimeout(autoTriggerTimer);
+            autoTriggerTimer = setTimeout(() => {
+              if (!sending) run(() => send('', false, false, true));
+            }, 400);
+          }
+        });
+        return;
+      }
+      if (d?.type === 'pi-tavern-trigger') {
+        clearTimeout(autoTriggerTimer);
+        ack(true);
+        run(() => send('', false, false, true));
+        return;
       }
       if (d?.type === 'pi-tavern-slash' && typeof d.cmd === 'string') {
-        const m = /^\/send\s+([\s\S]+)$/i.exec(d.cmd.trim());
-        if (m) run(() => send(m[1]));
+        const cmd = d.cmd.trim();
+        if (/^\/(trigger|continue)\b/i.test(cmd)) {
+          clearTimeout(autoTriggerTimer);
+          ack(true);
+          run(() => send('', false, false, true));
+          return;
+        }
+        const m = /^\/(?:send|sendas\s+\S+)\s+([\s\S]+)$/i.exec(cmd);
+        if (m) {
+          clearTimeout(autoTriggerTimer);
+          ack(true);
+          run(() => send(m[1]));
+          return;
+        }
+        ack(true);
       }
     });
     $('composerForm').addEventListener('submit', e => {
