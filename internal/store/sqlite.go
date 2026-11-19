@@ -109,6 +109,12 @@ func (s *Store) migrate() error {
 		created_at INTEGER NOT NULL
 	);
 	CREATE INDEX IF NOT EXISTS idx_memories_card ON memories(card_id);
+
+	CREATE TABLE IF NOT EXISTS watched_dirs (
+		dir_path TEXT PRIMARY KEY,
+		card_count INTEGER NOT NULL DEFAULT 0,
+		updated_at INTEGER NOT NULL
+	);
 	`
 	_, err := s.db.Exec(schema)
 	return err
@@ -300,6 +306,48 @@ func (s *Store) UpdateSessionVars(ctx context.Context, sessionID, varsJSON strin
 func (s *Store) DeleteSession(ctx context.Context, sessionID string) error {
 	_, _ = s.db.ExecContext(ctx, `DELETE FROM turns WHERE session_id = ?`, sessionID)
 	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, sessionID)
+	return err
+}
+
+type WatchedDir struct {
+	DirPath   string `json:"dirPath"`
+	CardCount int    `json:"cardCount"`
+	UpdatedAt int64  `json:"updatedAt"`
+}
+
+func (s *Store) UpsertWatchedDir(ctx context.Context, dirPath string, cardCount int) error {
+	clean := filepath.Clean(dirPath)
+	now := time.Now().UnixMilli()
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO watched_dirs (dir_path, card_count, updated_at)
+		VALUES (?, ?, ?)
+		ON CONFLICT(dir_path) DO UPDATE SET card_count=excluded.card_count, updated_at=excluded.updated_at
+	`, clean, cardCount, now)
+	return err
+}
+
+func (s *Store) ListWatchedDirs(ctx context.Context) ([]WatchedDir, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT dir_path, card_count, updated_at FROM watched_dirs ORDER BY updated_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]WatchedDir, 0)
+	for rows.Next() {
+		var w WatchedDir
+		if err := rows.Scan(&w.DirPath, &w.CardCount, &w.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) RemoveWatchedDir(ctx context.Context, dirPath string) error {
+	clean := filepath.Clean(dirPath)
+	prefix := clean + string(filepath.Separator)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM card_index WHERE file_path = ? OR substr(file_path, 1, ?) = ?`, clean, len(prefix), prefix)
+	_, err := s.db.ExecContext(ctx, `DELETE FROM watched_dirs WHERE dir_path = ?`, clean)
 	return err
 }
 

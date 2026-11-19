@@ -1394,16 +1394,84 @@ body {
 
 .scan-bar,
 .library-toolbar,
-.empty-actions {
+.empty-actions,
+.watched-dirs-bar {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
 }
 
-.scan-bar input,
 .library-toolbar input {
   flex: 1 1 220px;
+}
+
+.drop-hint {
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+#scanStatusText {
+  margin-inline-start: auto;
+  font-size: 0.75rem;
+  color: var(--secondary);
+}
+
+.dir-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  background: var(--elevated, var(--rail));
+  font-size: 0.75rem;
+  color: var(--secondary);
+}
+
+.dir-chip button {
+  min-height: 20px;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  font-size: 0.75rem;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.dir-chip button:hover {
+  color: var(--text);
+}
+
+.dir-chip-detected {
+  border-style: dashed;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.drop-overlay {
+  position: fixed;
+  inset: 12px;
+  z-index: 60;
+  display: grid;
+  place-items: center;
+  border: 1px dashed var(--accent, #3b82f6);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--bg) 86%, transparent);
+  pointer-events: none;
+}
+
+.drop-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 24px 32px;
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  background: var(--rail);
+  font-size: 0.9375rem;
+  color: var(--text);
 }
 
 .lib-info {

@@ -25,6 +25,7 @@
         <g id="icon-close" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="m6 6 12 12M18 6 6 18"/></g>
         <g id="icon-send" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5m-6 6 6-6 6 6"/></g>
         <g id="icon-reload" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 5v5h-5m4.6-.8A8 8 0 1 0 20 15"/></g>
+        <g id="icon-upload" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4m-5 5 5-5 5 5"/><path d="M4 17v2a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-2"/></g>
       </defs>
     </svg>
 
@@ -42,9 +43,12 @@
           <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-library"/></svg>
           卡片库 <span id="libraryCountBadge">0</span>
         </button>
-        <button id="btnImportDir" type="button" aria-haspopup="dialog" aria-controls="cardLibraryModal">
+        <button id="btnImportDir" type="button" title="选择角色卡文件夹">
           <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-folder"/></svg>
-          导入目录
+          添加目录
+        </button>
+        <button id="btnImportFiles" type="button" aria-label="导入角色卡文件" title="导入角色卡文件">
+          <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-upload"/></svg>
         </button>
         <button id="btnThemeToggle" type="button" aria-label="切换主题" title="切换主题">
           <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-theme"/></svg>
@@ -79,10 +83,11 @@
         <div id="messageList" class="message-list" role="log" aria-label="会话消息"></div>
         <section id="emptyWorkspace" class="empty-workspace">
           <h1>新建会话</h1>
-          <p>选择一张卡片，或从本地目录导入。</p>
+          <p>选择一张卡片，或直接将 .png / .json 卡片拖入窗口任意位置。</p>
           <div class="empty-actions">
             <button id="btnEmptyPickCard" type="button" aria-haspopup="dialog" aria-controls="cardLibraryModal">卡片库</button>
-            <button id="btnEmptyScanDir" type="button" aria-haspopup="dialog" aria-controls="cardLibraryModal">导入目录</button>
+            <button id="btnEmptyScanDir" type="button">选择文件夹</button>
+            <button id="btnEmptyPickFiles" type="button">导入卡片文件</button>
           </div>
         </section>
       </div>
@@ -156,10 +161,18 @@
           </button>
         </header>
         <div class="scan-bar">
-          <input type="text" id="scanDirInput" placeholder="输入卡片目录路径" aria-label="卡片目录路径" spellcheck="false">
-          <button type="button" id="btnRunScan">扫描目录</button>
+          <button type="button" id="btnPickFolder">
+            <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-folder"/></svg>
+            选择文件夹
+          </button>
+          <button type="button" id="btnPickFiles">
+            <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-upload"/></svg>
+            导入卡片文件
+          </button>
+          <span class="drop-hint">也可直接拖拽卡片文件到窗口</span>
           <span id="scanStatusText" role="status"></span>
         </div>
+        <div id="watchedDirsBar" class="watched-dirs-bar" aria-label="已挂载目录"></div>
         <div class="library-toolbar">
           <input id="libSearchInput" type="search" placeholder="搜索名称、作者或标签" aria-label="搜索卡片" autocomplete="off">
           <div id="libFilterBar" role="group" aria-label="筛选卡片">
@@ -236,6 +249,14 @@
         <button type="button" class="btn-start-card">新建会话</button>
       </article>
     </template>
+    <input id="fallbackFileInput" type="file" accept=".png,.json,.charx" multiple hidden>
+    <input id="fallbackDirInput" type="file" webkitdirectory directory multiple hidden>
+    <div id="dropOverlay" class="drop-overlay" hidden>
+      <div class="drop-card">
+        <svg width="28" height="28" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-upload"/></svg>
+        <p>松开鼠标导入角色卡 (.png / .json / .charx)</p>
+      </div>
+    </div>
   </div>
 </body>
 </html>

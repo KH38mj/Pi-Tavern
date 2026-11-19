@@ -1,14 +1,20 @@
 package webui
 
 import (
+	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
@@ -18,18 +24,107 @@ import (
 //go:embed static/*
 var embeddedStatic embed.FS
 
+// ErrDialogUnavailable signals headless browser mode to fall back to HTML5 file/folder picker.
+var ErrDialogUnavailable = errors.New("native dialog unavailable in headless mode")
+
+// Options configures optional desktop native pickers and managed storage directory.
+type Options struct {
+	DataDir       string
+	PickDirectory func() (string, error)
+	PickFiles     func() ([]string, error)
+}
+
 func newShortID() string {
 	var b [6]byte
 	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
 }
 
-// NewHandler wires embedded static UI + JSON API endpoints for both MyGo desktop & LAN browser modes.
+func cardStableID(absPath string) string {
+	sum := sha256.Sum256([]byte(filepath.Clean(absPath)))
+	return hex.EncodeToString(sum[:8])
+}
+
+// NewHandler preserves backward compatibility for tests/callers with default options.
 func NewHandler(st *store.Store) http.Handler {
+	return NewHandlerWithOptions(st, Options{DataDir: "./data"})
+}
+
+// NewHandlerWithOptions wires embedded static UI + JSON API endpoints + native OS dialogs & drag-drop import.
+func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
+	managedCardsDir := ""
+	if opts.DataDir != "" {
+		managedCardsDir = filepath.Join(opts.DataDir, "cards")
+		_ = os.MkdirAll(managedCardsDir, 0755)
+	}
+
+	// Auto-sync managed cards dir + previously added watched_dirs in background on boot
+	go func() {
+		ctx := context.Background()
+		if managedCardsDir != "" {
+			if summaries, _, err := card.ScanDirectory(ctx, managedCardsDir, 0); err == nil && len(summaries) > 0 {
+				_ = st.UpsertCardSummaries(ctx, summaries)
+			}
+		}
+		if dirs, err := st.ListWatchedDirs(ctx); err == nil {
+			for _, d := range dirs {
+				if summaries, _, err := card.ScanDirectory(ctx, d.DirPath, 0); err == nil {
+					_ = st.UpsertCardSummaries(ctx, summaries)
+					_ = st.UpsertWatchedDir(ctx, d.DirPath, len(summaries))
+				}
+			}
+		}
+	}()
+
+	scanAndRemember := func(ctx context.Context, dir string) (*card.ScanStats, int, error) {
+		clean := filepath.Clean(strings.TrimSpace(dir))
+		summaries, stats, err := card.ScanDirectory(ctx, clean, 0)
+		if err != nil {
+			return nil, 0, err
+		}
+		if err := st.UpsertCardSummaries(ctx, summaries); err != nil {
+			return nil, 0, err
+		}
+		_ = st.UpsertWatchedDir(ctx, clean, len(summaries))
+		return &stats, len(summaries), nil
+	}
+
+	importLocalFiles := func(ctx context.Context, paths []string) ([]card.CardSummary, error) {
+		if managedCardsDir == "" {
+			return nil, errors.New("managed cards directory not configured")
+		}
+		imported := make([]card.CardSummary, 0, len(paths))
+		for _, src := range paths {
+			ext := strings.ToLower(filepath.Ext(src))
+			if ext != ".png" && ext != ".json" && ext != ".charx" {
+				continue
+			}
+			dst := uniqueDestPath(managedCardsDir, filepath.Base(src))
+			if filepath.Clean(src) != filepath.Clean(dst) {
+				if err := copyFile(src, dst); err != nil {
+					continue
+				}
+			}
+			if sum, ok := parseSingleSummary(dst); ok {
+				imported = append(imported, sum)
+			}
+		}
+		if len(imported) > 0 {
+			if err := st.UpsertCardSummaries(ctx, imported); err != nil {
+				return nil, err
+			}
+		}
+		return imported, nil
+	}
+
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "engine": "pi-tavern"})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":           true,
+			"engine":       "pi-tavern",
+			"nativeDialog": opts.PickDirectory != nil,
+		})
 	})
 
 	mux.HandleFunc("GET /api/cards", func(w http.ResponseWriter, r *http.Request) {
@@ -39,6 +134,164 @@ func NewHandler(st *store.Store) http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"cards": cards})
+	})
+
+	mux.HandleFunc("GET /api/cards/dirs", func(w http.ResponseWriter, r *http.Request) {
+		dirs, err := st.ListWatchedDirs(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		known := make(map[string]bool, len(dirs))
+		for _, d := range dirs {
+			known[strings.ToLower(filepath.Clean(d.DirPath))] = true
+		}
+		detected := make([]string, 0, 4)
+		for _, cand := range discoverCommonCardDirs() {
+			if !known[strings.ToLower(filepath.Clean(cand))] {
+				detected = append(detected, cand)
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"dirs":         dirs,
+			"detected":     detected,
+			"managedDir":   managedCardsDir,
+			"nativeDialog": opts.PickDirectory != nil,
+		})
+	})
+
+	mux.HandleFunc("DELETE /api/cards/dirs", func(w http.ResponseWriter, r *http.Request) {
+		dir := strings.TrimSpace(r.URL.Query().Get("dir"))
+		if dir == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing dir"})
+			return
+		}
+		if err := st.RemoveWatchedDir(r.Context(), dir); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+
+	// Native OS Folder Picker -> zero manual path typing!
+	mux.HandleFunc("POST /api/cards/pick-dir", func(w http.ResponseWriter, r *http.Request) {
+		if opts.PickDirectory == nil {
+			writeJSON(w, http.StatusOK, map[string]any{"fallback": "webkitdirectory"})
+			return
+		}
+		chosen, err := opts.PickDirectory()
+		if err != nil {
+			if errors.Is(err, ErrDialogUnavailable) {
+				writeJSON(w, http.StatusOK, map[string]any{"fallback": "webkitdirectory"})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		if strings.TrimSpace(chosen) == "" {
+			writeJSON(w, http.StatusOK, map[string]any{"canceled": true})
+			return
+		}
+		stats, indexed, err := scanAndRemember(r.Context(), chosen)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"dir": chosen, "stats": stats, "indexed": indexed})
+	})
+
+	// Native OS Multi-File Picker -> zero manual path typing!
+	mux.HandleFunc("POST /api/cards/pick-files", func(w http.ResponseWriter, r *http.Request) {
+		if opts.PickFiles == nil {
+			writeJSON(w, http.StatusOK, map[string]any{"fallback": "files"})
+			return
+		}
+		chosen, err := opts.PickFiles()
+		if err != nil {
+			if errors.Is(err, ErrDialogUnavailable) {
+				writeJSON(w, http.StatusOK, map[string]any{"fallback": "files"})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		if len(chosen) == 0 {
+			writeJSON(w, http.StatusOK, map[string]any{"canceled": true})
+			return
+		}
+		imported, err := importLocalFiles(r.Context(), chosen)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"imported": imported, "count": len(imported)})
+	})
+
+	// Drag-and-Drop & Browser File/Folder Upload -> saves straight into isolated data/cards/
+	mux.HandleFunc("POST /api/cards/upload", func(w http.ResponseWriter, r *http.Request) {
+		if managedCardsDir == "" {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "managed cards dir unavailable"})
+			return
+		}
+		if err := r.ParseMultipartForm(64 << 20); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		files := r.MultipartForm.File["files"]
+		imported := make([]card.CardSummary, 0, len(files))
+		for _, fh := range files {
+			base := filepath.Base(fh.Filename)
+			ext := strings.ToLower(filepath.Ext(base))
+			if ext != ".png" && ext != ".json" && ext != ".charx" {
+				continue
+			}
+			src, err := fh.Open()
+			if err != nil {
+				continue
+			}
+			dstPath := uniqueDestPath(managedCardsDir, base)
+			dst, err := os.Create(dstPath)
+			if err != nil {
+				_ = src.Close()
+				continue
+			}
+			_, copyErr := io.Copy(dst, src)
+			_ = dst.Close()
+			_ = src.Close()
+			if copyErr != nil {
+				_ = os.Remove(dstPath)
+				continue
+			}
+			if sum, ok := parseSingleSummary(dstPath); ok {
+				imported = append(imported, sum)
+			} else {
+				_ = os.Remove(dstPath)
+			}
+		}
+		if len(imported) > 0 {
+			if err := st.UpsertCardSummaries(r.Context(), imported); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"imported": imported, "count": len(imported)})
+	})
+
+	// Scan a mounted or auto-detected directory (used by 1-click SillyTavern discovery & refresh buttons)
+	mux.HandleFunc("POST /api/cards/scan", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Dir string `json:"dir"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Dir) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing dir"})
+			return
+		}
+		stats, indexed, err := scanAndRemember(r.Context(), req.Dir)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"stats": stats, "indexed": indexed})
 	})
 
 	mux.HandleFunc("GET /api/cards/avatar", func(w http.ResponseWriter, r *http.Request) {
@@ -91,27 +344,6 @@ func NewHandler(st *store.Store) http.Handler {
 		})
 	})
 
-	mux.HandleFunc("POST /api/cards/scan", func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Dir string `json:"dir"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Dir) == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing dir"})
-			return
-		}
-		summaries, stats, err := card.ScanDirectory(r.Context(), strings.TrimSpace(req.Dir), 0)
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-			return
-		}
-		if err := st.UpsertCardSummaries(r.Context(), summaries); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"stats": stats, "indexed": len(summaries)})
-	})
-
-	// Sessions (Codex/CC Desktop "Threads" under each Card project)
 	mux.HandleFunc("GET /api/sessions", func(w http.ResponseWriter, r *http.Request) {
 		sessions, err := st.ListSessions(r.Context())
 		if err != nil {
@@ -245,6 +477,91 @@ func NewHandler(st *store.Store) http.Handler {
 	subFS, _ := fs.Sub(embeddedStatic, "static")
 	mux.Handle("/", http.FileServer(http.FS(subFS)))
 	return mux
+}
+
+func parseSingleSummary(filePath string) (card.CardSummary, bool) {
+	info, err := os.Stat(filePath)
+	if err != nil || info.IsDir() {
+		return card.CardSummary{}, false
+	}
+	parsed, err := card.ParseFile(filePath)
+	if err != nil || parsed.Summary.Kind != card.KindCharacterCard {
+		return card.CardSummary{}, false
+	}
+	abs, err := filepath.Abs(filePath)
+	if err != nil {
+		abs = filePath
+	}
+	sum := parsed.Summary
+	sum.ID = cardStableID(abs)
+	sum.FilePath = abs
+	sum.FileSize = info.Size()
+	sum.ModTimeUnixNano = info.ModTime().UnixNano()
+	return sum, true
+}
+
+func uniqueDestPath(dir, fileName string) string {
+	safe := filepath.Base(fileName)
+	dst := filepath.Join(dir, safe)
+	if _, err := os.Stat(dst); os.IsNotExist(err) {
+		return dst
+	}
+	ext := filepath.Ext(safe)
+	stem := strings.TrimSuffix(safe, ext)
+	return filepath.Join(dir, fmt.Sprintf("%s_%s%s", stem, newShortID()[:6], ext))
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		_ = os.Remove(dst)
+		return err
+	}
+	return out.Close()
+}
+
+// discoverCommonCardDirs checks standard cross-platform SillyTavern locations (zero user-specific hardcoding)
+// so new GitHub users can mount their existing library in 1 click without browsing.
+func discoverCommonCardDirs() []string {
+	candidates := make([]string, 0, 12)
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidates = append(candidates,
+			filepath.Join(home, "SillyTavern", "data", "default-user", "characters"),
+			filepath.Join(home, "Documents", "SillyTavern", "data", "default-user", "characters"),
+			filepath.Join(home, "Downloads", "SillyTavern", "data", "default-user", "characters"),
+		)
+	}
+	if runtime.GOOS == "windows" {
+		for _, drive := range []string{"C:\\", "D:\\", "E:\\", "F:\\"} {
+			candidates = append(candidates,
+				filepath.Join(drive, "SillyTavern", "data", "default-user", "characters"),
+				filepath.Join(drive, "SillyTavern-Launcher", "SillyTavern", "data", "default-user", "characters"),
+			)
+		}
+	}
+	found := make([]string, 0, 4)
+	seen := make(map[string]bool)
+	for _, p := range candidates {
+		clean := filepath.Clean(p)
+		key := strings.ToLower(clean)
+		if seen[key] {
+			continue
+		}
+		if info, err := os.Stat(clean); err == nil && info.IsDir() {
+			seen[key] = true
+			found = append(found, clean)
+		}
+	}
+	return found
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

@@ -115,11 +115,12 @@
       }
       tree();
     }
-    function openModal(scan = false) {
+    function openModal() {
       if (modal.hidden) modalOpener = document.activeElement;
       modal.hidden = false;
       applyFilter();
-      $(scan ? 'scanDirInput' : 'libSearchInput').focus();
+      run(loadDirs);
+      $('libSearchInput').focus();
     }
     function closeModal() {
       if (modal.hidden) return;
@@ -166,17 +167,86 @@
       }
       spacer.replaceChildren(frag);
     }
-    async function scan() {
+    async function refreshCards() {
+      cards = (await api('cards')).cards || [];
+      applyFilter();
+      tree();
+    }
+    async function loadDirs() {
+      const bar = $('watchedDirsBar');
+      if (!bar) return;
+      const { dirs = [], detected = [] } = await api('cards/dirs');
+      bar.replaceChildren();
+      for (const d of dirs) {
+        const chip = node('span', 'dir-chip');
+        chip.append(
+          node('span', '', `${d.dirPath} (${d.cardCount})`),
+          button('', '↻', () => mountDir(d.dirPath), '重新扫描该目录'),
+          button('', '×', async () => {
+            await api(`cards/dirs?dir=${encodeURIComponent(d.dirPath)}`, undefined, 'DELETE');
+            await Promise.all([refreshCards(), loadDirs()]);
+          }, '移除该目录')
+        );
+        bar.append(chip);
+      }
+      for (const cand of detected) {
+        bar.append(button('dir-chip dir-chip-detected', `+ 一键挂载酒馆目录：${cand}`, () => mountDir(cand)));
+      }
+    }
+    async function mountDir(dir) {
       if (scanBusy) return;
-      scanBusy = $('btnRunScan').disabled = true;
-      $('scanStatusText').textContent = '正在扫描…';
+      scanBusy = true;
+      $('scanStatusText').textContent = '正在扫描文件夹…';
       try {
-        const { stats, indexed } = await api('cards/scan', { dir: $('scanDirInput').value.trim() });
-        cards = (await api('cards')).cards || [];
-        applyFilter();
-        tree();
-        $('scanStatusText').textContent = `已索引 ${indexed} 项 · ${stats.elapsedMs} ms`;
-      } finally { scanBusy = $('btnRunScan').disabled = false; }
+        const { stats, indexed } = await api('cards/scan', { dir });
+        await Promise.all([refreshCards(), loadDirs()]);
+        $('scanStatusText').textContent = `已挂载 ${indexed} 张卡 · ${stats.elapsedMs} ms`;
+        $('cacheStatusBadge').textContent = `已导入 ${indexed} 张卡`;
+      } finally { scanBusy = false; }
+    }
+    async function pickFolder() {
+      if (scanBusy) return;
+      scanBusy = true;
+      try {
+        const res = await api('cards/pick-dir', {});
+        if (res.fallback === 'webkitdirectory') {
+          scanBusy = false;
+          $('fallbackDirInput').click();
+          return;
+        }
+        if (res.canceled) return;
+        await Promise.all([refreshCards(), loadDirs()]);
+        const msg = `已挂载 ${res.indexed} 张卡 · ${res.stats?.elapsedMs ?? 0} ms`;
+        $('scanStatusText').textContent = msg;
+        $('cacheStatusBadge').textContent = msg;
+      } finally { scanBusy = false; }
+    }
+    async function pickFiles() {
+      const res = await api('cards/pick-files', {});
+      if (res.fallback === 'files') {
+        $('fallbackFileInput').click();
+        return;
+      }
+      if (res.canceled || !res.imported?.length) return;
+      await refreshCards();
+      $('scanStatusText').textContent = `已导入 ${res.count} 张角色卡`;
+      $('cacheStatusBadge').textContent = `已导入 ${res.count} 张卡`;
+      if (res.imported.length === 1) await create(res.imported[0].id);
+    }
+    async function uploadFileList(fileList) {
+      const valid = [...(fileList || [])].filter(f => /\.(png|json|charx)$/i.test(f.name));
+      if (!valid.length) return;
+      $('cacheStatusBadge').textContent = `正在导入 ${valid.length} 个文件…`;
+      const fd = new FormData();
+      for (const f of valid) fd.append('files', f, f.name);
+      const r = await fetch('/api/cards/upload', { method: 'POST', body: fd });
+      if (!r.ok) throw new Error(`上传失败：HTTP ${r.status}`);
+      const data = await r.json();
+      await refreshCards();
+      const msg = `已导入 ${data.count} 张角色卡`;
+      $('scanStatusText').textContent = msg;
+      $('cacheStatusBadge').textContent = msg;
+      if (data.imported?.length === 1) await create(data.imported[0].id);
     }
 
     function tab(name) {
@@ -468,13 +538,37 @@
       }
     });
     for (const id of ['btnNewThread', 'btnOpenLibrary', 'btnEmptyPickCard']) on(id, 'click', () => openModal());
-    for (const id of ['btnImportDir', 'btnEmptyScanDir']) on(id, 'click', () => openModal(true));
+    for (const id of ['btnImportDir', 'btnEmptyScanDir', 'btnPickFolder']) on(id, 'click', pickFolder);
+    for (const id of ['btnImportFiles', 'btnEmptyPickFiles', 'btnPickFiles']) on(id, 'click', pickFiles);
+    on('fallbackFileInput', 'change', e => { const files = e.target.files; run(() => uploadFileList(files)); e.target.value = ''; });
+    on('fallbackDirInput', 'change', e => { const files = e.target.files; run(() => uploadFileList(files)); e.target.value = ''; });
+    let dragDepth = 0;
+    const dropOverlay = $('dropOverlay');
+    window.addEventListener('dragenter', e => {
+      if (!e.dataTransfer?.types?.includes('Files')) return;
+      e.preventDefault();
+      dragDepth++;
+      dropOverlay.hidden = false;
+    });
+    window.addEventListener('dragover', e => {
+      if (e.dataTransfer?.types?.includes('Files')) e.preventDefault();
+    });
+    window.addEventListener('dragleave', () => {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (!dragDepth) dropOverlay.hidden = true;
+    });
+    window.addEventListener('drop', e => {
+      if (!e.dataTransfer?.files?.length) return;
+      e.preventDefault();
+      dragDepth = 0;
+      dropOverlay.hidden = true;
+      run(() => uploadFileList(e.dataTransfer.files));
+    });
     on('modalCloseBtn', 'click', closeModal);
     modal.addEventListener('click', e => { if (e.target === modal) closeModal(); });
     on('sidebarSearch', 'input', tree);
     on('libSearchInput', 'input', applyFilter);
     on('loreFilterInput', 'input', lore);
-    on('btnRunScan', 'click', scan);
     on('btnApplyVars', 'click', saveVars);
     on('btnPrevGreeting', 'click', () => switchGreeting(-1));
     on('btnNextGreeting', 'click', () => switchGreeting(1));
