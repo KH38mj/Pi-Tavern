@@ -171,3 +171,11 @@ func (s *Store) ListCards(ctx context.Context) ([]card.CardSummary, error) {
 	}
 	return out, rows.Err()
 }
+
+// GetCardPath resolves a card ID strictly through the SQLite shelf index (preventing arbitrary file reads).
+func (s *Store) GetCardPath(ctx context.Context, id string) (string, error) {
+	var p string
+	err := s.db.QueryRowContext(ctx, `SELECT file_path FROM card_index WHERE id = ?`, id).Scan(&p)
+	return p, err
+}
+

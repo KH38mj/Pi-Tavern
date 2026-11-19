@@ -22,7 +22,8 @@ web/node_modules/
 web/dist/
 internal/webui/dist/
 
-# OS / IDE
+# OS / IDE / Design review scratch
+.impeccable/
 .DS_Store
 Thumbs.db
 .vscode/

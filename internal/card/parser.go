@@ -267,9 +267,16 @@ func ParseCardBytes(rawJSON []byte, filePath string, fileSize int64, mtimeNs int
 		Kind:            KindUnknown,
 	}
 
-	// Detect standalone SillyTavern preset JSON
+	// Detect standalone SillyTavern preset or exported regex script JSON
 	if _, hasPrompts := top["prompts"]; hasPrompts {
 		if _, hasOrder := top["prompt_order"]; hasOrder {
+			sum.Kind = KindPreset
+			sum.Name = strings.TrimSuffix(filepath.Base(filePath), filepath.Ext(filePath))
+			return &ParsedCard{Summary: sum}, nil
+		}
+	}
+	if _, hasScriptName := top["scriptName"]; hasScriptName {
+		if _, hasFindRegex := top["findRegex"]; hasFindRegex {
 			sum.Kind = KindPreset
 			sum.Name = strings.TrimSuffix(filepath.Base(filePath), filepath.Ext(filePath))
 			return &ParsedCard{Summary: sum}, nil

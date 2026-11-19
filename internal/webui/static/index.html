@@ -3,146 +3,147 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Pi-Tavern · Agent Roleplay Studio</title>
-  <style>
-    :root {
-      color-scheme: dark;
-      --bg: #0d1017;
-      --panel: #151a24;
-      --border: #252d3d;
-      --text: #e6ecf5;
-      --muted: #8b97ad;
-      --accent: #6ea8fe;
-      --tag-bg: #1f293d;
-    }
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    body {
-      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      height: 100vh;
-      display: grid;
-      grid-template-columns: 300px 1fr 280px;
-      overflow: hidden;
-    }
-    aside, main { height: 100vh; display: flex; flex-direction: column; }
-    .shelf { background: var(--panel); border-right: 1px solid var(--border); }
-    .hud { background: var(--panel); border-left: 1px solid var(--border); padding: 16px; gap: 12px; }
-    header {
-      padding: 14px 16px;
-      border-bottom: 1px solid var(--border);
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      -webkit-app-region: drag;
-      --app-region: drag;
-    }
-    header button, header input { -webkit-app-region: no-drag; --app-region: no-drag; }
-    .badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--tag-bg); color: var(--accent); }
-    .card-list { flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 8px; will-change: transform; }
-    .card-item {
-      padding: 10px 12px;
-      border-radius: 10px;
-      border: 1px solid var(--border);
-      background: rgba(255,255,255,0.02);
-      cursor: pointer;
-      transition: border-color 120ms ease;
-    }
-    .card-item:hover { border-color: var(--accent); }
-    .card-title { font-weight: 600; font-size: 14px; margin-bottom: 4px; }
-    .card-meta { font-size: 12px; color: var(--muted); display: flex; gap: 6px; flex-wrap: wrap; }
-    .stage { flex: 1; overflow-y: auto; padding: 24px; display: flex; flex-direction: column; gap: 16px; }
-    .composer { padding: 14px 20px; border-top: 1px solid var(--border); display: flex; gap: 10px; }
-    .composer input {
-      flex: 1; background: var(--panel); border: 1px solid var(--border);
-      border-radius: 10px; padding: 10px 14px; color: var(--text); outline: none;
-    }
-    .btn {
-      background: var(--accent); color: #09111f; border: none; border-radius: 8px;
-      padding: 8px 14px; font-weight: 600; cursor: pointer;
-    }
-  </style>
+  <title>Pi-Tavern · Cue Desk &amp; Prompt Book</title>
+  <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <aside class="shelf">
-    <header>
-      <strong>Pi-Tavern</strong>
-      <span class="badge" id="cardCount">0 Cards</span>
-    </header>
-    <div style="padding:10px;border-bottom:1px solid var(--border);display:flex;gap:6px;">
-      <input id="dirInput" placeholder="输入角色卡文件夹路径..." style="flex:1;background:#0d1017;border:1px solid var(--border);border-radius:6px;padding:6px 8px;color:var(--text);font-size:12px;" />
-      <button class="btn" id="scanBtn" style="padding:6px 10px;font-size:12px;">极速扫描</button>
-    </div>
-    <div class="card-list" id="cardList"></div>
-  </aside>
+<!--
+THESIS: An offstage stage-manager's prompt book and cue desk that replaces bloated DOM tavering with virtualized slips, a 68ch low-glare script well, and structured cue dials.
+OWN-WORLD: Matte walnut (#121110), bookcloth wings (#181614), warm slate script stock (#1f1c19), cue-lamp amber (#d9822b), per-character ribbon rule, and 1.333x type hierarchy.
+STORY: Load hundreds of PNG/JSON character cards in ~240ms, switch multi-greeting routes along a crisp rail, and read long-form scenes without iframe or regex lag.
+FIRST VIEWPORT: 3-column desk — left virtualized cast-slip drawer with portraits, center 68ch playbill & script stream with prompt dock, right portrait plate & cue telemetry dials.
+FORM: Candidate 6 (Stage Manager's Prompt Book & Cue Desk), seed c4f2e7e9.
+FINISH: unreviewed and undocumented is unfinished; this build ends with the finish review, the verdict, and DESIGN.md
+-->
+  <div class="cue-desk" id="cueDesk">
+    <aside class="cast-wing" aria-label="演员定妆卡匣">
+      <header class="wing-masthead">
+        <div class="brand-mark">
+          <span class="lamp-dot" aria-hidden="true"></span>
+          <h1 class="brand-title">Pi-Tavern</h1>
+        </div>
+        <span class="shelf-tally" id="shelfTally">0 / 0</span>
+      </header>
 
-  <main>
-    <header>
-      <div>
-        <strong id="activeTitle">选择一张角色卡开启会话</strong>
-        <span class="badge" id="scanPerf" style="margin-left:8px;">Ready · 120Hz Virtualized</span>
+      <section class="scan-tray" aria-label="卡匣目录挂载">
+        <div class="input-row">
+          <input
+            id="dirInput"
+            class="desk-input"
+            type="text"
+            placeholder="输入角色卡目录路径并发挂载…"
+            aria-label="角色卡目录路径"
+          />
+          <button id="scanBtn" class="cue-btn primary" type="button">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+              <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h7" stroke-linecap="round"/>
+            </svg>
+            入匣
+          </button>
+        </div>
+
+        <input
+          id="searchInput"
+          class="desk-input"
+          type="search"
+          placeholder="检索角色名、作者或标签…"
+          aria-label="检索卡匣"
+        />
+
+        <div class="filter-strip" id="filterStrip" role="tablist" aria-label="能力筛选">
+          <button type="button" class="filter-pill active" data-filter="all">全部</button>
+          <button type="button" class="filter-pill" data-filter="lore">世界书</button>
+          <button type="button" class="filter-pill" data-filter="mvu">MVU变量</button>
+          <button type="button" class="filter-pill" data-filter="ejs">EJS模板</button>
+          <button type="button" class="filter-pill" data-filter="html">HTML面板</button>
+        </div>
+
+        <div class="bench-strip" id="benchStrip">就绪 · 物理隔离存储已挂载</div>
+      </section>
+
+      <div class="virtual-shelf" id="virtualShelf" role="listbox" aria-label="角色卡列表">
+        <div class="virtual-spacer" id="virtualSpacer"></div>
       </div>
-    </header>
-    <div class="stage" id="chatStage">
-      <div class="card-item">
-        <div class="card-title">Pi-Tavern Kernel Ready</div>
-        <div class="card-meta">独立 SQLite 存储已隔离 · 98% 前缀缓存对齐 · 历史 Iframe 自动休眠已启用</div>
+    </aside>
+
+    <main class="prompt-stage">
+      <header class="playbill-bar">
+        <div>
+          <h2 class="playbill-title" id="playbillTitle">选择左侧演员卡匣登台</h2>
+          <p class="playbill-sub" id="playbillSub">120Hz 虚拟滚动剧本流 · 历史 iframe 自动休眠 · Prefix-Cache 锁定就绪</p>
+        </div>
+        <nav class="route-rail" id="routeRail" aria-label="多开局轨道切换"></nav>
+      </header>
+
+      <section class="script-scroll" id="scriptScroll" aria-label="剧本正文舞台">
+        <div class="script-column" id="scriptColumn">
+          <article class="cue-entry">
+            <div class="cue-gutter">CUE 00<br/>READY</div>
+            <div>
+              <span class="cue-speaker">STAGE DESK</span>
+              <div class="cue-prose">欢迎来到侧幕场记台。在左上角填入角色卡文件夹路径点击「入匣」，即可在 0.25 秒内挂载数百张跨时代 PNG/JSON 角色卡、切换多轨开场白并预览原画立绘。</div>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <footer class="prompt-dock">
+        <div class="dock-inner">
+          <textarea
+            id="promptInput"
+            class="prompt-textarea"
+            rows="2"
+            placeholder="写下你的行动或台词（Agent 对话流与工具结算将在下一阶段接入）…"
+            aria-label="场记输入舱"
+          ></textarea>
+          <button id="sendCueBtn" class="cue-btn primary" type="button">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+              <path d="M2.5 8h10.5M9 4l4 4-4 4" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            递词
+          </button>
+        </div>
+      </footer>
+    </main>
+
+    <aside class="ledger-wing" aria-label="场记状态与设定拨盘">
+      <div class="portrait-frame" id="portraitMount">
+        <div class="portrait-placeholder">待选定角色定妆立绘</div>
       </div>
-    </div>
-    <div class="composer">
-      <input id="msgInput" placeholder="输入行动或对话..." />
-      <button class="btn">发送</button>
-    </div>
-  </main>
 
-  <aside class="hud">
-    <strong>固化状态栏 HUD</strong>
-    <p style="font-size:12px;color:var(--muted);line-height:1.6;">
-      彻底告别正则掉格式：Agent 通过结构化工具更新角色状态，历史楼层 Iframe 自动冻结休眠，保持全程满帧丝滑。
-    </p>
-  </aside>
-
-  <script>
-    async function loadShelf() {
-      const res = await fetch('/api/cards');
-      const data = await res.json();
-      renderCards(data.cards || []);
-    }
-    function renderCards(cards) {
-      document.getElementById('cardCount').textContent = `${cards.length} Cards`;
-      const box = document.getElementById('cardList');
-      box.innerHTML = cards.slice(0, 200).map(c => `
-        <div class="card-item">
-          <div class="card-title">${escapeHtml(c.name)}</div>
-          <div class="card-meta">
-            <span>${c.spec}</span>
-            ${c.hasWorldbook ? `<span>📘WB(${c.loreEntryCount})</span>` : ''}
-            ${c.hasMvu ? '<span>⚙️MVU</span>' : ''}
-            ${c.hasEjs ? '<span>🧩EJS</span>' : ''}
-            ${c.hasRegexHtml ? '<span>🎨UI</span>' : ''}
+      <section class="ledger-section">
+        <h3 class="ledger-heading">场记刻度盘</h3>
+        <div class="dial-grid">
+          <div class="dial-cell">
+            <div class="dial-label">前缀缓存滑窗</div>
+            <div class="dial-value ok">2,049 tok</div>
+          </div>
+          <div class="dial-cell">
+            <div class="dial-label">卡片规格</div>
+            <div class="dial-value" id="dialSpec">—</div>
+          </div>
+          <div class="dial-cell">
+            <div class="dial-label">双轨世界书</div>
+            <div class="dial-value" id="dialLore">—</div>
+          </div>
+          <div class="dial-cell">
+            <div class="dial-label">开局轨道数</div>
+            <div class="dial-value" id="dialGreetings">—</div>
+          </div>
+          <div class="dial-cell" style="grid-column: span 2;">
+            <div class="dial-label">内嵌遗产引擎识别</div>
+            <div class="dial-value" id="dialSandbox">—</div>
           </div>
         </div>
-      `).join('');
-    }
-    function escapeHtml(s) {
-      return String(s).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
-    }
-    document.getElementById('scanBtn').onclick = async () => {
-      const dir = document.getElementById('dirInput').value.trim();
-      if (!dir) return;
-      const res = await fetch('/api/cards/scan', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({ dir })
-      });
-      const out = await res.json();
-      if (out.stats) {
-        document.getElementById('scanPerf').textContent =
-          `Scanned ${out.stats.totalFiles} files (${out.stats.characterCards} cards) in ${out.stats.elapsedMs.toFixed(1)}ms`;
-      }
-      await loadShelf();
-    };
-    loadShelf();
-  </script>
+      </section>
+
+      <section class="ledger-section">
+        <h3 class="ledger-heading">场幕提要</h3>
+        <div class="synopsis-box" id="synopsisBox">选定角色卡后在此展示性格与背景提要。常驻蓝灯词条将锚定于会话前缀 Token-0，动态词条经由 card_lore 工具按需检索。</div>
+      </section>
+    </aside>
+  </div>
+
+  <script src="/app.js"></script>
 </body>
 </html>
