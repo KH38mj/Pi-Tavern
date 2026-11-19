@@ -5,6 +5,7 @@
     const $ = id => document.getElementById(id);
     const shell = $('appShell');
     const modal = $('cardLibraryModal');
+    const settingsModal = $('settingsModal');
     const viewport = $('libVirtualViewport');
     const spacer = $('libVirtualSpacer');
     const dock = $('artifactFrame');
@@ -15,8 +16,8 @@
     const greetingIndices = new Map();
     let cards = [], sessions = [], filtered = [], filter = 'all';
     let active = null, detail = null, greetings = [], turns = [], greeting = 0;
-    let prevVars = {}, currVars = {}, rules = [];
-    let generation = 0, sending = false, inline = false, inlineFrame = null;
+    let prevVars = {}, currVars = {}, rules = [], settings = null;
+    let generation = 0, sending = false, abortCtrl = null, inline = false, inlineFrame = null;
     let artifact = null, frameTurn = null, animation = 0, modalOpener = null;
     let scanBusy = false, varsBusy = false;
 
@@ -288,7 +289,9 @@
       });
     }
     function extract(content) {
-      let text = String(content ?? '');
+      let text = String(content ?? '')
+        .replace(/\{\{user\}\}|<user>/gi, () => settings?.userName || 'Player')
+        .replace(/\{\{char\}\}|<char>/gi, () => detail?.summary?.name || '');
       for (const [re, tpl] of rules) text = safeReplace(text, re, tpl);
       const payloads = [];
       const pattern = /```html[ \t]*\r?\n?([\s\S]*?)```|(?:<!doctype\s+html\b[^>]*>[\s\S]*?|<html\b[^>]*>)[\s\S]*?<\/html\s*>/gi;
@@ -339,23 +342,27 @@
       frame.srcdoc = withBridge(artifact.html);
       frameTurn = active.id;
     }
-    function renderTurn(t) {
+    function makeTraceNode(title, detailText) {
+      const trace = node('details', 'tool-trace');
+      const body = node('div', 'tool-trace-body');
+      body.append(node('pre', '', detailText || ''));
+      trace.append(node('summary', 'tool-trace-summary', title), body);
+      return trace;
+    }
+    function renderTurn(t, isLatestAssistant = false) {
       const user = t.role === 'user';
       const row = node('article', `msg-row msg-${user ? 'user' : 'assistant'}`);
       const { text, payloads } = extract(t.content);
-      row.append(node('div', 'msg-meta', user ? '你' : detail.summary.name), node('div', 'msg-prose', text));
-      if (user) {
-        const haystack = lower(t.content);
-        const hits = (detail.loreEntries || []).filter(e => e.enabled !== false &&
-          (e.keys || []).some(k => k && haystack.includes(lower(k))));
-        if (hits.length) {
-          const trace = node('details', 'tool-trace');
-          const body = node('div', 'tool-trace-body');
-          for (const e of hits) body.append(node('strong', '', e.comment || `#${e.uid}`), node('p', '', e.preview));
-          trace.append(node('summary', 'tool-trace-summary', `查阅世界书 · 命中 ${hits.length} 条词条`), body);
-          row.append(trace);
-        }
+      row.append(node('div', 'msg-meta', user ? (settings?.userName || '你') : detail.summary.name));
+      if (!user && t.stateJson) {
+        try {
+          const st = JSON.parse(t.stateJson);
+          for (const tr of st?.traces || []) {
+            row.append(makeTraceNode(tr.title || tr.toolName, tr.detail || ''));
+          }
+        } catch { /* Ignore non-trace stateJson */ }
       }
+      row.append(node('div', 'msg-prose', text));
       for (const html of payloads) {
         const a = { row, html };
         row.append(button('artifact-chip', '前端面板已就绪 · 在右侧画布查看', () => {
@@ -364,6 +371,11 @@
           canvas(true);
         }));
         artifact = a;
+      }
+      if (!user && isLatestAssistant) {
+        const actions = node('div', 'msg-actions');
+        actions.append(button('', '↻ 重新生成', () => send('', false, true)));
+        row.append(actions);
       }
       $('messageList').append(row);
       return payloads.length > 0;
@@ -443,7 +455,9 @@
       $('greetingSwitcher').hidden = !greetings.length;
       $('greetingLabel').textContent = `开场白 ${greetings.length ? greeting + 1 : 0} / ${greetings.length}`;
       $('btnPrevGreeting').disabled = $('btnNextGreeting').disabled = greetings.length < 2;
-      $('btnSend').disabled = !active || sending;
+      const btnSend = $('btnSend');
+      btnSend.disabled = !active;
+      btnSend.textContent = sending ? '■ 停止' : '↑ 发送';
     }
     function clear() {
       generation++;
@@ -470,11 +484,12 @@
       greetingIndices.set(id, greeting);
       rules = compile(detail.regexScripts);
       try { currVars = objectJSON(active.varsJson); } catch { currVars = {}; }
-      prevVars = structuredClone(currVars);
+      prevVars = {};
       artifact = null;
       $('messageList').replaceChildren();
       $('composerInput').value = '';
-      for (const t of turns) renderTurn(t);
+      const lastAssistIdx = turns.findLastIndex(t => t.role === 'assistant');
+      turns.forEach((t, idx) => renderTurn(t, idx === lastAssistIdx && idx > 0));
       chrome(); inspector(); diff(); tree(); canvas(true); bottom();
       $('cacheStatusBadge').textContent = '已就绪';
     }
@@ -497,25 +512,192 @@
       const s = recent().find(s => s.cardId === active.cardId && (greetingIndices.get(s.id) ?? s.greetingIndex) === i);
       return s ? select(s.id, null, i) : create(active.cardId, i);
     }
-    async function send(content, fromComposer = false) {
-      const text = content.trim();
-      if (!text || !active || sending) return;
+    function populateModelSelects(models, preferred) {
+      const list = [...new Set([...(models || []), preferred].filter(Boolean))];
+      if (!list.length) list.push('gemini-4-carbon');
+      for (const sel of [$('modelSelect'), $('cfgDefaultModel')]) {
+        if (!sel) continue;
+        const cur = preferred || sel.value || list[0];
+        sel.replaceChildren(...list.map(m => {
+          const opt = node('option', '', m);
+          opt.value = m;
+          return opt;
+        }));
+        sel.value = list.includes(cur) ? cur : list[0];
+      }
+    }
+    async function loadSettings() {
+      const res = await api('settings');
+      settings = res.settings || {};
+      populateModelSelects(settings.models, settings.defaultModel);
+      $('cfgProviderType').value = settings.providerType || 'openai';
+      $('cfgBaseUrl').value = settings.baseUrl || '';
+      $('cfgApiKey').value = '';
+      $('cfgKeyHint').textContent = settings.hasApiKey ? '（已存密钥）' : '（未设密钥）';
+      $('cfgTemperature').value = settings.temperature ?? 0.85;
+      $('cfgUserName').value = settings.userName || 'Player';
+      $('cfgUserPersona').value = settings.userPersona || '';
+      $('cfgZhuyinCodec').checked = !!settings.enableZhuyinCodec;
+    }
+    function openSettings() {
+      settingsModal.hidden = false;
+      $('settingsStatusText').textContent = '';
+      run(loadSettings);
+    }
+    function closeSettings() {
+      settingsModal.hidden = true;
+    }
+    async function fetchUpstreamModels() {
+      $('settingsStatusText').textContent = '正在拉取模型列表…';
+      const res = await api('settings/models', {
+        providerType: $('cfgProviderType').value,
+        baseUrl: $('cfgBaseUrl').value.trim(),
+        apiKey: $('cfgApiKey').value.trim()
+      });
+      populateModelSelects(res.models, $('cfgDefaultModel').value);
+      $('settingsStatusText').textContent = `已拉取 ${res.models?.length || 0} 个模型`;
+    }
+    async function saveSettingsForm() {
+      const currentModels = [...$('cfgDefaultModel').options].map(o => o.value);
+      const payload = {
+        providerType: $('cfgProviderType').value,
+        baseUrl: $('cfgBaseUrl').value.trim(),
+        apiKey: $('cfgApiKey').value.trim(),
+        defaultModel: $('cfgDefaultModel').value,
+        models: currentModels,
+        temperature: Number($('cfgTemperature').value) || 0.85,
+        userName: $('cfgUserName').value.trim() || 'Player',
+        userPersona: $('cfgUserPersona').value,
+        enableZhuyinCodec: $('cfgZhuyinCodec').checked
+      };
+      const res = await api('settings', payload);
+      settings = res.settings;
+      populateModelSelects(settings.models, settings.defaultModel);
+      $('settingsStatusText').textContent = '设置已保存';
+      setTimeout(closeSettings, 350);
+    }
+    async function send(content, fromComposer = false, regenerate = false) {
+      if (sending) {
+        abortCtrl?.abort();
+        return;
+      }
+      const text = String(content ?? '').trim();
+      if ((!text && !regenerate) || !active) return;
+
       sending = true;
+      abortCtrl = new AbortController();
+      prevVars = structuredClone(currVars);
       const id = active.id;
+      const model = $('modelSelect').value || settings?.defaultModel || '';
       chrome();
+      $('cacheStatusBadge').textContent = '思考与生成中…';
+
+      if (regenerate && turns.length > 1 && turns.at(-1).role === 'assistant') {
+        turns.pop();
+        $('messageList').lastElementChild?.remove();
+      }
+      if (fromComposer && $('composerInput').value === content) $('composerInput').value = '';
+
+      let assistRow = null, traceSlot = null, proseNode = null;
+      let streamedRaw = '', rafPending = 0;
+      const ensureAssistantRow = () => {
+        if (assistRow) return;
+        assistRow = node('article', 'msg-row msg-assistant');
+        traceSlot = node('div', 'msg-traces');
+        proseNode = node('div', 'msg-prose', '');
+        assistRow.append(node('div', 'msg-meta', detail?.summary.name || '角色'), traceSlot, proseNode);
+        $('messageList').append(assistRow);
+        bottom();
+      };
+      const flushProse = () => {
+        rafPending = 0;
+        if (!proseNode) return;
+        proseNode.textContent = streamedRaw;
+        bottom();
+      };
+
       try {
-        const { turn } = await api('sessions/turn', { sessionId: id, role: 'user', content: text, stateJson: '' });
-        if (id !== active?.id) return;
-        if (!turns.some(t => t.id === turn.id)) {
-          turns.push(turn);
-          if (renderTurn(turn)) canvas(true);
-          else if (inlineFrame) $('messageList').lastElementChild.append(inlineFrame);
+        const res = await fetch('/api/chat/stream', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId: id, content: regenerate ? '' : text, model, regenerate }),
+          signal: abortCtrl.signal
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+        const reader = res.body.getReader();
+        const dec = new TextDecoder();
+        let buf = '';
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          let sep;
+          while ((sep = buf.indexOf('\n\n')) !== -1) {
+            const block = buf.slice(0, sep).trim();
+            buf = buf.slice(sep + 2);
+            if (!block.startsWith('data:')) continue;
+            const raw = block.slice(5).trim();
+            if (!raw || raw === '[DONE]') continue;
+            let ev;
+            try { ev = JSON.parse(raw); } catch { continue; }
+            if (id !== active?.id) continue;
+
+            if (ev.type === 'user_turn' && ev.turn) {
+              if (!turns.some(t => t.id === ev.turn.id)) {
+                turns.push(ev.turn);
+                renderTurn(ev.turn);
+              }
+              ensureAssistantRow();
+            } else if (ev.type === 'tool_trace') {
+              ensureAssistantRow();
+              traceSlot.append(makeTraceNode(ev.toolTitle || ev.toolName, ev.toolDetail || ''));
+              bottom();
+            } else if (ev.type === 'vars_updated' && ev.varsJson) {
+              active.varsJson = ev.varsJson;
+              prevVars = currVars;
+              try { currVars = objectJSON(ev.varsJson); } catch {}
+              diff();
+            } else if (ev.type === 'delta' && ev.delta) {
+              ensureAssistantRow();
+              streamedRaw += ev.delta;
+              if (!rafPending) rafPending = requestAnimationFrame(flushProse);
+            } else if (ev.type === 'usage' && ev.promptTokens) {
+              const k = (ev.promptTokens / 1000).toFixed(1);
+              $('cacheStatusBadge').textContent = ev.cachedTokens > 0
+                ? `缓存 ${ev.cacheRatio.toFixed(1)}% (${k}k)`
+                : `输入 ${k}k tokens`;
+            } else if (ev.type === 'done' && ev.turn) {
+              if (rafPending) { cancelAnimationFrame(rafPending); rafPending = 0; }
+              assistRow?.remove();
+              assistRow = null;
+              turns.push(ev.turn);
+              // Remove old regenerate buttons before rendering new latest turn
+              for (const oldAct of $('messageList').querySelectorAll('.msg-actions')) oldAct.remove();
+              if (renderTurn(ev.turn, true)) canvas(true);
+              else if (inlineFrame) $('messageList').lastElementChild?.append(inlineFrame);
+              active.updatedAt = ev.turn.createdAt || Date.now();
+              upsert(active);
+              tree();
+              bottom();
+              if ($('cacheStatusBadge').textContent.startsWith('思考')) $('cacheStatusBadge').textContent = '已完成';
+            } else if (ev.type === 'error') {
+              throw new Error(ev.error || '生成中断');
+            }
+          }
         }
-        active.updatedAt = turn.createdAt || new Date().toISOString();
-        upsert(active);
-        if (fromComposer && $('composerInput').value === content) $('composerInput').value = '';
-        tree(); bottom();
-      } finally { sending = false; chrome(); }
+      } catch (err) {
+        if (err.name === 'AbortError') {
+          $('cacheStatusBadge').textContent = '已手动停止';
+        } else {
+          $('cacheStatusBadge').textContent = `错误：${err.message}`;
+          if (proseNode && !streamedRaw) proseNode.textContent = `[请求失败] ${err.message}`;
+        }
+      } finally {
+        sending = false;
+        abortCtrl = null;
+        chrome();
+      }
     }
     window.addEventListener('message', e => {
       const frame = inline ? inlineFrame : dock;
@@ -566,6 +748,26 @@
     });
     on('modalCloseBtn', 'click', closeModal);
     modal.addEventListener('click', e => { if (e.target === modal) closeModal(); });
+    on('btnOpenSettings', 'click', openSettings);
+    on('settingsCloseBtn', 'click', closeSettings);
+    settingsModal.addEventListener('click', e => { if (e.target === settingsModal) closeSettings(); });
+    on('btnFetchModels', 'click', fetchUpstreamModels);
+    on('btnSaveSettings', 'click', saveSettingsForm);
+    for (const chip of settingsModal.querySelectorAll('[data-preset]')) {
+      chip.addEventListener('click', () => {
+        const p = chip.dataset.preset;
+        const map = {
+          gw8790: ['openai', 'http://127.0.0.1:8790/v1'],
+          gw8793: ['gemini', 'http://127.0.0.1:8793'],
+          gw8806: ['openai', 'http://127.0.0.1:8806/v1'],
+          ollama: ['openai', 'http://127.0.0.1:11434/v1']
+        }[p];
+        if (!map) return;
+        $('cfgProviderType').value = map[0];
+        $('cfgBaseUrl').value = map[1];
+        run(fetchUpstreamModels);
+      });
+    }
     on('sidebarSearch', 'input', tree);
     on('libSearchInput', 'input', applyFilter);
     on('loreFilterInput', 'input', lore);
@@ -596,7 +798,7 @@
     new ResizeObserver(schedule).observe(viewport);
     document.addEventListener('keydown', e => {
       if (e.isComposing) return;
-      if (e.key === 'Escape') closeModal();
+      if (e.key === 'Escape') { closeModal(); closeSettings(); }
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
       if (lower(e.key) === 'k') { e.preventDefault(); openModal(); }
       if (lower(e.key) === 'b') { e.preventDefault(); shell.classList.toggle('left-collapsed'); }
@@ -619,6 +821,7 @@
     });
     clear();
     run(async () => {
+      await loadSettings().catch(() => {});
       const [library, history] = await Promise.all([api('cards'), api('sessions')]);
       cards = library.cards || [];
       sessions = history.sessions || [];

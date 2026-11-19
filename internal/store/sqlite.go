@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
@@ -114,6 +115,11 @@ func (s *Store) migrate() error {
 		dir_path TEXT PRIMARY KEY,
 		card_count INTEGER NOT NULL DEFAULT 0,
 		updated_at INTEGER NOT NULL
+	);
+
+	CREATE TABLE IF NOT EXISTS app_settings (
+		key TEXT PRIMARY KEY,
+		value TEXT NOT NULL
 	);
 	`
 	_, err := s.db.Exec(schema)
@@ -348,6 +354,143 @@ func (s *Store) RemoveWatchedDir(ctx context.Context, dirPath string) error {
 	prefix := clean + string(filepath.Separator)
 	_, _ = s.db.ExecContext(ctx, `DELETE FROM card_index WHERE file_path = ? OR substr(file_path, 1, ?) = ?`, clean, len(prefix), prefix)
 	_, err := s.db.ExecContext(ctx, `DELETE FROM watched_dirs WHERE dir_path = ?`, clean)
+	return err
+}
+
+// AppSettings holds LLM endpoint, persona, and prompt-cache guard parameters in isolated SQLite.
+type AppSettings struct {
+	ProviderType         string   `json:"providerType"` // "openai" | "gemini"
+	BaseURL              string   `json:"baseUrl"`
+	APIKey               string   `json:"apiKey,omitempty"`
+	HasAPIKey            bool     `json:"hasApiKey"`
+	DefaultModel         string   `json:"defaultModel"`
+	Models               []string `json:"models"`
+	UserName             string   `json:"userName"`
+	UserPersona          string   `json:"userPersona"`
+	EnableZhuyinCodec    bool     `json:"enableZhuyinCodec"`
+	Temperature          float64  `json:"temperature"`
+	ConstantLoreMaxChars int      `json:"constantLoreMaxChars"`
+}
+
+func DefaultAppSettings() AppSettings {
+	return AppSettings{
+		ProviderType:         "openai",
+		BaseURL:              "http://127.0.0.1:8790/v1",
+		DefaultModel:         "gemini-4-carbon",
+		Models:               []string{"gemini-4-carbon", "gemini-4-hydrogen", "gpt-6.2-sol", "claude-fable-5.1"},
+		UserName:             "Player",
+		UserPersona:          "",
+		EnableZhuyinCodec:    false,
+		Temperature:          0.85,
+		ConstantLoreMaxChars: 24000,
+	}
+}
+
+func (s *Store) GetSettings(ctx context.Context, includeSecret bool) (AppSettings, error) {
+	cfg := DefaultAppSettings()
+	var raw string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM app_settings WHERE key = 'main'`).Scan(&raw)
+	if err != nil && err != sql.ErrNoRows {
+		return cfg, err
+	}
+	if raw != "" {
+		_ = json.Unmarshal([]byte(raw), &cfg)
+	}
+	if cfg.ConstantLoreMaxChars <= 0 {
+		cfg.ConstantLoreMaxChars = 24000
+	}
+	if cfg.Temperature <= 0 {
+		cfg.Temperature = 0.85
+	}
+	cfg.HasAPIKey = strings.TrimSpace(cfg.APIKey) != ""
+	if !includeSecret {
+		cfg.APIKey = ""
+	}
+	return cfg, nil
+}
+
+func (s *Store) SaveSettings(ctx context.Context, next AppSettings) (AppSettings, error) {
+	curr, _ := s.GetSettings(ctx, true)
+	if strings.TrimSpace(next.APIKey) == "" {
+		next.APIKey = curr.APIKey
+	} else if next.APIKey == "__CLEAR__" {
+		next.APIKey = ""
+	}
+	if next.ProviderType == "" {
+		next.ProviderType = "openai"
+	}
+	if next.ConstantLoreMaxChars <= 0 {
+		next.ConstantLoreMaxChars = 24000
+	}
+	b, err := json.Marshal(next)
+	if err != nil {
+		return next, err
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO app_settings (key, value) VALUES ('main', ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value
+	`, string(b))
+	if err != nil {
+		return next, err
+	}
+	return s.GetSettings(ctx, false)
+}
+
+type MemoryItem struct {
+	ID        int64  `json:"id"`
+	CardID    string `json:"cardId"`
+	Category  string `json:"category"`
+	Content   string `json:"content"`
+	CreatedAt int64  `json:"createdAt"`
+}
+
+func (s *Store) AddMemory(ctx context.Context, cardID, category, content string) (*MemoryItem, error) {
+	if category == "" {
+		category = "story"
+	}
+	now := time.Now().UnixMilli()
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO memories (card_id, category, content, created_at) VALUES (?, ?, ?, ?)
+	`, cardID, category, content, now)
+	if err != nil {
+		return nil, err
+	}
+	id, _ := res.LastInsertId()
+	return &MemoryItem{ID: id, CardID: cardID, Category: category, Content: content, CreatedAt: now}, nil
+}
+
+func (s *Store) SearchMemories(ctx context.Context, cardID, query string, limit int) ([]MemoryItem, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	q := "%" + strings.TrimSpace(query) + "%"
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, card_id, category, content, created_at
+		FROM memories
+		WHERE card_id = ? AND (? = '%%' OR content LIKE ? OR category LIKE ?)
+		ORDER BY id DESC LIMIT ?
+	`, cardID, q, q, q, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]MemoryItem, 0)
+	for rows.Next() {
+		var m MemoryItem
+		if err := rows.Scan(&m.ID, &m.CardID, &m.Category, &m.Content, &m.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteLastAssistantTurn(ctx context.Context, sessionID string) error {
+	_, err := s.db.ExecContext(ctx, `
+		DELETE FROM turns WHERE id = (
+			SELECT id FROM turns WHERE session_id = ? AND role = 'assistant' ORDER BY id DESC LIMIT 1
+		)
+	`, sessionID)
 	return err
 }
 

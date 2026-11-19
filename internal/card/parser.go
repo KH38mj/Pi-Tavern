@@ -70,6 +70,7 @@ type LoreEntrySummary struct {
 	Enabled    bool     `json:"enabled"`
 	CharLength int      `json:"charLength"`
 	Preview    string   `json:"preview,omitempty"`
+	Content    string   `json:"content,omitempty"`
 }
 
 // ParsedCard contains both fast summary metadata and full normalized CCv1/V2/V3 payload.
@@ -393,8 +394,43 @@ func ParseCardBytes(rawJSON []byte, filePath string, fileSize int64, mtimeNs int
 	}
 
 	pc.Summary = sum
+	// Auto-attach external standalone worldbook (.json) when card has no embedded book (or supplements it)
+	if len(pc.LoreEntries) == 0 && sum.ExternalWorld != "" && filePath != "" {
+		if extEntries := LoadExternalWorldbook(filePath, sum.ExternalWorld); len(extEntries) > 0 {
+			pc.LoreEntries = extEntries
+			pc.Summary.HasWorldbook = true
+			pc.Summary.LoreEntryCount = len(extEntries)
+		}
+	}
 	pc.RawJSON = rawJSON
 	return &pc, nil
+}
+
+// LoadExternalWorldbook resolves extensions.world against same-folder .json or SillyTavern ../worlds/.json.
+func LoadExternalWorldbook(cardFilePath, worldName string) []LoreEntrySummary {
+	name := strings.TrimSpace(worldName)
+	if name == "" {
+		return nil
+	}
+	if !strings.HasSuffix(strings.ToLower(name), ".json") {
+		name += ".json"
+	}
+	dir := filepath.Dir(cardFilePath)
+	candidates := []string{
+		filepath.Join(dir, name),
+		filepath.Join(filepath.Dir(dir), "worlds", name),
+	}
+	for _, cand := range candidates {
+		raw, err := os.ReadFile(cand)
+		if err != nil || len(raw) < 4 {
+			continue
+		}
+		var dummy CardSummary
+		if entries := inspectWorldbook(raw, &dummy); len(entries) > 0 {
+			return entries
+		}
+	}
+	return nil
 }
 
 func inspectWorldbook(rawBook json.RawMessage, sum *CardSummary) []LoreEntrySummary {
@@ -427,9 +463,9 @@ func inspectWorldbook(rawBook json.RawMessage, sum *CardSummary) []LoreEntrySumm
 		sum.HasMVU = true
 	}
 
-	out := make([]LoreEntrySummary, 0, min(len(rawItems), 200))
+	out := make([]LoreEntrySummary, 0, min(len(rawItems), 500))
 	for i, raw := range rawItems {
-		if i >= 200 {
+		if i >= 500 {
 			break
 		}
 		var item struct {
@@ -476,6 +512,7 @@ func inspectWorldbook(rawBook json.RawMessage, sum *CardSummary) []LoreEntrySumm
 			Enabled:    enabled,
 			CharLength: len(runes),
 			Preview:    preview,
+			Content:    strings.TrimSpace(item.Content),
 		})
 	}
 	return out

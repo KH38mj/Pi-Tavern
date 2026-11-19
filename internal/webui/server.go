@@ -17,6 +17,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/pi-tavern/pi-tavern/internal/agent"
 	"github.com/pi-tavern/pi-tavern/internal/card"
 	"github.com/pi-tavern/pi-tavern/internal/store"
 )
@@ -52,6 +53,7 @@ func NewHandler(st *store.Store) http.Handler {
 
 // NewHandlerWithOptions wires embedded static UI + JSON API endpoints + native OS dialogs & drag-drop import.
 func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
+	eng := agent.NewEngine(st)
 	managedCardsDir := ""
 	if opts.DataDir != "" {
 		managedCardsDir = filepath.Join(opts.DataDir, "cards")
@@ -337,11 +339,123 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 				greetings = append(greetings, g)
 			}
 		}
+		// Strip heavy full Content when sending inspector summary list to browser
+		for i := range parsed.LoreEntries {
+			parsed.LoreEntries[i].Content = ""
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"card":      parsed,
 			"greetings": greetings,
 			"hasAvatar": strings.ToLower(filepath.Ext(filePath)) == ".png",
 		})
+	})
+
+	mux.HandleFunc("GET /api/settings", func(w http.ResponseWriter, r *http.Request) {
+		cfg, err := st.GetSettings(r.Context(), false)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"settings": cfg})
+	})
+
+	mux.HandleFunc("POST /api/settings", func(w http.ResponseWriter, r *http.Request) {
+		var next store.AppSettings
+		if err := json.NewDecoder(r.Body).Decode(&next); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid payload"})
+			return
+		}
+		saved, err := st.SaveSettings(r.Context(), next)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"settings": saved})
+	})
+
+	mux.HandleFunc("POST /api/settings/models", func(w http.ResponseWriter, r *http.Request) {
+		var probe store.AppSettings
+		_ = json.NewDecoder(r.Body).Decode(&probe)
+		stored, _ := st.GetSettings(r.Context(), true)
+		if strings.TrimSpace(probe.BaseURL) == "" {
+			probe.BaseURL = stored.BaseURL
+		}
+		if strings.TrimSpace(probe.ProviderType) == "" {
+			probe.ProviderType = stored.ProviderType
+		}
+		if strings.TrimSpace(probe.APIKey) == "" {
+			probe.APIKey = stored.APIKey
+		}
+		models, err := eng.FetchModels(r.Context(), probe)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		// Persist fetched model list into stored settings for convenience
+		stored.Models = models
+		if len(models) > 0 && strings.TrimSpace(stored.DefaultModel) == "" {
+			stored.DefaultModel = models[0]
+		}
+		_, _ = st.SaveSettings(r.Context(), stored)
+		writeJSON(w, http.StatusOK, map[string]any{"models": models})
+	})
+
+	// Real-time SSE Agent Streaming + Tool Execution Loop (card_lore / update_vars / memory_store)
+	mux.HandleFunc("POST /api/chat/stream", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			SessionID  string `json:"sessionId"`
+			Content    string `json:"content"`
+			Model      string `json:"model"`
+			Regenerate bool   `json:"regenerate"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.SessionID) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing sessionId"})
+			return
+		}
+
+		var userTurn *store.Turn
+		if req.Regenerate {
+			_ = st.DeleteLastAssistantTurn(r.Context(), req.SessionID)
+		} else if strings.TrimSpace(req.Content) != "" {
+			ut, err := st.AppendTurn(r.Context(), req.SessionID, "user", strings.TrimSpace(req.Content), "")
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			userTurn = ut
+		}
+
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "streaming unsupported"})
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("X-Accel-Buffering", "no")
+
+		sendSSE := func(v any) {
+			b, err := json.Marshal(v)
+			if err != nil {
+				return
+			}
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+			flusher.Flush()
+		}
+
+		if userTurn != nil {
+			sendSSE(map[string]any{"type": "user_turn", "turn": userTurn})
+		}
+
+		err := eng.RunTurn(r.Context(), req.SessionID, req.Model, func(ev agent.StreamEvent) {
+			sendSSE(ev)
+		})
+		if err != nil {
+			sendSSE(agent.StreamEvent{Type: "error", Error: err.Error()})
+		}
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		flusher.Flush()
 	})
 
 	mux.HandleFunc("GET /api/sessions", func(w http.ResponseWriter, r *http.Request) {
