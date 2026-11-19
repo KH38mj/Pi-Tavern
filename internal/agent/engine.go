@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	neturl "net/url"
 	"regexp"
 	"sort"
 	"strings"
@@ -48,10 +49,19 @@ type Engine struct {
 }
 
 func NewEngine(st *store.Store) *Engine {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = func(req *http.Request) (*neturl.URL, error) {
+		h := req.URL.Hostname()
+		if h == "127.0.0.1" || h == "localhost" || h == "::1" {
+			return nil, nil
+		}
+		return http.ProxyFromEnvironment(req)
+	}
 	return &Engine{
 		store: st,
 		httpClient: &http.Client{
-			Timeout: 240 * time.Second,
+			Timeout:   240 * time.Second,
+			Transport: tr,
 		},
 	}
 }
@@ -986,7 +996,7 @@ func (e *Engine) streamGeminiOnce(
 	if !strings.Contains(base, "/v1beta") {
 		base += "/v1beta"
 	}
-	url := fmt.Sprintf("%s/models/%s:streamGenerateContent?alt=sse", base, model)
+	url := fmt.Sprintf("%s/models/%s:streamGenerateContent?alt=sse", base, neturl.PathEscape(model))
 
 	var sysText string
 	contents := make([]map[string]any, 0, len(msgs))

@@ -20,9 +20,25 @@ import (
 	"github.com/pi-tavern/pi-tavern/internal/webui"
 )
 
+func resolveDefaultDataDir() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return "./data"
+	}
+	exeDir := filepath.Dir(exe)
+	if filepath.Base(exeDir) == "bin" {
+		return filepath.Join(filepath.Dir(exeDir), "data")
+	}
+	// Avoid Temp dir during `go run`
+	if filepath.Base(filepath.Dir(exeDir)) == "go-build" {
+		return "./data"
+	}
+	return filepath.Join(exeDir, "data")
+}
+
 func main() {
 	var (
-		dataDir   = flag.String("data-dir", "./data", "Isolated directory for SQLite DB, cards, sessions, and memories")
+		dataDir   = flag.String("data-dir", resolveDefaultDataDir(), "Isolated directory for SQLite DB, cards, sessions, and memories")
 		webAddr   = flag.String("web", "", "Run in headless HTTP/LAN server mode (e.g. 127.0.0.1:4329 or 0.0.0.0:4329) instead of opening desktop window")
 		benchScan = flag.String("bench-scan", "", "Benchmark concurrent card scan + SQLite index on a directory and exit")
 	)
