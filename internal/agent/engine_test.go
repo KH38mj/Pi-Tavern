@@ -121,17 +121,17 @@ func TestEngineStreamingWithToolLoop(t *testing.T) {
 	}
 
 	var (
-		gotText   strings.Builder
-		gotTraces int
-		gotVars   string
-		gotCache  float64
+		gotText    strings.Builder
+		gotTraces  []string
+		gotVars    string
+		gotCache   float64
 	)
 	err = eng.RunTurn(context.Background(), sess.ID, "", false, func(ev StreamEvent) {
 		switch ev.Type {
 		case "delta":
 			gotText.WriteString(ev.Delta)
 		case "tool_trace":
-			gotTraces++
+			gotTraces = append(gotTraces, ev.ToolName)
 		case "vars_updated":
 			gotVars = ev.VarsJSON
 		case "usage":
@@ -144,13 +144,59 @@ func TestEngineStreamingWithToolLoop(t *testing.T) {
 	if !strings.Contains(gotText.String(), "320 信用点") {
 		t.Fatalf("unexpected streamed text: %q", gotText.String())
 	}
-	if gotTraces != 2 {
-		t.Fatalf("expected 2 tool traces, got %d", gotTraces)
+	// Expect: worldinfo_auto (keyword "黑市" auto-activated!) + card_lore + update_vars
+	if len(gotTraces) != 3 || gotTraces[0] != "worldinfo_auto" || gotTraces[1] != "card_lore" || gotTraces[2] != "update_vars" {
+		t.Fatalf("expected [worldinfo_auto card_lore update_vars], got %v", gotTraces)
 	}
 	if !strings.Contains(gotVars, "880") {
 		t.Fatalf("expected updated vars with 880, got %s", gotVars)
 	}
 	if gotCache < 97.9 {
 		t.Fatalf("expected ~98%% cache ratio, got %.2f", gotCache)
+	}
+
+	// Verify sidecar GenerateRaw works without mutating session turns
+	rawOut, err := eng.GenerateRaw(context.Background(), GenerateRawRequest{
+		SystemPrompt: "你是副脑",
+		UserInput:    "汇报黑市价格",
+	})
+	if err != nil {
+		t.Fatalf("GenerateRaw err: %v", err)
+	}
+	if !strings.Contains(rawOut, "320 信用点") {
+		t.Fatalf("unexpected GenerateRaw output: %q", rawOut)
+	}
+}
+
+func TestApplyDepthInjectionsPreservesSlotsAndRoles(t *testing.T) {
+	msgs := []chatMsg{
+		{Role: "system", Content: "ROOT"},
+		{Role: "user", Content: "U1"},
+		{Role: "assistant", Content: "A1"},
+		{Role: "user", Content: "U2"},
+	}
+	injects := []depthInjection{
+		{Depth: 0, Role: "system", Content: "D0_SYS"},
+		{Depth: 2, Role: "assistant", Content: "D2_ASST"},
+		{Depth: 99, Role: "user", Content: "CLAMP_AFTER_ROOT"},
+	}
+	got := applyDepthInjections(msgs, injects, false)
+	if got[0].Content != "ROOT" {
+		t.Fatalf("root system prompt shifted: %+v", got)
+	}
+	if got[1].Content != "CLAMP_AFTER_ROOT" || got[1].Role != "user" {
+		t.Fatalf("expected depth=99 clamped after root at idx 1, got %+v", got[1])
+	}
+	if got[len(got)-1].Content != "D0_SYS" || got[len(got)-1].Role != "system" {
+		t.Fatalf("expected depth=0 appended at tail, got %+v", got[len(got)-1])
+	}
+	foundD2 := false
+	for _, m := range got {
+		if m.Content == "D2_ASST" && m.Role == "assistant" {
+			foundD2 = true
+		}
+	}
+	if !foundD2 {
+		t.Fatalf("expected D2_ASST preserved with role=assistant, got %+v", got)
 	}
 }

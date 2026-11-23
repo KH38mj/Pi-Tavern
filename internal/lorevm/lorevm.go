@@ -1,226 +1,499 @@
 package lorevm
 
 import (
+	_ "embed"
 	"encoding/json"
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dop251/goja"
 	"github.com/pi-tavern/pi-tavern/internal/card"
+	"github.com/pi-tavern/pi-tavern/internal/macros"
 	"gopkg.in/yaml.v3"
 )
 
-// EvalContext provides variables and chat metadata to worldbook EJS templates.
-type EvalContext struct {
-	Vars            map[string]any
-	LastUserMessage string
-	UserName        string
-	CharName        string
-}
+//go:embed vendor/lodash.min.js
+var lodashSource string
 
-const jsPrelude = `
-const _ = (function() {
-  function toPath(p) {
-    if (Array.isArray(p)) return p.map(String);
-    return String(p ?? '').replace(/\[(\d+)\]/g, '.$1').split('.').filter(Boolean);
-  }
-  function isObj(v) { return v !== null && typeof v === 'object' && !Array.isArray(v); }
-  function cloneDeep(v) {
-    if (v === null || typeof v !== 'object') return v;
-    try { return JSON.parse(JSON.stringify(v)); } catch (e) { return v; }
-  }
-  function get(obj, path, defVal) {
-    if (obj == null) return defVal;
-    const parts = toPath(path);
-    let cur = obj;
-    for (let i = 0; i < parts.length; i++) {
-      if (cur == null || typeof cur !== 'object') return defVal;
-      cur = cur[parts[i]];
-    }
-    return cur === undefined ? defVal : cur;
-  }
-  function set(obj, path, val) {
-    if (!obj || typeof obj !== 'object') return obj;
-    const parts = toPath(path);
-    if (!parts.length) return obj;
-    let cur = obj;
-    for (let i = 0; i < parts.length - 1; i++) {
-      const k = parts[i];
-      if (cur[k] == null || typeof cur[k] !== 'object') {
-        cur[k] = /^\d+$/.test(parts[i+1]) ? [] : {};
-      }
-      cur = cur[k];
-    }
-    cur[parts[parts.length - 1]] = val;
-    return obj;
-  }
-  function unset(obj, path) {
-    if (!obj || typeof obj !== 'object') return false;
-    const parts = toPath(path);
-    if (!parts.length) return false;
-    let cur = obj;
-    for (let i = 0; i < parts.length - 1; i++) {
-      if (cur == null || typeof cur !== 'object') return false;
-      cur = cur[parts[i]];
-    }
-    if (cur && typeof cur === 'object') {
-      const last = parts[parts.length - 1];
-      if (Array.isArray(cur) && /^\d+$/.test(last)) cur.splice(Number(last), 1);
-      else delete cur[last];
-      return true;
-    }
-    return false;
-  }
-  function has(obj, path) { return get(obj, path, '__UNDEF__') !== '__UNDEF__'; }
-  function merge(dst, ...srcs) {
-    if (!isObj(dst)) return dst;
-    for (const src of srcs) {
-      if (!isObj(src)) continue;
-      for (const k of Object.keys(src)) {
-        if (isObj(src[k]) && isObj(dst[k])) merge(dst[k], src[k]);
-        else dst[k] = cloneDeep(src[k]);
-      }
-    }
-    return dst;
-  }
-  function assign(dst, ...srcs) { return Object.assign(dst || {}, ...srcs); }
-  function isEmpty(v) {
-    if (v == null) return true;
-    if (Array.isArray(v) || typeof v === 'string') return v.length === 0;
-    if (typeof v === 'object') return Object.keys(v).length === 0;
-    return false;
-  }
-  function pick(obj, keys) {
-    const out = {};
-    if (!obj) return out;
-    for (const k of (Array.isArray(keys) ? keys : [keys])) {
-      if (k in obj) out[k] = obj[k];
-    }
-    return out;
-  }
-  function omit(obj, keys) {
-    const out = cloneDeep(obj || {});
-    for (const k of (Array.isArray(keys) ? keys : [keys])) delete out[k];
-    return out;
-  }
-  function add(obj, path, delta) {
-    const cur = Number(get(obj, path, 0)) || 0;
-    return set(obj, path, cur + (Number(delta) || 0));
-  }
-  return {
-    get, set, unset, has, merge, assign, cloneDeep, isEmpty, pick, omit, add,
-    isObject: v => v !== null && typeof v === 'object',
-    isPlainObject: isObj,
-    isArray: Array.isArray,
-    isNumber: v => typeof v === 'number' && !Number.isNaN(v),
-    isString: v => typeof v === 'string',
-    keys: v => v && typeof v === 'object' ? Object.keys(v) : [],
-    values: v => v && typeof v === 'object' ? Object.values(v) : [],
-    entries: v => v && typeof v === 'object' ? Object.entries(v) : [],
-    clamp: (n, lo, hi) => Math.min(hi, Math.max(lo, Number(n) || 0)),
-    defaults: (dst, src) => {
-      dst = dst || {};
-      if (isObj(src)) { for (const k of Object.keys(src)) if (dst[k] === undefined) dst[k] = src[k]; }
-      return dst;
-    }
-  };
-})();
+//go:embed vendor/ejs.js
+var ejsSource string
 
-function getvar(key, opts) {
-  const defVal = opts && typeof opts === 'object' && 'defaults' in opts ? opts.defaults : undefined;
-  if (!key || key === 'stat_data') {
-    const sd = __root.stat_data !== undefined ? __root.stat_data : __root;
-    return sd === undefined ? defVal : sd;
-  }
-  let v = _.get(__root, key, undefined);
-  if (v === undefined && __root.stat_data) {
-    const stripped = String(key).replace(/^stat_data\./, '');
-    v = _.get(__root.stat_data, stripped, undefined);
-  }
-  return v === undefined ? defVal : v;
-}
+var (
+	reUpdateVarBlock = regexp.MustCompile(`(?is)<UpdateVariables?>([\s\S]*?)</UpdateVariables?>`)
+	reHTMLComment    = regexp.MustCompile(`(?s)<!--[\s\S]*?-->`)
+	reCodeFence      = regexp.MustCompile("(?s)^\\s*```[a-zA-Z0-9_-]*\\s*\\r?\\n([\\s\\S]*?)\\r?\\n?```\\s*$")
+	reEmbeddedFence  = regexp.MustCompile("(?s)```(?:yaml|yml|json)[ \\t]*\\r?\\n([\\s\\S]*?)```")
 
-function setvar(key, val) {
-  if (__root.stat_data && !String(key).startsWith('stat_data.')) {
-    _.set(__root.stat_data, key, val);
-  } else {
-    _.set(__root, key, val);
-  }
-  return val;
-}
+	compileOnce   sync.Once
+	lodashProgram *goja.Program
+	ejsProgram    *goja.Program
+	bootProgram   *goja.Program
+	compileErr    error
+	vmPool        sync.Pool
+)
+
+const bootHelperJS = `
+(function(global) {
+	global.window = global;
+	global.self = global;
+	global.globalThis = global;
+	global.console = {
+		log: function(){}, warn: function(){}, error: function(){}, info: function(){}, debug: function(){}
+	};
+	const memStore = {};
+	global.localStorage = {
+		getItem: function(k) { return Object.prototype.hasOwnProperty.call(memStore, k) ? memStore[k] : null; },
+		setItem: function(k, v) { memStore[String(k)] = String(v); },
+		removeItem: function(k) { delete memStore[String(k)]; },
+		clear: function() { for (const k of Object.keys(memStore)) delete memStore[k]; }
+	};
+	global.sessionStorage = global.localStorage;
+
+	global.__renderEJSTemplate = async function(tpl, ctx) {
+		const fn = global.ejs.compile(tpl, {
+			client: true,
+			async: true,
+			_with: true,
+			localsName: 'locals',
+			outputFunctionName: 'print',
+			rmWhitespace: false,
+			escape: function(x) {
+				if (x === undefined || x === null) return '';
+				return typeof x === 'string' ? x : JSON.stringify(x);
+			}
+		});
+		const res = await fn.call(ctx._, ctx);
+		if (res === undefined || res === null) return '';
+		return typeof res === 'string' ? res : JSON.stringify(res);
+	};
+
+	const baselineKeys = new Set(Object.getOwnPropertyNames(global));
+	baselineKeys.add('__resetVMState');
+	global.__resetVMState = function() {
+		global.localStorage.clear();
+		for (const k of Object.getOwnPropertyNames(global)) {
+			if (!baselineKeys.has(k)) {
+				try { delete global[k]; } catch {}
+			}
+		}
+	};
+})(this);
 `
 
-// ExtractInitVars scans worldbook entries (including disabled [initvar] entries per MVU convention)
-// and parses YAML or JSON initial state into {"stat_data": ...}.
-func ExtractInitVars(entries []card.LoreEntrySummary) (map[string]any, bool) {
-	merged := make(map[string]any)
-	found := false
-	for _, e := range entries {
-		low := strings.ToLower(strings.TrimSpace(e.Comment))
-		if !strings.Contains(low, "[initvar]") && low != "initvar" {
-			continue
+func ensureCompiled() error {
+	compileOnce.Do(func() {
+		lodashProgram, compileErr = goja.Compile("lodash.min.js", "var window = this, global = this, self = this;\n"+lodashSource, false)
+		if compileErr != nil {
+			return
 		}
-		raw := strings.Trim(e.Content, "\r\n")
-		if strings.TrimSpace(raw) == "" {
-			continue
+		ejsProgram, compileErr = goja.Compile("ejs.js", ejsSource, false)
+		if compileErr != nil {
+			return
 		}
-		var parsed map[string]any
-		if trimmed := strings.TrimSpace(raw); strings.HasPrefix(trimmed, "{") {
-			if json.Unmarshal([]byte(trimmed), &parsed) == nil && len(parsed) > 0 {
-				mergeGoMap(merged, parsed)
-				found = true
-				continue
-			}
-		}
-		var yamlNode any
-		if yaml.Unmarshal([]byte(raw), &yamlNode) == nil {
-			if norm, ok := normalizeYAML(yamlNode).(map[string]any); ok && len(norm) > 0 {
-				mergeGoMap(merged, norm)
-				found = true
-			}
-		}
+		bootProgram, compileErr = goja.Compile("boot.js", bootHelperJS, false)
+	})
+	return compileErr
+}
+
+func acquireVM() (*goja.Runtime, error) {
+	if err := ensureCompiled(); err != nil {
+		return nil, err
 	}
-	if !found {
+	if pooled := vmPool.Get(); pooled != nil {
+		vm := pooled.(*goja.Runtime)
+		vm.ClearInterrupt()
+		return vm, nil
+	}
+	vm := goja.New()
+	if _, err := vm.RunProgram(lodashProgram); err != nil {
+		return nil, fmt.Errorf("init lodash: %w", err)
+	}
+	if _, err := vm.RunProgram(ejsProgram); err != nil {
+		return nil, fmt.Errorf("init ejs: %w", err)
+	}
+	if _, err := vm.RunProgram(bootProgram); err != nil {
+		return nil, fmt.Errorf("init boot: %w", err)
+	}
+	return vm, nil
+}
+
+func releaseVM(vm *goja.Runtime) {
+	if vm == nil {
+		return
+	}
+	vm.ClearInterrupt()
+	_, _ = vm.RunString(`if (typeof __resetVMState === 'function') __resetVMState();`)
+	vmPool.Put(vm)
+}
+
+// InjectedPrompt mirrors ST-Prompt-Template injectPrompt(...) calls made inside EJS entries.
+type InjectedPrompt struct {
+	Content  string
+	Position string
+	Depth    int
+	Role     string
+}
+
+// EvalContext holds the shared per-turn ST-Prompt-Template execution environment
+// (shared `define` scope, worldbook lookup for `getwi`, chat history, and mutated variables).
+type EvalContext struct {
+	Vars            map[string]any
+	GlobalVars      map[string]any
+	Define          map[string]any
+	Entries         []card.LoreEntrySummary
+	Messages        []ChatMessageItem
+	LastUserMessage string
+	LastCharMessage string
+	UserName        string
+	CharName        string
+	ChatID          string
+	Injected        []InjectedPrompt
+	VarsChanged     bool
+	wiCallDepth     int
+}
+
+// ChatMessageItem mirrors SillyTavern message entries exposed to EJS getChatMessage / matchChatMessages.
+type ChatMessageItem struct {
+	Role    string `json:"role"`
+	Name    string `json:"name"`
+	Content string `json:"mes"`
+}
+
+// HasEJS reports whether content contains EJS scriptlet tags (<% ... %>).
+func HasEJS(content string) bool {
+	return strings.Contains(content, "<%")
+}
+
+// BuildInitialSessionVars merges character-card extensions.variables with worldbook [InitVar] / [InitialVariables] / @@initial_variables.
+func BuildInitialSessionVars(pc *card.ParsedCard) (map[string]any, bool) {
+	if pc == nil {
 		return nil, false
 	}
-	if _, hasStat := merged["stat_data"]; hasStat {
-		return merged, true
+	merged := make(map[string]any)
+	if len(pc.TavernScriptVars) > 0 {
+		deepMergeInto(merged, deepCloneMap(pc.TavernScriptVars))
 	}
-	return map[string]any{"stat_data": merged}, true
+	if wbVars := ExtractInitVars(pc.LoreEntries); len(wbVars) > 0 {
+		deepMergeInto(merged, wbVars)
+	}
+	if len(merged) == 0 {
+		return nil, false
+	}
+	return merged, true
 }
 
-func normalizeYAML(v any) any {
-	switch x := v.(type) {
-	case map[string]any:
-		out := make(map[string]any, len(x))
-		for k, val := range x {
-			out[k] = normalizeYAML(val)
+// ExtractInitVars scans worldbook entries for [InitVar], [InitialVariables], or @@initial_variables
+// (including YAML/JSON wrapped in markdown code fences or comments) and merges them in order.
+func ExtractInitVars(entries []card.LoreEntrySummary) map[string]any {
+	var initEntries []card.LoreEntrySummary
+	for _, e := range entries {
+		titleLower := strings.ToLower(strings.TrimSpace(e.Comment))
+		hasInitHeader := strings.Contains(titleLower, "[initvar]") ||
+			strings.Contains(titleLower, "[initialvariables]") ||
+			hasInitialVarsDecorator(e.Content)
+		if !hasInitHeader {
+			continue
 		}
-		return out
-	case map[any]any:
-		out := make(map[string]any, len(x))
-		for k, val := range x {
-			out[fmt.Sprint(k)] = normalizeYAML(val)
+		// Notice: MVU disables [InitVar] entries in normal prompt flow (`enabled: false`) so raw YAML isn't sent to LLM,
+		// while ST-Prompt-Template checks enabled for [InitialVariables] unless it's an MVU [initvar] block.
+		if !e.Enabled && !strings.Contains(titleLower, "[initvar]") && !hasInitialVarsDecorator(e.Content) {
+			continue
 		}
-		return out
-	case []any:
-		out := make([]any, len(x))
-		for i, val := range x {
-			out[i] = normalizeYAML(val)
+		if strings.TrimSpace(e.Content) != "" {
+			initEntries = append(initEntries, e)
 		}
-		return out
-	default:
-		return v
 	}
+	if len(initEntries) == 0 {
+		return nil
+	}
+
+	statMerged := make(map[string]any)
+	topMerged := make(map[string]any)
+	hasStatEntry := false
+	for _, e := range initEntries {
+		body := stripDecoratorsAndFences(e.Content)
+		if body == "" {
+			continue
+		}
+		parsed := parseYAMLOrJSONMap(body)
+		if len(parsed) == 0 {
+			continue
+		}
+		titleLower := strings.ToLower(strings.TrimSpace(e.Comment))
+		if strings.Contains(titleLower, "[initvar]") {
+			hasStatEntry = true
+			if sd, ok := parsed["stat_data"].(map[string]any); ok {
+				deepMergeInto(statMerged, sd)
+				for k, v := range parsed {
+					if k != "stat_data" {
+						topMerged[k] = v
+					}
+				}
+			} else {
+				deepMergeInto(statMerged, parsed)
+			}
+		} else {
+			deepMergeInto(topMerged, parsed)
+		}
+	}
+	if len(statMerged) == 0 && len(topMerged) == 0 {
+		return nil
+	}
+	if hasStatEntry && len(statMerged) > 0 {
+		if existing, ok := topMerged["stat_data"].(map[string]any); ok {
+			deepMergeInto(existing, statMerged)
+		} else {
+			topMerged["stat_data"] = statMerged
+		}
+	}
+	return topMerged
 }
 
-func mergeGoMap(dst, src map[string]any) {
+var (
+	reInitXMLWrapper = regexp.MustCompile(`(?is)^\s*<(?:initvar|initial_variables)\b[^>]*>([\s\S]*?)</(?:initvar|initial_variables)>\s*$`)
+	reBareMacroKey   = regexp.MustCompile(`(?m)^([ \t]*)(\{\{[^}\r\n]+\}\})([ \t]*:)`)
+	reTrailingComma  = regexp.MustCompile(`,([ \t\r\n]*[\}\]])`)
+)
+
+func hasInitialVarsDecorator(content string) bool {
+	trimmed := strings.TrimPrefix(content, "\uFEFF")
+	for _, line := range strings.Split(trimmed, "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" {
+			continue
+		}
+		if !strings.HasPrefix(t, "@@") {
+			break
+		}
+		decl := strings.TrimSpace(strings.TrimLeft(t, "@"))
+		if strings.HasPrefix(decl, "initial_variables") {
+			return true
+		}
+	}
+	return false
+}
+
+func stripDecoratorsAndFences(raw string) string {
+	s := strings.TrimPrefix(raw, "\uFEFF")
+	lines := strings.Split(s, "\n")
+	idx := 0
+	for idx < len(lines) {
+		t := strings.TrimSpace(lines[idx])
+		if t == "" || strings.HasPrefix(t, "@@") {
+			idx++
+			continue
+		}
+		break
+	}
+	s = strings.Trim(strings.Join(lines[idx:], "\n"), "\r\n")
+	if m := reInitXMLWrapper.FindStringSubmatch(s); len(m) == 2 {
+		s = strings.Trim(m[1], "\r\n")
+	}
+	if m := reCodeFence.FindStringSubmatch(s); len(m) == 2 {
+		s = strings.Trim(m[1], "\r\n")
+	} else if m := reEmbeddedFence.FindStringSubmatch(s); len(m) == 2 {
+		s = strings.Trim(m[1], "\r\n")
+	}
+	if m := reInitXMLWrapper.FindStringSubmatch(s); len(m) == 2 {
+		s = strings.Trim(m[1], "\r\n")
+	}
+	return s
+}
+
+func dedentLines(s string) string {
+	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+	minIndent := -1
+	for _, ln := range lines {
+		if strings.TrimSpace(ln) == "" {
+			continue
+		}
+		spaces := len(ln) - len(strings.TrimLeft(ln, " "))
+		if minIndent == -1 || spaces < minIndent {
+			minIndent = spaces
+		}
+	}
+	if minIndent <= 0 {
+		return strings.Join(lines, "\n")
+	}
+	for i, ln := range lines {
+		if len(ln) >= minIndent && strings.TrimSpace(ln) != "" {
+			lines[i] = ln[minIndent:]
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func parseYAMLOrJSONMap(raw string) map[string]any {
+	s := strings.Trim(raw, "\r\n")
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	trimmed := strings.TrimSpace(s)
+	// 1. Strict JSON first (before comment stripping, preserving <!-- --> inside JSON strings)
+	var jMap map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &jMap); err == nil && len(jMap) > 0 {
+		return jMap
+	}
+
+	// 2. Strip HTML comments outside JSON and re-try JSON / fenced JSON
+	noComments := strings.Trim(reHTMLComment.ReplaceAllString(s, ""), "\r\n")
+	if noComments != s {
+		if err := json.Unmarshal([]byte(strings.TrimSpace(noComments)), &jMap); err == nil && len(jMap) > 0 {
+			return jMap
+		}
+	}
+	if m := reInitXMLWrapper.FindStringSubmatch(strings.TrimSpace(noComments)); len(m) == 2 {
+		noComments = strings.Trim(m[1], "\r\n")
+	}
+
+	ncTrim := strings.TrimSpace(noComments)
+	// 3. Wrap bare JSON property fragment like `"user": {...}, "npc": {...}`
+	if strings.HasPrefix(ncTrim, `"`) && !strings.HasPrefix(ncTrim, `{`) {
+		wrapped := "{\n" + ncTrim + "\n}"
+		wrapped = reTrailingComma.ReplaceAllString(wrapped, "$1")
+		if err := json.Unmarshal([]byte(wrapped), &jMap); err == nil && len(jMap) > 0 {
+			return jMap
+		}
+		if res := evalRelaxedJSONObject(wrapped); len(res) > 0 {
+			return res
+		}
+	}
+
+	// 4. Relaxed JSON / JS object literal (trailing commas, missing braces/commas)
+	if strings.HasPrefix(ncTrim, "{") {
+		if res := evalRelaxedJSONObject(ncTrim); len(res) > 0 {
+			return res
+		}
+	}
+
+	tryYAML := func(candidate string) map[string]any {
+		var yMap map[string]any
+		if err := yaml.Unmarshal([]byte(candidate), &yMap); err == nil && len(yMap) > 0 {
+			if norm, ok := normalizeYAMLValue(yMap).(map[string]any); ok {
+				return norm
+			}
+		}
+		return nil
+	}
+	yamlCand := dedentLines(noComments)
+	yamlCand = reBareMacroKey.ReplaceAllString(yamlCand, `$1"$2"$3`)
+	if res := tryYAML(yamlCand); len(res) > 0 {
+		return res
+	}
+	if fixed := fixMildYAMLQuirks(yamlCand); fixed != yamlCand {
+		if res := tryYAML(fixed); len(res) > 0 {
+			return res
+		}
+	}
+	return nil
+}
+
+func evalRelaxedJSONObject(src string) map[string]any {
+	clean := reTrailingComma.ReplaceAllString(strings.TrimSpace(src), "$1")
+	var m map[string]any
+	if err := json.Unmarshal([]byte(clean), &m); err == nil && len(m) > 0 {
+		return m
+	}
+	repaired := repairJSONStructure(clean)
+	if err := json.Unmarshal([]byte(repaired), &m); err == nil && len(m) > 0 {
+		return m
+	}
+	vm, err := acquireVM()
+	if err != nil {
+		return nil
+	}
+	defer releaseVM(vm)
+	v, err := vm.RunString("(" + repaired + ")")
+	if err != nil || v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
+		return nil
+	}
+	if obj, ok := v.Export().(map[string]any); ok && len(obj) > 0 {
+		return obj
+	}
+	return nil
+}
+
+func repairJSONStructure(src string) string {
+	lines := strings.Split(strings.ReplaceAll(src, "\r\n", "\n"), "\n")
+	for i := 0; i+1 < len(lines); i++ {
+		cur := strings.TrimSpace(lines[i])
+		nxt := strings.TrimSpace(lines[i+1])
+		if cur == "" || nxt == "" {
+			continue
+		}
+		last := cur[len(cur)-1]
+		if (last == '}' || last == ']' || last == '"' || (last >= '0' && last <= '9') || strings.HasSuffix(cur, "true") || strings.HasSuffix(cur, "false") || strings.HasSuffix(cur, "null")) &&
+			strings.HasPrefix(nxt, `"`) && strings.Contains(nxt, `":`) {
+			lines[i] = lines[i] + ","
+		}
+	}
+	joined := reTrailingComma.ReplaceAllString(strings.Join(lines, "\n"), "$1")
+	var stack []byte
+	inStr := false
+	esc := false
+	for i := 0; i < len(joined); i++ {
+		ch := joined[i]
+		if esc {
+			esc = false
+			continue
+		}
+		if inStr {
+			if ch == '\\' {
+				esc = true
+			} else if ch == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inStr = true
+		case '{':
+			stack = append(stack, '}')
+		case '[':
+			stack = append(stack, ']')
+		case '}', ']':
+			if len(stack) > 0 && stack[len(stack)-1] == ch {
+				stack = stack[:len(stack)-1]
+			}
+		}
+	}
+	for i := len(stack) - 1; i >= 0; i-- {
+		joined += string(stack[i])
+	}
+	return joined
+}
+
+func fixMildYAMLQuirks(src string) string {
+	lines := strings.Split(src, "\n")
+	hasCol0 := false
+	for _, ln := range lines {
+		if len(ln) > 0 && ln[0] != ' ' && ln[0] != '\t' && strings.Contains(ln, ":") {
+			hasCol0 = true
+			break
+		}
+	}
+	for i, ln := range lines {
+		t := strings.TrimSpace(ln)
+		if strings.HasSuffix(t, ": {") && !strings.Contains(t, "}") {
+			lines[i] = ln + "}"
+		} else if strings.HasSuffix(t, ": [") && !strings.Contains(t, "]") {
+			lines[i] = ln + "]"
+		} else if hasCol0 && strings.HasPrefix(ln, " ") && !strings.HasPrefix(ln, "  ") && strings.Contains(t, ":") {
+			lines[i] = ln[1:]
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func deepMergeInto(dst, src map[string]any) {
 	for k, v := range src {
-		if sm, ok := v.(map[string]any); ok {
-			if dm, ok2 := dst[k].(map[string]any); ok2 {
-				mergeGoMap(dm, sm)
+		if srcSub, ok := v.(map[string]any); ok {
+			if dstSub, ok2 := dst[k].(map[string]any); ok2 {
+				deepMergeInto(dstSub, srcSub)
 				continue
 			}
 		}
@@ -228,228 +501,481 @@ func mergeGoMap(dst, src map[string]any) {
 	}
 }
 
-var ejsTagRe = regexp.MustCompile(`(?s)<%([_=-]?)(.*?)([-_]?)%>`)
-
-// HasEJS reports whether a worldbook entry contains EJS template tags or @@private directives.
-func HasEJS(s string) bool {
-	return strings.Contains(s, "<%") || strings.HasPrefix(strings.TrimSpace(s), "@@private")
+func normalizeYAMLValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[k] = normalizeYAMLValue(val)
+		}
+		return out
+	case map[any]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[fmt.Sprint(k)] = normalizeYAMLValue(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, val := range x {
+			out[i] = normalizeYAMLValue(val)
+		}
+		return out
+	default:
+		return v
+	}
 }
 
-// EvalEJS evaluates SillyTavern ST-Prompt-Template EJS inside an isolated pure-Go JS VM with 200ms timeout.
-func EvalEJS(raw string, env EvalContext) (string, error) {
-	trimmed := strings.TrimSpace(raw)
-	isPrivate := false
-	if strings.HasPrefix(trimmed, "@@private") {
-		isPrivate = true
-		raw = strings.TrimPrefix(trimmed, "@@private")
-		raw = strings.TrimLeft(raw, " \t\r\n")
+// EvalEJS evaluates a single EJS template using the embedded official ST-Prompt-Template ejs.js + lodash runtime.
+func EvalEJS(content string, vars map[string]any, lastUserMsg, userName, charName string) string {
+	ctx := &EvalContext{
+		Vars:            vars,
+		LastUserMessage: lastUserMsg,
+		UserName:        userName,
+		CharName:        charName,
 	}
-	if !strings.Contains(raw, "<%") {
-		if isPrivate && !strings.Contains(raw, "<") {
-			return "", nil
-		}
-		return strings.TrimSpace(raw), nil
+	return ctx.Eval(content)
+}
+
+// Eval executes ST-Prompt-Template EJS with full async/await, top-level return, with(locals), getwi, define, and message/variable APIs.
+func (ec *EvalContext) Eval(content string) string {
+	if !strings.Contains(content, "<%") {
+		return stripLeadingDecorators(content)
 	}
-
-	var jsBuf strings.Builder
-	jsBuf.WriteString("var __out = [];\nfunction print(...a){ __out.push(a.join('')); }\n")
-
-	locs := ejsTagRe.FindAllStringSubmatchIndex(raw, -1)
-	cursor := 0
-	trimNextLeading := false
-
-	for _, loc := range locs {
-		lit := raw[cursor:loc[0]]
-		if trimNextLeading {
-			lit = strings.TrimLeft(lit, " \t")
-			if strings.HasPrefix(lit, "\r\n") {
-				lit = lit[2:]
-			} else if strings.HasPrefix(lit, "\n") {
-				lit = lit[1:]
-			}
-			trimNextLeading = false
-		}
-		openMod := raw[loc[2]:loc[3]]
-		code := raw[loc[4]:loc[5]]
-		closeMod := raw[loc[6]:loc[7]]
-
-		if openMod == "_" {
-			// Trim trailing horizontal whitespace before <%_
-			idx := len(lit)
-			for idx > 0 && (lit[idx-1] == ' ' || lit[idx-1] == '\t') {
-				idx--
-			}
-			lit = lit[:idx]
-		}
-		if lit != "" {
-			litJSON, _ := json.Marshal(lit)
-			jsBuf.WriteString("__out.push(" + string(litJSON) + ");\n")
-		}
-
-		switch openMod {
-		case "=", "-":
-			jsBuf.WriteString("{ const __v = (" + code + "); if (__v !== undefined && __v !== null) __out.push(String(__v)); }\n")
-		default:
-			jsBuf.WriteString(code + "\n")
-		}
-
-		if closeMod == "_" || closeMod == "-" {
-			trimNextLeading = true
-		}
-		cursor = loc[1]
+	clean := stripLeadingDecorators(content)
+	if !strings.Contains(clean, "<%") {
+		return clean
 	}
 
-	tail := raw[cursor:]
-	if trimNextLeading {
-		tail = strings.TrimLeft(tail, " \t")
-		if strings.HasPrefix(tail, "\r\n") {
-			tail = tail[2:]
-		} else if strings.HasPrefix(tail, "\n") {
-			tail = tail[1:]
-		}
-	}
-	if tail != "" {
-		tailJSON, _ := json.Marshal(tail)
-		jsBuf.WriteString("__out.push(" + string(tailJSON) + ");\n")
-	}
-	jsBuf.WriteString("__out.join('');")
-
-	vm := goja.New()
-	timer := time.AfterFunc(200*time.Millisecond, func() {
-		vm.Interrupt("ejs evaluation timeout")
-	})
-	defer timer.Stop()
-
-	rootVars := env.Vars
-	if rootVars == nil {
-		rootVars = map[string]any{"stat_data": map[string]any{}}
-	}
-	rootJSON, _ := json.Marshal(rootVars)
-	_ = vm.Set("__root_json", string(rootJSON))
-	_ = vm.Set("lastUserMessage", env.LastUserMessage)
-	_ = vm.Set("userName", env.UserName)
-	_ = vm.Set("charName", env.CharName)
-	_ = vm.Set("user", env.UserName)
-	_ = vm.Set("char", env.CharName)
-
-	boot := `const __root = JSON.parse(__root_json); const stat_data = __root.stat_data || __root; const variables = __root;` + "\n" + jsPrelude
-	if _, err := vm.RunString(boot); err != nil {
-		return "", err
-	}
-
-	val, err := vm.RunString(jsBuf.String())
+	vm, err := acquireVM()
 	if err != nil {
-		return "", err
+		return clean
 	}
-	rendered := strings.TrimSpace(val.String())
-	if isPrivate && rendered == "" {
-		return "", nil
+	defer releaseVM(vm)
+
+	if ec.Vars == nil {
+		ec.Vars = make(map[string]any)
 	}
-	return rendered, nil
-}
-
-var updateVarBlockRe = regexp.MustCompile(`(?is)<UpdateVariables?>([\s\S]*?)</UpdateVariables?>`)
-
-// ApplyUpdateVariableBlocks executes MVU <UpdateVariable>_.set(...)</UpdateVariable> scripts safely against session vars.
-func ApplyUpdateVariableBlocks(replyText string, currVars map[string]any) (map[string]any, bool) {
-	matches := updateVarBlockRe.FindAllStringSubmatch(replyText, -1)
-	if len(matches) == 0 {
-		return currVars, false
+	if ec.GlobalVars == nil {
+		ec.GlobalVars = make(map[string]any)
+	}
+	if ec.Define == nil {
+		ec.Define = make(map[string]any)
 	}
 
-	base := currVars
-	if base == nil {
-		base = map[string]any{"stat_data": map[string]any{}}
+	user := ec.UserName
+	if user == "" {
+		user = "Player"
 	}
-	rawBefore, _ := json.Marshal(base)
+	char := ec.CharName
 
-	vm := goja.New()
-	timer := time.AfterFunc(200*time.Millisecond, func() {
-		vm.Interrupt("update_variable timeout")
+	timer := time.AfterFunc(350*time.Millisecond, func() {
+		vm.Interrupt("ejs execution timeout")
 	})
 	defer timer.Stop()
 
-	_ = vm.Set("__root_json", string(rawBefore))
-	mvuShim := `
-const __root = JSON.parse(__root_json);
-if (!__root.stat_data || typeof __root.stat_data !== 'object') {
-  __root.stat_data = Object.assign({}, __root);
-}
-` + jsPrelude + `
-const __origSet = _.set;
-const __origUnset = _.unset;
-const __origAssign = _.assign;
-const __origAdd = _.add;
-function __target(arg1) {
-  if (typeof arg1 === 'string') return [__root.stat_data, arg1.replace(/^stat_data\./, '')];
-  return [arg1, null];
-}
-_.set = function(a, b, c) {
-  if (typeof a === 'string') {
-    // MVU 2-arg/3-arg shorthand: _.set('世界.当前位置', '旧值', '新值') or _.set('世界.当前位置', '新值')
-    const val = arguments.length >= 3 ? c : b;
-    return __origSet(__root.stat_data, a.replace(/^stat_data\./, ''), val);
-  }
-  return __origSet(a, b, c);
-};
-_.unset = function(a, b) {
-  if (typeof a === 'string') return __origUnset(__root.stat_data, a.replace(/^stat_data\./, ''));
-  return __origUnset(a, b);
-};
-_.add = function(a, b, c) {
-  if (typeof a === 'string') return __origAdd(__root.stat_data, a.replace(/^stat_data\./, ''), b);
-  return __origAdd(a, b, c);
-};
-_.assign = function(a, b, c) {
-  if (typeof a === 'string') {
-    const cur = _.get(__root.stat_data, a.replace(/^stat_data\./, ''), {});
-    const patch = arguments.length >= 3 ? c : b;
-    if (cur && typeof cur === 'object' && patch && typeof patch === 'object') Object.assign(cur, patch);
-    else __origSet(__root.stat_data, a.replace(/^stat_data\./, ''), patch);
-    return __root.stat_data;
-  }
-  return __origAssign(a, b, c);
-};
-function set(p, v) { return _.set(p, v); }
-function insert(p, v) {
-  const arr = _.get(__root.stat_data, String(p).replace(/^stat_data\./, ''), []);
-  if (Array.isArray(arr)) { arr.push(v); _.set(p, arr); }
-}
-`
-	if _, err := vm.RunString(mvuShim); err != nil {
-		return currVars, false
-	}
+	ctxObj := vm.NewObject()
+	lodashVal := vm.Get("_")
+	_ = ctxObj.Set("_", lodashVal)
+	_ = ctxObj.Set("variables", ec.Vars)
+	_ = ctxObj.Set("global_variables", ec.GlobalVars)
+	_ = ctxObj.Set("message_variables", ec.Vars)
+	_ = ctxObj.Set("cache", ec.Define)
+	_ = ctxObj.Set("define", ec.Define)
+	_ = ctxObj.Set("userName", user)
+	_ = ctxObj.Set("charName", char)
+	_ = ctxObj.Set("lastUserMessage", ec.LastUserMessage)
+	_ = ctxObj.Set("lastCharMessage", ec.LastCharMessage)
+	_ = ctxObj.Set("chatId", ec.ChatID)
+	_ = ctxObj.Set("runType", "normal")
+	_ = ctxObj.Set("isDryRun", false)
 
-	commentRe := regexp.MustCompile(`(?m)^\s*//.*$`)
-	for _, m := range matches {
-		script := strings.TrimSpace(m[1])
-		script = strings.TrimPrefix(script, "```javascript")
-		script = strings.TrimPrefix(script, "```js")
-		script = strings.TrimPrefix(script, "```")
-		script = strings.TrimSuffix(script, "```")
-		script = commentRe.ReplaceAllString(script, "")
-		if strings.HasPrefix(strings.TrimSpace(script), "{") {
-			var patch map[string]any
-			if json.Unmarshal([]byte(script), &patch) == nil {
-				patchBytes, _ := json.Marshal(patch)
-				_, _ = vm.RunString(fmt.Sprintf("_.merge(__root.stat_data, %s);", string(patchBytes)))
+	// Recursive getwi(worldOrComment, commentOrOpts) implementation matching ST-Prompt-Template worldinfo.ts
+	_ = ctxObj.Set("__hostGetWI", func(arg1, arg2 string) string {
+		if ec.wiCallDepth >= 5 || len(ec.Entries) == 0 {
+			return ""
+		}
+		targetWorld := ""
+		targetName := strings.TrimSpace(arg1)
+		if strings.TrimSpace(arg2) != "" {
+			targetWorld = targetName
+			targetName = strings.TrimSpace(arg2)
+		}
+		if targetName == "" {
+			return ""
+		}
+		for _, entry := range ec.Entries {
+			if targetWorld != "" && entry.World != "" && !strings.EqualFold(entry.World, targetWorld) {
 				continue
 			}
+			uidStr := fmt.Sprint(entry.UID)
+			if strings.EqualFold(strings.TrimSpace(entry.Comment), targetName) || uidStr == targetName {
+				ec.wiCallDepth++
+				rendered := ec.Eval(entry.Content)
+				ec.wiCallDepth--
+				return rendered
+			}
 		}
-		_, _ = vm.RunString(script)
+		return ""
+	})
+
+	_ = ctxObj.Set("__hostSubstMacros", func(text string) string {
+		env := &macros.Env{
+			UserName:        user,
+			CharName:        char,
+			ChatID:          ec.ChatID,
+			Vars:            ec.Vars,
+			GlobalVars:      ec.GlobalVars,
+			LastUserMessage: ec.LastUserMessage,
+			LastCharMessage: ec.LastCharMessage,
+		}
+		res := macros.SubstituteParams(text, env)
+		if env.VarsChanged {
+			ec.VarsChanged = true
+		}
+		return res
+	})
+
+	_ = ctxObj.Set("__hostInjectPrompt", func(text, pos string, depth int, role string) {
+		if strings.TrimSpace(text) == "" {
+			return
+		}
+		ec.Injected = append(ec.Injected, InjectedPrompt{
+			Content:  text,
+			Position: pos,
+			Depth:    depth,
+			Role:     role,
+		})
+	})
+
+	_ = ctxObj.Set("__hostMarkVarsDirty", func() {
+		ec.VarsChanged = true
+	})
+
+	msgsBytes, _ := json.Marshal(ec.Messages)
+	_ = vm.Set("__turnCtx", ctxObj)
+	_ = vm.Set("__tplInput", clean)
+	_ = vm.Set("__chatMessagesJSON", string(msgsBytes))
+
+	setupAndRun := `
+		(function() {
+			const c = __turnCtx;
+			const _ = c._;
+			const chatMsgs = JSON.parse(__chatMessagesJSON || '[]') || [];
+
+			// Do NOT bind 'stat_data' directly as a property if user writes 'const stat_data = ...' inside with(locals)?
+			// Wait: in JS 'with (locals) { const stat_data = ... }' works cleanly in block scope AND bare 'stat_data.xxx' resolves to locals.stat_data!
+			if (c.variables && c.variables.stat_data !== undefined) {
+				c.stat_data = c.variables.stat_data;
+			}
+
+			function resolveScopeRoot(opts) {
+				const scope = (opts && typeof opts === 'object' && opts.scope) ? opts.scope : 'local';
+				if (scope === 'global') return c.global_variables;
+				if (scope === 'cache') return c.define;
+				return c.variables;
+			}
+
+			c.getvar = function(path, opts) {
+				if (!path) return c.variables;
+				const root = resolveScopeRoot(opts);
+				let val = _.get(root, path);
+				if (val === undefined && root === c.variables && c.variables.stat_data && String(path).indexOf('stat_data') !== 0) {
+					val = _.get(c.variables.stat_data, path);
+				}
+				const def = (opts && typeof opts === 'object' && 'defaults' in opts) ? opts.defaults : undefined;
+				return val === undefined ? def : val;
+			};
+			c.setvar = function(path, val, opts) {
+				const root = resolveScopeRoot(opts);
+				_.set(root, path, val);
+				c.__hostMarkVarsDirty();
+				if (opts && opts.output) return val;
+				return '';
+			};
+			c.delvar = function(path, opts) {
+				const root = resolveScopeRoot(opts);
+				_.unset(root, path);
+				c.__hostMarkVarsDirty();
+				return '';
+			};
+			c.incvar = function(path, opts) {
+				const cur = Number(c.getvar(path, opts) || 0) + 1;
+				c.setvar(path, cur, opts);
+				return cur;
+			};
+			c.decvar = function(path, opts) {
+				const cur = Number(c.getvar(path, opts) || 0) - 1;
+				c.setvar(path, cur, opts);
+				return cur;
+			};
+			c.addvar = function(path, delta, opts) {
+				const prev = c.getvar(path, opts);
+				let next;
+				if ((prev === undefined || typeof prev === 'number' || !isNaN(Number(prev))) && !isNaN(Number(delta))) {
+					next = Number(prev || 0) + Number(delta);
+				} else if (Array.isArray(prev)) {
+					prev.push(delta);
+					next = prev;
+				} else {
+					next = String(prev || '') + String(delta);
+				}
+				c.setvar(path, next, opts);
+				if (opts && opts.output) return next;
+				return '';
+			};
+			c.insvar = function(path, keyOrVal, val, opts) {
+				const target = c.getvar(path, opts);
+				if (Array.isArray(target)) {
+					target.push(keyOrVal);
+				} else if (target && typeof target === 'object') {
+					target[keyOrVal] = val;
+				} else {
+					c.setvar(path, val !== undefined ? { [keyOrVal]: val } : [keyOrVal], opts);
+				}
+				c.__hostMarkVarsDirty();
+				return '';
+			};
+
+			// ST-Prompt-Template standard variable aliases
+			c.getLocalVar = function(p, d) { return c.getvar(p, { scope: 'local', defaults: d }); };
+			c.setLocalVar = function(p, v) { return c.setvar(p, v, { scope: 'local' }); };
+			c.getMessageVar = function(p, d) {
+				let res = c.getvar(p, { scope: 'message', defaults: undefined });
+				if (res === undefined && (p === 'stat_data' || !p)) {
+					res = c.variables.stat_data !== undefined ? c.variables.stat_data : c.variables;
+				}
+				return res === undefined ? d : res;
+			};
+			c.setMessageVar = function(p, v) { return c.setvar(p, v, { scope: 'message' }); };
+			c.getGlobalVar = function(p, d) { return c.getvar(p, { scope: 'global', defaults: d }); };
+			c.setGlobalVar = function(p, v) { return c.setvar(p, v, { scope: 'global' }); };
+			c.getVariables = function() { return c.variables; };
+
+			// Worldbook cross-entry functions
+			c.getwi = function(a, b) {
+				if (b !== undefined && typeof b === 'string') return c.__hostGetWI(String(a || ''), b);
+				return c.__hostGetWI('', String(a || ''));
+			};
+			c.getWorldInfo = c.getwi;
+			c.activateWorldInfoByKeywords = function() { return ''; };
+
+			// Chat message inspection functions
+			c.getChatMessages = function(range) {
+				if (typeof range === 'number') {
+					const idx = range < 0 ? chatMsgs.length + range : range;
+					return idx >= 0 && idx < chatMsgs.length ? [chatMsgs[idx]] : [];
+				}
+				return chatMsgs;
+			};
+			c.getChatMessage = function(idx, roleFilter) {
+				let pool = chatMsgs;
+				if (roleFilter) pool = chatMsgs.filter(function(m) { return m.role === roleFilter; });
+				const i = idx < 0 ? pool.length + idx : idx;
+				return (i >= 0 && i < pool.length) ? (pool[i].mes || '') : '';
+			};
+			c.matchChatMessages = function(pattern) {
+				try {
+					const re = pattern instanceof RegExp ? pattern : new RegExp(String(pattern), 'i');
+					return chatMsgs.some(function(m) { return re.test(m.mes || ''); });
+				} catch (e) { return false; }
+			};
+
+			// Macro & prompt injection helpers
+			c.substitudeMacros = function(s) { return c.__hostSubstMacros(String(s || '')); };
+			c.substituteMacros = c.substitudeMacros;
+			c.executeSlashCommands = function() { return ''; };
+			c.injectPrompt = function(content, opts) {
+				const o = (opts && typeof opts === 'object') ? opts : {};
+				c.__hostInjectPrompt(String(content || ''), String(o.position || 'in_chat'), Number(o.depth ?? 4), String(o.role || 'system'));
+				return '';
+			};
+
+			// Sync define properties onto context just like ST-Prompt-Template Object.assign(context, define)
+			if (c.define && typeof c.define === 'object') {
+				Object.assign(c, c.define);
+			}
+
+			global.__ejsSettled = '';
+			global.__ejsRenderErr = null;
+			__renderEJSTemplate(__tplInput, c).then(
+				function(r) { global.__ejsSettled = r; },
+				function(err) { global.__ejsRenderErr = err ? String(err.message || err) : 'ejs render error'; }
+			);
+		})()
+	`
+
+	if _, err := vm.RunString(setupAndRun); err != nil {
+		return stripFallbackEJSBlocks(clean)
+	}
+	if errVal := vm.Get("__ejsRenderErr"); errVal != nil && !goja.IsNull(errVal) && !goja.IsUndefined(errVal) && errVal.String() != "" {
+		return stripFallbackEJSBlocks(clean)
+	}
+	settled := vm.Get("__ejsSettled")
+	if settled == nil || goja.IsNull(settled) || goja.IsUndefined(settled) {
+		return ""
+	}
+	return strings.Trim(settled.String(), "\r\n")
+}
+
+func stripLeadingDecorators(content string) string {
+	trimmed := strings.TrimPrefix(content, "\uFEFF")
+	lines := strings.Split(trimmed, "\n")
+	idx := 0
+	for idx < len(lines) {
+		t := strings.TrimSpace(lines[idx])
+		if t == "" {
+			idx++
+			continue
+		}
+		if strings.HasPrefix(t, "@@") {
+			idx++
+			continue
+		}
+		break
+	}
+	if idx == 0 {
+		return trimmed
+	}
+	return strings.Join(lines[idx:], "\n")
+}
+
+var reRawEJSTag = regexp.MustCompile(`(?s)<%[\s\S]*?%>`)
+
+func stripFallbackEJSBlocks(s string) string {
+	return strings.TrimSpace(reRawEJSTag.ReplaceAllString(s, ""))
+}
+
+// ApplyUpdateVariables executes MVU <UpdateVariable> / <UpdateVariables> JS blocks safely via lodash `_`,
+// mutates session vars, and returns (cleanedAssistantText, updatedVars, didMutate).
+func ApplyUpdateVariables(assistantText string, vars map[string]any) (string, map[string]any, bool) {
+	matches := reUpdateVarBlock.FindAllStringSubmatch(assistantText, -1)
+	if len(matches) == 0 {
+		return assistantText, vars, false
 	}
 
-	outVal, err := vm.RunString("JSON.stringify(__root)")
+	cloned := deepCloneMap(vars)
+	if cloned == nil {
+		cloned = make(map[string]any)
+	}
+
+	vm, err := acquireVM()
 	if err != nil {
-		return currVars, false
+		return assistantText, vars, false
 	}
-	rawAfter := outVal.String()
-	if rawAfter == string(rawBefore) {
-		return currVars, false
+	defer releaseVM(vm)
+
+	timer := time.AfterFunc(250*time.Millisecond, func() {
+		vm.Interrupt("mvu update timeout")
+	})
+	defer timer.Stop()
+
+	mutated := false
+	_ = vm.Set("__vars", cloned)
+	_, _ = vm.RunString(`
+		var stat_data = (__vars.stat_data && typeof __vars.stat_data === 'object') ? __vars.stat_data : __vars;
+		function __normMvuPath(p) {
+			p = String(p || '').trim();
+			if (__vars.stat_data && p.indexOf('stat_data.') === 0) return p.slice(10);
+			return p;
+		}
+		var __mvuOps = {
+			set: function(a, b, c) {
+				if (arguments.length >= 3 && typeof a === 'object' && a !== null) { _.set(a, b, c); return a; }
+				var p = __normMvuPath(a);
+				var val = (arguments.length >= 3) ? c : b;
+				_.set(stat_data, p, val);
+				return stat_data;
+			},
+			assign: function(p, keyOrObj, val) {
+				var clean = __normMvuPath(p);
+				var cur = clean ? _.get(stat_data, clean) : stat_data;
+				if (arguments.length >= 3) {
+					if (Array.isArray(cur)) cur.push(val);
+					else if (cur && typeof cur === 'object') cur[keyOrObj] = val;
+					else _.set(stat_data, clean ? (clean + '.' + keyOrObj) : keyOrObj, val);
+				} else if (Array.isArray(cur)) {
+					cur.push(keyOrObj);
+				} else if (cur && typeof cur === 'object' && keyOrObj && typeof keyOrObj === 'object') {
+					Object.assign(cur, keyOrObj);
+				} else {
+					_.set(stat_data, clean, keyOrObj);
+				}
+				return stat_data;
+			},
+			insert: function(p, k, v) {
+				return __mvuOps.assign.apply(null, arguments);
+			},
+			unset: function(p) { _.unset(stat_data, __normMvuPath(p)); },
+			remove: function(p, target) {
+				var clean = __normMvuPath(p);
+				if (arguments.length === 1) { _.unset(stat_data, clean); return; }
+				var cur = _.get(stat_data, clean);
+				if (Array.isArray(cur)) {
+					var idx = typeof target === 'number' ? target : cur.indexOf(target);
+					if (idx >= 0 && idx < cur.length) cur.splice(idx, 1);
+				} else if (cur && typeof cur === 'object') {
+					delete cur[target];
+				}
+			},
+			add: function(p, delta) {
+				var clean = __normMvuPath(p);
+				var cur = _.get(stat_data, clean);
+				var nCur = Number(cur || 0), nDelta = Number(delta);
+				if (!isNaN(nCur) && !isNaN(nDelta)) _.set(stat_data, clean, nCur + nDelta);
+				else if (Array.isArray(cur)) cur.push(delta);
+				else _.set(stat_data, clean, String(cur || '') + String(delta));
+			}
+		};
+		var mvuProxy = new Proxy(_, {
+			get: function(target, prop) {
+				if (Object.prototype.hasOwnProperty.call(__mvuOps, prop)) return __mvuOps[prop];
+				return target[prop];
+			}
+		});
+		var setVar = __mvuOps.set;
+		var getVar = function(p) { return _.get(stat_data, __normMvuPath(p)); };
+	`)
+
+	for _, m := range matches {
+		script := reHTMLComment.ReplaceAllString(m[1], "")
+		script = stripDecoratorsAndFences(script)
+		var jsLines []string
+		for _, line := range strings.Split(script, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			// Route `_.set('主角.信用点', ...)` through MVU 2-arg/3-arg compatible proxy while keeping full lodash
+			replaced := strings.ReplaceAll(trimmed, "_.", "mvuProxy.")
+			if strings.Contains(replaced, "mvuProxy.") || strings.Contains(replaced, "setVar(") || strings.Contains(replaced, "stat_data") {
+				jsLines = append(jsLines, replaced)
+			}
+		}
+		if len(jsLines) == 0 {
+			continue
+		}
+		if _, err := vm.RunString(strings.Join(jsLines, "\n")); err == nil {
+			mutated = true
+		}
 	}
-	var updated map[string]any
-	if json.Unmarshal([]byte(rawAfter), &updated) != nil {
-		return currVars, false
+
+	cleaned := strings.TrimSpace(reUpdateVarBlock.ReplaceAllString(assistantText, ""))
+	if !mutated {
+		return cleaned, vars, false
 	}
-	return updated, true
+	return cleaned, cloned, true
+}
+
+func deepCloneMap(in map[string]any) map[string]any {
+	if in == nil {
+		return nil
+	}
+	b, err := json.Marshal(in)
+	if err != nil {
+		return nil
+	}
+	var out map[string]any
+	_ = json.Unmarshal(b, &out)
+	return out
 }

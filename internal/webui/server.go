@@ -21,6 +21,7 @@ import (
 	"github.com/pi-tavern/pi-tavern/internal/agent"
 	"github.com/pi-tavern/pi-tavern/internal/card"
 	"github.com/pi-tavern/pi-tavern/internal/lorevm"
+	"github.com/pi-tavern/pi-tavern/internal/macros"
 	"github.com/pi-tavern/pi-tavern/internal/store"
 )
 
@@ -341,14 +342,18 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 				greetings = append(greetings, g)
 			}
 		}
-		// Strip heavy full Content when sending inspector summary list to browser
+		// Strip heavy full Content when sending inspector summary list to browser,
+		// but keep worldbook entries queryable via TavernHelper.getWorldbook / lorebook APIs.
+		worldbookEntries := make([]card.LoreEntrySummary, len(parsed.LoreEntries))
+		copy(worldbookEntries, parsed.LoreEntries)
 		for i := range parsed.LoreEntries {
 			parsed.LoreEntries[i].Content = ""
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"card":      parsed,
-			"greetings": greetings,
-			"hasAvatar": strings.ToLower(filepath.Ext(filePath)) == ".png",
+			"card":             parsed,
+			"greetings":        greetings,
+			"worldbookEntries": worldbookEntries,
+			"hasAvatar":        strings.ToLower(filepath.Ext(filePath)) == ".png",
 		})
 	})
 
@@ -509,10 +514,25 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			title = fmt.Sprintf("开场白 #%d", req.GreetingIndex+1)
 		}
 		initVarsJSON := "{}"
-		if initMap, ok := lorevm.ExtractInitVars(parsed.LoreEntries); ok {
+		var initMap map[string]any
+		if m, ok := lorevm.BuildInitialSessionVars(parsed); ok {
+			initMap = m
 			if b, err := json.Marshal(initMap); err == nil {
 				initVarsJSON = string(b)
 			}
+		}
+		if opening != "" {
+			cfg, _ := st.GetSettings(r.Context(), false)
+			uName := strings.TrimSpace(cfg.UserName)
+			if uName == "" {
+				uName = "Player"
+			}
+			env := &macros.Env{
+				UserName: uName,
+				CharName: parsed.Summary.Name,
+				Vars:     initMap,
+			}
+			opening = macros.SubstituteParams(opening, env)
 		}
 		sess, err := st.CreateSession(r.Context(), newShortID(), req.CardID, title, opening, initVarsJSON)
 		if err != nil {
@@ -538,7 +558,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		if strings.TrimSpace(sess.VarsJSON) == "" || strings.TrimSpace(sess.VarsJSON) == "{}" {
 			if cardPath, err := st.GetCardPath(r.Context(), sess.CardID); err == nil {
 				if parsed, err := card.ParseFile(cardPath); err == nil {
-					if initMap, ok := lorevm.ExtractInitVars(parsed.LoreEntries); ok {
+					if initMap, ok := lorevm.BuildInitialSessionVars(parsed); ok {
 						if b, err := json.Marshal(initMap); err == nil {
 							sess.VarsJSON = string(b)
 							_ = st.UpdateSessionVars(r.Context(), sess.ID, sess.VarsJSON)
@@ -648,12 +668,12 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid payload"})
 			return
 		}
-		turn, err := st.SwitchTurnSwipe(r.Context(), req.ID, req.Index)
+		turn, sess, err := st.SwitchTurnSwipeWithSession(r.Context(), req.ID, req.Index)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"turn": turn})
+		writeJSON(w, http.StatusOK, map[string]any{"turn": turn, "session": sess})
 	})
 
 	mux.HandleFunc("POST /api/sessions/fork", func(w http.ResponseWriter, r *http.Request) {
@@ -736,6 +756,54 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		}
 		_ = st.DeletePreset(r.Context(), name)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+
+	// Sidecar single-shot LLM endpoint for TavernHelper.generate() / generateRaw() / generateQuietPrompt()
+	mux.HandleFunc("POST /api/agent/generate-raw", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			SessionID      string                    `json:"sessionId"`
+			Prompt         string                    `json:"prompt"`
+			UserInput      string                    `json:"userInput"`
+			SystemPrompt   string                    `json:"systemPrompt"`
+			OrderedPrompts []agent.GenerateRawPrompt `json:"orderedPrompts"`
+			Injects        []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"injects"`
+			Model       string   `json:"model"`
+			Temperature *float64 `json:"temperature"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid payload"})
+			return
+		}
+		ordered := make([]agent.GenerateRawPrompt, 0, len(req.OrderedPrompts)+len(req.Injects))
+		for _, op := range req.OrderedPrompts {
+			ordered = append(ordered, op)
+		}
+		for _, inj := range req.Injects {
+			if strings.TrimSpace(inj.Content) != "" {
+				role := inj.Role
+				if role == "" {
+					role = "system"
+				}
+				ordered = append(ordered, agent.GenerateRawPrompt{Role: role, Content: inj.Content})
+			}
+		}
+		text, err := eng.GenerateRaw(r.Context(), agent.GenerateRawRequest{
+			SessionID:      req.SessionID,
+			SystemPrompt:   req.SystemPrompt,
+			UserInput:      req.UserInput,
+			Prompt:         req.Prompt,
+			OrderedPrompts: ordered,
+			Model:          req.Model,
+			Temperature:    req.Temperature,
+		})
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"text": text})
 	})
 
 	subFS, _ := fs.Sub(embeddedStatic, "static")

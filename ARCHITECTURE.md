@@ -17,18 +17,19 @@
 
 ## Phased Delivery Plan
 
-- **Phase 1 — Foundation & Ultra-Fast Shelf (Current)**
+- **Phase 1 — Foundation & Ultra-Fast Shelf (Completed)**
   - [x] Repository scaffold (`go.mod` with `egoist/mygo v0.10.0` + `modernc.org/sqlite`, `CGO_ENABLED=0`)
-  - [x] `internal/card`: Multi-goroutine PNG (`tEXt`/`zTXt`/`iTXt` `ccv3`/`chara`) & JSON (V1/V2/V3 + standalone worldbook/preset classifier) parser & incremental scanner
-  - [x] `internal/store`: Pure-Go SQLite WAL schema (card index cache, isolated chat sessions/turns, session variable store, FTS5 memory store)
-  - [x] `internal/gateway`: Reversible prefix-free stream codec + Gemini `/v1beta` & OpenAI-compatible streaming client skeleton
-  - [x] `cmd/pi-tavern` + `internal/webui`: Dual-mode launcher (MyGo native WebView window + `--web` HTTP/LAN mode) with initial 120Hz virtualized UI shell
+  - [x] `internal/card`: Multi-goroutine PNG (`tEXt`/`zTXt`/`iTXt` `ccv3`/`chara`), JSON (V1/V2/V3 + standalone worldbook/preset classifier) & `.charx` parser & incremental scanner
+  - [x] `internal/store`: Pure-Go SQLite WAL schema (card index cache, isolated chat sessions/turns, session & message variable store, worldbook timed effects, FTS5 memory store)
+  - [x] `internal/gateway`: Dual-protocol SSE LLM streaming (`/v1/chat/completions`, `/v1/responses` bridge, `/v1beta`)
+  - [x] `cmd/pi-tavern` + `internal/webui`: Dual-mode launcher (MyGo native WebView window + `--web` HTTP/LAN mode) with Codex/CC three-pane workbench UI
 
-- **Phase 2 — Agent Loop & Dual-Track Worldbook**
-  - [ ] Full streaming Agent loop (`card_lore` on-demand worldbook retrieval, `card_state` structured HUD, `ctx_search` / `ctx_memory` FTS5 long-term recall)
-  - [ ] World Info matcher (regex keys, secondary AND/NOT keys, recursion guard, `extensions.world` auto-linking)
+- **Phase 2 — Agent Loop & 1:1 Upstream WorldInfo / Macros (Completed)**
+  - [x] `internal/worldinfo`: 1:1 SillyTavern WorldInfo matcher (regex keys, secondary `selectiveLogic` AND/NOT keys, `sticky`/`cooldown`/`delay` timed effects, recursion guard, static top-pinning + dynamic tail injection)
+  - [x] `internal/macros`: 1:1 SillyTavern macros & `regex_scripts` engine (deterministic `{{pick}}`, `{{roll}}`, `getvar`/`setvar`/`addvar`, placement & depth scoping, `cleanTurnForPrompt`)
+  - [x] `internal/agent`: Full streaming Agent loop + raw prompt-pipeline endpoint (`/api/agent/generate-raw`) with `card_lore`, `update_vars`, and `memory_store`
 
-- **Phase 3 — Legacy Card Sandbox (`regex_scripts` + `EJS` + `MVU`)**
-  - [ ] Web Worker `regex_scripts` pipeline (`markdownOnly` display transform + `promptOnly` history trimmer)
-  - [ ] Sandboxed `<iframe srcdoc>` bridge (`triggerSlash`, `getVariables`, `updateVariablesWith`, `eventOn/Emit`, `generate` sub-LLM)
-  - [ ] Isolated V8 worker execution for `EJS (<%_ _%>)` templates and `registerMvuSchema` Zod state machines
+- **Phase 3 — 1:1 TavernHelper, EJS & MVU Sandbox (Completed)**
+  - [x] `internal/lorevm`: Official `ejs.js` + `lodash` embedded via `go:embed` in `goja` (`async: true`, `_with: true`), `[InitVar]` YAML/JSON initializer, and `<UpdateVariable>` MVU operator engine
+  - [x] Embedded local vendor runtime (`/vendor/*`: `lodash`, `jQuery`, `showdown`, `Vue`, `Zod` v3/v4 shim, `YAML`) across canvas, inline tail widgets, and background script host frames
+  - [x] Full `window.TavernHelper`, `window.Mvu`, and `window.SillyTavern` host bridge (`getAllVariables`, message-scoped variable sync, cross-frame event relay, `vh` -> `--TH-viewport-height` rewrite, offscreen `#send_textarea`/`#send_but` proxy)

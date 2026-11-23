@@ -18,7 +18,9 @@ import (
 	"github.com/pi-tavern/pi-tavern/internal/card"
 	"github.com/pi-tavern/pi-tavern/internal/gateway"
 	"github.com/pi-tavern/pi-tavern/internal/lorevm"
+	"github.com/pi-tavern/pi-tavern/internal/macros"
 	"github.com/pi-tavern/pi-tavern/internal/store"
+	"github.com/pi-tavern/pi-tavern/internal/worldinfo"
 )
 
 // StreamEvent represents an incremental SSE packet emitted to the workbench UI.
@@ -86,6 +88,7 @@ type toolFunction struct {
 }
 
 var htmlStripPattern = regexp.MustCompile("(?is)```html[ \\t]*\\r?\\n?[\\s\\S]*?```|<!doctype\\s+html\\b[^>]*>[\\s\\S]*?</html\\s*>")
+var statusPlaceholderPattern = regexp.MustCompile(`(?i)<StatusPlaceHolderImpl\s*/?>`)
 
 // RunTurn executes a full Agent turn (up to 4 tool hops + streaming prose) and saves/swipes the final assistant Turn.
 func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride string, regenerate bool, emit func(StreamEvent)) error {
@@ -127,22 +130,143 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 		promptTurns = promptTurns[:len(promptTurns)-1]
 	}
 	lastUserMsg := ""
-	for i := len(promptTurns) - 1; i >= 0; i-- {
-		if promptTurns[i].Role == "user" {
-			lastUserMsg = promptTurns[i].Content
-			break
+	lastCharMsg := ""
+	lastMsg := ""
+	chatTexts := make([]string, 0, len(promptTurns))
+	chatItems := make([]lorevm.ChatMessageItem, 0, len(promptTurns))
+	userName := strings.TrimSpace(cfg.UserName)
+	if userName == "" {
+		userName = "Player"
+	}
+	charName := parsedCard.Summary.Name
+	for _, t := range promptTurns {
+		chatTexts = append(chatTexts, t.Content)
+		speaker := charName
+		if t.Role == "user" {
+			speaker = userName
+			lastUserMsg = t.Content
+		} else {
+			lastCharMsg = t.Content
+		}
+		lastMsg = t.Content
+		chatItems = append(chatItems, lorevm.ChatMessageItem{
+			Role:    t.Role,
+			Name:    speaker,
+			Content: t.Content,
+		})
+	}
+
+	preVarsJSON := sess.VarsJSON
+	preWIStateJSON := e.store.GetSessionWIState(ctx, sessionID)
+	if regenerate && len(turns) > 1 && turns[len(turns)-1].Role == "assistant" {
+		var prevSt store.TurnState
+		if turns[len(turns)-1].StateJSON != "" && json.Unmarshal([]byte(turns[len(turns)-1].StateJSON), &prevSt) == nil {
+			if prevSt.PreVarsJSON != "" {
+				preVarsJSON = prevSt.PreVarsJSON
+			}
+			if prevSt.PreWIStateJSON != "" {
+				preWIStateJSON = prevSt.PreWIStateJSON
+			}
 		}
 	}
 
-	sysPrompt := buildStableSystemPrompt(parsedCard, cfg, sess.VarsJSON, lastUserMsg)
+	var varsMap map[string]any
+	if err := json.Unmarshal([]byte(preVarsJSON), &varsMap); err != nil || varsMap == nil {
+		varsMap = make(map[string]any)
+	}
+	var wiTimed worldinfo.TimedState
+	_ = json.Unmarshal([]byte(preWIStateJSON), &wiTimed)
+
+	macroEnv := &macros.Env{
+		UserName:        userName,
+		CharName:        charName,
+		ModelName:       model,
+		Persona:         cfg.UserPersona,
+		ChatID:          sessionID,
+		Vars:            varsMap,
+		LastMessage:     lastMsg,
+		LastUserMessage: lastUserMsg,
+		LastCharMessage: lastCharMsg,
+		LastMessageID:   max(0, len(promptTurns)-1),
+	}
+
+	triggerType := "normal"
+	if regenerate {
+		triggerType = "regenerate"
+	}
+	wiRes := worldinfo.CheckWorldInfo(worldinfo.ScanInput{
+		Entries:              parsedCard.LoreEntries,
+		Messages:             chatTexts,
+		DefaultScanDepth:     4,
+		Recursive:            true,
+		MaxRecursionSteps:    6,
+		TriggerType:          triggerType,
+		PersonaDescription:   cfg.UserPersona,
+		CharacterDescription: parsedCard.Description,
+		CharacterPersonality: parsedCard.Personality,
+		CharacterDepthPrompt: depthPromptText(parsedCard.DepthPrompt),
+		Scenario:             parsedCard.Scenario,
+		CreatorNotes:         parsedCard.CreatorNotes,
+		MacroEnv:             macroEnv,
+		Timed:                &wiTimed,
+	})
+	nextWIStateJSON := preWIStateJSON
+	if wiRes.TimedChanged {
+		if tb, err := json.Marshal(wiTimed); err == nil {
+			nextWIStateJSON = string(tb)
+		}
+	}
+	macroEnv.Outlets = wiRes.Outlets
+
+	evalCtx := &lorevm.EvalContext{
+		Vars:            varsMap,
+		Define:          make(map[string]any),
+		Entries:         parsedCard.LoreEntries,
+		Messages:        chatItems,
+		LastUserMessage: lastUserMsg,
+		LastCharMessage: lastCharMsg,
+		UserName:        userName,
+		CharName:        charName,
+		ChatID:          sessionID,
+	}
+
+	sysPrompt := buildStableSystemPrompt(parsedCard, cfg, wiRes, macroEnv, evalCtx)
 	if cfg.EnableZhuyinCodec {
 		sysPrompt = gateway.EncodeNaturalText(sysPrompt)
 	}
 
-	msgs := make([]chatMsg, 0, len(promptTurns)+4)
+	// Render dynamic worldbook entries (green-light, recursive, sticky, depth, card depth_prompt, EJS injectPrompt)
+	// and keep them strictly at the request tail so historical turns & top system prefix keep 98% KV cache!
+	var (
+		traces       []TraceRecord
+		finalBuilder strings.Builder
+		currVarsJSON = preVarsJSON
+		varsDirty    = false
+		useTools     = true
+	)
+	dynamicContextBlock, dynamicTitles := renderDynamicWorldInfoTail(parsedCard, wiRes, macroEnv, evalCtx)
+	if len(dynamicTitles) > 0 {
+		tr := TraceRecord{
+			ToolName: "worldinfo_auto",
+			Title:    fmt.Sprintf("世界书自动激活 · 命中 %d 条（%s）", len(dynamicTitles), strings.Join(dynamicTitles[:min(4, len(dynamicTitles))], "、")),
+			Detail:   dynamicContextBlock,
+		}
+		traces = append(traces, tr)
+		emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+	}
+	if evalCtx.VarsChanged || macroEnv.VarsChanged {
+		if nb, err := json.Marshal(varsMap); err == nil {
+			currVarsJSON = string(nb)
+			varsDirty = true
+		}
+	}
+
+	msgs := make([]chatMsg, 0, len(promptTurns)+10)
 	msgs = append(msgs, chatMsg{Role: "system", Content: sysPrompt})
-	for _, t := range promptTurns {
-		cleaned := cleanTurnForPrompt(t.Content, parsedCard.RegexScripts, cfg.UserName, parsedCard.Summary.Name)
+	totalTurns := len(promptTurns)
+	for i, t := range promptTurns {
+		depth := totalTurns - 1 - i
+		cleaned := cleanTurnForPrompt(t.Content, t.Role, depth, parsedCard.RegexScripts, macroEnv)
 		if strings.TrimSpace(cleaned) == "" {
 			continue
 		}
@@ -155,15 +279,38 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 		}
 		msgs = append(msgs, chatMsg{Role: role, Content: cleaned})
 	}
-
-	var (
-		traces       []TraceRecord
-		finalBuilder strings.Builder
-		currVarsJSON = sess.VarsJSON
-		useTools     = true
-	)
+	if strings.TrimSpace(dynamicContextBlock) != "" {
+		tailBlock := dynamicContextBlock
+		if cfg.EnableZhuyinCodec {
+			tailBlock = gateway.EncodeNaturalText(tailBlock)
+		}
+		// Insert right before the newest user message (preserving exact history prefix up to the latest turn!)
+		if len(msgs) >= 2 && msgs[len(msgs)-1].Role == "user" {
+			last := msgs[len(msgs)-1]
+			msgs[len(msgs)-1] = chatMsg{Role: "system", Content: tailBlock}
+			msgs = append(msgs, last)
+		} else {
+			msgs = append(msgs, chatMsg{Role: "system", Content: tailBlock})
+		}
+	}
+	depthInjects, depthTitles := collectDepthInjections(parsedCard, wiRes, macroEnv, evalCtx)
+	if len(depthTitles) > 0 {
+		var det strings.Builder
+		for _, di := range depthInjects {
+			fmt.Fprintf(&det, "[depth=%d role=%s]\n%s\n\n", di.Depth, di.Role, di.Content)
+		}
+		tr := TraceRecord{
+			ToolName: "worldinfo_depth",
+			Title:    fmt.Sprintf("深度注入 · 命中 %d 条（%s）", len(depthTitles), strings.Join(depthTitles[:min(4, len(depthTitles))], "、")),
+			Detail:   strings.TrimSpace(det.String()),
+		}
+		traces = append(traces, tr)
+		emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+	}
+	msgs = applyDepthInjections(msgs, depthInjects, cfg.EnableZhuyinCodec)
 
 	for step := 0; step < 4; step++ {
+		var stepBuilder strings.Builder
 		var decoder *gateway.StreamDecoder
 		if cfg.EnableZhuyinCodec {
 			decoder = gateway.NewStreamDecoder()
@@ -175,6 +322,7 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 				chunk = decoder.Push(rawDelta)
 			}
 			if chunk != "" {
+				stepBuilder.WriteString(chunk)
 				finalBuilder.WriteString(chunk)
 				emit(StreamEvent{Type: "delta", Delta: chunk})
 			}
@@ -192,11 +340,11 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 		} else {
 			calls, promptTok, cachedTok, callErr = e.streamOpenAIOnce(ctx, cfg, model, msgs, useTools, onTextDelta)
 			// If an OpenAI Responses-only model (e.g. gpt-6.2-astra) requires /v1/responses for function tools, switch to /responses automatically!
-			if callErr != nil && useTools && finalBuilder.Len() == 0 && strings.Contains(strings.ToLower(callErr.Error()), "/v1/responses") {
+			if callErr != nil && useTools && stepBuilder.Len() == 0 && strings.Contains(strings.ToLower(callErr.Error()), "/v1/responses") {
 				calls, promptTok, cachedTok, callErr = e.streamOpenAIResponsesOnce(ctx, cfg, model, msgs, true, onTextDelta)
 			}
 			// Graceful fallback if an upstream OpenAI-compatible channel does not support tools at all
-			if callErr != nil && useTools && step == 0 && finalBuilder.Len() == 0 && isToolUnsupportedErr(callErr) {
+			if callErr != nil && useTools && step == 0 && stepBuilder.Len() == 0 && isToolUnsupportedErr(callErr) {
 				useTools = false
 				calls, promptTok, cachedTok, callErr = e.streamOpenAIOnce(ctx, cfg, model, msgs, false, onTextDelta)
 			}
@@ -204,6 +352,7 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 
 		if decoder != nil {
 			if tail := decoder.Flush(); tail != "" {
+				stepBuilder.WriteString(tail)
 				finalBuilder.WriteString(tail)
 				emit(StreamEvent{Type: "delta", Delta: tail})
 			}
@@ -230,17 +379,17 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 			break
 		}
 
-		// Append assistant tool_calls turn and execute each tool natively in Go
+		// Append assistant tool_calls turn carrying ONLY this step's text
 		msgs = append(msgs, chatMsg{
 			Role:      "assistant",
-			Content:   finalBuilder.String(),
+			Content:   stepBuilder.String(),
 			ToolCalls: calls,
 		})
 		for _, tc := range calls {
 			resText, trace, nextVars := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, currVarsJSON, lastUserMsg, cfg.UserName, tc)
 			if nextVars != "" && nextVars != currVarsJSON {
 				currVarsJSON = nextVars
-				emit(StreamEvent{Type: "vars_updated", VarsJSON: currVarsJSON})
+				varsDirty = true
 			}
 			traces = append(traces, trace)
 			emit(StreamEvent{
@@ -274,11 +423,14 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 	if strings.Contains(strings.ToLower(finalText), "<updatevariable") {
 		var currMap map[string]any
 		_ = json.Unmarshal([]byte(currVarsJSON), &currMap)
-		if nextMap, changed := lorevm.ApplyUpdateVariableBlocks(finalText, currMap); changed {
+		cleanedText, nextMap, changed := lorevm.ApplyUpdateVariables(finalText, currMap)
+		if strings.TrimSpace(cleanedText) != "" {
+			finalText = strings.TrimSpace(cleanedText)
+		}
+		if changed {
 			if nextBytes, err := json.Marshal(nextMap); err == nil {
 				currVarsJSON = string(nextBytes)
-				_ = e.store.UpdateSessionVars(ctx, sessionID, currVarsJSON)
-				emit(StreamEvent{Type: "vars_updated", VarsJSON: currVarsJSON})
+				varsDirty = true
 				pretty, _ := json.MarshalIndent(nextMap, "", "  ")
 				tr := TraceRecord{
 					ToolName: "mvu_settle",
@@ -296,20 +448,33 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 		tracesRaw, _ = json.Marshal(traces)
 	}
 
+	commitVars := ""
+	if varsDirty || currVarsJSON != preVarsJSON {
+		commitVars = currVarsJSON
+	}
+	commitWI := ""
+	if wiRes.TimedChanged || nextWIStateJSON != preWIStateJSON {
+		commitWI = nextWIStateJSON
+	}
+
 	var saved *store.Turn
 	if regenerate {
-		saved, err = e.store.AppendTurnSwipe(ctx, sessionID, finalText, tracesRaw)
+		saved, err = e.store.AppendTurnSwipeWithState(ctx, sessionID, finalText, tracesRaw, preVarsJSON, preWIStateJSON, currVarsJSON, nextWIStateJSON)
 	} else {
-		stateStr := ""
-		if len(tracesRaw) > 0 {
-			if b, err := json.Marshal(store.TurnState{Traces: tracesRaw}); err == nil {
-				stateStr = string(b)
-			}
-		}
-		saved, err = e.store.AppendTurn(ctx, sessionID, "assistant", finalText, stateStr)
+		stateBytes, _ := json.Marshal(store.TurnState{
+			Traces:          tracesRaw,
+			PreVarsJSON:     preVarsJSON,
+			PreWIStateJSON:  preWIStateJSON,
+			PostVarsJSON:    currVarsJSON,
+			PostWIStateJSON: nextWIStateJSON,
+		})
+		saved, err = e.store.CommitAssistantTurnState(ctx, sessionID, finalText, string(stateBytes), commitVars, commitWI)
 	}
 	if err != nil {
 		return err
+	}
+	if commitVars != "" {
+		emit(StreamEvent{Type: "vars_updated", VarsJSON: currVarsJSON})
 	}
 	emit(StreamEvent{Type: "done", Turn: saved})
 	return nil
@@ -401,27 +566,189 @@ func (e *Engine) FetchModels(ctx context.Context, cfg store.AppSettings) ([]stri
 	return out, nil
 }
 
-func buildStableSystemPrompt(pc *card.ParsedCard, cfg store.AppSettings, varsJSON string, lastUserMsg string) string {
+func depthPromptText(dp *card.DepthPrompt) string {
+	if dp == nil {
+		return ""
+	}
+	return strings.TrimSpace(dp.Prompt)
+}
+
+func renderLoreContent(raw string, rules []card.RegexRule, macroEnv *macros.Env, evalCtx *lorevm.EvalContext) string {
+	text := raw
+	if lorevm.HasEJS(text) && evalCtx != nil {
+		text = evalCtx.Eval(text)
+	}
+	text = macros.SubstituteParams(text, macroEnv)
+	if len(rules) > 0 {
+		text = macros.GetRegexedString(text, rules, macros.PlacementWorldInfo, macros.RegexParams{
+			IsPrompt: true,
+			Env:      macroEnv,
+		})
+	}
+	return strings.TrimSpace(text)
+}
+
+type depthInjection struct {
+	Depth   int
+	Role    string
+	Content string
+}
+
+func mapWIRole(r int) string {
+	switch r {
+	case 1:
+		return "user"
+	case 2:
+		return "assistant"
+	default:
+		return "system"
+	}
+}
+
+func collectDepthInjections(pc *card.ParsedCard, wiRes worldinfo.Result, macroEnv *macros.Env, evalCtx *lorevm.EvalContext) ([]depthInjection, []string) {
+	var out []depthInjection
+	var titles []string
+	for _, item := range wiRes.DepthEntries {
+		body := renderLoreContent(item.CleanContent, pc.RegexScripts, macroEnv, evalCtx)
+		if body == "" {
+			continue
+		}
+		title := strings.TrimSpace(item.Entry.Comment)
+		if title == "" {
+			title = fmt.Sprintf("词条 #%v", item.Entry.UID)
+		}
+		titles = append(titles, title)
+		d := item.Entry.Depth
+		if d < 0 {
+			d = 0
+		}
+		out = append(out, depthInjection{
+			Depth:   d,
+			Role:    mapWIRole(item.Entry.Role),
+			Content: fmt.Sprintf("### %s\n%s", title, body),
+		})
+	}
+	if pc.DepthPrompt != nil && strings.TrimSpace(pc.DepthPrompt.Prompt) != "" {
+		body := renderLoreContent(pc.DepthPrompt.Prompt, pc.RegexScripts, macroEnv, evalCtx)
+		if body != "" {
+			d := pc.DepthPrompt.Depth
+			if d < 0 {
+				d = 0
+			}
+			role := strings.ToLower(strings.TrimSpace(pc.DepthPrompt.Role))
+			if role != "user" && role != "assistant" {
+				role = "system"
+			}
+			titles = append(titles, fmt.Sprintf("角色深度提示(@D%d)", d))
+			out = append(out, depthInjection{
+				Depth:   d,
+				Role:    role,
+				Content: body,
+			})
+		}
+	}
+	if evalCtx != nil && len(evalCtx.Injected) > 0 {
+		for _, inj := range evalCtx.Injected {
+			pos := strings.ToLower(strings.TrimSpace(inj.Position))
+			if pos != "" && pos != "in_chat" {
+				continue
+			}
+			body := strings.TrimSpace(macros.SubstituteParams(inj.Content, macroEnv))
+			if body == "" {
+				continue
+			}
+			d := inj.Depth
+			if d < 0 {
+				d = 0
+			}
+			role := strings.ToLower(strings.TrimSpace(inj.Role))
+			if role != "user" && role != "assistant" {
+				role = "system"
+			}
+			titles = append(titles, fmt.Sprintf("脚本注入(@D%d)", d))
+			out = append(out, depthInjection{
+				Depth:   d,
+				Role:    role,
+				Content: body,
+			})
+		}
+	}
+	return out, titles
+}
+
+func applyDepthInjections(msgs []chatMsg, injects []depthInjection, encode bool) []chatMsg {
+	if len(injects) == 0 {
+		return msgs
+	}
+	// Preserve order at same depth, insert from largest depth down to 0 so shallow insertions don't shift deeper indices.
+	sort.SliceStable(injects, func(i, j int) bool {
+		return injects[i].Depth > injects[j].Depth
+	})
+	for _, inj := range injects {
+		content := inj.Content
+		if encode {
+			content = gateway.EncodeNaturalText(content)
+		}
+		pos := len(msgs) - inj.Depth
+		if pos < 1 {
+			pos = 1 // never insert before root system prompt
+		}
+		if pos > len(msgs) {
+			pos = len(msgs)
+		}
+		msgs = append(msgs, chatMsg{})
+		copy(msgs[pos+1:], msgs[pos:])
+		msgs[pos] = chatMsg{Role: inj.Role, Content: content}
+	}
+	return msgs
+}
+
+func renderDynamicWorldInfoTail(pc *card.ParsedCard, wiRes worldinfo.Result, macroEnv *macros.Env, evalCtx *lorevm.EvalContext) (string, []string) {
+	var blocks []string
+	var titles []string
+
+	for _, item := range wiRes.DynamicActivated {
+		body := renderLoreContent(item.CleanContent, pc.RegexScripts, macroEnv, evalCtx)
+		if body == "" {
+			continue
+		}
+		title := strings.TrimSpace(item.Entry.Comment)
+		if title == "" {
+			title = fmt.Sprintf("词条 #%v", item.Entry.UID)
+		}
+		titles = append(titles, title)
+		blocks = append(blocks, fmt.Sprintf("### %s\n%s", title, body))
+	}
+
+	if evalCtx != nil && len(evalCtx.Injected) > 0 {
+		for _, inj := range evalCtx.Injected {
+			pos := strings.ToLower(strings.TrimSpace(inj.Position))
+			if pos == "" || pos == "in_chat" {
+				continue
+			}
+			body := strings.TrimSpace(macros.SubstituteParams(inj.Content, macroEnv))
+			if body != "" {
+				blocks = append(blocks, body)
+			}
+		}
+	}
+	if len(blocks) == 0 {
+		return "", nil
+	}
+	return "<worldinfo_active_context>\n以下为当前对话触发的世界书动态设定与实时状态补充：\n\n" + strings.Join(blocks, "\n\n") + "\n</worldinfo_active_context>", titles
+}
+
+func buildStableSystemPrompt(pc *card.ParsedCard, cfg store.AppSettings, wiRes worldinfo.Result, macroEnv *macros.Env, evalCtx *lorevm.EvalContext) string {
 	charName := pc.Summary.Name
 	userName := strings.TrimSpace(cfg.UserName)
 	if userName == "" {
 		userName = "Player"
 	}
 	rep := func(s string) string {
-		s = strings.ReplaceAll(s, "{{char}}", charName)
-		s = strings.ReplaceAll(s, "<char>", charName)
-		s = strings.ReplaceAll(s, "{{user}}", userName)
-		s = strings.ReplaceAll(s, "<user>", userName)
-		return strings.TrimSpace(s)
-	}
-
-	var varsMap map[string]any
-	_ = json.Unmarshal([]byte(varsJSON), &varsMap)
-	evalCtx := lorevm.EvalContext{
-		Vars:            varsMap,
-		LastUserMessage: lastUserMsg,
-		UserName:        userName,
-		CharName:        charName,
+		if lorevm.HasEJS(s) && evalCtx != nil {
+			s = evalCtx.Eval(s)
+		}
+		return strings.TrimSpace(macros.SubstituteParams(s, macroEnv))
 	}
 
 	var b strings.Builder
@@ -436,6 +763,39 @@ func buildStableSystemPrompt(pc *card.ParsedCard, cfg store.AppSettings, varsJSO
 		fmt.Fprintf(&b, "<writing_style_preset>\n%s\n</writing_style_preset>\n\n", style)
 	}
 
+	maxChars := cfg.ConstantLoreMaxChars
+	if maxChars <= 0 {
+		maxChars = 24000
+	}
+	used := 0
+	var pinnedBefore, pinnedAfter, deferredTitles []string
+	appendStatic := func(items []worldinfo.ActivatedEntry, dst *[]string) {
+		for _, item := range items {
+			clean := renderLoreContent(item.CleanContent, pc.RegexScripts, macroEnv, evalCtx)
+			if clean == "" {
+				continue
+			}
+			if used+len([]rune(clean)) <= maxChars || item.Entry.IgnoreBudget {
+				title := item.Entry.Comment
+				if title == "" {
+					title = "设定"
+				}
+				*dst = append(*dst, fmt.Sprintf("### %s\n%s", title, clean))
+				used += len([]rune(clean))
+			} else if item.Entry.Comment != "" {
+				deferredTitles = append(deferredTitles, item.Entry.Comment)
+			}
+		}
+	}
+	appendStatic(wiRes.StaticBeforeChar, &pinnedBefore)
+	appendStatic(wiRes.StaticAfterChar, &pinnedAfter)
+
+	if len(pinnedBefore) > 0 {
+		b.WriteString("<worldbook_constant_before>\n")
+		b.WriteString(strings.Join(pinnedBefore, "\n\n"))
+		b.WriteString("\n</worldbook_constant_before>\n\n")
+	}
+
 	if d := rep(pc.Description); d != "" {
 		fmt.Fprintf(&b, "<character_description name=%q>\n%s\n</character_description>\n\n", charName, d)
 	}
@@ -445,129 +805,149 @@ func buildStableSystemPrompt(pc *card.ParsedCard, cfg store.AppSettings, varsJSO
 	if sc := rep(pc.Scenario); sc != "" {
 		fmt.Fprintf(&b, "<scenario>\n%s\n</scenario>\n\n", sc)
 	}
+	if ex := rep(pc.MesExample); ex != "" {
+		fmt.Fprintf(&b, "<example_dialogue>\n%s\n</example_dialogue>\n\n", ex)
+	}
 	if up := strings.TrimSpace(cfg.UserPersona); up != "" {
 		fmt.Fprintf(&b, "<player_persona name=%q>\n%s\n</player_persona>\n\n", userName, rep(up))
 	}
 
-	// Constant (blue-light) lore pinned in stable top prefix for 98% KV cache hit rate!
-	// Oversized EJS/script entries above budget are indexed as titles so `card_lore` can fetch them on demand without 400k-token explosion.
-	maxChars := cfg.ConstantLoreMaxChars
-	if maxChars <= 0 {
-		maxChars = 24000
-	}
-	used := 0
-	var pinned []string
-	var deferredTitles []string
-	for _, entry := range pc.LoreEntries {
-		if !entry.Enabled || !entry.Constant {
-			continue
-		}
-		rawEntry := rep(entry.Content)
-		var clean string
-		if lorevm.HasEJS(rawEntry) {
-			if rendered, err := lorevm.EvalEJS(rawEntry, evalCtx); err == nil {
-				clean = strings.TrimSpace(rendered)
-			} else {
-				clean = stripEJSPrivateNoise(rawEntry)
-			}
-		} else {
-			clean = rawEntry
-		}
-		if clean == "" {
-			continue
-		}
-		if used+len([]rune(clean)) <= maxChars {
-			title := entry.Comment
-			if title == "" {
-				title = "设定"
-			}
-			pinned = append(pinned, fmt.Sprintf("### %s\n%s", title, clean))
-			used += len([]rune(clean))
-		} else if entry.Comment != "" {
-			deferredTitles = append(deferredTitles, entry.Comment)
-		}
-	}
-	if len(pinned) > 0 {
+	if len(pinnedAfter) > 0 {
 		b.WriteString("<worldbook_constant>\n")
-		b.WriteString(strings.Join(pinned, "\n\n"))
+		b.WriteString(strings.Join(pinnedAfter, "\n\n"))
 		b.WriteString("\n</worldbook_constant>\n\n")
 	}
-	if len(deferredTitles) > 0 || len(pc.LoreEntries) > len(pinned) {
+	totalPinned := len(pinnedBefore) + len(pinnedAfter)
+	if len(deferredTitles) > 0 || len(pc.LoreEntries) > totalPinned {
 		fmt.Fprintf(&b, "<agent_tools_guide>\n当前角色卡包含 %d 条世界书词条", len(pc.LoreEntries))
 		if len(deferredTitles) > 0 {
 			fmt.Fprintf(&b, "（大型设定如：%s 已转入按需检索库）", strings.Join(deferredTitles[:min(10, len(deferredTitles))], "、"))
 		}
-		b.WriteString("。遇到地名、人物、势力、规则或历史回忆时，请先调用 `card_lore` 检索设定；当剧情导致角色好感、物品、金钱、状态数值变化时，调用 `update_vars` 结构化更新变量；重要事件用 `memory_store` 记录。\n</agent_tools_guide>\n\n")
+		b.WriteString("。遇到地名、人物、势力、规则或历史回忆时，可调用 `card_lore` 进一步查阅设定；当剧情导致角色好感、物品、金钱、状态数值变化时，调用 `update_vars` 结构化更新变量；重要事件用 `memory_store` 记录。\n</agent_tools_guide>\n\n")
 	}
 
 	if phi := rep(pc.PostHistoryInstr); phi != "" {
 		fmt.Fprintf(&b, "<author_note>\n%s\n</author_note>\n", phi)
 	}
-	_ = varsJSON // Session dynamic vars are read/updated via update_vars without mutating top prefix!
 	return strings.TrimSpace(b.String())
 }
 
-var ejsBlockPattern = regexp.MustCompile(`(?s)<%[_=-]?.*?[-_]?%>`)
-
-func stripEJSPrivateNoise(s string) string {
-	if strings.HasPrefix(strings.TrimSpace(s), "@@private") && !strings.Contains(s, "<entry_") {
-		// Pure helper library entry with zero prose
-		cleaned := strings.TrimSpace(ejsBlockPattern.ReplaceAllString(strings.TrimPrefix(strings.TrimSpace(s), "@@private"), ""))
-		if len([]rune(cleaned)) < 20 {
-			return ""
-		}
-		return cleaned
-	}
-	s = strings.TrimPrefix(strings.TrimSpace(s), "@@private")
-	cleaned := strings.TrimSpace(ejsBlockPattern.ReplaceAllString(s, ""))
-	return cleaned
-}
-
-func cleanTurnForPrompt(raw string, rules []card.RegexRule, userName, charName string) string {
+func cleanTurnForPrompt(raw string, role string, depth int, rules []card.RegexRule, macroEnv *macros.Env) string {
 	text := raw
-	for _, r := range rules {
-		if r.Disabled || !r.PromptOnly || r.FindRegex == "" {
-			continue
-		}
-		if re, ok := compileTavernRegex(r.FindRegex); ok {
-			text = re.ReplaceAllString(text, r.ReplaceString)
-		}
+	placement := macros.PlacementAIOutput
+	if role == "user" {
+		placement = macros.PlacementUserInput
+	}
+	if len(rules) > 0 {
+		d := depth
+		text = macros.GetRegexedString(text, rules, placement, macros.RegexParams{
+			IsPrompt: true,
+			Depth:    &d,
+			Env:      macroEnv,
+		})
 	}
 	text = htmlStripPattern.ReplaceAllString(text, "")
-	text = strings.ReplaceAll(text, "{{user}}", userName)
-	text = strings.ReplaceAll(text, "{{char}}", charName)
+	text = statusPlaceholderPattern.ReplaceAllString(text, "")
+	text = macros.SubstituteParams(text, macroEnv)
 	return strings.TrimSpace(text)
 }
 
-func compileTavernRegex(expr string) (*regexp.Regexp, bool) {
-	raw := strings.TrimSpace(expr)
-	flags := ""
-	pattern := raw
-	if strings.HasPrefix(raw, "/") {
-		last := strings.LastIndex(raw, "/")
-		if last <= 0 {
-			return nil, false
-		}
-		pattern = raw[1:last]
-		rawFlags := raw[last+1:]
-		if strings.Contains(rawFlags, "i") {
-			flags += "i"
-		}
-		if strings.Contains(rawFlags, "m") {
-			flags += "m"
-		}
-		if strings.Contains(rawFlags, "s") {
-			flags += "s"
-		}
-	}
-	if flags != "" {
-		pattern = "(?" + flags + ")" + pattern
-	}
-	re, err := regexp.Compile(pattern)
+// GenerateRawRequest powers TavernHelper.generate() / generateRaw() / SillyTavern.getContext().generateQuietPrompt() sub-brain calls.
+type GenerateRawRequest struct {
+	SessionID      string              `json:"sessionId,omitempty"`
+	SystemPrompt   string              `json:"systemPrompt,omitempty"`
+	UserInput      string              `json:"userInput,omitempty"`
+	Prompt         string              `json:"prompt,omitempty"`
+	OrderedPrompts []GenerateRawPrompt `json:"orderedPrompts,omitempty"`
+	Model          string              `json:"model,omitempty"`
+	Temperature    *float64            `json:"temperature,omitempty"`
+}
+
+type GenerateRawPrompt struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+// GenerateRaw performs a sidecar single-shot LLM generation without mutating chat history (used by card TavernHelper scripts).
+func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (string, error) {
+	cfg, err := e.store.GetSettings(ctx, true)
 	if err != nil {
-		return nil, false
+		return "", fmt.Errorf("读取设置失败: %w", err)
 	}
-	return re, true
+	if strings.TrimSpace(cfg.BaseURL) == "" {
+		return "", errors.New("尚未配置模型接口地址")
+	}
+	if req.Temperature != nil && *req.Temperature >= 0 {
+		cfg.Temperature = *req.Temperature
+	}
+	model := strings.TrimSpace(req.Model)
+	if model == "" || model == "default" {
+		model = strings.TrimSpace(cfg.DefaultModel)
+	}
+	if model == "" {
+		model = "gemini-4-carbon"
+	}
+
+	var msgs []chatMsg
+	if strings.TrimSpace(req.SystemPrompt) != "" {
+		sys := req.SystemPrompt
+		if cfg.EnableZhuyinCodec {
+			sys = gateway.EncodeNaturalText(sys)
+		}
+		msgs = append(msgs, chatMsg{Role: "system", Content: sys})
+	}
+	for _, op := range req.OrderedPrompts {
+		c := strings.TrimSpace(op.Content)
+		if c == "" {
+			continue
+		}
+		if cfg.EnableZhuyinCodec {
+			c = gateway.EncodeNaturalText(c)
+		}
+		role := strings.ToLower(strings.TrimSpace(op.Role))
+		if role != "system" && role != "assistant" && role != "user" {
+			role = "user"
+		}
+		msgs = append(msgs, chatMsg{Role: role, Content: c})
+	}
+	promptBody := strings.TrimSpace(req.UserInput)
+	if promptBody == "" {
+		promptBody = strings.TrimSpace(req.Prompt)
+	}
+	if promptBody != "" {
+		if cfg.EnableZhuyinCodec {
+			promptBody = gateway.EncodeNaturalText(promptBody)
+		}
+		msgs = append(msgs, chatMsg{Role: "user", Content: promptBody})
+	}
+	if len(msgs) == 0 {
+		return "", errors.New("空的副脑生成请求")
+	}
+
+	var out strings.Builder
+	var decoder *gateway.StreamDecoder
+	if cfg.EnableZhuyinCodec {
+		decoder = gateway.NewStreamDecoder()
+	}
+	onDelta := func(chunk string) {
+		if decoder != nil {
+			chunk = decoder.Push(chunk)
+		}
+		out.WriteString(chunk)
+	}
+	var callErr error
+	if strings.EqualFold(cfg.ProviderType, "gemini") {
+		_, _, _, callErr = e.streamGeminiOnce(ctx, cfg, model, msgs, false, onDelta)
+	} else {
+		_, _, _, callErr = e.streamOpenAIOnce(ctx, cfg, model, msgs, false, onDelta)
+	}
+	if decoder != nil {
+		out.WriteString(decoder.Flush())
+	}
+	if callErr != nil {
+		return "", callErr
+	}
+	return strings.TrimSpace(out.String()), nil
 }
 
 func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *card.ParsedCard, currVarsJSON, lastUserMsg, userName string, tc toolCall) (string, TraceRecord, string) {
@@ -631,8 +1011,9 @@ func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *
 		}
 		var varsMap map[string]any
 		_ = json.Unmarshal([]byte(currVarsJSON), &varsMap)
-		evalCtx := lorevm.EvalContext{
+		evalCtx := &lorevm.EvalContext{
 			Vars:            varsMap,
+			Entries:         pc.LoreEntries,
 			LastUserMessage: lastUserMsg,
 			UserName:        userName,
 			CharName:        pc.Summary.Name,
@@ -647,11 +1028,7 @@ func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *
 			names = append(names, title)
 			var body string
 			if lorevm.HasEJS(h.e.Content) {
-				if rendered, err := lorevm.EvalEJS(h.e.Content, evalCtx); err == nil {
-					body = rendered
-				} else {
-					body = stripEJSPrivateNoise(h.e.Content)
-				}
+				body = strings.TrimSpace(evalCtx.Eval(h.e.Content))
 			} else {
 				body = h.e.Content
 			}
@@ -683,7 +1060,6 @@ func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *
 		deepMerge(base, args.Patch)
 		nextBytes, _ := json.Marshal(base)
 		nextStr := string(nextBytes)
-		_ = e.store.UpdateSessionVars(ctx, sessionID, nextStr)
 		patchPretty, _ := json.MarshalIndent(args.Patch, "", "  ")
 		keys := make([]string, 0, len(args.Patch))
 		for k := range args.Patch {
