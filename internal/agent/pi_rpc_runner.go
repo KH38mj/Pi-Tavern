@@ -1,0 +1,288 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+
+	"github.com/pi-tavern/pi-tavern/internal/card"
+	"github.com/pi-tavern/pi-tavern/internal/gateway"
+	"github.com/pi-tavern/pi-tavern/internal/pirpc"
+	"github.com/pi-tavern/pi-tavern/internal/store"
+)
+
+func (e *Engine) runTurnViaPiRPC(
+	ctx context.Context,
+	cfg store.AppSettings,
+	model string,
+	sess *store.Session,
+	isScratch bool,
+	parsedCard *card.ParsedCard,
+	promptTurns []store.Turn,
+	coldCutIdx int,
+	sysPrompt string,
+	dynamicContextBlock string,
+	msgs []chatMsg,
+	currVarsJSON *string,
+	varsDirty *bool,
+	traces *[]TraceRecord,
+	finalBuilder *strings.Builder,
+	lastUserMsg string,
+	emit func(StreamEvent),
+) error {
+	if e.piClient == nil {
+		return fmt.Errorf("本机 Pi RPC 客户端未初始化")
+	}
+
+	sysForPi := sysPrompt
+	if cfg.EnableZhuyinCodec {
+		sysForPi = gateway.EncodeNaturalText(sysForPi)
+	}
+	tailForPi := strings.TrimSpace(dynamicContextBlock)
+	if tailForPi != "" && cfg.EnableZhuyinCodec {
+		tailForPi = gateway.EncodeNaturalText(tailForPi)
+	}
+
+	// Build historyMessages + active UserMessage from `msgs` (skipping msgs[0] system prompt and tailBlock)
+	var history []pirpc.HistoryMsg
+	userPrompt := ""
+
+	// Locate the last user message index in `msgs`
+	lastUserIdx := -1
+	for i := len(msgs) - 1; i >= 1; i-- {
+		if msgs[i].Role == "user" {
+			lastUserIdx = i
+			break
+		}
+	}
+	if lastUserIdx >= 1 {
+		userPrompt = msgs[lastUserIdx].Content
+	} else {
+		userPrompt = "（继续推进当前剧情）"
+		if cfg.EnableZhuyinCodec {
+			userPrompt = gateway.EncodeNaturalText(userPrompt)
+		}
+	}
+
+	for i := 1; i < len(msgs); i++ {
+		if i == lastUserIdx {
+			continue
+		}
+		m := msgs[i]
+		// Skip the dynamicContextBlock system message because bridge_ext appends TailContext directly to UserMessage
+		if m.Role == "system" && tailForPi != "" && m.Content == tailForPi {
+			continue
+		}
+		switch m.Role {
+		case "user":
+			history = append(history, pirpc.NewUserHistoryMsg(m.Content, 0))
+		case "assistant":
+			history = append(history, pirpc.NewAssistantHistoryMsg(m.Content, 0))
+		case "system":
+			if strings.TrimSpace(m.Content) != "" {
+				history = append(history, pirpc.NewUserHistoryMsg("[场景世界书设定]\n"+m.Content, 0))
+			}
+		}
+	}
+
+	var (
+		stateMu     sync.Mutex
+		pendingArgs = make(map[string]map[string]any)
+		decoder     *gateway.StreamDecoder
+	)
+	if cfg.EnableZhuyinCodec {
+		decoder = gateway.NewStreamDecoder()
+	}
+
+	res, err := e.piClient.RunTurn(ctx, pirpc.TurnRequest{
+		Model:           model,
+		UserMessage:     userPrompt,
+		SystemPrompt:    sysForPi,
+		HistoryMessages: history,
+		TailContext:     tailForPi,
+		HasCardLore:     !isScratch && len(parsedCard.LoreEntries) > 0,
+		HasMVU:          !isScratch,
+		HasRecall:       coldCutIdx > 0,
+		Handlers: pirpc.ToolHandlers{
+			OnCardLore: func(query string) (string, error) {
+				stateMu.Lock()
+				varsSnap := *currVarsJSON
+				stateMu.Unlock()
+				rawArgs, _ := json.Marshal(map[string]any{"query": query})
+				out, tr, _ := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, varsSnap, lastUserMsg, cfg.UserName, toolCall{
+					ID:       "pi_lore",
+					Type:     "function",
+					Function: toolFunction{Name: "card_lore", Arguments: string(rawArgs)},
+				})
+				stateMu.Lock()
+				*traces = append(*traces, tr)
+				stateMu.Unlock()
+				emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+				if cfg.EnableZhuyinCodec {
+					out = gateway.EncodeNaturalText(out)
+				}
+				return out, nil
+			},
+			OnUpdateVars: func(updates map[string]any) (string, error) {
+				stateMu.Lock()
+				varsSnap := *currVarsJSON
+				stateMu.Unlock()
+				rawArgs, _ := json.Marshal(map[string]any{"patch": updates})
+				out, tr, nextVars := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, varsSnap, lastUserMsg, cfg.UserName, toolCall{
+					ID:       "pi_vars",
+					Type:     "function",
+					Function: toolFunction{Name: "update_vars", Arguments: string(rawArgs)},
+				})
+				stateMu.Lock()
+				if nextVars != "" && nextVars != *currVarsJSON {
+					*currVarsJSON = nextVars
+					*varsDirty = true
+				}
+				*traces = append(*traces, tr)
+				latestVars := *currVarsJSON
+				stateMu.Unlock()
+				emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+				emit(StreamEvent{Type: "vars_updated", VarsJSON: latestVars})
+				if cfg.EnableZhuyinCodec {
+					out = gateway.EncodeNaturalText(out)
+				}
+				return out, nil
+			},
+			OnRecallHistory: func(startFloor, endFloor int, query string) (string, error) {
+				out, tr := executeRecallHistoryTool(promptTurns, coldCutIdx, startFloor, endFloor, query)
+				stateMu.Lock()
+				*traces = append(*traces, tr)
+				stateMu.Unlock()
+				emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+				if cfg.EnableZhuyinCodec {
+					out = gateway.EncodeNaturalText(out)
+				}
+				return out, nil
+			},
+		},
+		Callbacks: pirpc.StreamCallbacks{
+			OnTextDelta: func(rawDelta string) {
+				chunk := rawDelta
+				stateMu.Lock()
+				if decoder != nil {
+					chunk = decoder.Push(rawDelta)
+				}
+				if chunk != "" {
+					finalBuilder.WriteString(chunk)
+				}
+				stateMu.Unlock()
+				if chunk != "" {
+					emit(StreamEvent{Type: "delta", Delta: chunk})
+				}
+			},
+			OnToolStart: func(callID, name string, args map[string]any) {
+				// Tavern bridge tools already emit rich traces inside their Handlers above
+				if name == "card_lore" || name == "update_vars" || name == "recall_history" {
+					return
+				}
+				stateMu.Lock()
+				pendingArgs[callID] = args
+				stateMu.Unlock()
+			},
+			OnToolEnd: func(callID, name, resultText string, isErr bool) {
+				if name == "card_lore" || name == "update_vars" || name == "recall_history" {
+					return
+				}
+				stateMu.Lock()
+				args := pendingArgs[callID]
+				delete(pendingArgs, callID)
+				stateMu.Unlock()
+
+				argBrief := summarizePiToolArgs(name, args)
+				title := "Pi 扩展 · " + name
+				if argBrief != "" {
+					title += " · " + argBrief
+				}
+				if isErr {
+					title += " (异常)"
+				}
+				detail := resultText
+				if len([]rune(detail)) > 3000 {
+					detail = string([]rune(detail)[:3000]) + "…"
+				}
+				tr := TraceRecord{
+					ToolName: "pi_" + name,
+					Title:    title,
+					Detail:   detail,
+				}
+				stateMu.Lock()
+				*traces = append(*traces, tr)
+				stateMu.Unlock()
+				emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+			},
+			OnUsage: func(promptTok, cachedTok, _ int) {
+				if promptTok > 0 {
+					ratio := 0.0
+					if cachedTok > 0 && cachedTok <= promptTok {
+						ratio = float64(cachedTok) * 100.0 / float64(promptTok)
+					}
+					emit(StreamEvent{
+						Type:       "usage",
+						PromptToks: promptTok,
+						CachedToks: cachedTok,
+						CacheRatio: ratio,
+					})
+				}
+			},
+		},
+	})
+
+	stateMu.Lock()
+	if decoder != nil {
+		if tail := decoder.Flush(); tail != "" {
+			finalBuilder.WriteString(tail)
+			emit(StreamEvent{Type: "delta", Delta: tail})
+		}
+	}
+	if finalBuilder.Len() == 0 && strings.TrimSpace(res.FinalText) != "" {
+		txt := res.FinalText
+		if cfg.EnableZhuyinCodec {
+			d2 := gateway.NewStreamDecoder()
+			txt = d2.Push(txt) + d2.Flush()
+		}
+		finalBuilder.WriteString(txt)
+		emit(StreamEvent{Type: "delta", Delta: txt})
+	}
+	stateMu.Unlock()
+
+	return err
+}
+
+func summarizePiToolArgs(name string, args map[string]any) string {
+	if len(args) == 0 {
+		return ""
+	}
+	for _, k := range []string{"query", "url", "prompt", "topic"} {
+		if v, ok := args[k]; ok {
+			s := strings.TrimSpace(fmt.Sprint(v))
+			if s != "" {
+				r := []rune(s)
+				if len(r) > 36 {
+					s = string(r[:36]) + "…"
+				}
+				return s
+			}
+		}
+	}
+	if qs, ok := args["queries"].([]any); ok && len(qs) > 0 {
+		s := strings.TrimSpace(fmt.Sprint(qs[0]))
+		r := []rune(s)
+		if len(r) > 36 {
+			s = string(r[:36]) + "…"
+		}
+		return fmt.Sprintf("%s (+%d)", s, len(qs))
+	}
+	b, _ := json.Marshal(args)
+	r := []rune(string(b))
+	if len(r) > 40 {
+		return string(r[:40]) + "…"
+	}
+	return string(r)
+}

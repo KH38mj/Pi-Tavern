@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
@@ -17,17 +18,24 @@ import (
 // Store manages Pi-Tavern's physically isolated SQLite (WAL) database:
 // card shelf index, isolated chat sessions/turns, session variable trees, and long-term memories.
 type Store struct {
-	db *sql.DB
+	db            *sql.DB
+	ephMu         sync.RWMutex
+	ephSessions   map[string]*ephemeralEntry
+	ephTurnToSess map[int64]string
+	ephNextTurnID int64
 }
 
 type Session struct {
-	ID        string `json:"id"`
-	CardID    string `json:"cardId"`
-	CardName  string `json:"cardName"`
-	Title     string `json:"title"`
-	VarsJSON  string `json:"varsJson"`
-	CreatedAt int64  `json:"createdAt"`
-	UpdatedAt int64  `json:"updatedAt"`
+	ID                string `json:"id"`
+	CardID            string `json:"cardId"`
+	CardName          string `json:"cardName"`
+	Title             string `json:"title"`
+	VarsJSON          string `json:"varsJson"`
+	ScratchPrompt     string `json:"scratchPrompt,omitempty"`
+	LoreOverridesJSON string `json:"loreOverridesJson,omitempty"`
+	Ephemeral         bool   `json:"ephemeral,omitempty"`
+	CreatedAt         int64  `json:"createdAt"`
+	UpdatedAt         int64  `json:"updatedAt"`
 }
 
 type Turn struct {
@@ -128,13 +136,34 @@ func (s *Store) migrate() error {
 		temperature REAL NOT NULL DEFAULT 0.85,
 		updated_at INTEGER NOT NULL
 	);
+
+	CREATE TABLE IF NOT EXISTS session_chapters (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		session_id TEXT NOT NULL,
+		chapter_index INTEGER NOT NULL,
+		start_turn_id INTEGER NOT NULL DEFAULT 0,
+		end_turn_id INTEGER NOT NULL DEFAULT 0,
+		start_floor INTEGER NOT NULL,
+		end_floor INTEGER NOT NULL,
+		title TEXT NOT NULL,
+		summary TEXT NOT NULL,
+		state_note TEXT NOT NULL DEFAULT '',
+		hooks TEXT NOT NULL DEFAULT '',
+		pinned INTEGER NOT NULL DEFAULT 1,
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL,
+		FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
+	);
+	CREATE INDEX IF NOT EXISTS idx_session_chapters ON session_chapters(session_id, chapter_index);
 	`
 	_, err := s.db.Exec(schema)
 	if err != nil {
 		return err
 	}
-	// Non-destructive migration for persisted worldinfo sticky/cooldown timed state
+	// Non-destructive migration for persisted worldinfo sticky/cooldown timed state, scratch prompt & lore overrides
 	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN wi_state_json TEXT NOT NULL DEFAULT '{}'`)
+	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN scratch_prompt TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN lore_overrides_json TEXT NOT NULL DEFAULT '{}'`)
 	return nil
 }
 
@@ -208,7 +237,7 @@ func (s *Store) GetCardPath(ctx context.Context, id string) (string, error) {
 // ListSessions returns all threads ordered by most recently active, joined with card name.
 func (s *Store) ListSessions(ctx context.Context) ([]Session, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT s.id, s.card_id, COALESCE(c.name, ''), s.title, s.vars_json, s.created_at, s.updated_at
+		SELECT s.id, s.card_id, COALESCE(c.name, ''), s.title, s.vars_json, COALESCE(s.scratch_prompt, ''), COALESCE(s.lore_overrides_json, '{}'), s.created_at, s.updated_at
 		FROM sessions s
 		LEFT JOIN card_index c ON c.id = s.card_id
 		ORDER BY s.updated_at DESC
@@ -220,8 +249,14 @@ func (s *Store) ListSessions(ctx context.Context) ([]Session, error) {
 	out := make([]Session, 0)
 	for rows.Next() {
 		var item Session
-		if err := rows.Scan(&item.ID, &item.CardID, &item.CardName, &item.Title, &item.VarsJSON, &item.CreatedAt, &item.UpdatedAt); err != nil {
+		if err := rows.Scan(&item.ID, &item.CardID, &item.CardName, &item.Title, &item.VarsJSON, &item.ScratchPrompt, &item.LoreOverridesJSON, &item.CreatedAt, &item.UpdatedAt); err != nil {
 			return nil, err
+		}
+		if item.LoreOverridesJSON == "{}" {
+			item.LoreOverridesJSON = ""
+		}
+		if item.CardID == ScratchCardID && item.CardName == "" {
+			item.CardName = ScratchCardName
 		}
 		out = append(out, item)
 	}
@@ -261,20 +296,32 @@ func (s *Store) CreateSession(ctx context.Context, id, cardID, title, openingTex
 }
 
 func (s *Store) GetSession(ctx context.Context, id string) (*Session, error) {
+	if IsEphemeralSession(id) {
+		return s.getEphemeralSession(id)
+	}
 	var item Session
 	err := s.db.QueryRowContext(ctx, `
-		SELECT s.id, s.card_id, COALESCE(c.name, ''), s.title, s.vars_json, s.created_at, s.updated_at
+		SELECT s.id, s.card_id, COALESCE(c.name, ''), s.title, s.vars_json, COALESCE(s.scratch_prompt, ''), COALESCE(s.lore_overrides_json, '{}'), s.created_at, s.updated_at
 		FROM sessions s
 		LEFT JOIN card_index c ON c.id = s.card_id
 		WHERE s.id = ?
-	`, id).Scan(&item.ID, &item.CardID, &item.CardName, &item.Title, &item.VarsJSON, &item.CreatedAt, &item.UpdatedAt)
+	`, id).Scan(&item.ID, &item.CardID, &item.CardName, &item.Title, &item.VarsJSON, &item.ScratchPrompt, &item.LoreOverridesJSON, &item.CreatedAt, &item.UpdatedAt)
 	if err != nil {
 		return nil, err
+	}
+	if item.LoreOverridesJSON == "{}" {
+		item.LoreOverridesJSON = ""
+	}
+	if item.CardID == ScratchCardID && item.CardName == "" {
+		item.CardName = ScratchCardName
 	}
 	return &item, nil
 }
 
 func (s *Store) ListTurns(ctx context.Context, sessionID string) ([]Turn, error) {
+	if IsEphemeralSession(sessionID) {
+		return s.listEphemeralTurns(sessionID)
+	}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, session_id, role, content, state_json, created_at
 		FROM turns WHERE session_id = ? ORDER BY id ASC
@@ -295,6 +342,9 @@ func (s *Store) ListTurns(ctx context.Context, sessionID string) ([]Turn, error)
 }
 
 func (s *Store) AppendTurn(ctx context.Context, sessionID, role, content, stateJSON string) (*Turn, error) {
+	if IsEphemeralSession(sessionID) {
+		return s.appendEphemeralTurn(sessionID, role, content, stateJSON)
+	}
 	now := time.Now().UnixMilli()
 	res, err := s.db.ExecContext(ctx, `
 		INSERT INTO turns (session_id, role, content, state_json, created_at)
@@ -316,12 +366,18 @@ func (s *Store) AppendTurn(ctx context.Context, sessionID, role, content, stateJ
 }
 
 func (s *Store) UpdateSessionVars(ctx context.Context, sessionID, varsJSON string) error {
+	if IsEphemeralSession(sessionID) {
+		return s.updateEphemeralVars(sessionID, varsJSON)
+	}
 	now := time.Now().UnixMilli()
 	_, err := s.db.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, updated_at = ? WHERE id = ?`, varsJSON, now, sessionID)
 	return err
 }
 
 func (s *Store) GetSessionWIState(ctx context.Context, sessionID string) string {
+	if IsEphemeralSession(sessionID) {
+		return s.getEphemeralWIState(sessionID)
+	}
 	var raw string
 	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(wi_state_json, '{}') FROM sessions WHERE id = ?`, sessionID).Scan(&raw)
 	if err != nil || strings.TrimSpace(raw) == "" {
@@ -331,11 +387,17 @@ func (s *Store) GetSessionWIState(ctx context.Context, sessionID string) string 
 }
 
 func (s *Store) UpdateSessionWIState(ctx context.Context, sessionID, wiStateJSON string) error {
+	if IsEphemeralSession(sessionID) {
+		return s.updateEphemeralWIState(sessionID, wiStateJSON)
+	}
 	_, err := s.db.ExecContext(ctx, `UPDATE sessions SET wi_state_json = ? WHERE id = ?`, wiStateJSON, sessionID)
 	return err
 }
 
 func (s *Store) DeleteSession(ctx context.Context, sessionID string) error {
+	if IsEphemeralSession(sessionID) {
+		return s.deleteEphemeralSession(sessionID)
+	}
 	_, _ = s.db.ExecContext(ctx, `DELETE FROM turns WHERE session_id = ?`, sessionID)
 	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, sessionID)
 	return err
@@ -385,6 +447,7 @@ func (s *Store) RemoveWatchedDir(ctx context.Context, dirPath string) error {
 
 // AppSettings holds LLM endpoint, persona, and prompt-cache guard parameters in isolated SQLite.
 type AppSettings struct {
+	RuntimeMode          string   `json:"runtimeMode"`  // "pi_rpc" | "direct" (empty = auto)
 	ProviderType         string   `json:"providerType"` // "openai" | "gemini"
 	BaseURL              string   `json:"baseUrl"`
 	APIKey               string   `json:"apiKey,omitempty"`
@@ -398,6 +461,10 @@ type AppSettings struct {
 	EnableZhuyinCodec    bool     `json:"enableZhuyinCodec"`
 	Temperature          float64  `json:"temperature"`
 	ConstantLoreMaxChars int      `json:"constantLoreMaxChars"`
+	MagicContextEnabled  bool     `json:"magicContextEnabled"`
+	HotWindowTurns       int      `json:"hotWindowTurns"`
+	RollupChunkTurns     int      `json:"rollupChunkTurns"`
+	SummaryModel         string   `json:"summaryModel,omitempty"`
 }
 
 func DefaultAppSettings() AppSettings {
@@ -411,6 +478,9 @@ func DefaultAppSettings() AppSettings {
 		EnableZhuyinCodec:    false,
 		Temperature:          0.85,
 		ConstantLoreMaxChars: 24000,
+		MagicContextEnabled:  true,
+		HotWindowTurns:       30,
+		RollupChunkTurns:     20,
 	}
 }
 
@@ -423,9 +493,18 @@ func (s *Store) GetSettings(ctx context.Context, includeSecret bool) (AppSetting
 	}
 	if raw != "" {
 		_ = json.Unmarshal([]byte(raw), &cfg)
+		if !strings.Contains(raw, `"magicContextEnabled"`) {
+			cfg.MagicContextEnabled = true
+		}
 	}
 	if cfg.ConstantLoreMaxChars <= 0 {
 		cfg.ConstantLoreMaxChars = 24000
+	}
+	if cfg.HotWindowTurns <= 0 {
+		cfg.HotWindowTurns = 30
+	}
+	if cfg.RollupChunkTurns <= 0 {
+		cfg.RollupChunkTurns = 20
 	}
 	if cfg.Temperature <= 0 {
 		cfg.Temperature = 0.85
@@ -444,11 +523,20 @@ func (s *Store) SaveSettings(ctx context.Context, next AppSettings) (AppSettings
 	} else if next.APIKey == "__CLEAR__" {
 		next.APIKey = ""
 	}
+	if next.RuntimeMode != "" && next.RuntimeMode != "pi_rpc" && next.RuntimeMode != "direct" {
+		next.RuntimeMode = ""
+	}
 	if next.ProviderType == "" {
 		next.ProviderType = "openai"
 	}
 	if next.ConstantLoreMaxChars <= 0 {
 		next.ConstantLoreMaxChars = 24000
+	}
+	if next.HotWindowTurns <= 0 {
+		next.HotWindowTurns = 30
+	}
+	if next.RollupChunkTurns <= 0 {
+		next.RollupChunkTurns = 20
 	}
 	b, err := json.Marshal(next)
 	if err != nil {
@@ -514,11 +602,17 @@ func (s *Store) SearchMemories(ctx context.Context, cardID, query string, limit 
 }
 
 func (s *Store) DeleteLastAssistantTurn(ctx context.Context, sessionID string) error {
+	if IsEphemeralSession(sessionID) {
+		return s.deleteLastEphemeralAssistantTurn(sessionID)
+	}
 	_, err := s.db.ExecContext(ctx, `
 		DELETE FROM turns WHERE id = (
 			SELECT id FROM turns WHERE session_id = ? AND role = 'assistant' ORDER BY id DESC LIMIT 1
 		)
 	`, sessionID)
+	if err == nil {
+		_ = s.SyncChaptersWithTurns(ctx, sessionID)
+	}
 	return err
 }
 
@@ -544,6 +638,9 @@ type TurnState struct {
 }
 
 func (s *Store) GetTurn(ctx context.Context, turnID int64) (*Turn, error) {
+	if IsEphemeralTurn(turnID) {
+		return s.getEphemeralTurn(turnID)
+	}
 	var t Turn
 	err := s.db.QueryRowContext(ctx, `
 		SELECT id, session_id, role, content, state_json, created_at FROM turns WHERE id = ?
@@ -555,6 +652,9 @@ func (s *Store) GetTurn(ctx context.Context, turnID int64) (*Turn, error) {
 }
 
 func (s *Store) UpdateTurnContent(ctx context.Context, turnID int64, content string) (*Turn, error) {
+	if IsEphemeralTurn(turnID) {
+		return s.updateEphemeralTurnContent(turnID, content)
+	}
 	t, err := s.GetTurn(ctx, turnID)
 	if err != nil {
 		return nil, err
@@ -578,20 +678,32 @@ func (s *Store) UpdateTurnContent(ctx context.Context, turnID int64, content str
 }
 
 func (s *Store) DeleteTurn(ctx context.Context, turnID int64, truncateAfter bool) error {
+	if IsEphemeralTurn(turnID) {
+		return s.deleteEphemeralTurn(turnID, truncateAfter)
+	}
 	t, err := s.GetTurn(ctx, turnID)
 	if err != nil {
 		return err
 	}
 	if truncateAfter {
 		_, err = s.db.ExecContext(ctx, `DELETE FROM turns WHERE session_id = ? AND id >= ?`, t.SessionID, turnID)
+		if err == nil {
+			_ = s.SyncChaptersWithTurns(ctx, t.SessionID)
+		}
 		return err
 	}
 	_, err = s.db.ExecContext(ctx, `DELETE FROM turns WHERE id = ?`, turnID)
+	if err == nil {
+		_ = s.SyncChaptersWithTurns(ctx, t.SessionID)
+	}
 	return err
 }
 
 // CommitAssistantTurnState atomically appends an assistant turn and persists session vars + WI timed state in one transaction.
 func (s *Store) CommitAssistantTurnState(ctx context.Context, sessionID, content, stateJSON, varsJSON, wiStateJSON string) (*Turn, error) {
+	if IsEphemeralSession(sessionID) {
+		return s.commitEphemeralAssistantTurn(sessionID, content, stateJSON, varsJSON, wiStateJSON)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -639,6 +751,9 @@ func (s *Store) AppendTurnSwipe(ctx context.Context, sessionID, content string, 
 
 // AppendTurnSwipeWithState atomically appends a swipe candidate with pre/post snapshots and updates session state.
 func (s *Store) AppendTurnSwipeWithState(ctx context.Context, sessionID, content string, tracesRaw json.RawMessage, preVars, preWI, postVars, postWI string) (*Turn, error) {
+	if IsEphemeralSession(sessionID) {
+		return s.appendEphemeralTurnSwipe(sessionID, content, tracesRaw, preVars, preWI, postVars, postWI)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -735,6 +850,9 @@ func (s *Store) SwitchTurnSwipe(ctx context.Context, turnID int64, targetIdx int
 
 // SwitchTurnSwipeWithSession switches active swipe candidate and restores its post-turn vars/WI state in one transaction.
 func (s *Store) SwitchTurnSwipeWithSession(ctx context.Context, turnID int64, targetIdx int) (*Turn, *Session, error) {
+	if IsEphemeralTurn(turnID) {
+		return s.switchEphemeralTurnSwipe(turnID, targetIdx)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, nil, err
@@ -791,6 +909,9 @@ func (s *Store) SwitchTurnSwipeWithSession(ctx context.Context, turnID int64, ta
 }
 
 func (s *Store) ForkSession(ctx context.Context, newID, srcSessionID string, upToTurnID int64) (*Session, error) {
+	if IsEphemeralSession(srcSessionID) {
+		return s.forkEphemeralSession(newID, srcSessionID, upToTurnID)
+	}
 	src, err := s.GetSession(ctx, srcSessionID)
 	if err != nil {
 		return nil, err
@@ -799,6 +920,7 @@ func (s *Store) ForkSession(ctx context.Context, newID, srcSessionID string, upT
 	if err != nil {
 		return nil, err
 	}
+	srcChapters, _ := s.ListSessionChapters(ctx, srcSessionID)
 	now := time.Now().UnixMilli()
 	title := src.Title + " · 分支"
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -807,21 +929,49 @@ func (s *Store) ForkSession(ctx context.Context, newID, srcSessionID string, upT
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	loreOverrides := src.LoreOverridesJSON
+	if strings.TrimSpace(loreOverrides) == "" {
+		loreOverrides = "{}"
+	}
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO sessions (id, card_id, title, vars_json, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?)
-	`, newID, src.CardID, title, src.VarsJSON, now, now)
+		INSERT INTO sessions (id, card_id, title, vars_json, scratch_prompt, lore_overrides_json, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	`, newID, src.CardID, title, src.VarsJSON, src.ScratchPrompt, loreOverrides, now, now)
 	if err != nil {
 		return nil, err
 	}
+	turnIDMap := make(map[int64]int64, len(turns))
+	keptCount := 0
 	for _, t := range turns {
 		if upToTurnID > 0 && t.ID > upToTurnID {
 			break
 		}
-		_, err = tx.ExecContext(ctx, `
+		res, err := tx.ExecContext(ctx, `
 			INSERT INTO turns (session_id, role, content, state_json, created_at)
 			VALUES (?, ?, ?, ?, ?)
 		`, newID, t.Role, t.Content, t.StateJSON, t.CreatedAt)
+		if err != nil {
+			return nil, err
+		}
+		newTID, _ := res.LastInsertId()
+		turnIDMap[t.ID] = newTID
+		keptCount++
+	}
+	for _, ch := range srcChapters {
+		if ch.EndFloor > keptCount {
+			continue
+		}
+		pinnedInt := 0
+		if ch.Pinned {
+			pinnedInt = 1
+		}
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO session_chapters (
+				session_id, chapter_index, start_turn_id, end_turn_id, start_floor, end_floor,
+				title, summary, state_note, hooks, pinned, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, newID, ch.ChapterIndex, turnIDMap[ch.StartTurnID], turnIDMap[ch.EndTurnID],
+			ch.StartFloor, ch.EndFloor, ch.Title, ch.Summary, ch.StateNote, ch.Hooks, pinnedInt, ch.CreatedAt, now)
 		if err != nil {
 			return nil, err
 		}
@@ -829,14 +979,7 @@ func (s *Store) ForkSession(ctx context.Context, newID, srcSessionID string, upT
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	return &Session{
-		ID:        newID,
-		CardID:    src.CardID,
-		Title:     title,
-		VarsJSON:  src.VarsJSON,
-		CreatedAt: now,
-		UpdatedAt: now,
-	}, nil
+	return s.GetSession(ctx, newID)
 }
 
 type SavedPreset struct {

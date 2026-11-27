@@ -1057,3 +1057,77 @@ func inspectWorldbook(rawBook json.RawMessage, sum *CardSummary, fallbackWorld s
 	}
 	return out
 }
+
+// LoreOverride defines per-session non-destructive overrides for a single worldbook entry.
+type LoreOverride struct {
+	Mode    string    `json:"mode,omitempty"` // "const" | "key" | "off" | ""
+	Comment *string   `json:"comment,omitempty"`
+	Keys    *[]string `json:"keys,omitempty"`
+	Content *string   `json:"content,omitempty"`
+}
+
+// LoreEntryKey computes the deterministic per-card key shared between Go backend and WebUI (`${idx}:${uid}`).
+func LoreEntryKey(idx int, uid any) string {
+	if uid == nil {
+		return fmt.Sprintf("%d:", idx)
+	}
+	if f, ok := uid.(float64); ok && f == float64(int64(f)) {
+		return fmt.Sprintf("%d:%d", idx, int64(f))
+	}
+	return fmt.Sprintf("%d:%v", idx, uid)
+}
+
+// ApplyLoreOverrides returns a shallow-cloned slice of LoreEntrySummary with session-level status/key/content overrides applied.
+func ApplyLoreOverrides(entries []LoreEntrySummary, overridesJSON string) []LoreEntrySummary {
+	trimmed := strings.TrimSpace(overridesJSON)
+	if len(entries) == 0 || trimmed == "" || trimmed == "{}" {
+		return entries
+	}
+	var ovMap map[string]LoreOverride
+	if err := json.Unmarshal([]byte(trimmed), &ovMap); err != nil || len(ovMap) == 0 {
+		return entries
+	}
+	out := make([]LoreEntrySummary, len(entries))
+	copy(out, entries)
+	for i := range out {
+		ov, ok := ovMap[LoreEntryKey(i, out[i].UID)]
+		if !ok {
+			continue
+		}
+		switch ov.Mode {
+		case "const":
+			out[i].Enabled = true
+			out[i].Constant = true
+		case "key":
+			out[i].Enabled = true
+			out[i].Constant = false
+		case "off":
+			out[i].Enabled = false
+		}
+		if ov.Comment != nil {
+			out[i].Comment = strings.TrimSpace(*ov.Comment)
+		}
+		if ov.Keys != nil {
+			cleaned := make([]string, 0, len(*ov.Keys))
+			for _, k := range *ov.Keys {
+				if kw := strings.TrimSpace(k); kw != "" {
+					cleaned = append(cleaned, kw)
+				}
+			}
+			out[i].Keys = cleaned
+		}
+		if ov.Content != nil {
+			c := strings.Trim(*ov.Content, "\r\n")
+			out[i].Content = c
+			runes := []rune(c)
+			out[i].CharLength = len(runes)
+			if len(runes) > 140 {
+				out[i].Preview = string(runes[:140]) + "…"
+			} else {
+				out[i].Preview = c
+			}
+		}
+	}
+	return out
+}
+

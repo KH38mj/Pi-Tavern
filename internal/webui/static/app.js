@@ -436,6 +436,9 @@
     let artifact = null, frameTurn = null, animation = 0, modalOpener = null;
     let scanBusy = false, varsBusy = false, toastTimer = 0, swipeSeq = 0;
     let scriptButtonsMap = new Map();
+    let loreOverrides = {}, loreModeFilter = 'all', inspectorSubTab = 'lore', expandedLoreKeys = new Set();
+    let sessionChapters = [], expandedChapterIds = new Set(), rollupBusy = false;
+    let piModels = [], piStatus = null, effectiveRuntimeMode = 'direct', selectedRuntimeMode = '';
 
     function showToast(msg) {
       const bar = $('toastBar');
@@ -483,11 +486,13 @@
     const recent = () => [...sessions].sort((a, b) =>
       (Date.parse(b.updatedAt || b.createdAt) || 0) - (Date.parse(a.updatedAt || a.createdAt) || 0));
     function upsert(s) {
+      if (!s || s.ephemeral) return;
       sessions = [s, ...sessions.filter(item => item.id !== s.id)];
     }
     function tree() {
       const groups = new Map();
       for (const s of recent()) {
+        if (s.ephemeral) continue;
         if (!groups.has(s.cardId)) groups.set(s.cardId, []);
         groups.get(s.cardId).push(s);
       }
@@ -499,22 +504,24 @@
       const term = lower($('sidebarSearch').value.trim());
       const frag = document.createDocumentFragment();
       const names = new Map(cards.map(c => [c.id, c.name]));
+      names.set('__scratch__', '📌 灵感归档');
       for (const [id, items] of groups) {
+        const isScratchGroup = id === '__scratch__';
         const name = names.get(id) || items[0]?.cardName || id;
         const visible = items.filter(s => matches([name, s.title], term));
         if (!visible.length && !matches([name], term)) continue;
         const group = node('section', 'project-group');
         const head = node('div', 'project-header');
-        const icon = node('span', 'project-icon', [...name][0]);
+        const icon = node('span', 'project-icon', isScratchGroup ? '⚡' : [...name][0]);
         icon.style.cssText = 'width:18px;height:18px;flex:none';
         const toggle = () => {
-          if (!items.length) return create(id);
+          if (!items.length) return isScratchGroup ? createScratch() : create(id);
           if (!collapsed.delete(id)) collapsed.add(id);
           tree();
         };
         const title = button('project-name', name, toggle);
         title.setAttribute('aria-expanded', String(!!term || !collapsed.has(id)));
-        head.append(icon, title, button('btn-project-add', '+', () => create(id), `新建 ${name} 会话`));
+        head.append(icon, title, button('btn-project-add', '+', () => (isScratchGroup ? createScratch() : create(id)), `新建 ${name} 会话`));
         head.addEventListener('click', () => run(toggle));
         const list = node('div', 'thread-list');
         list.hidden = !term && collapsed.has(id);
@@ -586,9 +593,12 @@
         }
         const info = node('div', 'lib-info');
         info.append(node('div', 'lib-title', c.name), node('div', 'lib-meta', [c.creator, c.spec].filter(Boolean).join(' · ')));
-        row.append(avatar, info, node('div', 'lib-tags', (c.tags || []).join(' · ')),
-          button('btn-start-card', '开始', () => create(c.id)));
-        row.addEventListener('click', () => run(() => create(c.id)));
+        const actWrap = node('div', 'lib-actions');
+        const trialBtn = button('btn-trial-card', '⚡ 试玩', () => create(c.id, 0, true), `无痕试玩 ${c.name}`);
+        trialBtn.title = '无痕试玩（不留存档，满意可随时一键转正）';
+        actWrap.append(trialBtn, button('btn-start-card', '开始', () => create(c.id, 0, false)));
+        row.append(avatar, info, node('div', 'lib-tags', (c.tags || []).join(' · ')), actWrap);
+        row.addEventListener('click', () => run(() => create(c.id, 0, false)));
         frag.append(row);
       }
       spacer.replaceChildren(frag);
@@ -934,7 +944,7 @@
       const vendorHead = `<base href="${origin}/"><meta name="color-scheme" content="${isDark ? 'dark' : 'light'}"><style>*,*::before,*::after{box-sizing:border-box;}html{--TH-viewport-height:${window.innerHeight || 800}px;color-scheme:${isDark ? 'dark' : 'light'};}html,body{margin:0;max-width:100%;background:transparent;}</style><script src="${origin}/vendor/lodash.min.js"><\/script><script src="${origin}/vendor/jquery-3.5.1.min.js"><\/script><script src="${origin}/vendor/showdown.min.js"><\/script><script src="${origin}/vendor/vue.global.prod.min.js"><\/script><script src="${origin}/vendor/zod-yaml.min.js"><\/script>`;
       const b = vendorHead + makeBridge(currVars, storeSeed, turns.length, meta, {
         turns,
-        worldbookEntries,
+        worldbookEntries: getEffectiveLoreEntries(),
         ...opts
       });
       const head = /<head(?:\s[^>]*)?>/i;
@@ -1025,9 +1035,11 @@
       if (!active) return;
       const res = await api('sessions/fork', { sessionId: active.id, upToTurnId: turnId });
       if (!res?.session) return;
-      upsert(res.session);
-      collapsed.delete(res.session.cardId);
-      tree();
+      if (!res.session.ephemeral) {
+        upsert(res.session);
+        collapsed.delete(res.session.cardId);
+        tree();
+      }
       await select(res.session.id, res);
     }
     async function deleteTurnItem(turnId) {
@@ -1150,8 +1162,12 @@
     function renderTurn(t, isLatestAssistant = false, turnDepth = 0) {
       const user = t.role === 'user';
       const row = node('article', `msg-row msg-${user ? 'user' : 'assistant'}`);
+      const idxInTurns = turns.indexOf(t);
+      const floorNum = idxInTurns >= 0 ? idxInTurns + 1 : 0;
+      if (floorNum > 0) row.dataset.floor = String(floorNum);
       const { text, blocks } = extract(t.content, t.role, turnDepth);
-      row.append(node('div', 'msg-meta', user ? (settings?.userName || '你') : detail.summary.name));
+      const speakerLabel = user ? (settings?.userName || '你') : detail.summary.name;
+      row.append(node('div', 'msg-meta', floorNum > 0 ? `${speakerLabel} · #${floorNum}` : speakerLabel));
       let st = null;
       if (!user && t.stateJson) {
         try {
@@ -1242,40 +1258,398 @@
         diff();
       } finally { varsBusy = $('btnApplyVars').disabled = false; }
     }
+    function loreEntryKey(idx, e) {
+      const u = e?.uid;
+      return `${idx}:${u === undefined || u === null ? '' : u}`;
+    }
+    function baseLoreMode(e) {
+      if (e?.enabled === false) return 'off';
+      return e?.constant ? 'const' : 'key';
+    }
+    function getEffectiveLoreEntries() {
+      const baseList = (worldbookEntries && worldbookEntries.length) ? worldbookEntries : (detail?.loreEntries || []);
+      return baseList.map((e, idx) => {
+        const key = loreEntryKey(idx, e);
+        const ov = loreOverrides?.[key];
+        const origMode = baseLoreMode(e);
+        const mode = (ov?.mode === 'const' || ov?.mode === 'key' || ov?.mode === 'off') ? ov.mode : origMode;
+        const enabled = mode !== 'off';
+        const constant = mode === 'const';
+        const comment = typeof ov?.comment === 'string' ? ov.comment : (e.comment || '');
+        const keys = Array.isArray(ov?.keys) ? ov.keys : (e.keys || []);
+        const baseContent = typeof e.content === 'string' && e.content ? e.content : (e.preview || '');
+        const content = typeof ov?.content === 'string' ? ov.content : baseContent;
+        const charLength = Array.from(content).length;
+        const preview = charLength > 140 ? Array.from(content).slice(0, 140).join('') + '…' : content;
+        const modified = !!ov && (
+          (ov.mode && ov.mode !== origMode) ||
+          (typeof ov.comment === 'string' && ov.comment !== (e.comment || '')) ||
+          (Array.isArray(ov.keys) && ov.keys.join('\x00') !== (e.keys || []).join('\x00')) ||
+          (typeof ov.content === 'string' && ov.content !== baseContent)
+        );
+        return {
+          ...e,
+          enabled,
+          constant,
+          comment,
+          keys,
+          content,
+          charLength,
+          preview,
+          _key: key,
+          _idx: idx,
+          _mode: mode,
+          _origMode: origMode,
+          _baseComment: e.comment || '',
+          _baseKeys: e.keys || [],
+          _baseContent: baseContent,
+          _modified: modified
+        };
+      });
+    }
+    async function persistLoreOverrides(nextMap, toastMsg) {
+      if (!active) return;
+      const baseList = (worldbookEntries && worldbookEntries.length) ? worldbookEntries : (detail?.loreEntries || []);
+      const cleaned = {};
+      baseList.forEach((base, idx) => {
+        const key = loreEntryKey(idx, base);
+        const ov = nextMap?.[key];
+        if (!ov || typeof ov !== 'object') return;
+        const entry = {};
+        const origMode = baseLoreMode(base);
+        if (ov.mode && ov.mode !== origMode) entry.mode = ov.mode;
+        if (typeof ov.comment === 'string' && ov.comment.trim() !== (base.comment || '').trim()) entry.comment = ov.comment.trim();
+        if (Array.isArray(ov.keys)) {
+          const ks = ov.keys.map(s => String(s || '').trim()).filter(Boolean);
+          if (ks.join('\x00') !== (base.keys || []).join('\x00')) entry.keys = ks;
+        }
+        const baseContent = typeof base.content === 'string' && base.content ? base.content : (base.preview || '');
+        if (typeof ov.content === 'string' && ov.content !== baseContent) entry.content = ov.content;
+        if (Object.keys(entry).length) cleaned[key] = entry;
+      });
+      loreOverrides = cleaned;
+      const loreOverridesJson = Object.keys(cleaned).length ? JSON.stringify(cleaned) : '{}';
+      const sid = active.id;
+      active.loreOverridesJson = loreOverridesJson === '{}' ? '' : loreOverridesJson;
+      lore();
+      const res = await api('sessions/lore-overrides', { sessionId: sid, loreOverridesJson });
+      if (active?.id === sid && res?.session) {
+        active.loreOverridesJson = res.session.loreOverridesJson || '';
+        upsert(active);
+      }
+      if (toastMsg) showToast(toastMsg);
+    }
+    function setInspectorSubTab(sub) {
+      inspectorSubTab = sub || 'lore';
+      document.querySelectorAll('#panelInspector .subtab-btn').forEach(btn => {
+        const onSub = btn.dataset.subtab === inspectorSubTab;
+        btn.classList.toggle('is-active', onSub);
+        btn.setAttribute('aria-selected', String(onSub));
+      });
+      if ($('inspSubLore')) $('inspSubLore').hidden = inspectorSubTab !== 'lore';
+      if ($('inspSubPrompts')) $('inspSubPrompts').hidden = inspectorSubTab !== 'prompts';
+      if ($('inspSubMeta')) $('inspSubMeta').hidden = inspectorSubTab !== 'meta';
+    }
+    function formatPosChip(e) {
+      if (e.position === 0) return '前文';
+      if (e.position === 1) return '后文';
+      if (e.position === 4) return `D${e.depth ?? 4}`;
+      if (e.depth !== undefined && e.depth !== null && e.depth > 0) return `D${e.depth}`;
+      return '常驻位';
+    }
     function lore() {
-      const q = lower($('loreFilterInput').value.trim());
       const list = $('inspectorLoreList');
+      if (!list) return;
+      const all = getEffectiveLoreEntries();
+      const total = all.length;
+      let constCnt = 0, keyCnt = 0, offCnt = 0, modCnt = 0, activeChars = 0;
+      for (const e of all) {
+        if (e._mode === 'const') { constCnt++; activeChars += e.charLength || 0; }
+        else if (e._mode === 'key') { keyCnt++; activeChars += e.charLength || 0; }
+        else offCnt++;
+        if (e._modified) modCnt++;
+      }
+      if ($('subtabLoreCount')) $('subtabLoreCount').textContent = String(total);
+      if ($('loreStatsText')) {
+        $('loreStatsText').textContent = total
+          ? `共 ${total} 条 · 常驻 ${constCnt} · 关键词 ${keyCnt} · 禁用 ${offCnt} · 启用 ${activeChars.toLocaleString()} 字`
+          : (active?.cardId === '__scratch__' ? '灵感无卡模式（可使用顶栏临时设定）' : '当前卡片未包含世界书词条');
+      }
+      const resetAllBtn = $('btnResetAllLore');
+      if (resetAllBtn) {
+        resetAllBtn.hidden = modCnt === 0;
+        resetAllBtn.textContent = `↺ 恢复默认 (${modCnt})`;
+      }
+      document.querySelectorAll('#loreModeFilters .lore-pill').forEach(btn => {
+        btn.classList.toggle('is-active', btn.dataset.loreFilter === loreModeFilter);
+      });
+
+      const q = lower(($('loreFilterInput')?.value || '').trim());
       list.replaceChildren();
-      for (const e of detail?.loreEntries || []) {
-        if (!matches([e.comment, e.preview, ...(e.keys || [])], q)) continue;
-        const item = node('div', 'lore-item');
-        item.append(node('span', e.constant ? 'badge-const' : 'badge-key', e.constant ? '[常驻]' : '[关键词]'),
-          node('strong', '', e.comment || `#${e.uid}`), node('small', '', ` ${e.charLength ?? 0} 字 · ${(e.keys || []).join(', ')}`),
-          node('p', '', e.preview));
-        list.append(item);
+      const visible = all.filter(e => {
+        if (loreModeFilter === 'const' && e._mode !== 'const') return false;
+        if (loreModeFilter === 'key' && e._mode !== 'key') return false;
+        if (loreModeFilter === 'off' && e._mode !== 'off') return false;
+        if (loreModeFilter === 'modified' && !e._modified) return false;
+        if (q && !matches([e.comment, e.content, e.preview, ...(e.keys || []), ...(e.secondaryKeys || [])], q)) return false;
+        return true;
+      });
+
+      if (!visible.length) {
+        list.append(node('div', 'empty-hint', total ? '没有匹配筛选条件的世界书词条' : '暂无世界书词条'));
+        return;
+      }
+
+      const modeCycle = { const: 'key', key: 'off', off: 'const' };
+      const modeLabel = { const: '常驻', key: '关键词', off: '禁用' };
+      const dotClass = { const: 'dot-const', key: 'dot-key', off: 'dot-off' };
+
+      for (const e of visible) {
+        const isOpen = expandedLoreKeys.has(e._key);
+        const cardEl = node('article', `lore-card${e._mode === 'off' ? ' is-off' : ''}${e._modified ? ' is-modified' : ''}${isOpen ? ' is-open' : ''}`);
+        cardEl.dataset.loreKey = e._key;
+
+        const head = node('div', 'lore-card-head');
+        const lampBtn = node('button', `lore-lamp-btn mode-${e._mode}`);
+        lampBtn.type = 'button';
+        lampBtn.title = '点击切换状态灯：常驻蓝灯 → 关键词绿灯 → 禁用';
+        lampBtn.append(node('span', `dot ${dotClass[e._mode]}`), node('span', '', modeLabel[e._mode]));
+        lampBtn.addEventListener('click', ev => {
+          ev.stopPropagation();
+          const nextMode = modeCycle[e._mode] || 'const';
+          const nextMap = { ...loreOverrides, [e._key]: { ...(loreOverrides[e._key] || {}), mode: nextMode } };
+          run(() => persistLoreOverrides(nextMap, `「${e.comment || '#' + e._idx}」已切换为 ${modeLabel[nextMode]}`));
+        });
+
+        const titleEl = node('span', 'lore-card-title', e.comment || `未命名词条 #${e.uid ?? e._idx}`);
+        head.append(lampBtn, titleEl);
+        if (e._modified) head.append(node('span', 'lore-mod-tag', '已改'));
+
+        const badges = node('span', 'lore-card-badges');
+        badges.append(node('span', 'lore-meta-chip', formatPosChip(e)));
+        if (e.order) badges.append(node('span', 'lore-meta-chip', `#${e.order}`));
+        badges.append(node('span', '', `${e.charLength ?? 0}字`), node('span', 'lore-chevron', '▾'));
+        head.append(badges);
+
+        head.addEventListener('click', () => {
+          if (expandedLoreKeys.has(e._key)) expandedLoreKeys.delete(e._key);
+          else expandedLoreKeys.add(e._key);
+          lore();
+        });
+        cardEl.append(head);
+
+        if (!isOpen) {
+          if (e.keys?.length) {
+            const kr = node('div', 'lore-keys-row');
+            e.keys.slice(0, 5).forEach(k => kr.append(node('span', 'lore-key-chip', k)));
+            if (e.keys.length > 5) kr.append(node('span', 'lore-key-chip', `+${e.keys.length - 5}`));
+            cardEl.append(kr);
+          }
+          if (e.preview) cardEl.append(node('p', 'lore-preview-line', e.preview));
+        } else {
+          const body = node('div', 'lore-card-body');
+          const topbar = node('div', 'lore-body-topbar');
+          const seg = node('div', 'lore-mode-seg');
+          for (const [m, txt] of [['const', '🔵 常驻'], ['key', '🟢 关键词'], ['off', '⚫ 禁用']]) {
+            const sb = node('button', `lore-seg-btn${e._mode === m ? ' is-selected' : ''}`, txt);
+            sb.type = 'button';
+            sb.addEventListener('click', () => {
+              const nextMap = { ...loreOverrides, [e._key]: { ...(loreOverrides[e._key] || {}), mode: m } };
+              run(() => persistLoreOverrides(nextMap, `已设为 ${txt}`));
+            });
+            seg.append(sb);
+          }
+          const rightTools = node('div', 'lore-mode-seg');
+          const copyBtn = node('button', 'lore-seg-btn', '📋 复制');
+          copyBtn.type = 'button';
+          copyBtn.addEventListener('click', () => {
+            navigator.clipboard?.writeText(e.content || '').then(() => showToast('已复制词条全文'));
+          });
+          rightTools.append(copyBtn);
+          if (e._modified) {
+            const revertBtn = node('button', 'lore-seg-btn', '↺ 还原此条');
+            revertBtn.type = 'button';
+            revertBtn.addEventListener('click', () => {
+              const nextMap = { ...loreOverrides };
+              delete nextMap[e._key];
+              run(() => persistLoreOverrides(nextMap, `已还原「${e._baseComment || '#' + e._idx}」为原卡默认`));
+            });
+            rightTools.append(revertBtn);
+          }
+          topbar.append(seg, rightTools);
+
+          const titleField = node('label', 'lore-field-label', '词条标题');
+          const titleInp = node('input');
+          titleInp.type = 'text';
+          titleInp.value = e.comment || '';
+          titleField.append(titleInp);
+
+          const keysField = node('label', 'lore-field-label', '触发关键词（多个用英文或中文逗号分隔）');
+          const keysInp = node('input');
+          keysInp.type = 'text';
+          keysInp.placeholder = '例如：星港, 商业街, 千叶';
+          keysInp.value = (e.keys || []).join(', ');
+          keysField.append(keysInp);
+
+          const contentField = node('label', 'lore-field-label', '词条正文（仅在当前会话生效，不修改磁盘原卡片文件）');
+          const contentTa = node('textarea', 'lore-content-editor');
+          contentTa.value = e.content || '';
+          contentField.append(contentTa);
+
+          const footer = node('div', 'lore-body-footer');
+          const hint = node('small', '', `位置 ${formatPosChip(e)} · 权重 Order ${e.order ?? 0} · UID ${e.uid ?? e._idx}`);
+          const saveBtn = node('button', 'lore-save-btn', '💾 保存本条修改');
+          saveBtn.type = 'button';
+          const markDirty = () => saveBtn.classList.add('is-dirty');
+          titleInp.addEventListener('input', markDirty);
+          keysInp.addEventListener('input', markDirty);
+          contentTa.addEventListener('input', markDirty);
+
+          const commitEntryEdit = () => {
+            const parsedKeys = keysInp.value.split(/[,，]/).map(s => s.trim()).filter(Boolean);
+            const nextMap = {
+              ...loreOverrides,
+              [e._key]: {
+                ...(loreOverrides[e._key] || {}),
+                mode: e._mode,
+                comment: titleInp.value.trim(),
+                keys: parsedKeys,
+                content: contentTa.value
+              }
+            };
+            run(() => persistLoreOverrides(nextMap, `已保存「${titleInp.value.trim() || e.comment || '#' + e._idx}」本局覆盖`));
+          };
+          saveBtn.addEventListener('click', commitEntryEdit);
+          contentTa.addEventListener('keydown', ev => {
+            if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
+              ev.preventDefault();
+              commitEntryEdit();
+            }
+          });
+          footer.append(hint, saveBtn);
+          body.append(topbar, titleField, keysField, contentField, footer);
+          cardEl.append(body);
+        }
+        list.append(cardEl);
       }
     }
     function inspector() {
-      $('inspectorMeta').textContent = detail ? JSON.stringify(detail.summary, null, 2) : '';
-      const prompts = $('inspectorPrompts'), regex = $('inspectorRegexList');
-      prompts.replaceChildren();
-      regex.replaceChildren();
-      if (detail) {
-        for (const key of ['description', 'personality', 'scenario', 'systemPrompt', 'firstMessage']) {
-          if (detail[key]) prompts.append(node('strong', '', key), node('p', '', detail[key]));
+      const metaBox = $('inspectorMeta');
+      const prompts = $('inspectorPrompts');
+      const regex = $('inspectorRegexList');
+      if (metaBox) metaBox.replaceChildren();
+      if (prompts) prompts.replaceChildren();
+      if (regex) regex.replaceChildren();
+
+      if (detail?.summary) {
+        const s = detail.summary;
+        const cells = [
+          ['角色名称', s.name || '—'],
+          ['卡片规格', s.spec || (active?.cardId === '__scratch__' ? 'Scratchpad' : 'CCv2/v3')],
+          ['创作者', s.creator || '未知'],
+          ['卡片版本', s.characterVersion || '—'],
+          ['开场白数', `${greetings.length || s.greetingCount || 0} 段`],
+          ['世界书词条', `${(worldbookEntries?.length || detail.loreEntries?.length || 0)} 条`]
+        ];
+        for (const [k, v] of cells) {
+          const cell = node('div', 'insp-meta-cell');
+          cell.append(node('small', '', k), node('strong', '', String(v)));
+          metaBox?.append(cell);
         }
-        for (const r of detail.regexScripts || []) regex.append(node('div', 'regex-item',
-          `${r.disabled ? '[禁用] ' : ''}${r.scriptName || 'Regex'} · ${r.findRegex}`));
+        if (s.tags?.length) {
+          const tagCell = node('div', 'insp-meta-cell');
+          tagCell.style.gridColumn = '1 / -1';
+          tagCell.append(node('small', '', '角色标签'), node('strong', '', s.tags.join(' · ')));
+          metaBox?.append(tagCell);
+        }
       }
+
+      if (detail && prompts) {
+        const promptDefs = [
+          ['description', '角色描述 · Description'],
+          ['personality', '性格特征 · Personality'],
+          ['scenario', '场景背景 · Scenario'],
+          ['systemPrompt', '系统指令 · System Prompt'],
+          ['firstMessage', '首段开场白 · First Message'],
+          ['mesExample', '对话范例 · Example'],
+          ['creatorNotes', '作者备注 · Creator Notes']
+        ];
+        let renderedCount = 0;
+        for (const [key, label] of promptDefs) {
+          const val = String(detail[key] || '').trim();
+          if (!val) continue;
+          const det = node('details', 'insp-section-card');
+          if (renderedCount === 0) det.open = true;
+          renderedCount++;
+          const sum = node('summary');
+          sum.append(node('span', '', label), node('span', 'subtab-count', `${Array.from(val).length} 字`));
+          const body = node('div', 'insp-section-body', val);
+          det.append(sum, body);
+          prompts.append(det);
+        }
+        if (!renderedCount) {
+          prompts.append(node('div', 'empty-hint', '当前会话未绑定角色卡固定设定'));
+        }
+      }
+
+      const rxList = detail?.regexScripts || [];
+      if ($('inspRegexCount')) $('inspRegexCount').textContent = String(rxList.length);
+      if (regex) {
+        if (!rxList.length) {
+          regex.append(node('div', 'empty-hint', '当前卡片未包含正则脚本'));
+        } else {
+          const scopeLabels = { 1: '用户输入', 2: 'AI回复', 3: '快捷命令', 5: '世界书', 6: '推理思考' };
+          for (const r of rxList) {
+            const det = node('details', 'insp-section-card');
+            if (r.disabled) det.style.opacity = '0.6';
+            const sum = node('summary');
+            const scopes = (r.placement || []).map(p => scopeLabels[p] || `#${p}`).join('/');
+            const flags = [
+              r.disabled ? '⚫ 禁用' : '🟢 启用',
+              r.markdownOnly ? '仅渲染' : '',
+              r.promptOnly ? '仅提示词' : '',
+              scopes
+            ].filter(Boolean).join(' · ');
+            sum.append(node('span', '', r.scriptName || '未命名正则'), node('small', '', flags));
+            const body = node('div', 'insp-section-body');
+            body.append(
+              node('small', '', '查找正则 (findRegex)'),
+              node('pre', 'insp-code-box', r.findRegex || ''),
+              node('small', '', '替换模板 (replaceString)'),
+              node('pre', 'insp-code-box', r.replaceString || '（空替换 / 剥离）')
+            );
+            det.append(sum, body);
+            regex.append(det);
+          }
+        }
+      }
+      setInspectorSubTab(inspectorSubTab);
       lore();
     }
     function chrome() {
-      $('breadcrumbCard').textContent = detail?.summary.name || 'Pi-Tavern';
+      const isEph = !!active?.ephemeral;
+      const isScratch = active?.cardId === '__scratch__';
+      $('breadcrumbCard').textContent = isScratch
+        ? (isEph ? '⚡ 灵感模式' : '📌 灵感归档')
+        : (detail?.summary.name || 'Pi-Tavern');
       $('breadcrumbThread').textContent = active?.title || '工作台';
       $('emptyWorkspace').hidden = !!active;
       $('greetingSwitcher').hidden = !greetings.length;
       $('greetingLabel').textContent = `开场白 ${greetings.length ? greeting + 1 : 0} / ${greetings.length}`;
       $('btnPrevGreeting').disabled = $('btnNextGreeting').disabled = greetings.length < 2;
+      const ephBar = $('ephemeralToolbar');
+      if (ephBar) {
+        ephBar.hidden = !(isEph || isScratch);
+        $('ephemeralBadge').hidden = !isEph;
+        $('btnPromoteSession').hidden = !isEph;
+        $('btnResetEphemeral').hidden = !isEph;
+        const hasPrompt = !!String(active?.scratchPrompt || '').trim();
+        $('btnToggleScratchPrompt').textContent = hasPrompt ? '🎭 临时设定 ●' : '🎭 临时设定';
+      }
+      if (!(isEph || isScratch) && $('scratchPromptDrawer')) {
+        $('scratchPromptDrawer').hidden = true;
+        $('btnToggleScratchPrompt')?.setAttribute('aria-expanded', 'false');
+      }
       const btnSend = $('btnSend');
       btnSend.disabled = !active;
       btnSend.textContent = sending ? '■ 停止' : '↑ 发送';
@@ -1284,6 +1658,8 @@
       generation++;
       active = detail = artifact = null;
       worldbookEntries = [];
+      loreOverrides = {};
+      expandedLoreKeys.clear();
       canvasItems = [];
       activeCanvasIdx = 0;
       inlineLiveFrames.clear();
@@ -1292,9 +1668,250 @@
       greeting = 0;
       $('messageList').replaceChildren();
       $('composerInput').value = '';
+      if ($('scratchPromptInput')) $('scratchPromptInput').value = '';
+      if ($('scratchPromptDrawer')) $('scratchPromptDrawer').hidden = true;
       mountScriptHost();
       chrome(); canvas(); inspector(); diff(); tree();
     }
+    function scrollToFloor(floorNum) {
+      const row = document.querySelector(`#messageList .msg-row[data-floor="${floorNum}"]`);
+      if (!row) {
+        showToast(`未找到第 #${floorNum} 楼`);
+        return;
+      }
+      row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      row.classList.add('is-flash-target');
+      setTimeout(() => row.classList.remove('is-flash-target'), 1800);
+    }
+
+    async function persistMagicSettings(patch, toastMsg) {
+      if (!settings) settings = (await api('settings')).settings || {};
+      const payload = {
+        ...settings,
+        ...patch
+      };
+      const res = await api('settings', payload);
+      settings = res.settings || payload;
+      renderMemoryPanel();
+      if (toastMsg) showToast(toastMsg);
+    }
+
+    async function toggleMagicContext() {
+      const curOn = settings?.magicContextEnabled !== false;
+      await persistMagicSettings(
+        { magicContextEnabled: !curOn },
+        !curOn ? '已开启酒馆版 Magic Context（章节冰封 + 原文闪回）' : '已暂停 Magic Context（全量发送所有楼层）'
+      );
+    }
+
+    async function saveMagicContextCfg() {
+      const hotWindowTurns = Math.max(6, Number($('memHotTurnsInput')?.value) || 30);
+      const rollupChunkTurns = Math.max(4, Number($('memChunkTurnsInput')?.value) || 20);
+      const summaryModel = ($('memSummaryModelInput')?.value || '').trim();
+      await persistMagicSettings(
+        { hotWindowTurns, rollupChunkTurns, summaryModel },
+        `已保存策略：保留热窗口 ${hotWindowTurns} 楼，每满 ${rollupChunkTurns} 楼整章冰封`
+      );
+    }
+
+    async function rollupNow() {
+      if (!active || rollupBusy) return;
+      rollupBusy = true;
+      const btn = $('btnRollupNow');
+      if (btn) { btn.disabled = true; btn.textContent = '⏳ 正在提炼新章…'; }
+      try {
+        const res = await api('sessions/chapters/rollup', { sessionId: active.id });
+        if (Array.isArray(res?.chapters)) sessionChapters = res.chapters;
+        else if (res?.chapter) sessionChapters.push(res.chapter);
+        if (res?.chapter?.id) expandedChapterIds.add(res.chapter.id);
+        renderMemoryPanel();
+        showToast(`📖 已归档第 ${res?.chapter?.chapterIndex || sessionChapters.length} 章：「${res?.chapter?.title || ''}」`);
+      } finally {
+        rollupBusy = false;
+        if (btn) { btn.disabled = false; btn.textContent = '✨ 立即归档新章'; }
+      }
+    }
+
+    async function runFlashbackPreview() {
+      if (!active) return;
+      const q = ($('memFlashQuery')?.value || '').trim();
+      const box = $('memFlashResults');
+      if (!box) return;
+      if (!q) {
+        box.hidden = true;
+        box.replaceChildren();
+        return;
+      }
+      const res = await api('sessions/chapters/flashback', { sessionId: active.id, query: q });
+      const hits = res?.hits || [];
+      box.hidden = false;
+      box.replaceChildren();
+      if (!hits.length) {
+        box.append(node('div', 'lore-stats-text', `未在旧楼层匹配到「${q}」相关原话`));
+        return;
+      }
+      for (const h of hits) {
+        const card = node('div', 'mem-flash-hit');
+        const head = node('div', 'mem-flash-hit-head');
+        head.append(
+          node('span', '', `⚡ 第 #${h.floor} 楼 · ${h.role === 'user' ? (settings?.userName || '玩家') : (detail?.summary?.name || '角色')}`),
+          node('span', '', `BM25 ${h.score} · 点击跳转`)
+        );
+        card.append(head, node('div', '', h.content));
+        card.addEventListener('click', () => scrollToFloor(h.floor));
+        box.append(card);
+      }
+    }
+
+    function renderMemoryPanel() {
+      const listEl = $('memoryChapterList');
+      if (!listEl) return;
+      const isOn = settings?.magicContextEnabled !== false;
+      const hotWin = settings?.hotWindowTurns || 30;
+      const chunkWin = settings?.rollupChunkTurns || 20;
+
+      const toggleBtn = $('btnMagicToggle');
+      if (toggleBtn) {
+        toggleBtn.classList.toggle('is-on', isOn);
+        toggleBtn.classList.toggle('is-off', !isOn);
+        toggleBtn.setAttribute('aria-pressed', String(isOn));
+        const dot = toggleBtn.querySelector('.dot');
+        if (dot) dot.className = `dot ${isOn ? 'dot-const' : 'dot-off'}`;
+      }
+      if ($('magicToggleLabel')) $('magicToggleLabel').textContent = isOn ? 'Magic Context 已开启' : 'Magic Context 已暂停';
+      if ($('memHotTurnsInput') && document.activeElement !== $('memHotTurnsInput')) $('memHotTurnsInput').value = hotWin;
+      if ($('memChunkTurnsInput') && document.activeElement !== $('memChunkTurnsInput')) $('memChunkTurnsInput').value = chunkWin;
+      if ($('memSummaryModelInput') && document.activeElement !== $('memSummaryModelInput')) $('memSummaryModelInput').value = settings?.summaryModel || '';
+
+      const countBadge = $('tabMemoryCount');
+      if (countBadge) {
+        countBadge.hidden = !sessionChapters.length;
+        countBadge.textContent = String(sessionChapters.length);
+      }
+
+      const total = turns.length;
+      let maxPinnedFloor = 0;
+      let pinnedCount = 0;
+      for (const ch of sessionChapters) {
+        if (ch.pinned) {
+          pinnedCount++;
+          if (ch.endFloor > maxPinnedFloor) maxPinnedFloor = ch.endFloor;
+        }
+      }
+      let coldCut = isOn ? Math.min(total, maxPinnedFloor) : 0;
+      if (isOn && coldCut >= total && total > 0) coldCut = Math.max(0, total - 2);
+      const liveHot = Math.max(0, total - coldCut);
+
+      if ($('memStatsLine')) {
+        $('memStatsLine').textContent = !active
+          ? '尚未加载会话'
+          : isOn
+            ? `总 ${total} 楼 · 已冰封 ${pinnedCount}/${sessionChapters.length} 章（覆盖前 ${coldCut} 楼） · 热窗口直发 ${liveHot} 楼`
+            : `总 ${total} 楼 · 当前已暂停章节折叠，全量直发全部楼层`;
+      }
+
+      listEl.replaceChildren();
+      if (!active) {
+        listEl.append(node('div', 'empty-hint', '选择会话后在此管理长程章节记忆'));
+        return;
+      }
+      if (!sessionChapters.length) {
+        listEl.append(node('div', 'empty-hint', `当前尚无冰封章节（对话超过 ${hotWin + chunkWin} 楼将自动整章归档，也可随时点击上方「✨ 立即归档新章」手动提炼前段剧情）`));
+        return;
+      }
+
+      const frag = document.createDocumentFragment();
+      for (const ch of sessionChapters) {
+        const isOpen = expandedChapterIds.has(ch.id);
+        const cardEl = node('article', `mem-chapter-card${ch.pinned ? '' : ' is-muted'}`);
+        const head = node('div', 'mem-chapter-head');
+        head.append(
+          node('span', 'mem-chap-idx', `第 ${ch.chapterIndex} 章`),
+          node('span', 'mem-chap-title', ch.title || `第 ${ch.chapterIndex} 章`),
+          button('mem-floor-jump', `#${ch.startFloor}~#${ch.endFloor}楼`, () => scrollToFloor(ch.startFloor), `定位到第 ${ch.startFloor} 楼`),
+          button(`lore-status-btn ${ch.pinned ? 'mode-const' : 'mode-off'}`, ch.pinned ? '注入中' : '已停用', async () => {
+            const res = await api('sessions/chapters/update', {
+              sessionId: active.id,
+              chapterId: ch.id,
+              title: ch.title,
+              summary: ch.summary,
+              stateNote: ch.stateNote || '',
+              hooks: ch.hooks || '',
+              pinned: !ch.pinned
+            });
+            if (Array.isArray(res?.chapters)) sessionChapters = res.chapters;
+            renderMemoryPanel();
+            showToast(!ch.pinned ? `已启用第 ${ch.chapterIndex} 章注入前缀` : `已暂停第 ${ch.chapterIndex} 章注入`);
+          })
+        );
+        head.addEventListener('click', () => {
+          if (expandedChapterIds.has(ch.id)) expandedChapterIds.delete(ch.id);
+          else expandedChapterIds.add(ch.id);
+          renderMemoryPanel();
+        });
+        cardEl.append(head);
+
+        if (!isOpen) {
+          cardEl.append(node('div', 'mem-chap-preview', ch.summary || '（无摘要）'));
+        } else {
+          const body = node('div', 'mem-chap-body');
+          const fTitle = node('div', 'lore-field-row');
+          const inpTitle = node('input', 'lore-edit-input');
+          inpTitle.type = 'text';
+          inpTitle.value = ch.title || '';
+          fTitle.append(node('label', '', '章节标题'), inpTitle);
+
+          const fSum = node('div', 'lore-field-row');
+          const areaSum = node('textarea', 'lore-edit-textarea');
+          areaSum.rows = 4;
+          areaSum.value = ch.summary || '';
+          fSum.append(node('label', '', '核心剧情脉络'), areaSum);
+
+          const fState = node('div', 'lore-field-row');
+          const inpState = node('input', 'lore-edit-input');
+          inpState.type = 'text';
+          inpState.placeholder = '时空位置 / 关系进展 / 关键状态定格';
+          inpState.value = ch.stateNote || '';
+          fState.append(node('label', '', '状态与关系定格'), inpState);
+
+          const fHooks = node('div', 'lore-field-row');
+          const inpHooks = node('input', 'lore-edit-input');
+          inpHooks.type = 'text';
+          inpHooks.placeholder = '关键承诺 / 秘密 / 待回收伏笔';
+          inpHooks.value = ch.hooks || '';
+          fHooks.append(node('label', '', '关键约定与伏笔'), inpHooks);
+
+          const foot = node('div', 'lore-body-footer');
+          const delBtn = button('lore-revert-btn', '删除此章', async () => {
+            const res = await api('sessions/chapters/delete', { sessionId: active.id, chapterId: ch.id });
+            expandedChapterIds.delete(ch.id);
+            sessionChapters = Array.isArray(res?.chapters) ? res.chapters : sessionChapters.filter(x => x.id !== ch.id);
+            renderMemoryPanel();
+            showToast(`已删除第 ${ch.chapterIndex} 章（原楼层自动回归热窗口）`);
+          });
+          const saveBtn = button('lore-save-btn is-dirty', '保存章节修订', async () => {
+            const res = await api('sessions/chapters/update', {
+              sessionId: active.id,
+              chapterId: ch.id,
+              title: inpTitle.value.trim(),
+              summary: areaSum.value.trim(),
+              stateNote: inpState.value.trim(),
+              hooks: inpHooks.value.trim(),
+              pinned: ch.pinned
+            });
+            if (Array.isArray(res?.chapters)) sessionChapters = res.chapters;
+            renderMemoryPanel();
+            showToast(`已保存第 ${ch.chapterIndex} 章修订`);
+          });
+          foot.append(delBtn, saveBtn);
+          body.append(fTitle, fSum, fState, fHooks, foot);
+          cardEl.append(body);
+        }
+        frag.append(cardEl);
+      }
+      listEl.append(frag);
+    }
+
     async function select(id, loaded, index, token = ++generation) {
       const data = loaded || await api(`sessions/detail${query(id)}`);
       if (token !== generation) return;
@@ -1305,12 +1922,23 @@
       detail = result.card;
       worldbookEntries = result.worldbookEntries || [];
       turns = data.turns || [];
+      if (Array.isArray(data.chapters)) {
+        sessionChapters = data.chapters;
+      } else {
+        const chRes = await api(`sessions/chapters${query(id)}`).catch(() => ({ chapters: [] }));
+        sessionChapters = chRes.chapters || [];
+      }
+      expandedChapterIds.clear();
+      if ($('memFlashResults')) { $('memFlashResults').hidden = true; $('memFlashResults').replaceChildren(); }
+      if ($('memFlashQuery')) $('memFlashQuery').value = '';
       greetings = result.greetings || [detail.firstMessage, ...(detail.altGreetings || [])].filter(Boolean);
       greeting = index ?? greetingIndices.get(id) ?? active.greetingIndex ?? greetings.indexOf(turns.find(t => t.role === 'assistant')?.content);
       greeting = Math.max(0, Math.min(greeting, greetings.length - 1));
       greetingIndices.set(id, greeting);
       rules = compile(detail.regexScripts);
       try { currVars = objectJSON(active.varsJson); } catch { currVars = {}; }
+      try { loreOverrides = objectJSON(active.loreOverridesJson); } catch { loreOverrides = {}; }
+      expandedLoreKeys.clear();
       prevVars = {};
       artifact = null;
       canvasItems = [];
@@ -1318,32 +1946,136 @@
       inlineLiveFrames.clear();
       $('messageList').replaceChildren();
       $('composerInput').value = '';
+      if ($('scratchPromptInput')) $('scratchPromptInput').value = active.scratchPrompt || '';
+      if ($('scratchPromptDrawer')) {
+        $('scratchPromptDrawer').hidden = true;
+        $('btnToggleScratchPrompt')?.setAttribute('aria-expanded', 'false');
+      }
       const lastAssistIdx = turns.findLastIndex(t => t.role === 'assistant');
       turns.forEach((t, idx) => renderTurn(t, idx === lastAssistIdx && idx > 0, turns.length - 1 - idx));
       mountScriptHost();
-      chrome(); inspector(); diff(); tree(); canvas(true); bottom();
-      $('cacheStatusBadge').textContent = '已就绪';
+      chrome(); inspector(); renderMemoryPanel(); diff(); tree(); canvas(true); bottom();
+      $('cacheStatusBadge').textContent = active.ephemeral ? '临时无痕 · 已就绪' : '已就绪';
     }
-    async function create(cardId, index = 0) {
+    async function create(cardId, index = 0, ephemeral = false) {
       const token = ++generation;
       const name = cards.find(c => c.id === cardId)?.name || detail?.summary.name || cardId;
-      const data = await api('sessions', { cardId, title: `${name} · 开场白 ${index + 1}`, greetingIndex: index });
-      upsert(data.session);
+      const title = ephemeral ? `${name} · 无痕试玩 ${index + 1}` : `${name} · 开场白 ${index + 1}`;
+      const data = await api('sessions', { cardId, title, greetingIndex: index, ephemeral });
+      if (!data.session?.ephemeral) {
+        upsert(data.session);
+        collapsed.delete(cardId);
+      }
       greetingIndices.set(data.session.id, index);
-      collapsed.delete(cardId);
       tree();
       if (token === generation) {
         closeModal();
         await select(data.session.id, data, index, token);
+        if (ephemeral) showToast(`已进入「${name}」无痕试玩模式（不留存档，满意可点顶栏保存转正）`);
       }
     }
-    function switchGreeting(delta) {
+    async function createScratch() {
+      const token = ++generation;
+      const data = await api('sessions', { cardId: '__scratch__', title: '灵感随手聊', ephemeral: true });
+      closeModal();
+      if (token === generation) {
+        await select(data.session.id, data, 0, token);
+        $('composerInput')?.focus();
+      }
+    }
+    async function promoteActiveSession() {
+      if (!active?.ephemeral) return;
+      const data = await api('sessions/promote', { sessionId: active.id });
+      if (!data?.session) return;
+      upsert(data.session);
+      collapsed.delete(data.session.cardId);
+      await select(data.session.id, data, greeting);
+      showToast(`已转正保存为正式会话：「${data.session.title}」`);
+    }
+    async function resetActiveEphemeral() {
+      if (!active?.ephemeral) return;
+      const data = await api('sessions/reset', { sessionId: active.id, greetingIndex: greeting });
+      if (!data?.session) return;
+      await select(data.session.id, data, greeting);
+      showToast('已清空当前临时对话');
+    }
+    function toggleScratchDrawer(force) {
+      const drawer = $('scratchPromptDrawer');
+      if (!drawer || !active) return;
+      const nextOpen = typeof force === 'boolean' ? force : drawer.hidden;
+      drawer.hidden = !nextOpen;
+      $('btnToggleScratchPrompt')?.setAttribute('aria-expanded', String(nextOpen));
+      if (nextOpen) {
+        const inp = $('scratchPromptInput');
+        if (inp && !inp.value.trim()) inp.value = active.scratchPrompt || '';
+        inp?.focus();
+      }
+    }
+    async function saveScratchPrompt(silent = false) {
+      if (!active) return;
+      const val = ($('scratchPromptInput')?.value || '').trim();
+      if (val === String(active.scratchPrompt || '').trim()) {
+        if (!silent) toggleScratchDrawer(false);
+        return;
+      }
+      const res = await api('sessions/scratch-prompt', { sessionId: active.id, scratchPrompt: val });
+      if (res?.session) {
+        active.scratchPrompt = res.session.scratchPrompt || '';
+        upsert(active);
+        chrome();
+      }
+      if (!silent) {
+        toggleScratchDrawer(false);
+        showToast(val ? '本局临时设定已生效' : '已清除本局临时设定');
+      }
+    }
+    async function switchGreeting(delta) {
       if (!active || greetings.length < 2) return;
       const i = (greeting + delta + greetings.length) % greetings.length;
-      const s = recent().find(s => s.cardId === active.cardId && (greetingIndices.get(s.id) ?? s.greetingIndex) === i);
+      if (active.ephemeral) {
+        greetingIndices.set(active.id, i);
+        const data = await api('sessions/reset', { sessionId: active.id, greetingIndex: i });
+        return select(data.session.id, data, i);
+      }
+      const s = recent().find(s => !s.ephemeral && s.cardId === active.cardId && (greetingIndices.get(s.id) ?? s.greetingIndex) === i);
       return s ? select(s.id, null, i) : create(active.cardId, i);
     }
-    function populateModelSelects(models, preferred) {
+    function populateModelSelects(models, preferred, groupedOverride = null) {
+      const useGrouped = (selectedRuntimeMode || effectiveRuntimeMode) === 'pi_rpc' && Array.isArray(groupedOverride || piModels) && (groupedOverride || piModels).length > 0;
+      const gList = groupedOverride || piModels;
+      if (useGrouped) {
+        const groups = new Map();
+        const allIds = [];
+        for (const m of gList) {
+          const fullKey = m?.fullId || m?.id;
+          if (!fullKey) continue;
+          allIds.push(fullKey);
+          const p = m.provider || 'default';
+          if (!groups.has(p)) groups.set(p, []);
+          groups.get(p).push({ ...m, _key: fullKey, _short: m.modelId || m.id });
+        }
+        const fallback = piStatus?.activeModel && allIds.includes(piStatus.activeModel) ? piStatus.activeModel : allIds[0];
+        for (const sel of [$('modelSelect'), $('cfgDefaultModel')]) {
+          if (!sel) continue;
+          const prevVal = sel.value;
+          const target = [preferred, prevVal, fallback].find(v => v && allIds.includes(v)) || fallback || '';
+          const frag = [];
+          for (const [prov, items] of groups.entries()) {
+            const og = document.createElement('optgroup');
+            og.label = `📦 ${prov} (${items.length})`;
+            for (const m of items) {
+              const label = m.name && m.name !== m._short ? `${m._short} · ${m.name}` : m._short;
+              const opt = node('option', '', label);
+              opt.value = m._key;
+              og.append(opt);
+            }
+            frag.push(og);
+          }
+          sel.replaceChildren(...frag);
+          if (target) sel.value = target;
+        }
+        return;
+      }
       const list = [...new Set([...(models || []), preferred].filter(Boolean))];
       if (!list.length) list.push('gemini-4-carbon');
       for (const sel of [$('modelSelect'), $('cfgDefaultModel')]) {
@@ -1355,6 +2087,63 @@
           return opt;
         }));
         sel.value = list.includes(cur) ? cur : list[0];
+      }
+    }
+    function syncPiRuntimeUI() {
+      const mode = selectedRuntimeMode || effectiveRuntimeMode || 'direct';
+      const badge = $('piRuntimeBadge');
+      if (badge) {
+        if (effectiveRuntimeMode === 'pi_rpc') {
+          badge.textContent = piStatus?.running ? '🧠 原装 Pi · 在线' : '🧠 原装 Pi';
+          badge.classList.remove('is-direct');
+        } else {
+          badge.textContent = '⚡ 内置直连';
+          badge.classList.add('is-direct');
+        }
+      }
+      $('btnModePiRpc')?.classList.toggle('is-active', mode === 'pi_rpc');
+      $('btnModeDirect')?.classList.toggle('is-active', mode !== 'pi_rpc');
+      if ($('piRpcPanel')) $('piRpcPanel').hidden = mode !== 'pi_rpc';
+      if ($('directEndpointSection')) $('directEndpointSection').hidden = mode === 'pi_rpc';
+
+      const dot = $('piHealthDot');
+      const detailEl = $('piRpcDetailText');
+      if (dot) {
+        if (piStatus?.available) {
+          dot.textContent = piStatus.running ? '已在线常驻' : '本机可用';
+          dot.classList.remove('is-off');
+        } else {
+          dot.textContent = '未检测到 Pi';
+          dot.classList.add('is-off');
+        }
+      }
+      if (detailEl) {
+        if (!piStatus?.available) {
+          detailEl.textContent = `未检测到本机 Pi CLI：${piStatus?.error || '请切换为内置轻量直连'}`;
+        } else {
+          const parts = ['已物理隔离 bash/edit/write 代码工具，保留全部扩展与联网考据'];
+          if (piStatus.activeModel) parts.push(`当前默认：${piStatus.activeModel}`);
+          if (piModels.length) parts.push(`共 ${piModels.length} 个模型`);
+          detailEl.textContent = parts.join(' · ');
+        }
+      }
+    }
+    async function syncPiModelsNow(silent = false) {
+      if (!silent && $('settingsStatusText')) $('settingsStatusText').textContent = '正在唤醒本机 Pi 并同步分组模型…';
+      try {
+        const res = await api('pi/models');
+        piModels = Array.isArray(res.piModels) ? res.piModels : [];
+        if (res.pi) piStatus = res.pi;
+        const pref = settings?.defaultModel && settings.defaultModel.includes('/') ? settings.defaultModel : (res.activeModel || settings?.defaultModel);
+        populateModelSelects(res.models, pref, piModels);
+        syncPiRuntimeUI();
+        if (!silent && $('settingsStatusText')) {
+          $('settingsStatusText').textContent = `已从本机 Pi 同步 ${piModels.length} 个分组模型`;
+        }
+      } catch (err) {
+        if (!silent && $('settingsStatusText')) {
+          $('settingsStatusText').textContent = `同步本机 Pi 模型失败：${err.message || err}`;
+        }
       }
     }
     function renderPresetSelect(activeName) {
@@ -1372,8 +2161,15 @@
     async function loadSettings() {
       const [res, pres] = await Promise.all([api('settings'), api('presets').catch(() => ({ presets: [] }))]);
       settings = res.settings || {};
+      effectiveRuntimeMode = res.effectiveRuntimeMode || settings.runtimeMode || 'direct';
+      selectedRuntimeMode = effectiveRuntimeMode;
+      if (res.pi) piStatus = res.pi;
       presets = pres.presets || [];
       populateModelSelects(settings.models, settings.defaultModel);
+      syncPiRuntimeUI();
+      if (effectiveRuntimeMode === 'pi_rpc' && !piModels.length) {
+        syncPiModelsNow(true);
+      }
       renderPresetSelect(settings.activePresetName || '');
       $('cfgProviderType').value = settings.providerType || 'openai';
       $('cfgBaseUrl').value = settings.baseUrl || '';
@@ -1384,6 +2180,7 @@
       $('cfgUserPersona').value = settings.userPersona || '';
       $('cfgStylePrompt').value = settings.stylePrompt || '';
       $('cfgZhuyinCodec').checked = !!settings.enableZhuyinCodec;
+      renderMemoryPanel();
     }
     function openSettings() {
       settingsModal.hidden = false;
@@ -1396,16 +2193,20 @@
     async function fetchUpstreamModels() {
       $('settingsStatusText').textContent = '正在拉取模型列表…';
       const res = await api('settings/models', {
+        runtimeMode: selectedRuntimeMode || effectiveRuntimeMode,
         providerType: $('cfgProviderType').value,
         baseUrl: $('cfgBaseUrl').value.trim(),
         apiKey: $('cfgApiKey').value.trim()
       });
-      populateModelSelects(res.models, $('cfgDefaultModel').value);
+      if (Array.isArray(res.piModels) && res.piModels.length) piModels = res.piModels;
+      populateModelSelects(res.models, $('cfgDefaultModel').value || res.activeModel);
+      syncPiRuntimeUI();
       $('settingsStatusText').textContent = `已拉取 ${res.models?.length || 0} 个模型`;
     }
     async function saveSettingsForm() {
       const currentModels = [...$('cfgDefaultModel').options].map(o => o.value);
       const payload = {
+        runtimeMode: selectedRuntimeMode || effectiveRuntimeMode || 'direct',
         providerType: $('cfgProviderType').value,
         baseUrl: $('cfgBaseUrl').value.trim(),
         apiKey: $('cfgApiKey').value.trim(),
@@ -1416,11 +2217,19 @@
         userPersona: $('cfgUserPersona').value,
         activePresetName: $('cfgPresetSelect').value,
         stylePrompt: $('cfgStylePrompt').value,
-        enableZhuyinCodec: $('cfgZhuyinCodec').checked
+        enableZhuyinCodec: $('cfgZhuyinCodec').checked,
+        magicContextEnabled: settings?.magicContextEnabled ?? true,
+        hotWindowTurns: settings?.hotWindowTurns || 30,
+        rollupChunkTurns: settings?.rollupChunkTurns || 20,
+        summaryModel: settings?.summaryModel || ''
       };
       const res = await api('settings', payload);
       settings = res.settings;
+      effectiveRuntimeMode = res.effectiveRuntimeMode || payload.runtimeMode;
+      selectedRuntimeMode = effectiveRuntimeMode;
+      if (res.pi) piStatus = res.pi;
       populateModelSelects(settings.models, settings.defaultModel);
+      syncPiRuntimeUI();
       $('settingsStatusText').textContent = '设置已保存';
       setTimeout(closeSettings, 350);
     }
@@ -1445,6 +2254,11 @@
       }
       const text = String(content ?? '').trim();
       if ((!text && !regenerate && !triggerExisting) || !active) return;
+
+      // Auto-sync unapplied scratch prompt edits before dispatching turn (even if drawer was collapsed)
+      if ($('scratchPromptInput') && ($('scratchPromptInput').value || '').trim() !== String(active.scratchPrompt || '').trim()) {
+        await saveScratchPrompt(true);
+      }
 
       sending = true;
       abortCtrl = new AbortController();
@@ -1531,6 +2345,12 @@
               prevVars = currVars;
               try { currVars = objectJSON(ev.varsJson); } catch {}
               diff();
+            } else if (ev.type === 'chapter_rollup' && ev.chapter) {
+              const existC = sessionChapters.findIndex(c => c.id === ev.chapter.id);
+              if (existC !== -1) sessionChapters[existC] = ev.chapter;
+              else sessionChapters.push(ev.chapter);
+              renderMemoryPanel();
+              showToast(`📖 已自动冰封归档第 ${ev.chapter.chapterIndex} 章：「${ev.chapter.title}」`);
             } else if (ev.type === 'delta' && ev.delta) {
               ensureAssistantRow();
               streamedRaw += ev.delta;
@@ -1551,6 +2371,7 @@
               // Fetch latest turns so newly created user turn IDs are synced cleanly
               const refreshed = await api(`sessions/detail?id=${encodeURIComponent(id)}`).catch(() => null);
               if (refreshed?.turns) turns = refreshed.turns;
+              if (Array.isArray(refreshed?.chapters)) sessionChapters = refreshed.chapters;
               $('messageList').replaceChildren();
               canvasItems = [];
               activeCanvasIdx = 0;
@@ -1566,6 +2387,7 @@
               }
               active.updatedAt = ev.turn.createdAt || Date.now();
               upsert(active);
+              renderMemoryPanel();
               tree();
               bottom();
               if ($('cacheStatusBadge').textContent.startsWith('思考')) $('cacheStatusBadge').textContent = '已完成';
@@ -1822,6 +2644,18 @@
       });
     }
     for (const id of ['btnNewThread', 'btnOpenLibrary', 'btnEmptyPickCard']) on(id, 'click', () => openModal());
+    for (const id of ['btnNewScratch', 'btnEmptyScratch']) on(id, 'click', () => createScratch());
+    on('btnToggleScratchPrompt', 'click', () => toggleScratchDrawer());
+    on('btnSaveScratchPrompt', 'click', () => saveScratchPrompt(false));
+    on('btnCloseScratchPrompt', 'click', () => toggleScratchDrawer(false));
+    on('btnPromoteSession', 'click', promoteActiveSession);
+    on('btnResetEphemeral', 'click', resetActiveEphemeral);
+    window.addEventListener('keydown', e => {
+      if (e.altKey && lower(e.key) === 'n') {
+        e.preventDefault();
+        run(createScratch);
+      }
+    });
     for (const id of ['btnImportDir', 'btnEmptyScanDir', 'btnPickFolder']) on(id, 'click', pickFolder);
     for (const id of ['btnImportFiles', 'btnEmptyPickFiles', 'btnPickFiles']) on(id, 'click', pickFiles);
     on('fallbackFileInput', 'change', e => { const files = e.target.files; run(() => uploadFileList(files)); e.target.value = ''; });
@@ -1851,6 +2685,19 @@
     on('modalCloseBtn', 'click', closeModal);
     modal.addEventListener('click', e => { if (e.target === modal) closeModal(); });
     on('btnOpenSettings', 'click', openSettings);
+    on('piRuntimeBadge', 'click', openSettings);
+    on('btnModePiRpc', 'click', () => {
+      selectedRuntimeMode = 'pi_rpc';
+      syncPiRuntimeUI();
+      if (!piModels.length) run(() => syncPiModelsNow(false));
+      else populateModelSelects(settings?.models, settings?.defaultModel, piModels);
+    });
+    on('btnModeDirect', 'click', () => {
+      selectedRuntimeMode = 'direct';
+      syncPiRuntimeUI();
+      populateModelSelects(settings?.models, settings?.defaultModel, null);
+    });
+    on('btnSyncPiModels', 'click', () => syncPiModelsNow(false));
     on('settingsCloseBtn', 'click', closeSettings);
     settingsModal.addEventListener('click', e => { if (e.target === settingsModal) closeSettings(); });
     on('btnFetchModels', 'click', fetchUpstreamModels);
@@ -1882,6 +2729,26 @@
     on('sidebarSearch', 'input', tree);
     on('libSearchInput', 'input', applyFilter);
     on('loreFilterInput', 'input', lore);
+    on('btnResetAllLore', 'click', () => persistLoreOverrides({}, '已恢复本局全部世界书词条为原卡默认'));
+    on('btnMagicToggle', 'click', toggleMagicContext);
+    on('btnSaveMagicCfg', 'click', saveMagicContextCfg);
+    on('btnRollupNow', 'click', rollupNow);
+    on('btnMemFlashTest', 'click', runFlashbackPreview);
+    $('memFlashQuery')?.addEventListener('keydown', e => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        run(runFlashbackPreview);
+      }
+    });
+    document.querySelectorAll('#panelInspector .subtab-btn').forEach(btn => {
+      btn.addEventListener('click', () => setInspectorSubTab(btn.dataset.subtab));
+    });
+    document.querySelectorAll('#loreModeFilters .lore-pill').forEach(btn => {
+      btn.addEventListener('click', () => {
+        loreModeFilter = btn.dataset.loreFilter || 'all';
+        lore();
+      });
+    });
     on('btnApplyVars', 'click', saveVars);
     on('btnPrevGreeting', 'click', () => switchGreeting(-1));
     on('btnNextGreeting', 'click', () => switchGreeting(1));

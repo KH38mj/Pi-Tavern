@@ -22,6 +22,7 @@ import (
 	"github.com/pi-tavern/pi-tavern/internal/card"
 	"github.com/pi-tavern/pi-tavern/internal/lorevm"
 	"github.com/pi-tavern/pi-tavern/internal/macros"
+	"github.com/pi-tavern/pi-tavern/internal/pirpc"
 	"github.com/pi-tavern/pi-tavern/internal/store"
 )
 
@@ -58,9 +59,14 @@ func NewHandler(st *store.Store) http.Handler {
 func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 	eng := agent.NewEngine(st)
 	managedCardsDir := ""
+	var piCli *pirpc.Client
 	if opts.DataDir != "" {
 		managedCardsDir = filepath.Join(opts.DataDir, "cards")
 		_ = os.MkdirAll(managedCardsDir, 0755)
+		if cli, err := pirpc.NewClient(opts.DataDir); err == nil {
+			piCli = cli
+			eng.SetPiClient(piCli)
+		}
 	}
 
 	// Auto-sync managed cards dir + previously added watched_dirs in background on boot
@@ -320,6 +326,21 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing id"})
 			return
 		}
+		if id == store.ScratchCardID {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"card": &card.ParsedCard{
+					Summary: card.CardSummary{
+						ID:   store.ScratchCardID,
+						Name: store.ScratchActiveName,
+					},
+				},
+				"greetings":        []string{},
+				"worldbookEntries": []card.LoreEntrySummary{},
+				"hasAvatar":        false,
+				"isScratch":        true,
+			})
+			return
+		}
 		filePath, err := st.GetCardPath(r.Context(), id)
 		if err != nil {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "card not found"})
@@ -357,13 +378,69 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		})
 	})
 
+	mux.HandleFunc("GET /api/pi/status", func(w http.ResponseWriter, r *http.Request) {
+		cfg, _ := st.GetSettings(r.Context(), false)
+		eff := "direct"
+		if eng.UsePiRPC(cfg) {
+			eff = "pi_rpc"
+		}
+		var status any
+		if piCli != nil {
+			status = piCli.GetStatus(r.Context())
+		} else {
+			status = map[string]any{"available": false, "error": "piClient disabled"}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"pi":                   status,
+			"effectiveRuntimeMode": eff,
+		})
+	})
+
+	mux.HandleFunc("GET /api/pi/models", func(w http.ResponseWriter, r *http.Request) {
+		if piCli == nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "本机 Pi RPC 未初始化"})
+			return
+		}
+		models, activeModel, err := piCli.ListModels(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		stInfo := piCli.GetStatus(r.Context())
+		if activeModel != "" {
+			stInfo.ActiveModel = activeModel
+		}
+		flat := make([]string, 0, len(models))
+		for _, m := range models {
+			flat = append(flat, m.ID)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"piModels":    models,
+			"models":      flat,
+			"activeModel": activeModel,
+			"pi":          stInfo,
+		})
+	})
+
 	mux.HandleFunc("GET /api/settings", func(w http.ResponseWriter, r *http.Request) {
 		cfg, err := st.GetSettings(r.Context(), false)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"settings": cfg})
+		eff := "direct"
+		if eng.UsePiRPC(cfg) {
+			eff = "pi_rpc"
+		}
+		var status any
+		if piCli != nil {
+			status = piCli.GetStatus(r.Context())
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"settings":             cfg,
+			"effectiveRuntimeMode": eff,
+			"pi":                   status,
+		})
 	})
 
 	mux.HandleFunc("POST /api/settings", func(w http.ResponseWriter, r *http.Request) {
@@ -377,13 +454,56 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"settings": saved})
+		eff := "direct"
+		if eng.UsePiRPC(saved) {
+			eff = "pi_rpc"
+		}
+		var status any
+		if piCli != nil {
+			status = piCli.GetStatus(r.Context())
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"settings":             saved,
+			"effectiveRuntimeMode": eff,
+			"pi":                   status,
+		})
 	})
 
 	mux.HandleFunc("POST /api/settings/models", func(w http.ResponseWriter, r *http.Request) {
 		var probe store.AppSettings
 		_ = json.NewDecoder(r.Body).Decode(&probe)
 		stored, _ := st.GetSettings(r.Context(), true)
+		if probe.RuntimeMode == "" {
+			probe.RuntimeMode = stored.RuntimeMode
+		}
+		if eng.UsePiRPC(probe) && piCli != nil {
+			piModels, activeModel, err := piCli.ListModels(r.Context())
+			if err != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+				return
+			}
+			models := make([]string, 0, len(piModels))
+			for _, m := range piModels {
+				models = append(models, m.ID)
+			}
+			stInfo := piCli.GetStatus(r.Context())
+			if activeModel != "" {
+				stInfo.ActiveModel = activeModel
+			}
+			stored.Models = models
+			if activeModel != "" && (strings.TrimSpace(stored.DefaultModel) == "" || stored.DefaultModel == "gemini-4-carbon") {
+				stored.DefaultModel = activeModel
+			} else if len(models) > 0 && strings.TrimSpace(stored.DefaultModel) == "" {
+				stored.DefaultModel = models[0]
+			}
+			_, _ = st.SaveSettings(r.Context(), stored)
+			writeJSON(w, http.StatusOK, map[string]any{
+				"models":      models,
+				"piModels":    piModels,
+				"activeModel": activeModel,
+			})
+			return
+		}
 		if strings.TrimSpace(probe.BaseURL) == "" {
 			probe.BaseURL = stored.BaseURL
 		}
@@ -477,12 +597,43 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			CardID        string `json:"cardId"`
 			Title         string `json:"title"`
 			GreetingIndex int    `json:"greetingIndex"`
+			Ephemeral     *bool  `json:"ephemeral"`
+			ScratchPrompt string `json:"scratchPrompt"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.CardID) == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing cardId"})
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid payload"})
 			return
 		}
-		filePath, err := st.GetCardPath(r.Context(), req.CardID)
+		cardID := strings.TrimSpace(req.CardID)
+		if cardID == "" || cardID == store.ScratchCardID {
+			isEph := true
+			if req.Ephemeral != nil {
+				isEph = *req.Ephemeral
+			}
+			title := strings.TrimSpace(req.Title)
+			if title == "" {
+				title = "灵感随手聊"
+			}
+			var sess *store.Session
+			var err error
+			if isEph {
+				sess, err = st.CreateEphemeralSession(r.Context(), store.EphemeralPrefix+newShortID(), store.ScratchCardID, store.ScratchActiveName, title, "", "{}", req.ScratchPrompt)
+			} else {
+				sess, err = st.CreateSession(r.Context(), newShortID(), store.ScratchCardID, title, "", "{}")
+				if err == nil && strings.TrimSpace(req.ScratchPrompt) != "" {
+					sess, _ = st.UpdateSessionScratchPrompt(r.Context(), sess.ID, req.ScratchPrompt, "")
+				}
+			}
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			turns, _ := st.ListTurns(r.Context(), sess.ID)
+			writeJSON(w, http.StatusOK, map[string]any{"session": sess, "turns": turns})
+			return
+		}
+
+		filePath, err := st.GetCardPath(r.Context(), cardID)
 		if err != nil {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "card not found"})
 			return
@@ -509,9 +660,14 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			}
 			opening = greetings[idx]
 		}
+		isEph := req.Ephemeral != nil && *req.Ephemeral
 		title := strings.TrimSpace(req.Title)
 		if title == "" {
-			title = fmt.Sprintf("开场白 #%d", req.GreetingIndex+1)
+			if isEph {
+				title = fmt.Sprintf("无痕试玩 #%d", req.GreetingIndex+1)
+			} else {
+				title = fmt.Sprintf("开场白 #%d", req.GreetingIndex+1)
+			}
 		}
 		initVarsJSON := "{}"
 		var initMap map[string]any
@@ -534,13 +690,139 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			}
 			opening = macros.SubstituteParams(opening, env)
 		}
-		sess, err := st.CreateSession(r.Context(), newShortID(), req.CardID, title, opening, initVarsJSON)
+		var sess *store.Session
+		if isEph {
+			sess, err = st.CreateEphemeralSession(r.Context(), store.EphemeralPrefix+newShortID(), cardID, parsed.Summary.Name, title, opening, initVarsJSON, req.ScratchPrompt)
+		} else {
+			sess, err = st.CreateSession(r.Context(), newShortID(), cardID, title, opening, initVarsJSON)
+		}
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
 		turns, _ := st.ListTurns(r.Context(), sess.ID)
 		writeJSON(w, http.StatusOK, map[string]any{"session": sess, "turns": turns})
+	})
+
+	mux.HandleFunc("POST /api/sessions/promote", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			SessionID string `json:"sessionId"`
+			Title     string `json:"title"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.SessionID) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing sessionId"})
+			return
+		}
+		sess, turns, err := st.PromoteSession(r.Context(), req.SessionID, newShortID(), req.Title)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"session": sess, "turns": turns})
+	})
+
+	mux.HandleFunc("POST /api/sessions/reset", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			SessionID     string `json:"sessionId"`
+			GreetingIndex int    `json:"greetingIndex"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.SessionID) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing sessionId"})
+			return
+		}
+		curr, err := st.GetSession(r.Context(), req.SessionID)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "session not found"})
+			return
+		}
+		if !store.IsEphemeralSession(curr.ID) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "only ephemeral sessions support reset"})
+			return
+		}
+		opening := ""
+		initVarsJSON := "{}"
+		if curr.CardID != store.ScratchCardID {
+			if filePath, err := st.GetCardPath(r.Context(), curr.CardID); err == nil {
+				if parsed, err := card.ParseFile(filePath); err == nil {
+					greetings := make([]string, 0, 1+len(parsed.AltGreetings))
+					if strings.TrimSpace(parsed.FirstMessage) != "" {
+						greetings = append(greetings, parsed.FirstMessage)
+					}
+					for _, g := range parsed.AltGreetings {
+						if strings.TrimSpace(g) != "" {
+							greetings = append(greetings, g)
+						}
+					}
+					if len(greetings) > 0 {
+						idx := req.GreetingIndex
+						if idx < 0 || idx >= len(greetings) {
+							idx = 0
+						}
+						opening = greetings[idx]
+					}
+					var initMap map[string]any
+					if m, ok := lorevm.BuildInitialSessionVars(parsed); ok {
+						initMap = m
+						if b, err := json.Marshal(initMap); err == nil {
+							initVarsJSON = string(b)
+						}
+					}
+					if opening != "" {
+						cfg, _ := st.GetSettings(r.Context(), false)
+						uName := strings.TrimSpace(cfg.UserName)
+						if uName == "" {
+							uName = "Player"
+						}
+						opening = macros.SubstituteParams(opening, &macros.Env{
+							UserName: uName,
+							CharName: parsed.Summary.Name,
+							Vars:     initMap,
+						})
+					}
+				}
+			}
+		}
+		sess, turns, err := st.ResetEphemeralSession(r.Context(), curr.ID, opening, initVarsJSON)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"session": sess, "turns": turns})
+	})
+
+	mux.HandleFunc("POST /api/sessions/scratch-prompt", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			SessionID     string `json:"sessionId"`
+			ScratchPrompt string `json:"scratchPrompt"`
+			Title         string `json:"title"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.SessionID) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing sessionId"})
+			return
+		}
+		sess, err := st.UpdateSessionScratchPrompt(r.Context(), req.SessionID, req.ScratchPrompt, req.Title)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"session": sess})
+	})
+
+	mux.HandleFunc("POST /api/sessions/lore-overrides", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			SessionID         string `json:"sessionId"`
+			LoreOverridesJSON string `json:"loreOverridesJson"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.SessionID) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing sessionId"})
+			return
+		}
+		sess, err := st.UpdateSessionLoreOverrides(r.Context(), req.SessionID, req.LoreOverridesJSON)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "session": sess})
 	})
 
 	mux.HandleFunc("GET /api/sessions/detail", func(w http.ResponseWriter, r *http.Request) {
@@ -572,7 +854,119 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"session": sess, "turns": turns})
+		chapters, _ := st.ListSessionChapters(r.Context(), id)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"session":  sess,
+			"turns":    turns,
+			"chapters": chapters,
+		})
+	})
+
+	mux.HandleFunc("GET /api/sessions/chapters", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimSpace(r.URL.Query().Get("id"))
+		if id == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing id"})
+			return
+		}
+		chapters, err := st.ListSessionChapters(r.Context(), id)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		turns, _ := st.ListTurns(r.Context(), id)
+		cfg, _ := st.GetSettings(r.Context(), false)
+		coldCut := 0
+		if cfg.MagicContextEnabled {
+			coldCut = store.ComputeColdCutIndex(len(turns), chapters, cfg.HotWindowTurns)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"chapters":    chapters,
+			"totalTurns":  len(turns),
+			"coldCutIdx":  coldCut,
+			"hotTurns":    len(turns) - coldCut,
+			"magicConfig": map[string]any{"enabled": cfg.MagicContextEnabled, "hotWindowTurns": cfg.HotWindowTurns, "rollupChunkTurns": cfg.RollupChunkTurns},
+		})
+	})
+
+	mux.HandleFunc("POST /api/sessions/chapters/rollup", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			SessionID string `json:"sessionId"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.SessionID) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing sessionId"})
+			return
+		}
+		ch, err := eng.RollupSessionChapter(r.Context(), req.SessionID, true)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		chapters, _ := st.ListSessionChapters(r.Context(), req.SessionID)
+		writeJSON(w, http.StatusOK, map[string]any{"chapter": ch, "chapters": chapters})
+	})
+
+	mux.HandleFunc("POST /api/sessions/chapters/update", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			SessionID string `json:"sessionId"`
+			ChapterID int64  `json:"chapterId"`
+			Title     string `json:"title"`
+			Summary   string `json:"summary"`
+			StateNote string `json:"stateNote"`
+			Hooks     string `json:"hooks"`
+			Pinned    bool   `json:"pinned"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.SessionID) == "" || req.ChapterID <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid payload"})
+			return
+		}
+		ch, err := st.UpdateSessionChapter(r.Context(), req.SessionID, req.ChapterID, req.Title, req.Summary, req.StateNote, req.Hooks, req.Pinned)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		chapters, _ := st.ListSessionChapters(r.Context(), req.SessionID)
+		writeJSON(w, http.StatusOK, map[string]any{"chapter": ch, "chapters": chapters})
+	})
+
+	mux.HandleFunc("POST /api/sessions/chapters/delete", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			SessionID string `json:"sessionId"`
+			ChapterID int64  `json:"chapterId"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.SessionID) == "" || req.ChapterID <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid payload"})
+			return
+		}
+		if err := st.DeleteSessionChapter(r.Context(), req.SessionID, req.ChapterID); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		chapters, _ := st.ListSessionChapters(r.Context(), req.SessionID)
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "chapters": chapters})
+	})
+
+	mux.HandleFunc("POST /api/sessions/chapters/flashback", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			SessionID string `json:"sessionId"`
+			Query     string `json:"query"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.SessionID) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing sessionId"})
+			return
+		}
+		turns, err := st.ListTurns(r.Context(), req.SessionID)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		chapters, _ := st.ListSessionChapters(r.Context(), req.SessionID)
+		coldCut := store.ComputeColdCutIndex(len(turns), chapters, 0)
+		if coldCut <= 0 {
+			// Allow testing BM25 retrieval across all turns even before first chapter freeze!
+			coldCut = len(turns)
+		}
+		hits := store.SearchColdTurns(turns, coldCut, req.Query, 3)
+		writeJSON(w, http.StatusOK, map[string]any{"hits": hits, "coldCutIdx": coldCut})
 	})
 
 	mux.HandleFunc("POST /api/sessions/turn", func(w http.ResponseWriter, r *http.Request) {

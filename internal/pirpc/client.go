@@ -1,0 +1,1046 @@
+package pirpc
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// HistoryMsg matches Pi's AgentMessage wire format for user/assistant history injection.
+type HistoryMsg struct {
+	Role      string `json:"role"`
+	Content   any    `json:"content"`
+	Timestamp int64  `json:"timestamp"`
+	// Required fields on AssistantMessage so Pi provider adapters accept replayed history cleanly
+	API        string         `json:"api,omitempty"`
+	Provider   string         `json:"provider,omitempty"`
+	Model      string         `json:"model,omitempty"`
+	StopReason string         `json:"stopReason,omitempty"`
+	Usage      map[string]any `json:"usage,omitempty"`
+}
+
+func NewUserHistoryMsg(text string, tsMillis int64) HistoryMsg {
+	if tsMillis <= 0 {
+		tsMillis = time.Now().UnixMilli()
+	}
+	return HistoryMsg{
+		Role:      "user",
+		Content:   text,
+		Timestamp: tsMillis,
+	}
+}
+
+func NewAssistantHistoryMsg(text string, tsMillis int64) HistoryMsg {
+	if tsMillis <= 0 {
+		tsMillis = time.Now().UnixMilli()
+	}
+	return HistoryMsg{
+		Role:       "assistant",
+		Content:    []map[string]any{{"type": "text", "text": text}},
+		API:        "openai-completions",
+		Provider:   "tavern",
+		Model:      "history",
+		StopReason: "stop",
+		Timestamp:  tsMillis,
+		Usage: map[string]any{
+			"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0,
+			"cost": map[string]any{"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0},
+		},
+	}
+}
+
+type TurnContext struct {
+	Active          bool         `json:"active"`
+	SystemPrompt    string       `json:"systemPrompt"`
+	HistoryMessages []HistoryMsg `json:"historyMessages"`
+	TailContext     string       `json:"tailContext"`
+	HasCardLore     bool         `json:"hasCardLore"`
+	HasMVU          bool         `json:"hasMVU"`
+	HasRecall       bool         `json:"hasRecall"`
+}
+
+type ToolHandlers struct {
+	OnCardLore      func(query string) (string, error)
+	OnUpdateVars    func(updates map[string]any) (string, error)
+	OnRecallHistory func(startFloor, endFloor int, query string) (string, error)
+}
+
+type ModelInfo struct {
+	ID            string   `json:"id"`            // "<provider>/<modelId>"
+	Provider      string   `json:"provider"`      // e.g. "ayori基米", "one"
+	ModelID       string   `json:"modelId"`       // raw model ID
+	Name          string   `json:"name"`          // display label
+	ContextWindow int      `json:"contextWindow"` // declared context window
+	Reasoning     bool     `json:"reasoning"`
+	Input         []string `json:"input,omitempty"`
+}
+
+type Status struct {
+	Available    bool   `json:"available"`
+	Running      bool   `json:"running"`
+	AgentDir     string `json:"agentDir"`
+	Launcher     string `json:"launcher"`
+	ActiveModel  string `json:"activeModel,omitempty"`
+	ErrorMessage string `json:"error,omitempty"`
+}
+
+type StreamCallbacks struct {
+	OnTextDelta     func(delta string)
+	OnThinkingDelta func(delta string)
+	OnToolStart     func(callID, name string, args map[string]any)
+	OnToolEnd       func(callID, name, resultText string, isErr bool)
+	OnUsage         func(promptTokens, cachedTokens, completionTokens int)
+}
+
+type TurnRequest struct {
+	Model           string
+	UserMessage     string
+	SystemPrompt    string
+	HistoryMessages []HistoryMsg
+	TailContext     string
+	HasCardLore     bool
+	HasMVU          bool
+	HasRecall       bool
+	Handlers        ToolHandlers
+	Callbacks       StreamCallbacks
+}
+
+type TurnResult struct {
+	FinalText        string
+	ThinkingText     string
+	PromptTokens     int
+	CachedTokens     int
+	CompletionTokens int
+	ActiveModel      string
+}
+
+type Client struct {
+	dataDir  string
+	extPath  string
+	agentDir string
+
+	bridgeSrv   *http.Server
+	bridgeURL   string
+	bridgeToken string
+
+	turnMu       sync.RWMutex
+	activeTurn   TurnContext
+	activeTools  ToolHandlers
+	streamActive bool
+	streamCB     StreamCallbacks
+	streamState  *runStreamState
+	settledCh    chan struct{}
+
+	procMu      sync.Mutex
+	runMu       sync.Mutex // serializes full turns on the shared RPC process
+	cmd         *exec.Cmd
+	stdin       io.WriteCloser
+	pendingMu   sync.Mutex
+	pendingResp map[string]chan rpcResponse
+	reqSeq      atomic.Int64
+	lastErr     string
+}
+
+type rpcResponse struct {
+	ID      string          `json:"id"`
+	Type    string          `json:"type"`
+	Command string          `json:"command"`
+	Success bool            `json:"success"`
+	Error   string          `json:"error"`
+	Data    json.RawMessage `json:"data"`
+}
+
+type runStreamState struct {
+	mu               sync.Mutex
+	currentMsgText   strings.Builder
+	finalAssistant   string
+	thinkingBuf      strings.Builder
+	promptTokens     int
+	cachedTokens     int
+	completionTokens int
+	errMsg           string
+}
+
+func NewClient(dataDir string) (*Client, error) {
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		return nil, err
+	}
+	extPath := filepath.Join(dataDir, "tavern-rpc-bridge.ts")
+	if err := os.WriteFile(extPath, []byte(BridgeExtensionTS), 0o644); err != nil {
+		return nil, fmt.Errorf("write tavern-rpc-bridge.ts: %w", err)
+	}
+
+	tokBytes := make([]byte, 16)
+	_, _ = rand.Read(tokBytes)
+	c := &Client{
+		dataDir:     dataDir,
+		extPath:     extPath,
+		agentDir:    resolvePiAgentDir(),
+		bridgeToken: hex.EncodeToString(tokBytes),
+		pendingResp: make(map[string]chan rpcResponse),
+	}
+	if err := c.startBridgeHTTP(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func resolvePiAgentDir() string {
+	if env := strings.TrimSpace(os.Getenv("PI_CODING_AGENT_DIR")); env != "" {
+		return env
+	}
+	home, _ := os.UserHomeDir()
+	if home != "" {
+		return filepath.Join(home, ".pi", "agent")
+	}
+	return ""
+}
+
+// DiscoverPiCommand finds the cleanest way to invoke the user's installed `pi` CLI
+// without spawning an extra cmd.exe console window on Windows.
+func DiscoverPiCommand() (bin string, baseArgs []string, display string, err error) {
+	if envBin := strings.TrimSpace(os.Getenv("PI_TAVERN_PI_BIN")); envBin != "" {
+		return envBin, nil, envBin, nil
+	}
+	// Prefer `node <global npm>/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js` on Windows
+	if nodePath, nErr := exec.LookPath("node"); nErr == nil {
+		var candidates []string
+		if appData := os.Getenv("APPDATA"); appData != "" {
+			candidates = append(candidates, filepath.Join(appData, "npm", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js"))
+		}
+		if home, hErr := os.UserHomeDir(); hErr == nil && home != "" {
+			candidates = append(candidates,
+				filepath.Join(home, "AppData", "Roaming", "npm", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js"),
+				filepath.Join(home, ".npm-global", "lib", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js"),
+			)
+		}
+		for _, cliJS := range candidates {
+			if st, sErr := os.Stat(cliJS); sErr == nil && !st.IsDir() {
+				return nodePath, []string{cliJS}, "node " + cliJS, nil
+			}
+		}
+	}
+	if runtime.GOOS == "windows" {
+		if p, lErr := exec.LookPath("pi.cmd"); lErr == nil {
+			return p, nil, p, nil
+		}
+	}
+	if p, lErr := exec.LookPath("pi"); lErr == nil {
+		return p, nil, p, nil
+	}
+	return "", nil, "", errors.New("未检测到本机安装的 pi CLI（@earendil-works/pi-coding-agent）")
+}
+
+func (c *Client) startBridgeHTTP() error {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return fmt.Errorf("listen bridge loopback: %w", err)
+	}
+	c.bridgeURL = "http://" + ln.Addr().String()
+
+	mux := http.NewServeMux()
+	authWrap := func(next http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer "+c.bridgeToken {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			next(w, r)
+		}
+	}
+
+	mux.HandleFunc("/turn-context", authWrap(func(w http.ResponseWriter, _ *http.Request) {
+		c.turnMu.RLock()
+		tc := c.activeTurn
+		c.turnMu.RUnlock()
+		_ = json.NewEncoder(w).Encode(tc)
+	}))
+
+	mux.HandleFunc("/tool/card_lore", authWrap(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Query string `json:"query"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		c.turnMu.RLock()
+		fn := c.activeTools.OnCardLore
+		c.turnMu.RUnlock()
+		if fn == nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "(当前会话未绑定角色卡世界书)"})
+			return
+		}
+		out, err := fn(body.Query)
+		if err != nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: " + err.Error(), "isError": true})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": out})
+	}))
+
+	mux.HandleFunc("/tool/update_vars", authWrap(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Updates map[string]any `json:"updates"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		c.turnMu.RLock()
+		fn := c.activeTools.OnUpdateVars
+		c.turnMu.RUnlock()
+		if fn == nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "{}"})
+			return
+		}
+		out, err := fn(body.Updates)
+		if err != nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: " + err.Error(), "isError": true})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": out})
+	}))
+
+	mux.HandleFunc("/tool/recall_history", authWrap(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			StartFloor int    `json:"start_floor"`
+			EndFloor   int    `json:"end_floor"`
+			Query      string `json:"query"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		c.turnMu.RLock()
+		fn := c.activeTools.OnRecallHistory
+		c.turnMu.RUnlock()
+		if fn == nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "(无已归档章节楼层)"})
+			return
+		}
+		out, err := fn(body.StartFloor, body.EndFloor, body.Query)
+		if err != nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: " + err.Error(), "isError": true})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": out})
+	}))
+
+	c.bridgeSrv = &http.Server{Handler: mux}
+	go func() { _ = c.bridgeSrv.Serve(ln) }()
+	return nil
+}
+
+func (c *Client) Close() {
+	c.procMu.Lock()
+	if c.stdin != nil {
+		_ = c.stdin.Close()
+		c.stdin = nil
+	}
+	if c.cmd != nil && c.cmd.Process != nil {
+		_ = c.cmd.Process.Kill()
+		c.cmd = nil
+	}
+	c.procMu.Unlock()
+	if c.bridgeSrv != nil {
+		_ = c.bridgeSrv.Close()
+	}
+}
+
+func (c *Client) GetStatus(ctx context.Context) Status {
+	_, _, display, err := DiscoverPiCommand()
+	st := Status{
+		Available: err == nil,
+		AgentDir:  c.agentDir,
+		Launcher:  display,
+	}
+	if err != nil {
+		st.ErrorMessage = err.Error()
+		return st
+	}
+	c.procMu.Lock()
+	running := c.cmd != nil && c.stdin != nil
+	lastErr := c.lastErr
+	c.procMu.Unlock()
+	st.Running = running
+	if lastErr != "" {
+		st.ErrorMessage = lastErr
+	}
+	if running {
+		if resp, rErr := c.sendCmd(ctx, map[string]any{"type": "get_state"}); rErr == nil && resp.Success {
+			var stateData struct {
+				Model *struct {
+					Provider string `json:"provider"`
+					ID       string `json:"id"`
+				} `json:"model"`
+			}
+			if json.Unmarshal(resp.Data, &stateData) == nil && stateData.Model != nil && stateData.Model.ID != "" {
+				st.ActiveModel = stateData.Model.Provider + "/" + stateData.Model.ID
+			}
+		}
+	}
+	return st
+}
+
+func (c *Client) ensureProcessLocked() error {
+	if c.cmd != nil && c.stdin != nil {
+		return nil
+	}
+	bin, baseArgs, _, err := DiscoverPiCommand()
+	if err != nil {
+		c.lastErr = err.Error()
+		return err
+	}
+	rpcWorkDir := filepath.Join(c.dataDir, "pi-rpc-cwd")
+	_ = os.MkdirAll(rpcWorkDir, 0o755)
+
+	args := append([]string{}, baseArgs...)
+	args = append(args,
+		"--mode", "rpc",
+		"--no-builtin-tools",
+		"--exclude-tools", "bash,read,edit,write,grep,find,ls,ask_question,ask_user_question,todo,subagent",
+		"--no-context-files",
+		"--sysprompt", "none",
+		"--no-session",
+		"-e", c.extPath,
+	)
+
+	cmd := exec.Command(bin, args...)
+	cmd.Dir = rpcWorkDir
+	cmd.Env = append(os.Environ(),
+		"PI_TAVERN_BRIDGE_URL="+c.bridgeURL,
+		"PI_TAVERN_BRIDGE_TOKEN="+c.bridgeToken,
+	)
+	hideConsoleWindow(cmd)
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
+
+	if err := cmd.Start(); err != nil {
+		c.lastErr = err.Error()
+		return fmt.Errorf("start pi --mode rpc: %w", err)
+	}
+	c.cmd = cmd
+	c.stdin = stdin
+	c.lastErr = ""
+
+	go c.readLoop(stdout, cmd, &stderrBuf)
+	return nil
+}
+
+func (c *Client) readLoop(stdout io.Reader, cmd *exec.Cmd, stderrBuf *bytes.Buffer) {
+	reader := bufio.NewReaderSize(stdout, 256*1024)
+	for {
+		line, err := reader.ReadBytes('\n')
+		if len(line) > 0 {
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) > 0 {
+				c.dispatchLine(trimmed)
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	_ = cmd.Wait()
+	errText := strings.TrimSpace(stderrBuf.String())
+
+	c.procMu.Lock()
+	if c.cmd == cmd {
+		c.cmd = nil
+		c.stdin = nil
+		if errText != "" {
+			c.lastErr = errText
+		}
+	}
+	c.procMu.Unlock()
+
+	c.pendingMu.Lock()
+	for id, ch := range c.pendingResp {
+		select {
+		case ch <- rpcResponse{ID: id, Type: "response", Success: false, Error: "pi rpc process exited: " + errText}:
+		default:
+		}
+		delete(c.pendingResp, id)
+	}
+	c.pendingMu.Unlock()
+
+	c.turnMu.Lock()
+	if c.settledCh != nil {
+		if c.streamState != nil && errText != "" {
+			c.streamState.mu.Lock()
+			if c.streamState.errMsg == "" {
+				c.streamState.errMsg = "pi rpc exited: " + errText
+			}
+			c.streamState.mu.Unlock()
+		}
+		close(c.settledCh)
+		c.settledCh = nil
+		c.streamActive = false
+	}
+	c.turnMu.Unlock()
+}
+
+func (c *Client) dispatchLine(raw []byte) {
+	var head struct {
+		ID   string `json:"id"`
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(raw, &head) != nil {
+		return
+	}
+
+	// Auto-cancel any unexpected interactive UI dialog requests from extensions so RPC never deadlocks
+	if head.Type == "extension_ui_request" && head.ID != "" {
+		var uiReq struct {
+			Method string `json:"method"`
+		}
+		_ = json.Unmarshal(raw, &uiReq)
+		// Fire-and-forget notify/setStatus need no reply; interactive select/confirm/input get cancelled cleanly
+		switch uiReq.Method {
+		case "select", "confirm", "input", "editor":
+			c.procMu.Lock()
+			if c.stdin != nil {
+				b, _ := json.Marshal(map[string]any{"type": "extension_ui_response", "id": head.ID, "cancelled": true})
+				_, _ = c.stdin.Write(append(b, '\n'))
+			}
+			c.procMu.Unlock()
+		}
+		return
+	}
+
+	if head.Type == "response" && head.ID != "" {
+		var resp rpcResponse
+		if json.Unmarshal(raw, &resp) == nil {
+			c.pendingMu.Lock()
+			ch, ok := c.pendingResp[head.ID]
+			if ok {
+				delete(c.pendingResp, head.ID)
+			}
+			c.pendingMu.Unlock()
+			if ok {
+				ch <- resp
+			}
+		}
+		return
+	}
+
+	c.turnMu.RLock()
+	active := c.streamActive
+	cb := c.streamCB
+	st := c.streamState
+	settledCh := c.settledCh
+	c.turnMu.RUnlock()
+	if !active || st == nil {
+		return
+	}
+
+	switch head.Type {
+	case "message_start":
+		var ev struct {
+			Message struct {
+				Role string `json:"role"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(raw, &ev) == nil && ev.Message.Role == "assistant" {
+			st.mu.Lock()
+			st.currentMsgText.Reset()
+			st.mu.Unlock()
+		}
+
+	case "message_update":
+		var ev struct {
+			Usage *struct {
+				Input     int `json:"input"`
+				Output    int `json:"output"`
+				CacheRead int `json:"cacheRead"`
+			} `json:"usage"`
+			AssistantMessageEvent struct {
+				Type  string `json:"type"`
+				Delta string `json:"delta"`
+			} `json:"assistantMessageEvent"`
+		}
+		if json.Unmarshal(raw, &ev) != nil {
+			return
+		}
+		if ev.Usage != nil && (ev.Usage.Input > 0 || ev.Usage.Output > 0 || ev.Usage.CacheRead > 0) {
+			st.mu.Lock()
+			st.promptTokens = ev.Usage.Input + ev.Usage.CacheRead
+			st.cachedTokens = ev.Usage.CacheRead
+			st.completionTokens = ev.Usage.Output
+			pTok, cTok, oTok := st.promptTokens, st.cachedTokens, st.completionTokens
+			st.mu.Unlock()
+			if cb.OnUsage != nil {
+				cb.OnUsage(pTok, cTok, oTok)
+			}
+		}
+		switch ev.AssistantMessageEvent.Type {
+		case "text_delta":
+			if ev.AssistantMessageEvent.Delta != "" {
+				st.mu.Lock()
+				st.currentMsgText.WriteString(ev.AssistantMessageEvent.Delta)
+				st.mu.Unlock()
+				if cb.OnTextDelta != nil {
+					cb.OnTextDelta(ev.AssistantMessageEvent.Delta)
+				}
+			}
+		case "thinking_delta":
+			if ev.AssistantMessageEvent.Delta != "" {
+				st.mu.Lock()
+				st.thinkingBuf.WriteString(ev.AssistantMessageEvent.Delta)
+				st.mu.Unlock()
+				if cb.OnThinkingDelta != nil {
+					cb.OnThinkingDelta(ev.AssistantMessageEvent.Delta)
+				}
+			}
+		}
+
+	case "message_end":
+		var ev struct {
+			Message struct {
+				Role         string `json:"role"`
+				StopReason   string `json:"stopReason"`
+				ErrorMessage string `json:"errorMessage"`
+				Usage        *struct {
+					Input     int `json:"input"`
+					Output    int `json:"output"`
+					CacheRead int `json:"cacheRead"`
+				} `json:"usage"`
+				Content []struct {
+					Type     string `json:"type"`
+					Text     string `json:"text"`
+					Thinking string `json:"thinking"`
+				} `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(raw, &ev) == nil && ev.Message.Role == "assistant" {
+			var authoritative strings.Builder
+			for _, part := range ev.Message.Content {
+				if part.Type == "text" {
+					authoritative.WriteString(part.Text)
+				}
+			}
+			st.mu.Lock()
+			if ev.Message.Usage != nil && (ev.Message.Usage.Input > 0 || ev.Message.Usage.Output > 0 || ev.Message.Usage.CacheRead > 0) {
+				st.promptTokens = ev.Message.Usage.Input + ev.Message.Usage.CacheRead
+				st.cachedTokens = ev.Message.Usage.CacheRead
+				st.completionTokens = ev.Message.Usage.Output
+			}
+			txt := authoritative.String()
+			if txt == "" {
+				txt = st.currentMsgText.String()
+			}
+			if txt != "" {
+				// Keep latest assistant response text (or concatenate cleanly across tool steps)
+				if st.finalAssistant != "" && !strings.HasSuffix(st.finalAssistant, "\n") {
+					st.finalAssistant += "\n"
+				}
+				st.finalAssistant += txt
+			}
+			if ev.Message.StopReason == "error" && ev.Message.ErrorMessage != "" {
+				st.errMsg = ev.Message.ErrorMessage
+			}
+			pTok, cTok, oTok := st.promptTokens, st.cachedTokens, st.completionTokens
+			st.mu.Unlock()
+			if cb.OnUsage != nil && (pTok > 0 || oTok > 0) {
+				cb.OnUsage(pTok, cTok, oTok)
+			}
+		}
+
+	case "tool_execution_start":
+		var ev struct {
+			ToolCallID string         `json:"toolCallId"`
+			ToolName   string         `json:"toolName"`
+			Args       map[string]any `json:"args"`
+		}
+		if json.Unmarshal(raw, &ev) == nil && cb.OnToolStart != nil {
+			cb.OnToolStart(ev.ToolCallID, ev.ToolName, ev.Args)
+		}
+
+	case "tool_execution_end":
+		var ev struct {
+			ToolCallID string `json:"toolCallId"`
+			ToolName   string `json:"toolName"`
+			IsError    bool   `json:"isError"`
+			Result     struct {
+				Content []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+		}
+		if json.Unmarshal(raw, &ev) == nil && cb.OnToolEnd != nil {
+			var sb strings.Builder
+			for _, p := range ev.Result.Content {
+				if p.Type == "text" && p.Text != "" {
+					if sb.Len() > 0 {
+						sb.WriteByte('\n')
+					}
+					sb.WriteString(p.Text)
+				}
+			}
+			cb.OnToolEnd(ev.ToolCallID, ev.ToolName, sb.String(), ev.IsError)
+		}
+
+	case "agent_settled":
+		c.turnMu.Lock()
+		if c.settledCh == settledCh && c.settledCh != nil {
+			close(c.settledCh)
+			c.settledCh = nil
+			c.streamActive = false
+		}
+		c.turnMu.Unlock()
+	}
+}
+
+func (c *Client) sendCmd(ctx context.Context, payload map[string]any) (rpcResponse, error) {
+	c.procMu.Lock()
+	if err := c.ensureProcessLocked(); err != nil {
+		c.procMu.Unlock()
+		return rpcResponse{}, err
+	}
+	id := fmt.Sprintf("pt-%d", c.reqSeq.Add(1))
+	payload["id"] = id
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		c.procMu.Unlock()
+		return rpcResponse{}, err
+	}
+	ch := make(chan rpcResponse, 1)
+	c.pendingMu.Lock()
+	c.pendingResp[id] = ch
+	c.pendingMu.Unlock()
+
+	_, wErr := c.stdin.Write(append(raw, '\n'))
+	c.procMu.Unlock()
+	if wErr != nil {
+		c.pendingMu.Lock()
+		delete(c.pendingResp, id)
+		c.pendingMu.Unlock()
+		return rpcResponse{}, wErr
+	}
+
+	select {
+	case resp := <-ch:
+		return resp, nil
+	case <-ctx.Done():
+		c.pendingMu.Lock()
+		delete(c.pendingResp, id)
+		c.pendingMu.Unlock()
+		return rpcResponse{}, ctx.Err()
+	}
+}
+
+// ListModels returns the union of all models registered in `pi --mode rpc` AND all profile
+// groups stored in `~/.pi/agent/provider-profiles.json` (read-only), formatted as `<provider>/<modelId>`.
+func (c *Client) ListModels(ctx context.Context) ([]ModelInfo, string, error) {
+	cmdCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+
+	var out []ModelInfo
+	seen := make(map[string]int)
+
+	addModel := func(m ModelInfo) {
+		if m.Provider == "" || m.ModelID == "" {
+			return
+		}
+		m.ID = m.Provider + "/" + m.ModelID
+		if m.Name == "" {
+			m.Name = m.ModelID
+		}
+		if idx, ok := seen[m.ID]; ok {
+			if len(m.Input) > len(out[idx].Input) {
+				out[idx].Input = m.Input
+			}
+			return
+		}
+		seen[m.ID] = len(out)
+		out = append(out, m)
+	}
+
+	// 1. Read ~/.pi/agent/provider-profiles.json (all provider-switch groups like ayori基米 / one / 临时基米)
+	activeFromFile := ""
+	if c.agentDir != "" {
+		profPath := filepath.Join(c.agentDir, "provider-profiles.json")
+		if raw, err := os.ReadFile(profPath); err == nil {
+			var store struct {
+				Active   string `json:"active"`
+				Profiles map[string]struct {
+					ContextWindow int  `json:"contextWindow"`
+					Reasoning     bool `json:"reasoning"`
+					DefaultModel  string `json:"defaultModel"`
+					Models        []struct {
+						ID            string   `json:"id"`
+						Name          string   `json:"name"`
+						ContextWindow int      `json:"contextWindow"`
+						Reasoning     *bool    `json:"reasoning"`
+						Input         []string `json:"input"`
+					} `json:"models"`
+				} `json:"profiles"`
+			}
+			if json.Unmarshal(raw, &store) == nil {
+				names := make([]string, 0, len(store.Profiles))
+				for k := range store.Profiles {
+					names = append(names, k)
+				}
+				sort.Strings(names)
+				for _, pName := range names {
+					prof := store.Profiles[pName]
+					for _, pm := range prof.Models {
+						cw := pm.ContextWindow
+						if cw <= 0 {
+							cw = prof.ContextWindow
+						}
+						rsn := prof.Reasoning
+						if pm.Reasoning != nil {
+							rsn = *pm.Reasoning
+						}
+						addModel(ModelInfo{
+							Provider:      pName,
+							ModelID:       pm.ID,
+							Name:          pm.Name,
+							ContextWindow: cw,
+							Reasoning:     rsn,
+							Input:         pm.Input,
+						})
+					}
+					if pName == store.Active && len(prof.Models) > 0 {
+						defID := prof.DefaultModel
+						if defID == "" {
+							defID = prof.Models[0].ID
+						}
+						activeFromFile = pName + "/" + defID
+					}
+				}
+			}
+		}
+	}
+
+	// 2. Query live `pi --mode rpc` for built-in / models.json / active extension models + current active state
+	activeModel := activeFromFile
+	resp, err := c.sendCmd(cmdCtx, map[string]any{"type": "get_available_models"})
+	if err != nil {
+		if len(out) > 0 {
+			return out, activeModel, nil
+		}
+		return nil, "", err
+	}
+	if resp.Success {
+		var data struct {
+			Models []struct {
+				Provider      string   `json:"provider"`
+				ID            string   `json:"id"`
+				Name          string   `json:"name"`
+				ContextWindow int      `json:"contextWindow"`
+				Reasoning     bool     `json:"reasoning"`
+				Input         []string `json:"input"`
+			} `json:"models"`
+		}
+		if json.Unmarshal(resp.Data, &data) == nil {
+			for _, rm := range data.Models {
+				addModel(ModelInfo{
+					Provider:      rm.Provider,
+					ModelID:       rm.ID,
+					Name:          rm.Name,
+					ContextWindow: rm.ContextWindow,
+					Reasoning:     rm.Reasoning,
+					Input:         rm.Input,
+				})
+			}
+		}
+	}
+	if stResp, sErr := c.sendCmd(cmdCtx, map[string]any{"type": "get_state"}); sErr == nil && stResp.Success {
+		var stateData struct {
+			Model *struct {
+				Provider string `json:"provider"`
+				ID       string `json:"id"`
+			} `json:"model"`
+		}
+		if json.Unmarshal(stResp.Data, &stateData) == nil && stateData.Model != nil && stateData.Model.ID != "" {
+			activeModel = stateData.Model.Provider + "/" + stateData.Model.ID
+		}
+	}
+	return out, activeModel, nil
+}
+
+func splitProviderModel(spec string) (provider, modelID string) {
+	spec = strings.TrimSpace(spec)
+	if idx := strings.IndexByte(spec, '/'); idx > 0 && idx < len(spec)-1 {
+		return spec[:idx], spec[idx+1:]
+	}
+	return "", spec
+}
+
+// SelectModel activates `<provider>/<modelId>` inside `pi --mode rpc` (running `/switch <provider>`
+// first if the group lives in `provider-profiles.json` and isn't registered yet).
+func (c *Client) SelectModel(ctx context.Context, spec string) (string, error) {
+	provider, modelID := splitProviderModel(spec)
+	if modelID == "" {
+		return "", nil
+	}
+	if provider == "" {
+		// Try matching against known models list
+		models, _, _ := c.ListModels(ctx)
+		for _, m := range models {
+			if m.ModelID == modelID {
+				provider = m.Provider
+				break
+			}
+		}
+		if provider == "" {
+			return spec, nil
+		}
+	}
+
+	// First try direct `set_model`
+	resp, err := c.sendCmd(ctx, map[string]any{
+		"type":     "set_model",
+		"provider": provider,
+		"modelId":  modelID,
+	})
+	if err != nil {
+		return "", err
+	}
+	if !resp.Success {
+		// Provider might be an unloaded group in provider-profiles.json -> invoke `/switch <provider>`
+		swResp, swErr := c.sendCmd(ctx, map[string]any{
+			"type":    "prompt",
+			"message": "/switch " + provider,
+		})
+		if swErr != nil {
+			return "", swErr
+		}
+		_ = swResp
+		resp, err = c.sendCmd(ctx, map[string]any{
+			"type":     "set_model",
+			"provider": provider,
+			"modelId":  modelID,
+		})
+		if err != nil {
+			return "", err
+		}
+		if !resp.Success {
+			return "", fmt.Errorf("Pi 切换模型 %s/%s 失败: %s", provider, modelID, resp.Error)
+		}
+	}
+	return provider + "/" + modelID, nil
+}
+
+// RunTurn executes a full RP turn inside the user's real `pi --mode rpc` runtime.
+func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, error) {
+	c.runMu.Lock()
+	defer c.runMu.Unlock()
+
+	// 1. Reset Pi ephemeral transcript so history comes strictly from TurnContext
+	if nsResp, err := c.sendCmd(ctx, map[string]any{"type": "new_session"}); err != nil {
+		return TurnResult{}, err
+	} else if !nsResp.Success && nsResp.Error != "" {
+		return TurnResult{}, fmt.Errorf("pi new_session failed: %s", nsResp.Error)
+	}
+
+	// 2. Ensure requested model is selected
+	activeModel := strings.TrimSpace(req.Model)
+	if activeModel != "" {
+		if resolved, mErr := c.SelectModel(ctx, activeModel); mErr != nil {
+			return TurnResult{}, mErr
+		} else if resolved != "" {
+			activeModel = resolved
+		}
+	}
+
+	// 3. Arm bridge turn context & streaming listeners
+	settledCh := make(chan struct{})
+	st := &runStreamState{}
+
+	c.turnMu.Lock()
+	c.activeTurn = TurnContext{
+		Active:          true,
+		SystemPrompt:    req.SystemPrompt,
+		HistoryMessages: req.HistoryMessages,
+		TailContext:     req.TailContext,
+		HasCardLore:     req.HasCardLore,
+		HasMVU:          req.HasMVU,
+		HasRecall:       req.HasRecall,
+	}
+	c.activeTools = req.Handlers
+	c.streamCB = req.Callbacks
+	c.streamState = st
+	c.settledCh = settledCh
+	c.streamActive = true
+	c.turnMu.Unlock()
+
+	defer func() {
+		c.turnMu.Lock()
+		c.activeTurn = TurnContext{}
+		c.activeTools = ToolHandlers{}
+		c.streamCB = StreamCallbacks{}
+		c.streamActive = false
+		c.settledCh = nil
+		c.turnMu.Unlock()
+	}()
+
+	// 4. Kick off prompt inside `pi --mode rpc`
+	pResp, err := c.sendCmd(ctx, map[string]any{
+		"type":    "prompt",
+		"message": req.UserMessage,
+	})
+	if err != nil {
+		return TurnResult{}, err
+	}
+	if !pResp.Success {
+		return TurnResult{}, fmt.Errorf("pi prompt rejected: %s", pResp.Error)
+	}
+
+	// Check if a slash command was handled synchronously without starting an agent turn
+	var disp struct {
+		Disposition string `json:"disposition"`
+	}
+	if json.Unmarshal(pResp.Data, &disp) == nil && disp.Disposition == "handled" {
+		return TurnResult{FinalText: "(Pi 命令已执行)", ActiveModel: activeModel}, nil
+	}
+
+	// 5. Wait for `agent_settled` or caller cancellation
+	select {
+	case <-settledCh:
+	case <-ctx.Done():
+		abortCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_, _ = c.sendCmd(abortCtx, map[string]any{"type": "abort"})
+		cancel()
+		return TurnResult{}, ctx.Err()
+	}
+
+	st.mu.Lock()
+	res := TurnResult{
+		FinalText:        st.finalAssistant,
+		ThinkingText:     st.thinkingBuf.String(),
+		PromptTokens:     st.promptTokens,
+		CachedTokens:     st.cachedTokens,
+		CompletionTokens: st.completionTokens,
+		ActiveModel:      activeModel,
+	}
+	errMsg := st.errMsg
+	st.mu.Unlock()
+
+	if errMsg != "" && strings.TrimSpace(res.FinalText) == "" {
+		return res, errors.New(errMsg)
+	}
+	return res, nil
+}

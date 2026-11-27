@@ -28,16 +28,23 @@
         <g id="icon-send" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5m-6 6 6-6 6 6"/></g>
         <g id="icon-reload" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 5v5h-5m4.6-.8A8 8 0 1 0 20 15"/></g>
         <g id="icon-upload" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4m-5 5 5-5 5 5"/><path d="M4 17v2a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-2"/></g>
+        <g id="icon-bolt" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z"/></g>
         <g id="icon-settings" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></g>
       </defs>
     </svg>
 
     <aside id="leftSidebar" class="left-sidebar" aria-label="会话侧栏">
       <header class="sidebar-header">
-        <button type="button" id="btnNewThread" aria-haspopup="dialog" aria-controls="cardLibraryModal">
-          <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-compose"/></svg>
-          新建会话
-        </button>
+        <div class="sidebar-new-row">
+          <button type="button" id="btnNewThread" aria-haspopup="dialog" aria-controls="cardLibraryModal">
+            <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-compose"/></svg>
+            新建会话
+          </button>
+          <button type="button" id="btnNewScratch" title="开启无痕灵感会话（临时随手聊，不留垃圾存档，Alt+N）">
+            <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-bolt"/></svg>
+            灵感
+          </button>
+        </div>
         <input id="sidebarSearch" type="search" placeholder="搜索卡片或会话" aria-label="搜索卡片或会话" autocomplete="off">
       </header>
       <nav id="projectTree" class="project-tree" aria-label="会话列表"></nav>
@@ -81,16 +88,30 @@
             <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-prev" transform="rotate(180 12 12)"/></svg>
           </button>
         </div>
+        <div id="ephemeralToolbar" class="ephemeral-toolbar" role="group" aria-label="临时与灵感会话控制" hidden>
+          <span id="ephemeralBadge" class="ephemeral-badge" title="纯内存临时会话，关闭或切走不污染侧栏存档">⚡ 临时无痕</span>
+          <button type="button" id="btnToggleScratchPrompt" class="topbar-pill" aria-expanded="false" aria-controls="scratchPromptDrawer" title="编辑本局临时设定 / System Prompt">🎭 临时设定</button>
+          <button type="button" id="btnPromoteSession" class="topbar-pill topbar-pill-primary" title="将当前临时对话连同变量完整保存为正式会话">📌 保存转正</button>
+          <button type="button" id="btnResetEphemeral" class="topbar-pill" title="清空当前临时对话重新开始">🔄 清空</button>
+        </div>
         <button type="button" id="btnToggleRight" aria-label="切换详情面板" title="切换详情面板" aria-controls="rightPane">
           <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-panel" transform="rotate(180 12 12)"/></svg>
         </button>
       </header>
+      <section id="scratchPromptDrawer" class="scratch-prompt-drawer" aria-label="本局临时设定" hidden>
+        <textarea id="scratchPromptInput" rows="2" placeholder="选填：输入本局临时 System Prompt / 角色设定 / 试车指令（留空则自由对话，发消息时自动生效）"></textarea>
+        <div class="scratch-prompt-actions">
+          <button type="button" id="btnSaveScratchPrompt" class="topbar-pill topbar-pill-primary">应用设定</button>
+          <button type="button" id="btnCloseScratchPrompt" class="topbar-pill">收起</button>
+        </div>
+      </section>
       <div id="messageViewport" class="message-viewport">
         <div id="messageList" class="message-list" role="log" aria-label="会话消息"></div>
         <section id="emptyWorkspace" class="empty-workspace">
           <h1>新建会话</h1>
-          <p>选择一张卡片，或直接将 .png / .json 卡片拖入窗口任意位置。</p>
+          <p>选择一张卡片，开启⚡灵感模式随手试车，或直接将 .png / .json 卡片拖入窗口任意位置。</p>
           <div class="empty-actions">
+            <button id="btnEmptyScratch" type="button">⚡ 灵感模式（临时会话）</button>
             <button id="btnEmptyPickCard" type="button" aria-haspopup="dialog" aria-controls="cardLibraryModal">卡片库</button>
             <button id="btnEmptyScanDir" type="button">选择文件夹</button>
             <button id="btnEmptyPickFiles" type="button">导入卡片文件</button>
@@ -101,6 +122,7 @@
       <form id="composerForm" class="composer-box">
         <textarea id="composerInput" name="content" rows="2" placeholder="输入消息" aria-label="消息内容" required></textarea>
         <div class="composer-toolbar">
+          <button type="button" id="piRuntimeBadge" class="pi-runtime-badge" title="点击打开推理内核设置（原装本机 Pi / 内置直连）">🧠 原装 Pi</button>
           <select id="modelSelect" aria-label="选择模型">
             <option value="gemini-4-carbon">gemini-4-carbon</option>
             <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
@@ -121,6 +143,7 @@
       <header class="right-header">
         <div class="tab-bar" role="tablist" aria-label="详情视图">
           <button type="button" class="tab-btn is-active" data-tab="canvas" role="tab" aria-controls="panelCanvas" aria-selected="true"><span id="canvasLiveDot" class="live-dot" aria-hidden="true"></span>前端画布</button>
+          <button type="button" class="tab-btn" data-tab="memory" role="tab" aria-controls="panelMemory" aria-selected="false">记忆长卷 <span id="tabMemoryCount" class="subtab-count" hidden>0</span></button>
           <button type="button" class="tab-btn" data-tab="diff" role="tab" aria-controls="panelDiff" aria-selected="false">变量 Diff</button>
           <button type="button" class="tab-btn" data-tab="inspector" role="tab" aria-controls="panelInspector" aria-selected="false">设定与世界书</button>
         </div>
@@ -148,15 +171,81 @@
         <button id="btnApplyVars" type="button">应用变量</button>
       </section>
       <section id="panelInspector" class="tab-panel" role="tabpanel" aria-label="设定与世界书" hidden>
-        <h2>卡片信息</h2>
-        <div id="inspectorMeta"></div>
-        <h2>角色设定</h2>
-        <div id="inspectorPrompts"></div>
-        <h2>世界书</h2>
-        <input id="loreFilterInput" type="search" aria-label="搜索世界书条目" placeholder="搜索世界书条目" autocomplete="off">
-        <div id="inspectorLoreList"></div>
-        <h2>正则脚本</h2>
-        <div id="inspectorRegexList"></div>
+        <div class="inspector-subtabs" role="tablist" aria-label="设定子导航">
+          <button type="button" class="subtab-btn is-active" data-subtab="lore" role="tab" aria-selected="true">🌍 世界书 <span id="subtabLoreCount" class="subtab-count">0</span></button>
+          <button type="button" class="subtab-btn" data-subtab="prompts" role="tab" aria-selected="false">👤 角色设定</button>
+          <button type="button" class="subtab-btn" data-subtab="meta" role="tab" aria-selected="false">⚙️ 正则与卡片</button>
+        </div>
+
+        <div id="inspSubLore" class="insp-subpanel">
+          <div class="lore-summary-bar">
+            <span id="loreStatsText" class="lore-stats-text">暂无世界书词条</span>
+            <button type="button" id="btnResetAllLore" class="lore-reset-all-btn" hidden title="恢复本局所有世界书开关与内容修改为原卡默认">↺ 恢复默认</button>
+          </div>
+          <div class="lore-toolbar">
+            <input id="loreFilterInput" type="search" aria-label="搜索世界书条目" placeholder="搜索标题 / 关键词 / 正文内容…" autocomplete="off">
+            <div id="loreModeFilters" class="lore-filter-pills" role="group" aria-label="按状态筛选世界书">
+              <button type="button" class="lore-pill is-active" data-lore-filter="all">全部</button>
+              <button type="button" class="lore-pill" data-lore-filter="const"><span class="dot dot-const"></span>常驻</button>
+              <button type="button" class="lore-pill" data-lore-filter="key"><span class="dot dot-key"></span>关键词</button>
+              <button type="button" class="lore-pill" data-lore-filter="off"><span class="dot dot-off"></span>禁用</button>
+              <button type="button" class="lore-pill" data-lore-filter="modified">已改</button>
+            </div>
+          </div>
+          <div id="inspectorLoreList" class="lore-card-list"></div>
+        </div>
+
+        <div id="inspSubPrompts" class="insp-subpanel" hidden>
+          <div id="inspectorPrompts" class="insp-card-stack"></div>
+        </div>
+
+        <div id="inspSubMeta" class="insp-subpanel" hidden>
+          <div id="inspectorMeta" class="insp-meta-card"></div>
+          <h3 class="insp-sub-heading">正则脚本 <span id="inspRegexCount" class="subtab-count">0</span></h3>
+          <div id="inspectorRegexList" class="insp-card-stack"></div>
+        </div>
+      </section>
+      <section id="panelMemory" class="tab-panel" role="tabpanel" aria-label="记忆长卷" hidden>
+        <div class="mem-hero-card">
+          <div class="mem-hero-top">
+            <button type="button" id="btnMagicToggle" class="mem-toggle-pill is-on" aria-pressed="true" title="开启或暂停本应用酒馆版 Magic Context">
+              <span class="dot dot-const"></span><span id="magicToggleLabel">Magic Context 已开启</span>
+            </button>
+            <button type="button" id="btnRollupNow" class="mem-rollup-btn" title="立即将最早一段未归档对话浓缩为冰封章节卡">✨ 立即归档新章</button>
+          </div>
+          <div id="memStatsLine" class="mem-stats-line">尚未加载会话</div>
+          <details class="mem-cfg-details">
+            <summary>⚙️ 窗口与归档步长设置</summary>
+            <div class="mem-cfg-grid">
+              <label>
+                <span>热窗口原文楼数</span>
+                <input id="memHotTurnsInput" type="number" min="6" max="200" step="2" value="30">
+              </label>
+              <label>
+                <span>单章冰封步长</span>
+                <input id="memChunkTurnsInput" type="number" min="4" max="100" step="2" value="20">
+              </label>
+              <label class="mem-cfg-wide">
+                <span>归档专用副模型（留空则跟随当前对话模型）</span>
+                <input id="memSummaryModelInput" type="text" placeholder="留空跟随当前模型，如 gemini-4-carbon">
+              </label>
+              <div class="mem-cfg-wide mem-cfg-actions">
+                <small class="lore-stats-text">每攒满步长才追加冰封 1 章，期间前缀纹丝不动以锁住 90%+ KV 缓存</small>
+                <button type="button" id="btnSaveMagicCfg" class="lore-save-btn is-dirty">保存策略</button>
+              </div>
+            </div>
+          </details>
+        </div>
+
+        <div class="mem-flashback-box">
+          <div class="mem-flash-bar">
+            <input id="memFlashQuery" type="search" placeholder="测试毫秒级远古原文闪回：输入台词 / 信物 / 地名…" autocomplete="off">
+            <button type="button" id="btnMemFlashTest">闪回</button>
+          </div>
+          <div id="memFlashResults" class="mem-flash-results" hidden></div>
+        </div>
+
+        <div id="memoryChapterList" class="mem-chapter-list"></div>
       </section>
     </aside>
 
@@ -260,44 +349,62 @@
     <div id="settingsModal" class="modal-backdrop" hidden>
       <section class="modal-dialog settings-dialog" role="dialog" aria-modal="true" aria-labelledby="settingsHeading">
         <header class="modal-header">
-          <h2 id="settingsHeading">模型接口与玩家人设</h2>
+          <h2 id="settingsHeading">推理内核、模型与玩家人设</h2>
           <button type="button" id="settingsCloseBtn" aria-label="关闭设置">
             <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-close"/></svg>
           </button>
         </header>
-        <div class="settings-presets" role="group" aria-label="快速填入预设接口">
-          <span class="drop-hint">一键预设：</span>
-          <button type="button" class="filter-chip" data-preset="gw8790">本地网关 :8790 (OpenAI)</button>
-          <button type="button" class="filter-chip" data-preset="gw8793">本地总路由 :8793 (Gemini)</button>
-          <button type="button" class="filter-chip" data-preset="gw8806">本地流式 :8806 (-text)</button>
-          <button type="button" class="filter-chip" data-preset="ollama">本地 Ollama :11434</button>
+        <div class="runtime-mode-bar" role="radiogroup" aria-label="推理内核切换">
+          <button type="button" class="runtime-mode-card is-active" id="btnModePiRpc" data-runtime-mode="pi_rpc">
+            <div class="runtime-mode-title">🧠 原装本机 Pi (RPC) <span id="piHealthDot" class="pi-health-tag">检测中</span></div>
+            <div class="runtime-mode-desc">直连本机 Pi 大脑：自动同步分组模型、继承 web_explore 联网考据与全部扩展，物理剥离代码修改工具</div>
+          </button>
+          <button type="button" class="runtime-mode-card" id="btnModeDirect" data-runtime-mode="direct">
+            <div class="runtime-mode-title">⚡ 内置轻量直连</div>
+            <div class="runtime-mode-desc">不依赖本机 Pi 安装，直接连接下方配置的 OpenAI / Gemini 接口（适合单文件分发）</div>
+          </button>
+        </div>
+        <div id="piRpcPanel" class="pi-rpc-info-bar">
+          <span id="piRpcDetailText" class="drop-hint">正在检查本机 Pi 运行时状态…</span>
+          <button type="button" id="btnSyncPiModels" class="btn-mini">🔄 同步本机 Pi 模型库</button>
+        </div>
+        <div id="directEndpointSection">
+          <div class="settings-presets" role="group" aria-label="快速填入预设接口">
+            <span class="drop-hint">一键预设：</span>
+            <button type="button" class="filter-chip" data-preset="gw8790">本地网关 :8790 (OpenAI)</button>
+            <button type="button" class="filter-chip" data-preset="gw8793">本地总路由 :8793 (Gemini)</button>
+            <button type="button" class="filter-chip" data-preset="gw8806">本地流式 :8806 (-text)</button>
+            <button type="button" class="filter-chip" data-preset="ollama">本地 Ollama :11434</button>
+          </div>
+          <div class="settings-grid" style="padding-bottom:0">
+            <label class="field-item">
+              <span>接口协议</span>
+              <select id="cfgProviderType">
+                <option value="openai">OpenAI 兼容 (/v1/chat/completions)</option>
+                <option value="gemini">Google Gemini 原生 (/v1beta)</option>
+              </select>
+            </label>
+            <label class="field-item">
+              <span>API 密钥 <small id="cfgKeyHint"></small></span>
+              <input id="cfgApiKey" type="password" placeholder="留空则保持已存密钥不变" autocomplete="off">
+            </label>
+            <label class="field-item field-wide">
+              <span>接口地址 (Base URL)</span>
+              <div class="inline-field-row">
+                <input id="cfgBaseUrl" type="url" placeholder="http://127.0.0.1:8790/v1" spellcheck="false">
+                <button type="button" id="btnFetchModels">自动拉取模型列表</button>
+              </div>
+            </label>
+          </div>
         </div>
         <div class="settings-grid">
           <label class="field-item">
-            <span>接口协议</span>
-            <select id="cfgProviderType">
-              <option value="openai">OpenAI 兼容 (/v1/chat/completions)</option>
-              <option value="gemini">Google Gemini 原生 (/v1beta)</option>
-            </select>
+            <span>默认模型</span>
+            <select id="cfgDefaultModel"></select>
           </label>
           <label class="field-item">
             <span>采样温度 (Temperature)</span>
             <input id="cfgTemperature" type="number" step="0.05" min="0" max="2" value="0.85">
-          </label>
-          <label class="field-item field-wide">
-            <span>接口地址 (Base URL)</span>
-            <div class="inline-field-row">
-              <input id="cfgBaseUrl" type="url" placeholder="http://127.0.0.1:8790/v1" spellcheck="false">
-              <button type="button" id="btnFetchModels">自动拉取模型列表</button>
-            </div>
-          </label>
-          <label class="field-item">
-            <span>API 密钥 <small id="cfgKeyHint"></small></span>
-            <input id="cfgApiKey" type="password" placeholder="留空则保持已存密钥不变" autocomplete="off">
-          </label>
-          <label class="field-item">
-            <span>默认模型</span>
-            <select id="cfgDefaultModel"></select>
           </label>
           <label class="field-item">
             <span>玩家称呼 ({{user}})</span>

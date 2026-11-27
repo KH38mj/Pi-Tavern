@@ -1,0 +1,809 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+)
+
+const (
+	ScratchCardID     = "__scratch__"
+	ScratchCardName   = "📌 灵感归档"
+	ScratchActiveName = "⚡ 灵感模式"
+	EphemeralPrefix   = "tmp_"
+	EphemeralTurnBase = int64(9_000_000_000_000)
+)
+
+// IsEphemeralSession reports whether a session ID lives exclusively in RAM without touching SQLite.
+func IsEphemeralSession(id string) bool {
+	return strings.HasPrefix(strings.TrimSpace(id), EphemeralPrefix)
+}
+
+// IsEphemeralTurn reports whether a turn ID belongs to an in-memory ephemeral session.
+func IsEphemeralTurn(turnID int64) bool {
+	return turnID >= EphemeralTurnBase
+}
+
+type ephemeralEntry struct {
+	session     Session
+	wiStateJSON string
+	turns       []Turn
+	chapters    []SessionChapter
+}
+
+func (s *Store) ensureEphemeralLocked() {
+	if s.ephSessions == nil {
+		s.ephSessions = make(map[string]*ephemeralEntry)
+	}
+	if s.ephTurnToSess == nil {
+		s.ephTurnToSess = make(map[int64]string)
+	}
+	if s.ephNextTurnID < EphemeralTurnBase {
+		s.ephNextTurnID = EphemeralTurnBase
+	}
+}
+
+func (s *Store) allocEphemeralTurnIDLocked(sessionID string) int64 {
+	s.ensureEphemeralLocked()
+	s.ephNextTurnID++
+	id := s.ephNextTurnID
+	s.ephTurnToSess[id] = sessionID
+	return id
+}
+
+func cloneSession(src Session) *Session {
+	cp := src
+	return &cp
+}
+
+func cloneTurns(src []Turn) []Turn {
+	out := make([]Turn, len(src))
+	copy(out, src)
+	return out
+}
+
+// CreateEphemeralSession creates an in-memory temporary session (either cardless __scratch__ or card trial) with zero SQLite writes.
+func (s *Store) CreateEphemeralSession(_ context.Context, id, cardID, cardName, title, openingText, initialVarsJSON, scratchPrompt string) (*Session, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		id = fmt.Sprintf("%s%d", EphemeralPrefix, time.Now().UnixNano())
+	} else if !IsEphemeralSession(id) {
+		id = EphemeralPrefix + id
+	}
+	if strings.TrimSpace(cardID) == "" {
+		cardID = ScratchCardID
+	}
+	if cardName == "" {
+		if cardID == ScratchCardID {
+			cardName = ScratchActiveName
+		} else {
+			cardName = cardID
+		}
+	}
+	if strings.TrimSpace(initialVarsJSON) == "" {
+		initialVarsJSON = "{}"
+	}
+	if strings.TrimSpace(title) == "" {
+		if cardID == ScratchCardID {
+			title = "灵感随手聊"
+		} else {
+			title = cardName + " · 无痕试玩"
+		}
+	}
+	now := time.Now().UnixMilli()
+
+	s.ephMu.Lock()
+	defer s.ephMu.Unlock()
+	s.ensureEphemeralLocked()
+
+	entry := &ephemeralEntry{
+		session: Session{
+			ID:            id,
+			CardID:        cardID,
+			CardName:      cardName,
+			Title:         title,
+			VarsJSON:      initialVarsJSON,
+			ScratchPrompt: strings.TrimSpace(scratchPrompt),
+			Ephemeral:     true,
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		},
+		wiStateJSON: "{}",
+		turns:       make([]Turn, 0, 4),
+	}
+	if openingText != "" {
+		tid := s.allocEphemeralTurnIDLocked(id)
+		entry.turns = append(entry.turns, Turn{
+			ID:        tid,
+			SessionID: id,
+			Role:      "assistant",
+			Content:   openingText,
+			StateJSON: "",
+			CreatedAt: now,
+		})
+	}
+	s.ephSessions[id] = entry
+	return cloneSession(entry.session), nil
+}
+
+func (s *Store) getEphemeralSession(id string) (*Session, error) {
+	s.ephMu.RLock()
+	defer s.ephMu.RUnlock()
+	entry, ok := s.ephSessions[id]
+	if !ok {
+		return nil, sql.ErrNoRows
+	}
+	return cloneSession(entry.session), nil
+}
+
+func (s *Store) listEphemeralTurns(sessionID string) ([]Turn, error) {
+	s.ephMu.RLock()
+	defer s.ephMu.RUnlock()
+	entry, ok := s.ephSessions[sessionID]
+	if !ok {
+		return []Turn{}, nil
+	}
+	return cloneTurns(entry.turns), nil
+}
+
+func (s *Store) appendEphemeralTurn(sessionID, role, content, stateJSON string) (*Turn, error) {
+	s.ephMu.Lock()
+	defer s.ephMu.Unlock()
+	entry, ok := s.ephSessions[sessionID]
+	if !ok {
+		return nil, sql.ErrNoRows
+	}
+	now := time.Now().UnixMilli()
+	tid := s.allocEphemeralTurnIDLocked(sessionID)
+	t := Turn{
+		ID:        tid,
+		SessionID: sessionID,
+		Role:      role,
+		Content:   content,
+		StateJSON: stateJSON,
+		CreatedAt: now,
+	}
+	entry.turns = append(entry.turns, t)
+	entry.session.UpdatedAt = now
+	cp := t
+	return &cp, nil
+}
+
+func (s *Store) updateEphemeralVars(sessionID, varsJSON string) error {
+	s.ephMu.Lock()
+	defer s.ephMu.Unlock()
+	entry, ok := s.ephSessions[sessionID]
+	if !ok {
+		return sql.ErrNoRows
+	}
+	entry.session.VarsJSON = varsJSON
+	entry.session.UpdatedAt = time.Now().UnixMilli()
+	return nil
+}
+
+func (s *Store) getEphemeralWIState(sessionID string) string {
+	s.ephMu.RLock()
+	defer s.ephMu.RUnlock()
+	entry, ok := s.ephSessions[sessionID]
+	if !ok || strings.TrimSpace(entry.wiStateJSON) == "" {
+		return "{}"
+	}
+	return entry.wiStateJSON
+}
+
+func (s *Store) updateEphemeralWIState(sessionID, wiStateJSON string) error {
+	s.ephMu.Lock()
+	defer s.ephMu.Unlock()
+	entry, ok := s.ephSessions[sessionID]
+	if !ok {
+		return sql.ErrNoRows
+	}
+	entry.wiStateJSON = wiStateJSON
+	return nil
+}
+
+func (s *Store) deleteEphemeralSession(sessionID string) error {
+	s.ephMu.Lock()
+	defer s.ephMu.Unlock()
+	entry, ok := s.ephSessions[sessionID]
+	if !ok {
+		return nil
+	}
+	for _, t := range entry.turns {
+		delete(s.ephTurnToSess, t.ID)
+	}
+	delete(s.ephSessions, sessionID)
+	return nil
+}
+
+func (s *Store) deleteLastEphemeralAssistantTurn(sessionID string) error {
+	s.ephMu.Lock()
+	defer s.ephMu.Unlock()
+	entry, ok := s.ephSessions[sessionID]
+	if !ok {
+		return nil
+	}
+	for i := len(entry.turns) - 1; i >= 0; i-- {
+		if entry.turns[i].Role == "assistant" {
+			delete(s.ephTurnToSess, entry.turns[i].ID)
+			entry.turns = append(entry.turns[:i], entry.turns[i+1:]...)
+			pruneEphemeralChaptersLocked(entry)
+			break
+		}
+	}
+	return nil
+}
+
+func (s *Store) getEphemeralTurn(turnID int64) (*Turn, error) {
+	s.ephMu.RLock()
+	defer s.ephMu.RUnlock()
+	sid, ok := s.ephTurnToSess[turnID]
+	if !ok {
+		return nil, sql.ErrNoRows
+	}
+	entry, ok := s.ephSessions[sid]
+	if !ok {
+		return nil, sql.ErrNoRows
+	}
+	for _, t := range entry.turns {
+		if t.ID == turnID {
+			cp := t
+			return &cp, nil
+		}
+	}
+	return nil, sql.ErrNoRows
+}
+
+func (s *Store) updateEphemeralTurnContent(turnID int64, content string) (*Turn, error) {
+	s.ephMu.Lock()
+	defer s.ephMu.Unlock()
+	sid, ok := s.ephTurnToSess[turnID]
+	if !ok {
+		return nil, sql.ErrNoRows
+	}
+	entry, ok := s.ephSessions[sid]
+	if !ok {
+		return nil, sql.ErrNoRows
+	}
+	for i := range entry.turns {
+		if entry.turns[i].ID == turnID {
+			var st TurnState
+			if entry.turns[i].StateJSON != "" {
+				_ = json.Unmarshal([]byte(entry.turns[i].StateJSON), &st)
+			}
+			if len(st.Swipes) > 0 && st.SwipeIndex >= 0 && st.SwipeIndex < len(st.Swipes) {
+				st.Swipes[st.SwipeIndex].Content = content
+				if b, err := json.Marshal(st); err == nil {
+					entry.turns[i].StateJSON = string(b)
+				}
+			}
+			entry.turns[i].Content = content
+			cp := entry.turns[i]
+			return &cp, nil
+		}
+	}
+	return nil, sql.ErrNoRows
+}
+
+func (s *Store) deleteEphemeralTurn(turnID int64, truncateAfter bool) error {
+	s.ephMu.Lock()
+	defer s.ephMu.Unlock()
+	sid, ok := s.ephTurnToSess[turnID]
+	if !ok {
+		return sql.ErrNoRows
+	}
+	entry, ok := s.ephSessions[sid]
+	if !ok {
+		return sql.ErrNoRows
+	}
+	idx := -1
+	for i, t := range entry.turns {
+		if t.ID == turnID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return sql.ErrNoRows
+	}
+	if truncateAfter {
+		for _, t := range entry.turns[idx:] {
+			delete(s.ephTurnToSess, t.ID)
+		}
+		entry.turns = entry.turns[:idx]
+	} else {
+		delete(s.ephTurnToSess, entry.turns[idx].ID)
+		entry.turns = append(entry.turns[:idx], entry.turns[idx+1:]...)
+	}
+	pruneEphemeralChaptersLocked(entry)
+	return nil
+}
+
+func pruneEphemeralChaptersLocked(entry *ephemeralEntry) {
+	if entry == nil || len(entry.chapters) == 0 {
+		return
+	}
+	maxFloor := len(entry.turns)
+	turnSet := make(map[int64]int, maxFloor)
+	for i, t := range entry.turns {
+		turnSet[t.ID] = i + 1
+	}
+	kept := entry.chapters[:0]
+	for _, c := range entry.chapters {
+		if c.EndFloor > maxFloor {
+			continue
+		}
+		if c.EndTurnID > 0 {
+			if f, ok := turnSet[c.EndTurnID]; !ok {
+				continue
+			} else {
+				c.EndFloor = f
+			}
+		}
+		if c.StartTurnID > 0 {
+			if f, ok := turnSet[c.StartTurnID]; ok {
+				c.StartFloor = f
+			}
+		}
+		kept = append(kept, c)
+	}
+	for i := range kept {
+		kept[i].ChapterIndex = i + 1
+	}
+	entry.chapters = kept
+}
+
+func (s *Store) commitEphemeralAssistantTurn(sessionID, content, stateJSON, varsJSON, wiStateJSON string) (*Turn, error) {
+	s.ephMu.Lock()
+	defer s.ephMu.Unlock()
+	entry, ok := s.ephSessions[sessionID]
+	if !ok {
+		return nil, sql.ErrNoRows
+	}
+	now := time.Now().UnixMilli()
+	tid := s.allocEphemeralTurnIDLocked(sessionID)
+	t := Turn{
+		ID:        tid,
+		SessionID: sessionID,
+		Role:      "assistant",
+		Content:   content,
+		StateJSON: stateJSON,
+		CreatedAt: now,
+	}
+	entry.turns = append(entry.turns, t)
+	if varsJSON != "" {
+		entry.session.VarsJSON = varsJSON
+	}
+	if wiStateJSON != "" {
+		entry.wiStateJSON = wiStateJSON
+	}
+	entry.session.UpdatedAt = now
+	cp := t
+	return &cp, nil
+}
+
+func (s *Store) appendEphemeralTurnSwipe(sessionID, content string, tracesRaw json.RawMessage, preVars, preWI, postVars, postWI string) (*Turn, error) {
+	s.ephMu.Lock()
+	defer s.ephMu.Unlock()
+	entry, ok := s.ephSessions[sessionID]
+	if !ok {
+		return nil, sql.ErrNoRows
+	}
+	if len(entry.turns) == 0 || entry.turns[len(entry.turns)-1].Role != "assistant" {
+		stBytes, _ := json.Marshal(TurnState{
+			Traces:          tracesRaw,
+			PreVarsJSON:     preVars,
+			PreWIStateJSON:  preWI,
+			PostVarsJSON:    postVars,
+			PostWIStateJSON: postWI,
+		})
+		now := time.Now().UnixMilli()
+		tid := s.allocEphemeralTurnIDLocked(sessionID)
+		t := Turn{
+			ID:        tid,
+			SessionID: sessionID,
+			Role:      "assistant",
+			Content:   content,
+			StateJSON: string(stBytes),
+			CreatedAt: now,
+		}
+		entry.turns = append(entry.turns, t)
+		if postVars != "" {
+			entry.session.VarsJSON = postVars
+		}
+		if postWI != "" {
+			entry.wiStateJSON = postWI
+		}
+		entry.session.UpdatedAt = now
+		cp := t
+		return &cp, nil
+	}
+
+	lastIdx := len(entry.turns) - 1
+	last := &entry.turns[lastIdx]
+	var st TurnState
+	if last.StateJSON != "" {
+		_ = json.Unmarshal([]byte(last.StateJSON), &st)
+	}
+	if len(st.Swipes) == 0 {
+		origPreVars := st.PreVarsJSON
+		if origPreVars == "" {
+			origPreVars = preVars
+		}
+		origPreWI := st.PreWIStateJSON
+		if origPreWI == "" {
+			origPreWI = preWI
+		}
+		st.Swipes = append(st.Swipes, SwipeCandidate{
+			Content:         last.Content,
+			Traces:          st.Traces,
+			PreVarsJSON:     origPreVars,
+			PreWIStateJSON:  origPreWI,
+			PostVarsJSON:    st.PostVarsJSON,
+			PostWIStateJSON: st.PostWIStateJSON,
+			CreatedAt:       last.CreatedAt,
+		})
+	}
+	now := time.Now().UnixMilli()
+	st.Swipes = append(st.Swipes, SwipeCandidate{
+		Content:         content,
+		Traces:          tracesRaw,
+		PreVarsJSON:     preVars,
+		PreWIStateJSON:  preWI,
+		PostVarsJSON:    postVars,
+		PostWIStateJSON: postWI,
+		CreatedAt:       now,
+	})
+	st.SwipeIndex = len(st.Swipes) - 1
+	st.Traces = tracesRaw
+	st.PreVarsJSON = preVars
+	st.PreWIStateJSON = preWI
+	st.PostVarsJSON = postVars
+	st.PostWIStateJSON = postWI
+	stateBytes, _ := json.Marshal(st)
+	last.Content = content
+	last.StateJSON = string(stateBytes)
+	if postVars != "" {
+		entry.session.VarsJSON = postVars
+	}
+	if postWI != "" {
+		entry.wiStateJSON = postWI
+	}
+	entry.session.UpdatedAt = now
+	cp := *last
+	return &cp, nil
+}
+
+func (s *Store) switchEphemeralTurnSwipe(turnID int64, targetIdx int) (*Turn, *Session, error) {
+	s.ephMu.Lock()
+	defer s.ephMu.Unlock()
+	sid, ok := s.ephTurnToSess[turnID]
+	if !ok {
+		return nil, nil, sql.ErrNoRows
+	}
+	entry, ok := s.ephSessions[sid]
+	if !ok {
+		return nil, nil, sql.ErrNoRows
+	}
+	for i := range entry.turns {
+		if entry.turns[i].ID != turnID {
+			continue
+		}
+		t := &entry.turns[i]
+		var st TurnState
+		if t.StateJSON != "" {
+			_ = json.Unmarshal([]byte(t.StateJSON), &st)
+		}
+		if len(st.Swipes) == 0 {
+			cp := *t
+			return &cp, cloneSession(entry.session), nil
+		}
+		n := len(st.Swipes)
+		idx := ((targetIdx % n) + n) % n
+		st.SwipeIndex = idx
+		cand := st.Swipes[idx]
+		st.Traces = cand.Traces
+		st.PreVarsJSON = cand.PreVarsJSON
+		st.PreWIStateJSON = cand.PreWIStateJSON
+		st.PostVarsJSON = cand.PostVarsJSON
+		st.PostWIStateJSON = cand.PostWIStateJSON
+		stateBytes, _ := json.Marshal(st)
+		t.Content = cand.Content
+		t.StateJSON = string(stateBytes)
+		if cand.PostVarsJSON != "" {
+			entry.session.VarsJSON = cand.PostVarsJSON
+		}
+		if cand.PostWIStateJSON != "" {
+			entry.wiStateJSON = cand.PostWIStateJSON
+		}
+		entry.session.UpdatedAt = time.Now().UnixMilli()
+		cp := *t
+		return &cp, cloneSession(entry.session), nil
+	}
+	return nil, nil, sql.ErrNoRows
+}
+
+func (s *Store) forkEphemeralSession(newID, srcSessionID string, upToTurnID int64) (*Session, error) {
+	if !IsEphemeralSession(newID) {
+		newID = EphemeralPrefix + strings.TrimSpace(newID)
+	}
+	s.ephMu.Lock()
+	defer s.ephMu.Unlock()
+	src, ok := s.ephSessions[srcSessionID]
+	if !ok {
+		return nil, sql.ErrNoRows
+	}
+	now := time.Now().UnixMilli()
+	next := &ephemeralEntry{
+		session: Session{
+			ID:                newID,
+			CardID:            src.session.CardID,
+			CardName:          src.session.CardName,
+			Title:             src.session.Title + " · 分支",
+			VarsJSON:          src.session.VarsJSON,
+			ScratchPrompt:     src.session.ScratchPrompt,
+			LoreOverridesJSON: src.session.LoreOverridesJSON,
+			Ephemeral:         true,
+			CreatedAt:         now,
+			UpdatedAt:         now,
+		},
+		wiStateJSON: src.wiStateJSON,
+		turns:       make([]Turn, 0, len(src.turns)),
+	}
+	turnIDMap := make(map[int64]int64, len(src.turns))
+	for _, t := range src.turns {
+		if upToTurnID > 0 && t.ID > upToTurnID {
+			break
+		}
+		tid := s.allocEphemeralTurnIDLocked(newID)
+		turnIDMap[t.ID] = tid
+		next.turns = append(next.turns, Turn{
+			ID:        tid,
+			SessionID: newID,
+			Role:      t.Role,
+			Content:   t.Content,
+			StateJSON: t.StateJSON,
+			CreatedAt: t.CreatedAt,
+		})
+	}
+	for _, ch := range src.chapters {
+		if ch.EndFloor > len(next.turns) {
+			continue
+		}
+		cp := ch
+		cp.ID = s.allocEphemeralTurnIDLocked(newID)
+		cp.SessionID = newID
+		cp.StartTurnID = turnIDMap[ch.StartTurnID]
+		cp.EndTurnID = turnIDMap[ch.EndTurnID]
+		next.chapters = append(next.chapters, cp)
+	}
+	s.ephSessions[newID] = next
+	return cloneSession(next.session), nil
+}
+
+// ResetEphemeralSession wipes turns and restores initial opening/vars inside an ephemeral session while preserving its ScratchPrompt.
+func (s *Store) ResetEphemeralSession(_ context.Context, sessionID, openingText, initialVarsJSON string) (*Session, []Turn, error) {
+	s.ephMu.Lock()
+	defer s.ephMu.Unlock()
+	entry, ok := s.ephSessions[sessionID]
+	if !ok {
+		return nil, nil, sql.ErrNoRows
+	}
+	for _, t := range entry.turns {
+		delete(s.ephTurnToSess, t.ID)
+	}
+	entry.turns = entry.turns[:0]
+	entry.chapters = nil
+	if strings.TrimSpace(initialVarsJSON) == "" {
+		initialVarsJSON = "{}"
+	}
+	now := time.Now().UnixMilli()
+	entry.session.VarsJSON = initialVarsJSON
+	entry.wiStateJSON = "{}"
+	entry.session.UpdatedAt = now
+	if openingText != "" {
+		tid := s.allocEphemeralTurnIDLocked(sessionID)
+		entry.turns = append(entry.turns, Turn{
+			ID:        tid,
+			SessionID: sessionID,
+			Role:      "assistant",
+			Content:   openingText,
+			StateJSON: "",
+			CreatedAt: now,
+		})
+	}
+	return cloneSession(entry.session), cloneTurns(entry.turns), nil
+}
+
+// UpdateSessionScratchPrompt updates the optional custom system prompt (and optionally title) on either ephemeral or persisted sessions.
+func (s *Store) UpdateSessionScratchPrompt(ctx context.Context, sessionID, scratchPrompt, customTitle string) (*Session, error) {
+	cleanPrompt := strings.TrimSpace(scratchPrompt)
+	cleanTitle := strings.TrimSpace(customTitle)
+	if IsEphemeralSession(sessionID) {
+		s.ephMu.Lock()
+		defer s.ephMu.Unlock()
+		entry, ok := s.ephSessions[sessionID]
+		if !ok {
+			return nil, sql.ErrNoRows
+		}
+		entry.session.ScratchPrompt = cleanPrompt
+		if cleanTitle != "" {
+			entry.session.Title = cleanTitle
+		}
+		entry.session.UpdatedAt = time.Now().UnixMilli()
+		return cloneSession(entry.session), nil
+	}
+
+	now := time.Now().UnixMilli()
+	if cleanTitle != "" {
+		_, err := s.db.ExecContext(ctx, `UPDATE sessions SET scratch_prompt = ?, title = ?, updated_at = ? WHERE id = ?`, cleanPrompt, cleanTitle, now, sessionID)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		_, err := s.db.ExecContext(ctx, `UPDATE sessions SET scratch_prompt = ?, updated_at = ? WHERE id = ?`, cleanPrompt, now, sessionID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return s.GetSession(ctx, sessionID)
+}
+
+// UpdateSessionLoreOverrides updates per-session worldbook status/content overrides on either ephemeral or persisted sessions.
+func (s *Store) UpdateSessionLoreOverrides(ctx context.Context, sessionID, overridesJSON string) (*Session, error) {
+	trimmed := strings.TrimSpace(overridesJSON)
+	if trimmed == "" {
+		trimmed = "{}"
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+		return nil, fmt.Errorf("invalid loreOverridesJson: %w", err)
+	}
+	normalized := "{}"
+	if len(parsed) > 0 {
+		if b, err := json.Marshal(parsed); err == nil {
+			normalized = string(b)
+		}
+	}
+
+	if IsEphemeralSession(sessionID) {
+		s.ephMu.Lock()
+		defer s.ephMu.Unlock()
+		entry, ok := s.ephSessions[sessionID]
+		if !ok {
+			return nil, sql.ErrNoRows
+		}
+		if normalized == "{}" {
+			entry.session.LoreOverridesJSON = ""
+		} else {
+			entry.session.LoreOverridesJSON = normalized
+		}
+		entry.session.UpdatedAt = time.Now().UnixMilli()
+		return cloneSession(entry.session), nil
+	}
+
+	now := time.Now().UnixMilli()
+	if _, err := s.db.ExecContext(ctx, `UPDATE sessions SET lore_overrides_json = ?, updated_at = ? WHERE id = ?`, normalized, now, sessionID); err != nil {
+		return nil, err
+	}
+	return s.GetSession(ctx, sessionID)
+}
+
+// PromoteSession atomically persists an in-memory ephemeral session (including all turns, swipes, vars, WI state, and scratch prompt) into SQLite.
+func (s *Store) PromoteSession(ctx context.Context, tmpSessionID, permID, customTitle string) (*Session, []Turn, error) {
+	if !IsEphemeralSession(tmpSessionID) {
+		sess, err := s.GetSession(ctx, tmpSessionID)
+		if err != nil {
+			return nil, nil, err
+		}
+		turns, err := s.ListTurns(ctx, tmpSessionID)
+		return sess, turns, err
+	}
+	permID = strings.TrimPrefix(strings.TrimSpace(permID), EphemeralPrefix)
+	if permID == "" {
+		permID = fmt.Sprintf("s_%d", time.Now().UnixNano())
+	}
+
+	s.ephMu.RLock()
+	entry, ok := s.ephSessions[tmpSessionID]
+	var snapSession Session
+	var snapWI string
+	var snapTurns []Turn
+	var snapChapters []SessionChapter
+	if ok {
+		snapSession = entry.session
+		snapWI = entry.wiStateJSON
+		snapTurns = cloneTurns(entry.turns)
+		snapChapters = cloneChapters(entry.chapters)
+	}
+	s.ephMu.RUnlock()
+	if !ok {
+		return nil, nil, sql.ErrNoRows
+	}
+
+	title := strings.TrimSpace(customTitle)
+	if title == "" {
+		title = strings.TrimSuffix(snapSession.Title, " · 无痕试玩")
+		if snapSession.CardID == ScratchCardID && (title == "" || title == "灵感随手聊") {
+			// Auto-derive a concise title from first user message when promoting a scratch chat
+			for _, t := range snapTurns {
+				if t.Role == "user" && strings.TrimSpace(t.Content) != "" {
+					runes := []rune(strings.TrimSpace(strings.ReplaceAll(t.Content, "\n", " ")))
+					if len(runes) > 22 {
+						title = string(runes[:22]) + "…"
+					} else {
+						title = string(runes)
+					}
+					break
+				}
+			}
+		}
+		if title == "" {
+			title = snapSession.Title
+		}
+	}
+	if strings.TrimSpace(snapWI) == "" {
+		snapWI = "{}"
+	}
+	now := time.Now().UnixMilli()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	loreOverrides := strings.TrimSpace(snapSession.LoreOverridesJSON)
+	if loreOverrides == "" {
+		loreOverrides = "{}"
+	}
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO sessions (id, card_id, title, vars_json, wi_state_json, scratch_prompt, lore_overrides_json, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, permID, snapSession.CardID, title, snapSession.VarsJSON, snapWI, snapSession.ScratchPrompt, loreOverrides, snapSession.CreatedAt, now)
+	if err != nil {
+		return nil, nil, err
+	}
+	turnIDMap := make(map[int64]int64, len(snapTurns))
+	for _, t := range snapTurns {
+		res, err := tx.ExecContext(ctx, `
+			INSERT INTO turns (session_id, role, content, state_json, created_at)
+			VALUES (?, ?, ?, ?, ?)
+		`, permID, t.Role, t.Content, t.StateJSON, t.CreatedAt)
+		if err != nil {
+			return nil, nil, err
+		}
+		newTID, _ := res.LastInsertId()
+		turnIDMap[t.ID] = newTID
+	}
+	for _, ch := range snapChapters {
+		pinnedInt := 0
+		if ch.Pinned {
+			pinnedInt = 1
+		}
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO session_chapters (
+				session_id, chapter_index, start_turn_id, end_turn_id, start_floor, end_floor,
+				title, summary, state_note, hooks, pinned, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, permID, ch.ChapterIndex, turnIDMap[ch.StartTurnID], turnIDMap[ch.EndTurnID],
+			ch.StartFloor, ch.EndFloor, ch.Title, ch.Summary, ch.StateNote, ch.Hooks, pinnedInt, ch.CreatedAt, now)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+
+	_ = s.deleteEphemeralSession(tmpSessionID)
+	savedSess, err := s.GetSession(ctx, permID)
+	if err != nil {
+		return nil, nil, err
+	}
+	savedTurns, err := s.ListTurns(ctx, permID)
+	return savedSess, savedTurns, err
+}

@@ -19,23 +19,25 @@ import (
 	"github.com/pi-tavern/pi-tavern/internal/gateway"
 	"github.com/pi-tavern/pi-tavern/internal/lorevm"
 	"github.com/pi-tavern/pi-tavern/internal/macros"
+	"github.com/pi-tavern/pi-tavern/internal/pirpc"
 	"github.com/pi-tavern/pi-tavern/internal/store"
 	"github.com/pi-tavern/pi-tavern/internal/worldinfo"
 )
 
 // StreamEvent represents an incremental SSE packet emitted to the workbench UI.
 type StreamEvent struct {
-	Type       string      `json:"type"`                 // "delta" | "tool_trace" | "vars_updated" | "usage" | "done" | "error"
-	Delta      string      `json:"delta,omitempty"`      // streamed text chunk
-	ToolName   string      `json:"toolName,omitempty"`   // "card_lore" | "update_vars" | "memory_store"
-	ToolTitle  string      `json:"toolTitle,omitempty"`  // concise 1-line CC-Desktop pill label
-	ToolDetail string      `json:"toolDetail,omitempty"` // expandable body
-	VarsJSON   string      `json:"varsJson,omitempty"`   // updated session vars JSON
-	Turn       *store.Turn `json:"turn,omitempty"`       // persisted assistant turn on "done"
-	PromptToks int         `json:"promptTokens,omitempty"`
-	CachedToks int         `json:"cachedTokens,omitempty"`
-	CacheRatio float64     `json:"cacheRatio,omitempty"`
-	Error      string      `json:"error,omitempty"`
+	Type       string                `json:"type"`                 // "delta" | "tool_trace" | "vars_updated" | "chapter_rollup" | "usage" | "done" | "error"
+	Delta      string                `json:"delta,omitempty"`      // streamed text chunk
+	ToolName   string                `json:"toolName,omitempty"`   // "card_lore" | "update_vars" | "memory_store" | "recall_history"
+	ToolTitle  string                `json:"toolTitle,omitempty"`  // concise 1-line CC-Desktop pill label
+	ToolDetail string                `json:"toolDetail,omitempty"` // expandable body
+	VarsJSON   string                `json:"varsJson,omitempty"`   // updated session vars JSON
+	Chapter    *store.SessionChapter `json:"chapter,omitempty"`    // newly frozen chapter card
+	Turn       *store.Turn           `json:"turn,omitempty"`       // persisted assistant turn on "done"
+	PromptToks int                   `json:"promptTokens,omitempty"`
+	CachedToks int                   `json:"cachedTokens,omitempty"`
+	CacheRatio float64               `json:"cacheRatio,omitempty"`
+	Error      string                `json:"error,omitempty"`
 }
 
 // TraceRecord is stored inside Turn.StateJSON so collapsible CC-Desktop tool pills persist across reloads.
@@ -48,6 +50,7 @@ type TraceRecord struct {
 type Engine struct {
 	store      *store.Store
 	httpClient *http.Client
+	piClient   *pirpc.Client
 }
 
 func NewEngine(st *store.Store) *Engine {
@@ -65,6 +68,29 @@ func NewEngine(st *store.Store) *Engine {
 			Timeout:   240 * time.Second,
 			Transport: tr,
 		},
+	}
+}
+
+func (e *Engine) SetPiClient(c *pirpc.Client) {
+	e.piClient = c
+}
+
+func (e *Engine) PiClient() *pirpc.Client {
+	return e.piClient
+}
+
+func (e *Engine) UsePiRPC(cfg store.AppSettings) bool {
+	if e.piClient == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg.RuntimeMode)) {
+	case "direct":
+		return false
+	case "pi_rpc":
+		return true
+	default:
+		_, _, _, err := pirpc.DiscoverPiCommand()
+		return err == nil
 	}
 }
 
@@ -96,28 +122,46 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 	if err != nil {
 		return fmt.Errorf("加载会话失败: %w", err)
 	}
-	cardPath, err := e.store.GetCardPath(ctx, sess.CardID)
-	if err != nil {
-		return fmt.Errorf("未找到角色卡路径: %w", err)
+	isScratch := sess.CardID == store.ScratchCardID
+	var parsedCard *card.ParsedCard
+	if isScratch {
+		parsedCard = &card.ParsedCard{
+			Summary: card.CardSummary{
+				ID:   store.ScratchCardID,
+				Name: "Assistant",
+			},
+			SystemPrompt: sess.ScratchPrompt,
+		}
+	} else {
+		cardPath, err := e.store.GetCardPath(ctx, sess.CardID)
+		if err != nil {
+			return fmt.Errorf("未找到角色卡路径: %w", err)
+		}
+		parsedCard, err = card.ParseFile(cardPath)
+		if err != nil {
+			return fmt.Errorf("解析角色卡失败: %w", err)
+		}
+		parsedCard.Summary.ID = sess.CardID
+		parsedCard.LoreEntries = card.ApplyLoreOverrides(parsedCard.LoreEntries, sess.LoreOverridesJSON)
 	}
-	parsedCard, err := card.ParseFile(cardPath)
-	if err != nil {
-		return fmt.Errorf("解析角色卡失败: %w", err)
-	}
-	parsedCard.Summary.ID = sess.CardID
 
 	cfg, err := e.store.GetSettings(ctx, true)
 	if err != nil {
 		return fmt.Errorf("读取设置失败: %w", err)
 	}
+	usePi := e.UsePiRPC(cfg)
 	model := strings.TrimSpace(modelOverride)
 	if model == "" || model == "default" {
 		model = strings.TrimSpace(cfg.DefaultModel)
 	}
-	if model == "" {
+	if !usePi && model == "" {
 		model = "gemini-4-carbon"
 	}
-	if strings.TrimSpace(cfg.BaseURL) == "" {
+	if usePi && model == "gemini-4-carbon" && !strings.Contains(model, "/") {
+		// Default factory placeholder without provider prefix -> let native Pi use its active model unless explicitly chosen
+		model = ""
+	}
+	if !usePi && strings.TrimSpace(cfg.BaseURL) == "" {
 		return errors.New("尚未配置模型接口地址，请点击左下角「设置」选择预设或填入接口")
 	}
 
@@ -230,7 +274,28 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 		ChatID:          sessionID,
 	}
 
-	sysPrompt := buildStableSystemPrompt(parsedCard, cfg, wiRes, macroEnv, evalCtx)
+	var (
+		chapters   []store.SessionChapter
+		coldCutIdx int
+		hasMVU     = CardHasMVU(parsedCard, varsMap)
+	)
+	if cfg.MagicContextEnabled {
+		chapters, _ = e.store.ListSessionChapters(ctx, sessionID)
+		coldCutIdx = store.ComputeColdCutIndex(len(promptTurns), chapters, cfg.HotWindowTurns)
+	}
+
+	var sysPrompt string
+	if isScratch {
+		sysPrompt = buildScratchSystemPrompt(sess.ScratchPrompt, cfg, macroEnv)
+	} else {
+		sysPrompt = buildStableSystemPrompt(parsedCard, cfg, wiRes, macroEnv, evalCtx)
+		if extra := strings.TrimSpace(sess.ScratchPrompt); extra != "" {
+			sysPrompt += "\n\n<session_scratch_note>\n" + strings.TrimSpace(macros.SubstituteParams(extra, macroEnv)) + "\n</session_scratch_note>"
+		}
+	}
+	if frozenBlock := FormatFrozenChaptersPrefix(chapters, hasMVU); frozenBlock != "" {
+		sysPrompt += "\n\n" + frozenBlock
+	}
 	if cfg.EnableZhuyinCodec {
 		sysPrompt = gateway.EncodeNaturalText(sysPrompt)
 	}
@@ -242,7 +307,7 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 		finalBuilder strings.Builder
 		currVarsJSON = preVarsJSON
 		varsDirty    = false
-		useTools     = true
+		useTools     = !isScratch || coldCutIdx > 0
 	)
 	dynamicContextBlock, dynamicTitles := renderDynamicWorldInfoTail(parsedCard, wiRes, macroEnv, evalCtx)
 	if len(dynamicTitles) > 0 {
@@ -254,6 +319,35 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 		traces = append(traces, tr)
 		emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
 	}
+	if coldCutIdx > 0 {
+		flashQuery := lastUserMsg
+		if lastCharMsg != "" {
+			runes := []rune(lastCharMsg)
+			if len(runes) > 180 {
+				flashQuery += " " + string(runes[len(runes)-180:])
+			} else {
+				flashQuery += " " + lastCharMsg
+			}
+		}
+		if flashBlock, flashHits := BuildColdFlashbackTail(promptTurns, coldCutIdx, flashQuery); flashBlock != "" {
+			if strings.TrimSpace(dynamicContextBlock) != "" {
+				dynamicContextBlock += "\n\n" + flashBlock
+			} else {
+				dynamicContextBlock = flashBlock
+			}
+			floors := make([]string, 0, len(flashHits))
+			for _, h := range flashHits {
+				floors = append(floors, fmt.Sprintf("#%d", h.Floor))
+			}
+			tr := TraceRecord{
+				ToolName: "memory_flashback",
+				Title:    fmt.Sprintf("远古原文闪回 · 命中第 %s 楼", strings.Join(floors, "、")),
+				Detail:   flashBlock,
+			}
+			traces = append(traces, tr)
+			emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+		}
+	}
 	if evalCtx.VarsChanged || macroEnv.VarsChanged {
 		if nb, err := json.Marshal(varsMap); err == nil {
 			currVarsJSON = string(nb)
@@ -261,10 +355,11 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 		}
 	}
 
-	msgs := make([]chatMsg, 0, len(promptTurns)+10)
+	hotTurns := promptTurns[coldCutIdx:]
+	msgs := make([]chatMsg, 0, len(hotTurns)+10)
 	msgs = append(msgs, chatMsg{Role: "system", Content: sysPrompt})
-	totalTurns := len(promptTurns)
-	for i, t := range promptTurns {
+	totalTurns := len(hotTurns)
+	for i, t := range hotTurns {
 		depth := totalTurns - 1 - i
 		cleaned := cleanTurnForPrompt(t.Content, t.Role, depth, parsedCard.RegexScripts, macroEnv)
 		if strings.TrimSpace(cleaned) == "" {
@@ -309,7 +404,13 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 	}
 	msgs = applyDepthInjections(msgs, depthInjects, cfg.EnableZhuyinCodec)
 
-	for step := 0; step < 4; step++ {
+	if usePi {
+		err = e.runTurnViaPiRPC(ctx, cfg, model, sess, isScratch, parsedCard, promptTurns, coldCutIdx, sysPrompt, dynamicContextBlock, msgs, &currVarsJSON, &varsDirty, &traces, &finalBuilder, lastUserMsg, emit)
+		if err != nil {
+			return err
+		}
+	} else {
+		for step := 0; step < 4; step++ {
 		var stepBuilder strings.Builder
 		var decoder *gateway.StreamDecoder
 		if cfg.EnableZhuyinCodec {
@@ -386,7 +487,7 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 			ToolCalls: calls,
 		})
 		for _, tc := range calls {
-			resText, trace, nextVars := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, currVarsJSON, lastUserMsg, cfg.UserName, tc)
+			resText, trace, nextVars := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, currVarsJSON, lastUserMsg, cfg.UserName, tc)
 			if nextVars != "" && nextVars != currVarsJSON {
 				currVarsJSON = nextVars
 				varsDirty = true
@@ -408,6 +509,7 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 				Name:       tc.Function.Name,
 				Content:    outForModel,
 			})
+		}
 		}
 	}
 
@@ -475,6 +577,11 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 	}
 	if commitVars != "" {
 		emit(StreamEvent{Type: "vars_updated", VarsJSON: currVarsJSON})
+	}
+	if !regenerate && cfg.MagicContextEnabled {
+		if rolled, rErr := e.RollupSessionChapter(ctx, sessionID, false); rErr == nil && rolled != nil {
+			emit(StreamEvent{Type: "chapter_rollup", Chapter: rolled})
+		}
 	}
 	emit(StreamEvent{Type: "done", Turn: saved})
 	return nil
@@ -738,6 +845,27 @@ func renderDynamicWorldInfoTail(pc *card.ParsedCard, wiRes worldinfo.Result, mac
 	return "<worldinfo_active_context>\n以下为当前对话触发的世界书动态设定与实时状态补充：\n\n" + strings.Join(blocks, "\n\n") + "\n</worldinfo_active_context>", titles
 }
 
+func buildScratchSystemPrompt(scratchPrompt string, cfg store.AppSettings, macroEnv *macros.Env) string {
+	var b strings.Builder
+	if sp := strings.TrimSpace(macros.SubstituteParams(scratchPrompt, macroEnv)); sp != "" {
+		b.WriteString(sp)
+		b.WriteString("\n\n")
+	} else {
+		b.WriteString("当前处于灵感自由会话模式。请直接、自然地回应用户的创意构思、角色试演、剧情推演或日常提问，无需受任何固定角色卡束缚。\n\n")
+	}
+	if style := strings.TrimSpace(macros.SubstituteParams(cfg.StylePrompt, macroEnv)); style != "" {
+		fmt.Fprintf(&b, "<writing_style_preset>\n%s\n</writing_style_preset>\n\n", style)
+	}
+	if up := strings.TrimSpace(cfg.UserPersona); up != "" {
+		userName := strings.TrimSpace(cfg.UserName)
+		if userName == "" {
+			userName = "Player"
+		}
+		fmt.Fprintf(&b, "<player_persona name=%q>\n%s\n</player_persona>\n", userName, strings.TrimSpace(macros.SubstituteParams(up, macroEnv)))
+	}
+	return strings.TrimSpace(b.String())
+}
+
 func buildStableSystemPrompt(pc *card.ParsedCard, cfg store.AppSettings, wiRes worldinfo.Result, macroEnv *macros.Env, evalCtx *lorevm.EvalContext) string {
 	charName := pc.Summary.Name
 	userName := strings.TrimSpace(cfg.UserName)
@@ -874,7 +1002,8 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 	if err != nil {
 		return "", fmt.Errorf("读取设置失败: %w", err)
 	}
-	if strings.TrimSpace(cfg.BaseURL) == "" {
+	usePi := e.UsePiRPC(cfg)
+	if !usePi && strings.TrimSpace(cfg.BaseURL) == "" {
 		return "", errors.New("尚未配置模型接口地址")
 	}
 	if req.Temperature != nil && *req.Temperature >= 0 {
@@ -884,8 +1013,11 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 	if model == "" || model == "default" {
 		model = strings.TrimSpace(cfg.DefaultModel)
 	}
-	if model == "" {
+	if !usePi && model == "" {
 		model = "gemini-4-carbon"
+	}
+	if usePi && model == "gemini-4-carbon" && !strings.Contains(model, "/") {
+		model = ""
 	}
 
 	var msgs []chatMsg
@@ -935,6 +1067,44 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 		}
 		out.WriteString(chunk)
 	}
+	if usePi {
+		var hist []pirpc.HistoryMsg
+		sysText := ""
+		userText := ""
+		for i, m := range msgs {
+			if i == 0 && m.Role == "system" {
+				sysText = m.Content
+				continue
+			}
+			if i == len(msgs)-1 && m.Role == "user" {
+				userText = m.Content
+				continue
+			}
+			if m.Role == "assistant" {
+				hist = append(hist, pirpc.NewAssistantHistoryMsg(m.Content, 0))
+			} else {
+				hist = append(hist, pirpc.NewUserHistoryMsg(m.Content, 0))
+			}
+		}
+		if userText == "" {
+			userText = "请按指令直接输出结果。"
+		}
+		res, pErr := e.piClient.RunTurn(ctx, pirpc.TurnRequest{
+			Model:           model,
+			UserMessage:     userText,
+			SystemPrompt:    sysText,
+			HistoryMessages: hist,
+		})
+		if pErr != nil {
+			return "", pErr
+		}
+		txt := res.FinalText
+		if decoder != nil {
+			txt = decoder.Push(txt) + decoder.Flush()
+		}
+		return strings.TrimSpace(txt), nil
+	}
+
 	var callErr error
 	if strings.EqualFold(cfg.ProviderType, "gemini") {
 		_, _, _, callErr = e.streamGeminiOnce(ctx, cfg, model, msgs, false, onDelta)
@@ -950,9 +1120,19 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 	return strings.TrimSpace(out.String()), nil
 }
 
-func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *card.ParsedCard, currVarsJSON, lastUserMsg, userName string, tc toolCall) (string, TraceRecord, string) {
+func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *card.ParsedCard, allTurns []store.Turn, coldCutIdx int, currVarsJSON, lastUserMsg, userName string, tc toolCall) (string, TraceRecord, string) {
 	name := tc.Function.Name
 	switch name {
+	case "recall_history":
+		var args struct {
+			StartFloor int    `json:"start_floor"`
+			EndFloor   int    `json:"end_floor"`
+			Query      string `json:"query"`
+		}
+		_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
+		res, tr := executeRecallHistoryTool(allTurns, coldCutIdx, args.StartFloor, args.EndFloor, args.Query)
+		return res, tr, ""
+
 	case "card_lore":
 		var args struct {
 			Query string `json:"query"`
@@ -1081,6 +1261,13 @@ func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *
 		}
 		_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
 		if strings.EqualFold(args.Action, "save") && strings.TrimSpace(args.Content) != "" {
+			if store.IsEphemeralSession(sessionID) || cardID == store.ScratchCardID {
+				return "当前为临时无痕会话，已跳过写入正式长期记忆库。", TraceRecord{
+					ToolName: "memory_store",
+					Title:    "无痕试玩 · 已隔离长期记忆写入",
+					Detail:   strings.TrimSpace(args.Content),
+				}, ""
+			}
 			item, err := e.store.AddMemory(ctx, cardID, args.Category, strings.TrimSpace(args.Content))
 			if err != nil {
 				return "保存记忆失败: " + err.Error(), TraceRecord{ToolName: "memory_store", Title: "保存记忆失败", Detail: err.Error()}, ""
@@ -1174,6 +1361,21 @@ func openAIToolDefs() []map[string]any {
 						"content":  map[string]any{"type": "string", "description": "save 时要记住的一句话事实"},
 					},
 					"required": []string{"action"},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "recall_history",
+				"description": "当早先对话已折叠进章节归档时，按楼层区间或关键词翻阅原始逐字对话记录（如核对百楼前的约定台词或细节）。",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"start_floor": map[string]any{"type": "integer", "description": "起始楼层号（从 1 开始）"},
+						"end_floor":   map[string]any{"type": "integer", "description": "结束楼层号（单次最多查阅 12 楼）"},
+						"query":       map[string]any{"type": "string", "description": "可选：按关键词检索已归档旧楼层中的原话"},
+					},
 				},
 			},
 		},
