@@ -111,6 +111,7 @@ type StreamCallbacks struct {
 
 type TurnRequest struct {
 	Model           string
+	ThinkingLevel   string
 	UserMessage     string
 	SystemPrompt    string
 	HistoryMessages []HistoryMsg
@@ -956,7 +957,7 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 		return TurnResult{}, fmt.Errorf("pi new_session failed: %s", nsResp.Error)
 	}
 
-	// 2. Ensure requested model is selected
+	// 2. Ensure requested model & thinking level are selected
 	activeModel := strings.TrimSpace(req.Model)
 	if activeModel != "" {
 		if resolved, mErr := c.SelectModel(ctx, activeModel); mErr != nil {
@@ -964,6 +965,12 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 		} else if resolved != "" {
 			activeModel = resolved
 		}
+	}
+	if tl := strings.ToLower(strings.TrimSpace(req.ThinkingLevel)); tl != "" {
+		_, _ = c.sendCmd(ctx, map[string]any{
+			"type":  "set_thinking_level",
+			"level": tl,
+		})
 	}
 
 	// 3. Arm bridge turn context & streaming listeners

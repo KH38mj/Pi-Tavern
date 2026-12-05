@@ -1105,9 +1105,11 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		}
 		files := r.MultipartForm.File["files"]
 		var savedList []*store.SavedPreset
+		var lastParseErr error
 		for _, fh := range files {
 			f, err := fh.Open()
 			if err != nil {
+				lastParseErr = err
 				continue
 			}
 			raw, _ := io.ReadAll(f)
@@ -1115,15 +1117,22 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			baseName := strings.TrimSuffix(filepath.Base(fh.Filename), filepath.Ext(fh.Filename))
 			parsed, err := card.ParsePresetBytes(raw, baseName)
 			if err != nil {
+				lastParseErr = err
 				continue
 			}
-			sp, err := st.UpsertPreset(r.Context(), parsed.Name, parsed.StylePrompt, parsed.Temperature)
+			sp, err := st.UpsertParsedPreset(r.Context(), parsed)
 			if err == nil {
 				savedList = append(savedList, sp)
+			} else {
+				lastParseErr = err
 			}
 		}
 		if len(savedList) == 0 {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "未识别到有效的酒馆预设 (.json)"})
+			errMsg := "未识别到有效的酒馆预设 (.json)"
+			if lastParseErr != nil {
+				errMsg = lastParseErr.Error()
+			}
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": errMsg})
 			return
 		}
 		first := savedList[0]
@@ -1142,6 +1151,35 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		})
 	})
 
+	mux.HandleFunc("POST /api/presets/entries", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Name    string             `json:"name"`
+			Entries []card.PresetEntry `json:"entries"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Name) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式无效"})
+			return
+		}
+		saved, err := st.UpdatePresetEntries(r.Context(), strings.TrimSpace(body.Name), body.Entries)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		cfg, _ := st.GetSettings(r.Context(), true)
+		if cfg.ActivePresetName == saved.Name {
+			cfg.StylePrompt = saved.StylePrompt
+			cfg, _ = st.SaveSettings(r.Context(), cfg)
+		} else {
+			cfg, _ = st.GetSettings(r.Context(), false)
+		}
+		allPresets, _ := st.ListPresets(r.Context())
+		writeJSON(w, http.StatusOK, map[string]any{
+			"preset":   saved,
+			"presets":  allPresets,
+			"settings": cfg,
+		})
+	})
+
 	mux.HandleFunc("DELETE /api/presets", func(w http.ResponseWriter, r *http.Request) {
 		name := strings.TrimSpace(r.URL.Query().Get("name"))
 		if name == "" {
@@ -1149,7 +1187,31 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			return
 		}
 		_ = st.DeletePreset(r.Context(), name)
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		allPresets, _ := st.ListPresets(r.Context())
+		cfg, _ := st.GetSettings(r.Context(), true)
+		if cfg.ActivePresetName == name {
+			// If it was a built-in preset, refresh stylePrompt back to factory default; otherwise clear activePresetName
+			var restored *store.SavedPreset
+			for i := range allPresets {
+				if allPresets[i].Name == name {
+					restored = &allPresets[i]
+					break
+				}
+			}
+			if restored != nil {
+				cfg.StylePrompt = restored.StylePrompt
+			} else {
+				cfg.ActivePresetName = ""
+			}
+			cfg, _ = st.SaveSettings(r.Context(), cfg)
+		} else {
+			cfg, _ = st.GetSettings(r.Context(), false)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":       true,
+			"presets":  allPresets,
+			"settings": cfg,
+		})
 	})
 
 	// Sidecar single-shot LLM endpoint for TavernHelper.generate() / generateRaw() / generateQuietPrompt()

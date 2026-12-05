@@ -164,6 +164,10 @@ func (s *Store) migrate() error {
 	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN wi_state_json TEXT NOT NULL DEFAULT '{}'`)
 	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN scratch_prompt TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN lore_overrides_json TEXT NOT NULL DEFAULT '{}'`)
+	_, _ = s.db.Exec(`ALTER TABLE presets ADD COLUMN entries_json TEXT NOT NULL DEFAULT '[]'`)
+	_, _ = s.db.Exec(`ALTER TABLE presets ADD COLUMN regex_json TEXT NOT NULL DEFAULT '[]'`)
+	_, _ = s.db.Exec(`ALTER TABLE presets ADD COLUMN has_script INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE presets ADD COLUMN script_hint TEXT NOT NULL DEFAULT ''`)
 	return nil
 }
 
@@ -458,6 +462,7 @@ type AppSettings struct {
 	UserPersona          string   `json:"userPersona"`
 	StylePrompt          string   `json:"stylePrompt"`
 	ActivePresetName     string   `json:"activePresetName"`
+	ThinkingLevel        string   `json:"thinkingLevel,omitempty"` // "" | "off" | "minimal" | "low" | "medium" | "high"
 	EnableZhuyinCodec    bool     `json:"enableZhuyinCodec"`
 	Temperature          float64  `json:"temperature"`
 	ConstantLoreMaxChars int      `json:"constantLoreMaxChars"`
@@ -525,6 +530,12 @@ func (s *Store) SaveSettings(ctx context.Context, next AppSettings) (AppSettings
 	}
 	if next.RuntimeMode != "" && next.RuntimeMode != "pi_rpc" && next.RuntimeMode != "direct" {
 		next.RuntimeMode = ""
+	}
+	switch strings.ToLower(strings.TrimSpace(next.ThinkingLevel)) {
+	case "off", "minimal", "low", "medium", "high":
+		next.ThinkingLevel = strings.ToLower(strings.TrimSpace(next.ThinkingLevel))
+	default:
+		next.ThinkingLevel = ""
 	}
 	if next.ProviderType == "" {
 		next.ProviderType = "openai"
@@ -983,43 +994,177 @@ func (s *Store) ForkSession(ctx context.Context, newID, srcSessionID string, upT
 }
 
 type SavedPreset struct {
-	Name        string  `json:"name"`
-	StylePrompt string  `json:"stylePrompt"`
-	Temperature float64 `json:"temperature"`
-	UpdatedAt   int64   `json:"updatedAt"`
+	Name             string             `json:"name"`
+	Builtin          bool               `json:"builtin,omitempty"`
+	Description      string             `json:"description,omitempty"`
+	StylePrompt      string             `json:"stylePrompt"`
+	Temperature      float64            `json:"temperature"`
+	Entries          []card.PresetEntry `json:"entries,omitempty"`
+	RegexScripts     []card.RegexRule   `json:"regexScripts,omitempty"`
+	HasRequestScript bool               `json:"hasRequestScript,omitempty"`
+	ScriptHint       string             `json:"scriptHint,omitempty"`
+	UpdatedAt        int64              `json:"updatedAt"`
 }
 
 func (s *Store) UpsertPreset(ctx context.Context, name, stylePrompt string, temp float64) (*SavedPreset, error) {
+	return s.UpsertParsedPreset(ctx, &card.ParsedPreset{
+		Name:        name,
+		StylePrompt: stylePrompt,
+		Temperature: temp,
+	})
+}
+
+func (s *Store) UpsertParsedPreset(ctx context.Context, parsed *card.ParsedPreset) (*SavedPreset, error) {
+	if parsed == nil || strings.TrimSpace(parsed.Name) == "" {
+		return nil, fmt.Errorf("preset name required")
+	}
 	now := time.Now().UnixMilli()
+	temp := parsed.Temperature
 	if temp <= 0 {
 		temp = 0.85
 	}
+	style := parsed.StylePrompt
+	if len(parsed.Entries) > 0 {
+		style = card.RenderPreHistoryPrompt(parsed.Entries)
+	}
+	entriesBytes, _ := json.Marshal(parsed.Entries)
+	if len(entriesBytes) == 0 || string(entriesBytes) == "null" {
+		entriesBytes = []byte("[]")
+	}
+	regexBytes, _ := json.Marshal(parsed.RegexScripts)
+	if len(regexBytes) == 0 || string(regexBytes) == "null" {
+		regexBytes = []byte("[]")
+	}
+	hasScriptInt := 0
+	if parsed.HasRequestScript {
+		hasScriptInt = 1
+	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO presets (name, style_prompt, temperature, updated_at)
-		VALUES (?, ?, ?, ?)
-		ON CONFLICT(name) DO UPDATE SET style_prompt=excluded.style_prompt, temperature=excluded.temperature, updated_at=excluded.updated_at
-	`, name, stylePrompt, temp, now)
+		INSERT INTO presets (name, style_prompt, temperature, entries_json, regex_json, has_script, script_hint, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(name) DO UPDATE SET
+			style_prompt=excluded.style_prompt,
+			temperature=excluded.temperature,
+			entries_json=excluded.entries_json,
+			regex_json=excluded.regex_json,
+			has_script=excluded.has_script,
+			script_hint=excluded.script_hint,
+			updated_at=excluded.updated_at
+	`, parsed.Name, style, temp, string(entriesBytes), string(regexBytes), hasScriptInt, parsed.ScriptHint, now)
 	if err != nil {
 		return nil, err
 	}
-	return &SavedPreset{Name: name, StylePrompt: stylePrompt, Temperature: temp, UpdatedAt: now}, nil
+	return &SavedPreset{
+		Name:             parsed.Name,
+		Builtin:          parsed.Builtin,
+		Description:      parsed.Description,
+		StylePrompt:      style,
+		Temperature:      temp,
+		Entries:          parsed.Entries,
+		RegexScripts:     parsed.RegexScripts,
+		HasRequestScript: parsed.HasRequestScript,
+		ScriptHint:       parsed.ScriptHint,
+		UpdatedAt:        now,
+	}, nil
+}
+
+func (s *Store) UpdatePresetEntries(ctx context.Context, name string, entries []card.PresetEntry) (*SavedPreset, error) {
+	existing, err := s.GetPreset(ctx, name)
+	if err != nil || existing == nil {
+		return nil, fmt.Errorf("未找到预设: %s", name)
+	}
+	return s.UpsertParsedPreset(ctx, &card.ParsedPreset{
+		Name:             existing.Name,
+		Builtin:          existing.Builtin,
+		Description:      existing.Description,
+		Temperature:      existing.Temperature,
+		Entries:          entries,
+		RegexScripts:     existing.RegexScripts,
+		HasRequestScript: existing.HasRequestScript,
+		ScriptHint:       existing.ScriptHint,
+	})
+}
+
+func (s *Store) GetPreset(ctx context.Context, name string) (*SavedPreset, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, nil
+	}
+	list, err := s.ListPresets(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range list {
+		if list[i].Name == name {
+			return &list[i], nil
+		}
+	}
+	return nil, nil
 }
 
 func (s *Store) ListPresets(ctx context.Context) ([]SavedPreset, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT name, style_prompt, temperature, updated_at FROM presets ORDER BY updated_at DESC`)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT name, style_prompt, temperature, entries_json, regex_json, has_script, script_hint, updated_at
+		FROM presets ORDER BY updated_at DESC
+	`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := make([]SavedPreset, 0)
+
+	dbByName := make(map[string]SavedPreset)
+	dbList := make([]SavedPreset, 0)
 	for rows.Next() {
-		var p SavedPreset
-		if err := rows.Scan(&p.Name, &p.StylePrompt, &p.Temperature, &p.UpdatedAt); err != nil {
+		var (
+			p           SavedPreset
+			entriesJSON string
+			regexJSON   string
+			hasScript   int
+		)
+		if err := rows.Scan(&p.Name, &p.StylePrompt, &p.Temperature, &entriesJSON, &regexJSON, &hasScript, &p.ScriptHint, &p.UpdatedAt); err != nil {
 			return nil, err
 		}
-		out = append(out, p)
+		if entriesJSON != "" && entriesJSON != "[]" {
+			_ = json.Unmarshal([]byte(entriesJSON), &p.Entries)
+		}
+		if regexJSON != "" && regexJSON != "[]" {
+			_ = json.Unmarshal([]byte(regexJSON), &p.RegexScripts)
+		}
+		p.HasRequestScript = hasScript != 0
+		dbByName[p.Name] = p
+		dbList = append(dbList, p)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	builtins := card.BuiltinAgentPresets()
+	builtinNames := make(map[string]bool, len(builtins))
+	out := make([]SavedPreset, 0, len(builtins)+len(dbList))
+	for _, bp := range builtins {
+		builtinNames[bp.Name] = true
+		if custom, ok := dbByName[bp.Name]; ok {
+			custom.Builtin = true
+			custom.Description = bp.Description
+			out = append(out, custom)
+		} else {
+			out = append(out, SavedPreset{
+				Name:        bp.Name,
+				Builtin:     true,
+				Description: bp.Description,
+				StylePrompt: bp.StylePrompt,
+				Temperature: bp.Temperature,
+				Entries:     bp.Entries,
+			})
+		}
+	}
+	for _, dp := range dbList {
+		if builtinNames[dp.Name] {
+			continue
+		}
+		out = append(out, dp)
+	}
+	return out, nil
 }
 
 func (s *Store) DeletePreset(ctx context.Context, name string) error {

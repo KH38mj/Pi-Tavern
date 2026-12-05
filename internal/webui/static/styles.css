@@ -2650,6 +2650,141 @@ body {
   background: rgba(99, 102, 241, 0.06);
 }
 
+.preset-workbench {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.preset-workbench-head {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.preset-head-actions {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.preset-summary-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: rgba(148, 163, 184, 0.08);
+  border: 1px solid var(--border);
+  font-size: 0.74rem;
+  color: var(--muted);
+}
+
+.preset-summary-bar[hidden],
+.preset-entries-drawer[hidden] {
+  display: none !important;
+}
+
+.preset-script-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.14);
+  color: #f59e0b;
+  font-size: 0.69rem;
+}
+
+.preset-entries-drawer {
+  max-height: 250px;
+  overflow-y: auto;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2, rgba(15, 23, 42, 0.35));
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.preset-entry-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  background: rgba(15, 23, 42, 0.22);
+  font-size: 0.75rem;
+}
+
+.preset-entry-row.is-disabled {
+  opacity: 0.52;
+}
+
+.preset-entry-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.preset-entry-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.preset-entry-name {
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.preset-pos-tag,
+.preset-role-tag {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 0.66rem;
+  font-weight: 600;
+}
+
+.preset-pos-tag.is-pre {
+  background: rgba(59, 130, 246, 0.16);
+  color: #60a5fa;
+}
+
+.preset-pos-tag.is-post {
+  background: rgba(168, 85, 247, 0.18);
+  color: #c084fc;
+}
+
+.preset-role-tag {
+  background: rgba(148, 163, 184, 0.15);
+  color: var(--muted);
+}
+
+.preset-entry-preview {
+  margin-top: 2px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  background: rgba(0, 0, 0, 0.22);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.7rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 130px;
+  overflow-y: auto;
+  color: var(--muted);
+}
+
+
 
 
 

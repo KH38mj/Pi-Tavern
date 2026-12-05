@@ -149,6 +149,18 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 	if err != nil {
 		return fmt.Errorf("读取设置失败: %w", err)
 	}
+	activePreset, _ := e.store.GetPreset(ctx, cfg.ActivePresetName)
+	if activePreset != nil {
+		if len(activePreset.Entries) > 0 {
+			cfg.StylePrompt = card.RenderPreHistoryPrompt(activePreset.Entries)
+		}
+		if len(activePreset.RegexScripts) > 0 {
+			mergedRx := make([]card.RegexRule, 0, len(parsedCard.RegexScripts)+len(activePreset.RegexScripts))
+			mergedRx = append(mergedRx, parsedCard.RegexScripts...)
+			mergedRx = append(mergedRx, activePreset.RegexScripts...)
+			parsedCard.RegexScripts = mergedRx
+		}
+	}
 	usePi := e.UsePiRPC(cfg)
 	model := strings.TrimSpace(modelOverride)
 	if model == "" || model == "default" {
@@ -232,6 +244,7 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 		LastUserMessage: lastUserMsg,
 		LastCharMessage: lastCharMsg,
 		LastMessageID:   max(0, len(promptTurns)-1),
+		RNG:             macros.DeterministicRNG(sessionID, cfg.ActivePresetName),
 	}
 
 	triggerType := "normal"
@@ -403,6 +416,7 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 		emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
 	}
 	msgs = applyDepthInjections(msgs, depthInjects, cfg.EnableZhuyinCodec)
+	msgs = applyPresetPostEntries(msgs, &dynamicContextBlock, activePreset, sessionID, macroEnv, evalCtx, cfg.EnableZhuyinCodec)
 
 	if usePi {
 		err = e.runTurnViaPiRPC(ctx, cfg, model, sess, isScratch, parsedCard, promptTurns, coldCutIdx, sysPrompt, dynamicContextBlock, msgs, &currVarsJSON, &varsDirty, &traces, &finalBuilder, lastUserMsg, emit)
@@ -1401,6 +1415,7 @@ func (e *Engine) streamOpenAIOnce(
 	if useTools {
 		payload["tools"] = openAIToolDefs()
 	}
+	applyOpenAIThinkingLevel(payload, model, cfg.ThinkingLevel)
 
 	rawBody, _ := json.Marshal(payload)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(rawBody))
@@ -1621,11 +1636,13 @@ func (e *Engine) streamGeminiOnce(
 		}
 	}
 
+	genCfg := map[string]any{
+		"temperature": cfg.Temperature,
+	}
+	applyGeminiThinkingConfig(genCfg, model, cfg.ThinkingLevel)
 	payload := map[string]any{
-		"contents": contents,
-		"generationConfig": map[string]any{
-			"temperature": cfg.Temperature,
-		},
+		"contents":         contents,
+		"generationConfig": genCfg,
 	}
 	if sysText != "" {
 		payload["systemInstruction"] = map[string]any{
@@ -1883,3 +1900,149 @@ func isToolUnsupportedErr(err error) bool {
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "http 400") && (strings.Contains(msg, "tool") || strings.Contains(msg, "function"))
 }
+
+// applyPresetPostEntries places SillyTavern Post-History (`after chatHistory`) entries in exact order
+// while preserving multi-turn Agent & Gemini `/v1beta` protocol safety (last message stays `user` so
+// `assistant` prefill pairs sit immediately before the newest user message without triggering HTTP 400).
+func applyPresetPostEntries(
+	msgs []chatMsg,
+	dynamicContextBlock *string,
+	activePreset *store.SavedPreset,
+	sessionID string,
+	macroEnv *macros.Env,
+	evalCtx *lorevm.EvalContext,
+	enableZhuyin bool,
+) []chatMsg {
+	if activePreset == nil || len(activePreset.Entries) == 0 {
+		return msgs
+	}
+	postEntries := card.EnabledPostEntries(activePreset.Entries)
+	if len(postEntries) == 0 {
+		return msgs
+	}
+
+	var prefillMsgs []chatMsg
+	var systemTailBlocks []string
+
+	for _, entry := range postEntries {
+		entryEnv := *macroEnv
+		entryEnv.RNG = macros.DeterministicRNG(sessionID, activePreset.Name, entry.Identifier)
+		txt := entry.Content
+		if lorevm.HasEJS(txt) && evalCtx != nil {
+			txt = evalCtx.Eval(txt)
+		}
+		txt = strings.TrimSpace(macros.SubstituteParams(txt, &entryEnv))
+		if txt == "" {
+			continue
+		}
+		if entry.Role == "user" || entry.Role == "assistant" {
+			enc := txt
+			if enableZhuyin {
+				enc = gateway.EncodeNaturalText(enc)
+			}
+			prefillMsgs = append(prefillMsgs, chatMsg{Role: entry.Role, Content: enc})
+		} else {
+			systemTailBlocks = append(systemTailBlocks, txt)
+		}
+	}
+
+	if len(systemTailBlocks) > 0 {
+		tailDirective := "<preset_post_history_directives>\n" +
+			"[Agent 协同提示：若当前回合需调用检索或变量工具请先正常发起调用；输出最终正文时遵循以下后置指令]\n\n" +
+			strings.Join(systemTailBlocks, "\n\n") +
+			"\n</preset_post_history_directives>"
+		if dynamicContextBlock != nil {
+			if strings.TrimSpace(*dynamicContextBlock) != "" {
+				*dynamicContextBlock = strings.TrimSpace(*dynamicContextBlock) + "\n\n" + tailDirective
+			} else {
+				*dynamicContextBlock = tailDirective
+			}
+		}
+		encDirective := tailDirective
+		if enableZhuyin {
+			encDirective = gateway.EncodeNaturalText(encDirective)
+		}
+		prefillMsgs = append(prefillMsgs, chatMsg{Role: "system", Content: encDirective})
+	}
+
+	if len(prefillMsgs) == 0 {
+		return msgs
+	}
+
+	// Insert immediately before the newest `user` message so `assistant` prefill pairs sit right next to generation
+	// while keeping the final turn `role == "user"` (100% compatible with Gemini `/v1beta`, OpenAI, and Pi RPC).
+	if len(msgs) >= 2 && msgs[len(msgs)-1].Role == "user" {
+		lastUser := msgs[len(msgs)-1]
+		out := make([]chatMsg, 0, len(msgs)+len(prefillMsgs))
+		out = append(out, msgs[:len(msgs)-1]...)
+		out = append(out, prefillMsgs...)
+		out = append(out, lastUser)
+		return out
+	}
+	return append(msgs, prefillMsgs...)
+}
+
+func applyOpenAIThinkingLevel(payload map[string]any, model, level string) {
+	lv := strings.ToLower(strings.TrimSpace(level))
+	if lv == "" {
+		return
+	}
+	m := strings.ToLower(strings.TrimSpace(model))
+	isReasoning := strings.Contains(m, "gemini-3") ||
+		strings.Contains(m, "gemini-4") ||
+		strings.Contains(m, "o1") ||
+		strings.Contains(m, "o3") ||
+		strings.Contains(m, "o4") ||
+		strings.Contains(m, "gpt-5")
+	if !isReasoning {
+		return
+	}
+	switch lv {
+	case "off", "minimal", "low":
+		payload["reasoning_effort"] = "low"
+	case "medium", "high":
+		payload["reasoning_effort"] = lv
+	}
+}
+
+func applyGeminiThinkingConfig(genCfg map[string]any, model, level string) {
+	lv := strings.ToLower(strings.TrimSpace(level))
+	if lv == "" {
+		return
+	}
+	m := strings.ToLower(strings.TrimSpace(model))
+	if strings.Contains(m, "gemini-2.5") {
+		switch lv {
+		case "off", "minimal", "low":
+			genCfg["thinkingConfig"] = map[string]any{"thinkingBudget": 0}
+		case "medium":
+			genCfg["thinkingConfig"] = map[string]any{"thinkingBudget": 1024}
+		case "high":
+			genCfg["thinkingConfig"] = map[string]any{"thinkingBudget": 8192}
+		}
+		return
+	}
+	supportsMinimal := strings.Contains(m, "neon") || strings.Contains(m, "carbon") || strings.Contains(m, "argon")
+	var gLevel string
+	switch lv {
+	case "off", "minimal":
+		if supportsMinimal {
+			gLevel = "MINIMAL"
+		} else {
+			gLevel = "LOW"
+		}
+	case "low":
+		gLevel = "LOW"
+	case "medium":
+		gLevel = "MEDIUM"
+	case "high":
+		gLevel = "HIGH"
+	}
+	if gLevel != "" {
+		genCfg["thinkingConfig"] = map[string]any{
+			"thinkingLevel":   gLevel,
+			"includeThoughts": false,
+		}
+	}
+}
+

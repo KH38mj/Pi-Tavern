@@ -98,6 +98,7 @@ func (e *Engine) runTurnViaPiRPC(
 
 	res, err := e.piClient.RunTurn(ctx, pirpc.TurnRequest{
 		Model:           model,
+		ThinkingLevel:   cfg.ThinkingLevel,
 		UserMessage:     userPrompt,
 		SystemPrompt:    sysForPi,
 		HistoryMessages: history,

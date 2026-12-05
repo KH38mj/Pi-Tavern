@@ -3,39 +3,96 @@ package card
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 )
 
-// ParsedPreset extracts active non-marker writing/style instructions from a SillyTavern preset JSON.
+// PresetEntry represents one ordered non-marker prompt block inside a SillyTavern preset.
+type PresetEntry struct {
+	Identifier        string `json:"identifier"`
+	Name              string `json:"name"`
+	Role              string `json:"role"`     // "system" | "user" | "assistant"
+	Position          string `json:"position"` // "pre" (before chatHistory) | "post" (after chatHistory / in-chat depth)
+	Enabled           bool   `json:"enabled"`
+	InjectionPosition int    `json:"injectionPosition,omitempty"`
+	InjectionDepth    int    `json:"injectionDepth,omitempty"`
+	Content           string `json:"content"`
+	CharCount         int    `json:"charCount"`
+}
+
+// ParsedPreset holds the full topology of a SillyTavern Chat Completion preset:
+// - active slot `character_id == 100001` order,
+// - pre-history static blocks vs post-history role-preserving blocks (prefill / jailbreak tail),
+// - dual-channel preset regex scripts (`extensions.regex_scripts` + `extensions.SPreset.RegexBinding.regexes`),
+// - request-script detection badge (`SPreset.FinalRequestProcessing`, `tavern_helper`, `LittleWhiteBox`).
 type ParsedPreset struct {
-	Name        string  `json:"name"`
-	StylePrompt string  `json:"stylePrompt"`
-	Temperature float64 `json:"temperature"`
-	PromptCount int     `json:"promptCount"`
+	Name             string        `json:"name"`
+	Builtin          bool          `json:"builtin,omitempty"`
+	Description      string        `json:"description,omitempty"`
+	Temperature      float64       `json:"temperature"`
+	StylePrompt      string        `json:"stylePrompt"` // Rendered Pre-History enabled blocks for backward compatibility
+	Entries          []PresetEntry `json:"entries"`
+	RegexScripts     []RegexRule   `json:"regexScripts,omitempty"`
+	HasRequestScript bool          `json:"hasRequestScript,omitempty"`
+	ScriptHint       string        `json:"scriptHint,omitempty"`
+	PromptCount      int           `json:"promptCount"`
 }
 
 var presetBuiltinMarkers = map[string]bool{
-	"charDescription": true,
-	"charPersonality": true,
-	"scenario":        true,
-	"personaDescription": true,
-	"worldInfoBefore": true,
-	"worldInfoAfter":  true,
-	"dialogueExamples": true,
-	"chatHistory":     true,
+	"main":                true,
+	"nsfw":                true,
+	"jailbreak":           true,
+	"enhanceDefinitions":  true,
+	"worldInfoBefore":     true,
+	"worldInfoAfter":      true,
+	"charDescription":     true,
+	"charPersonality":     true,
+	"scenario":            true,
+	"personaDescription":  true,
+	"dialogueExamples":    true,
+	"chatHistory":         true,
+	"agentSystemPrompt":   true,
+	"agentTask":           true,
+	"agentResults":        true,
 }
 
+type rawSTPresetPrompt struct {
+	Identifier        string `json:"identifier"`
+	Name              string `json:"name"`
+	Role              string `json:"role"`
+	Content           string `json:"content"`
+	Marker            bool   `json:"marker"`
+	SystemPrompt      bool   `json:"system_prompt"`
+	Enabled           *bool  `json:"enabled"`
+	InjectionPosition int    `json:"injection_position"`
+	InjectionDepth    int    `json:"injection_depth"`
+}
+
+// ParsePresetBytes parses a SillyTavern OpenAI/Claude/Gemini Chat Completion preset JSON
+// without destructive keyword guessing, preserving exact `100001` order, Pre/Post chatHistory split,
+// role-preserving post-history blocks, and dual-channel preset regex scripts.
 func ParsePresetBytes(raw []byte, fallbackName string) (*ParsedPreset, error) {
-	var doc struct {
-		Temperature float64 `json:"temperature"`
-		Prompts     []struct {
-			Identifier string `json:"identifier"`
-			Name       string `json:"name"`
-			Role       string `json:"role"`
-			Content    string `json:"content"`
-			Marker     bool   `json:"marker"`
-			Enabled    *bool  `json:"enabled"`
-		} `json:"prompts"`
+	var top any
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return nil, fmt.Errorf("JSON 解析失败: %w", err)
+	}
+	obj, ok := top.(map[string]any)
+	if !ok {
+		return nil, errors.New("该 JSON 是数组格式（可能是导出的正则列表），不是酒馆预设文件")
+	}
+	if _, hasEntries := obj["entries"]; hasEntries && obj["prompts"] == nil {
+		return nil, errors.New("该文件是独立世界书 (.json)，请通过角色卡/世界书入口导入")
+	}
+	if _, hasFindRegex := obj["findRegex"]; hasFindRegex && obj["prompts"] == nil {
+		return nil, errors.New("该文件是单条正则脚本 (.json)，不是酒馆预设")
+	}
+	if _, hasTables := obj["tableStructure"]; hasTables || obj["isAiWriteTable"] != nil || obj["tables"] != nil {
+		return nil, errors.New("该文件是记忆表格插件配置 (.json)，不是酒馆对话预设")
+	}
+
+	var decoded struct {
+		Temperature float64             `json:"temperature"`
+		Prompts     []rawSTPresetPrompt `json:"prompts"`
 		PromptOrder []struct {
 			CharacterID any `json:"character_id"`
 			Order       []struct {
@@ -43,93 +100,364 @@ func ParsePresetBytes(raw []byte, fallbackName string) (*ParsedPreset, error) {
 				Enabled    bool   `json:"enabled"`
 			} `json:"order"`
 		} `json:"prompt_order"`
+		Extensions map[string]json.RawMessage `json:"extensions"`
 	}
-	if err := json.Unmarshal(raw, &doc); err != nil {
+	if err := json.Unmarshal(raw, &decoded); err != nil {
 		return nil, err
 	}
-	if len(doc.Prompts) == 0 {
-		return nil, errors.New("不是有效的酒馆预设文件（缺少 prompts 字段）")
+	if len(decoded.Prompts) == 0 {
+		return nil, errors.New("未找到有效的酒馆预设 prompts 列表")
 	}
 
-	byID := make(map[string]string, len(doc.Prompts))
-	enabledByDefault := make(map[string]bool, len(doc.Prompts))
-	for _, p := range doc.Prompts {
-		if p.Marker || presetBuiltinMarkers[p.Identifier] {
-			continue
+	byID := make(map[string]rawSTPresetPrompt, len(decoded.Prompts))
+	for _, p := range decoded.Prompts {
+		if p.Identifier != "" {
+			byID[p.Identifier] = p
 		}
-		txt := strings.TrimSpace(p.Content)
-		if txt == "" {
-			continue
-		}
-		byID[p.Identifier] = txt
-		en := true
-		if p.Enabled != nil {
-			en = *p.Enabled
-		}
-		enabledByDefault[p.Identifier] = en
 	}
 
-	var blocks []string
-	// Prefer prompt_order for global character_id 100001 (or last order group)
-	var chosenOrder []struct {
-		Identifier string `json:"identifier"`
-		Enabled    bool   `json:"enabled"`
+	type orderedRef struct {
+		id      string
+		enabled bool
 	}
-	for _, po := range doc.PromptOrder {
-		chosenOrder = po.Order
-		if strings.Contains(strings.TrimSpace(stringFromAny(po.CharacterID)), "100001") {
+	var ordered []orderedRef
+
+	if len(decoded.PromptOrder) > 0 {
+		// SillyTavern stores active global preset order in character_id == 100001 (while 100000 is legacy default).
+		chosenIdx := -1
+		for i, slot := range decoded.PromptOrder {
+			switch v := slot.CharacterID.(type) {
+			case float64:
+				if int(v) == 100001 {
+					chosenIdx = i
+				}
+			case string:
+				if v == "100001" {
+					chosenIdx = i
+				}
+			}
+		}
+		if chosenIdx < 0 {
+			chosenIdx = len(decoded.PromptOrder) - 1
+		}
+		seen := make(map[string]bool, len(decoded.Prompts))
+		for _, item := range decoded.PromptOrder[chosenIdx].Order {
+			if item.Identifier == "" || seen[item.Identifier] {
+				continue
+			}
+			seen[item.Identifier] = true
+			ordered = append(ordered, orderedRef{id: item.Identifier, enabled: item.Enabled})
+		}
+		// Append any orphan prompts not listed in prompt_order as disabled so user can still toggle them in UI
+		for _, p := range decoded.Prompts {
+			if p.Identifier == "" || seen[p.Identifier] {
+				continue
+			}
+			en := false
+			if p.Enabled != nil {
+				en = *p.Enabled
+			}
+			ordered = append(ordered, orderedRef{id: p.Identifier, enabled: en})
+		}
+	} else {
+		for _, p := range decoded.Prompts {
+			en := true
+			if p.Enabled != nil {
+				en = *p.Enabled
+			}
+			ordered = append(ordered, orderedRef{id: p.Identifier, enabled: en})
+		}
+	}
+
+	// Locate chatHistory anchor to split Pre-History vs Post-History accurately
+	hasChatHistoryMarker := false
+	for _, ref := range ordered {
+		if ref.id == "chatHistory" {
+			hasChatHistoryMarker = true
 			break
 		}
 	}
 
-	if len(chosenOrder) > 0 {
-		for _, item := range chosenOrder {
-			if !item.Enabled {
-				continue
-			}
-			if txt, ok := byID[item.Identifier]; ok {
-				blocks = append(blocks, txt)
-			}
+	afterHistory := false
+	entries := make([]PresetEntry, 0, len(ordered))
+	enabledCount := 0
+
+	for _, ref := range ordered {
+		if ref.id == "chatHistory" {
+			afterHistory = true
+			continue
 		}
-	} else {
-		for _, p := range doc.Prompts {
-			if enabledByDefault[p.Identifier] {
-				if txt, ok := byID[p.Identifier]; ok {
-					blocks = append(blocks, txt)
-				}
-			}
+		p, ok := byID[ref.id]
+		if !ok {
+			continue
+		}
+		txt := strings.TrimSpace(p.Content)
+		// Pure placeholder markers (empty content + marker/builtin slot) are handled natively by Engine
+		if p.Marker && txt == "" {
+			continue
+		}
+		if presetBuiltinMarkers[p.Identifier] && txt == "" {
+			continue
+		}
+		if txt == "" {
+			continue
+		}
+
+		role := strings.ToLower(strings.TrimSpace(p.Role))
+		if role != "user" && role != "assistant" && role != "system" {
+			role = "system"
+		}
+
+		pos := "pre"
+		if hasChatHistoryMarker && afterHistory {
+			pos = "post"
+		} else if p.InjectionPosition == 1 {
+			pos = "post"
+		}
+
+		name := strings.TrimSpace(p.Name)
+		if name == "" {
+			name = p.Identifier
+		}
+
+		entry := PresetEntry{
+			Identifier:        p.Identifier,
+			Name:              name,
+			Role:              role,
+			Position:          pos,
+			Enabled:           ref.enabled,
+			InjectionPosition: p.InjectionPosition,
+			InjectionDepth:    p.InjectionDepth,
+			Content:           txt,
+			CharCount:         len([]rune(txt)),
+		}
+		entries = append(entries, entry)
+		if entry.Enabled {
+			enabledCount++
 		}
 	}
 
-	temp := doc.Temperature
-	if temp <= 0 {
+	if len(entries) == 0 {
+		return nil, errors.New("预设中未包含可提取的非空提示词条目")
+	}
+
+	regexRules := extractPresetRegexRules(decoded.Extensions)
+	hasScript, scriptHint := detectPresetRequestScripts(decoded.Extensions)
+
+	temp := decoded.Temperature
+	if temp <= 0 || temp > 2 {
 		temp = 0.85
 	}
-	name := strings.TrimSpace(fallbackName)
-	if name == "" {
-		name = "导入预设"
+	if strings.TrimSpace(fallbackName) == "" {
+		fallbackName = "导入预设"
 	}
-	return &ParsedPreset{
-		Name:        name,
-		StylePrompt: strings.Join(blocks, "\n\n"),
-		Temperature: temp,
-		PromptCount: len(blocks),
-	}, nil
+
+	out := &ParsedPreset{
+		Name:             fallbackName,
+		Temperature:      temp,
+		Entries:          entries,
+		RegexScripts:     regexRules,
+		HasRequestScript: hasScript,
+		ScriptHint:       scriptHint,
+		PromptCount:      enabledCount,
+	}
+	out.StylePrompt = RenderPreHistoryPrompt(entries)
+	return out, nil
 }
 
-func stringFromAny(v any) string {
-	switch x := v.(type) {
-	case string:
-		return x
-	case float64:
-		return strings.TrimRight(strings.TrimRight(jsonNumber(x), "0"), ".")
-	default:
-		b, _ := json.Marshal(v)
-		return string(b)
+// RenderPreHistoryPrompt joins enabled "pre" entries into a clean static system style block.
+func RenderPreHistoryPrompt(entries []PresetEntry) string {
+	var blocks []string
+	for _, e := range entries {
+		if !e.Enabled || e.Position != "pre" {
+			continue
+		}
+		if txt := strings.TrimSpace(e.Content); txt != "" {
+			blocks = append(blocks, txt)
+		}
 	}
+	return strings.Join(blocks, "\n\n")
 }
 
-func jsonNumber(f float64) string {
-	b, _ := json.Marshal(f)
-	return string(b)
+// EnabledPostEntries returns enabled "post" entries in exact preset order (preserving user/assistant prefill roles).
+func EnabledPostEntries(entries []PresetEntry) []PresetEntry {
+	var out []PresetEntry
+	for _, e := range entries {
+		if e.Enabled && e.Position == "post" && strings.TrimSpace(e.Content) != "" {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func extractPresetRegexRules(exts map[string]json.RawMessage) []RegexRule {
+	if len(exts) == 0 {
+		return nil
+	}
+	var merged []RegexRule
+	seenKey := make(map[string]bool)
+
+	addRules := func(list []RegexRule) {
+		for _, r := range list {
+			if strings.TrimSpace(r.FindRegex) == "" {
+				continue
+			}
+			key := r.ID
+			if key == "" {
+				key = r.ScriptName + "|" + r.FindRegex + "|" + r.ReplaceString
+			}
+			if seenKey[key] {
+				continue
+			}
+			seenKey[key] = true
+			merged = append(merged, r)
+		}
+	}
+
+	if rawRS, ok := exts["regex_scripts"]; ok && len(rawRS) > 0 {
+		var list []RegexRule
+		if json.Unmarshal(rawRS, &list) == nil {
+			addRules(list)
+		}
+	}
+	if rawSP, ok := exts["SPreset"]; ok && len(rawSP) > 0 {
+		var sp struct {
+			RegexBinding struct {
+				Regexes []RegexRule `json:"regexes"`
+			} `json:"RegexBinding"`
+		}
+		if json.Unmarshal(rawSP, &sp) == nil {
+			addRules(sp.RegexBinding.Regexes)
+		}
+	}
+	return merged
+}
+
+func detectPresetRequestScripts(exts map[string]json.RawMessage) (bool, string) {
+	if len(exts) == 0 {
+		return false, ""
+	}
+	var kinds []string
+	if rawSP, ok := exts["SPreset"]; ok && strings.Contains(string(rawSP), "FinalRequestProcessing") {
+		kinds = append(kinds, "SPreset 请求改写")
+	}
+	if rawTH, ok := exts["tavern_helper"]; ok && strings.Contains(string(rawTH), "\"scripts\"") && len(rawTH) > 512 {
+		kinds = append(kinds, "TavernHelper 脚本")
+	}
+	if rawLWB, ok := exts["LittleWhiteBox"]; ok && len(rawLWB) > 256 {
+		kinds = append(kinds, "小白X 任务脚本")
+	}
+	if len(kinds) == 0 {
+		return false, ""
+	}
+	return true, "检测到原预设附带前端脚本（" + strings.Join(kinds, " / ") + "），已自动挂载其提示词拓扑与清洗正则，工具编排由 Pi-Tavern Agent 内核接管"
+}
+
+// BuiltinAgentPresets provides 3 out-of-the-box pure Agent writing presets so collaborators
+// without external SillyTavern presets can start immediately.
+func BuiltinAgentPresets() []ParsedPreset {
+	p1Entries := []PresetEntry{
+		{
+			Identifier: "agent_cinema_core",
+			Name:       "电影镜头与白描叙事",
+			Role:       "system",
+			Position:   "pre",
+			Enabled:    true,
+			Content: "【叙事与镜头规范】\n" +
+				"1. 以克制、具象的感官白描推进场景：通过人物的微动作、视线落点、器物声响、光影温度与呼吸停顿自然传递情绪，不直接替读者做心理总结。\n" +
+				"2. 去套话与去模型腔：严禁出现“眼中闪过一丝不易察觉的…”“嘴角勾起一抹弧度”“空气仿佛凝固了”“像石子投入湖面”等陈旧套话，避免连续堆砌形容词与排比句。\n" +
+				"3. 严守主控边界：只描写非玩家角色与环境反馈，绝不抢写、复述或替 {{user}} 做决定与开口说话，将行动权完整留给 {{user}}。",
+		},
+		{
+			Identifier: "agent_cinema_pacing",
+			Name:       "起笔节奏与段落呼吸",
+			Role:       "system",
+			Position:   "post",
+			Enabled:    true,
+			Content:    "直接从当前场景的具体动作、声响或角色反应切入正文，不写寒暄导语与元评述；长短句错落分段，单句对白可独立成段以保留呼吸感。",
+		},
+	}
+	for i := range p1Entries {
+		p1Entries[i].CharCount = len([]rune(p1Entries[i].Content))
+	}
+
+	p2Entries := []PresetEntry{
+		{
+			Identifier: "agent_warm_daily",
+			Name:       "鲜活日常与耳畔亲密质感",
+			Role:       "system",
+			Position:   "pre",
+			Enabled:    true,
+			Content: "【鲜活互动与升温规范】\n" +
+				"1. 日常互动保持轻盈灵动的生活感：捕捉角色的小习惯、口癖、衣物摩擦、小动作与欲言又止的停顿，让对白贴合角色自身性格而非千篇一律的模板情话。\n" +
+				"2. 亲密与升温描写注重近距离五感体验：聚焦体温传递、呼吸交错、指尖触感与贴近耳畔的细碎低语，循序渐进推进每个局部互动节点，不在单轮内仓促快进跳过过程。\n" +
+				"3. 尊重玩家视角：不代写 {{user}} 的台词与心理决定，停在等待 {{user}} 进一步回应的自然张力处。",
+		},
+		{
+			Identifier: "agent_warm_tail",
+			Name:       "沉浸式连贯收束",
+			Role:       "system",
+			Position:   "post",
+			Enabled:    true,
+			Content:    "紧接 {{user}} 的最新举动细腻展开，忠实维持角色原有体态特征与说话口吻，保持 900~1500 字左右的自然篇幅。",
+		},
+	}
+	for i := range p2Entries {
+		p2Entries[i].CharCount = len([]rune(p2Entries[i].Content))
+	}
+
+	p3Entries := []PresetEntry{
+		{
+			Identifier: "agent_director_core",
+			Name:       "主动考据与动态世界推演",
+			Role:       "system",
+			Position:   "pre",
+			Enabled:    true,
+			Content: "【Agent 考据与世界导演规范】\n" +
+				"1. 原作考据优先：当涉及既有作品角色、特定世界观专有名词而上下文缺少细节时，优先利用可用检索工具核实角色视觉外貌、服饰细节、口癖自称与人际关系后再落笔，严防 OOC。\n" +
+				"2. 状态与因果同步：当剧情发生地点转移、时间推进、物品增减或人物关系显著变化时，及时通过变量更新工具同步会话状态，确保世界逻辑前后自洽。\n" +
+				"3. 叙事张力：环境与配角并非静止布景，会根据时间流逝与 {{user}} 的选择产生合乎情理的连锁反应与新线索。",
+		},
+		{
+			Identifier: "agent_director_tail",
+			Name:       "工具先行与纯正文交付",
+			Role:       "system",
+			Position:   "post",
+			Enabled:    true,
+			Content:    "如需检索设定或同步变量请先调用对应工具；工具执行完毕后直接输出沉浸式故事正文，不在正文中暴露工具名称或系统说明。",
+		},
+	}
+	for i := range p3Entries {
+		p3Entries[i].CharCount = len([]rune(p3Entries[i].Content))
+	}
+
+	return []ParsedPreset{
+		{
+			Name:        "🎬 [内置] 电影白描 · 去AI味特化",
+			Builtin:     true,
+			Description: "克制感官白描、去陈腐比喻套话、严禁抢夺主控台词，适合正剧与细腻慢热剧情。",
+			Temperature: 0.85,
+			StylePrompt: RenderPreHistoryPrompt(p1Entries),
+			Entries:     p1Entries,
+			PromptCount: len(p1Entries),
+		},
+		{
+			Name:        "🐾 [内置] 轻甜升温 · 亲密呼吸特化",
+			Builtin:     true,
+			Description: "鲜活日常小动作与近距离五感张力，循序渐进不快进，适合恋爱日常与亲密互动。",
+			Temperature: 0.9,
+			StylePrompt: RenderPreHistoryPrompt(p2Entries),
+			Entries:     p2Entries,
+			PromptCount: len(p2Entries),
+		},
+		{
+			Name:        "🧭 [内置] 考据导演 · 动态世界特化",
+			Builtin:     true,
+			Description: "专为 Pi Agent 打造：遇陌生原作角色主动联网考据外貌口癖，自动联动世界状态演进。",
+			Temperature: 0.85,
+			StylePrompt: RenderPreHistoryPrompt(p3Entries),
+			Entries:     p3Entries,
+			PromptCount: len(p3Entries),
+		},
+	}
 }

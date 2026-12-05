@@ -410,7 +410,17 @@
             <span>玩家称呼 ({{user}})</span>
             <input id="cfgUserName" type="text" placeholder="Player">
           </label>
-          <label class="field-item field-checkbox">
+          <label class="field-item">
+            <span>思考档位压制 (Thinking Level)</span>
+            <select id="cfgThinkingLevel">
+              <option value="">跟随模型/网关默认</option>
+              <option value="minimal">极低 Minimal（无网关直连压自审推荐）</option>
+              <option value="low">低 Low（兼容 Gemini 3.8F / 4H）</option>
+              <option value="medium">中 Medium</option>
+              <option value="high">高 High</option>
+            </select>
+          </label>
+          <label class="field-item field-checkbox field-wide">
             <input id="cfgZhuyinCodec" type="checkbox">
             <span>启用内置无损注音编解码（直连无网关上游时开启）</span>
           </label>
@@ -418,16 +428,20 @@
             <span>玩家人设 (Persona，注入固定缓存前缀)</span>
             <textarea id="cfgUserPersona" rows="2" placeholder="可选：简述你的外貌、身份或偏好设定"></textarea>
           </label>
-          <label class="field-item field-wide">
-            <div class="inline-field-row" style="justify-content:space-between">
+          <div class="field-item field-wide preset-workbench">
+            <div class="inline-field-row preset-workbench-head">
               <span>写作风格与酒馆预设 (.json)</span>
-              <div class="inline-field-row">
+              <div class="inline-field-row preset-head-actions">
                 <select id="cfgPresetSelect" aria-label="已导入预设"><option value="">-- 自定义 / 未选预设 --</option></select>
+                <button type="button" id="btnTogglePresetEntries" class="topbar-pill" hidden>🎛️ 条目开关</button>
+                <button type="button" id="btnDeletePreset" class="topbar-pill" hidden title="删除导入预设或恢复内置预设默认">删除</button>
                 <button type="button" id="btnImportPreset">导入预设 .json</button>
               </div>
             </div>
-            <textarea id="cfgStylePrompt" rows="3" placeholder="可选：全局写作要求或从酒馆预设 .json 自动提取的非占位提示词"></textarea>
-          </label>
+            <div id="presetSummaryBar" class="preset-summary-bar" hidden></div>
+            <div id="presetEntriesDrawer" class="preset-entries-drawer" hidden></div>
+            <textarea id="cfgStylePrompt" rows="3" placeholder="可选：自定义全局写作风格，或选择上方预设自动同步前置提示词"></textarea>
+          </div>
         </div>
         <footer class="settings-footer">
           <span id="settingsStatusText" class="drop-hint" role="status"></span>

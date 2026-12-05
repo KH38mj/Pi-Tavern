@@ -66,9 +66,29 @@ var (
 	rePick           = regexp.MustCompile(`(?i)\{\{pick\s?::?([^}]+)\}\}`)
 )
 
-// SubstituteParams evaluates SillyTavern {{macros}} in exact preEnv -> env -> postEnv order from scripts/macros.js.
+// DeterministicRNG builds a reproducible PRNG seeded by sessionID + salt so {{random::...}}
+// anti-routing macros in SillyTavern presets stay 100% stable across turns (preserving KV cache!).
+func DeterministicRNG(seedParts ...string) *rand.Rand {
+	h := fnv.New64a()
+	for _, s := range seedParts {
+		_, _ = h.Write([]byte(s))
+		_, _ = h.Write([]byte{0})
+	}
+	return rand.New(rand.NewSource(int64(h.Sum64())))
+}
+
+// SubstituteParams evaluates SillyTavern {{macros}} in exact preEnv -> env -> postEnv order from scripts/macros.js,
+// running up to 3 bounded passes when nested macros (e.g. {{getvar}} expanding into {{user}}) are present.
 func SubstituteParams(content string, env *Env) string {
-	return SubstituteParamsExtended(content, env, nil)
+	out := SubstituteParamsExtended(content, env, nil)
+	for pass := 1; pass < 3 && strings.Contains(out, "{{"); pass++ {
+		next := SubstituteParamsExtended(out, env, nil)
+		if next == out {
+			break
+		}
+		out = next
+	}
+	return out
 }
 
 // SubstituteParamsExtended supports optional postProcessFn (e.g. sanitizeRegexMacro for substitute_find_regex.ESCAPED).

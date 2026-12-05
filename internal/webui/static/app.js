@@ -1935,7 +1935,7 @@
       greeting = index ?? greetingIndices.get(id) ?? active.greetingIndex ?? greetings.indexOf(turns.find(t => t.role === 'assistant')?.content);
       greeting = Math.max(0, Math.min(greeting, greetings.length - 1));
       greetingIndices.set(id, greeting);
-      rules = compile(detail.regexScripts);
+      rules = compile(mergedDisplayRegexScripts());
       try { currVars = objectJSON(active.varsJson); } catch { currVars = {}; }
       try { loreOverrides = objectJSON(active.loreOverridesJson); } catch { loreOverrides = {}; }
       expandedLoreKeys.clear();
@@ -2146,17 +2146,147 @@
         }
       }
     }
+    let expandedPresetEntryIds = new Set();
+    function mergedDisplayRegexScripts() {
+      const cardRx = Array.isArray(detail?.regexScripts) ? detail.regexScripts : [];
+      const activeName = settings?.activePresetName || '';
+      const activePreset = presets.find(p => p.name === activeName);
+      const presetRx = Array.isArray(activePreset?.regexScripts) ? activePreset.regexScripts : [];
+      return [...cardRx, ...presetRx];
+    }
+    function refreshActiveTurnRegexRendering() {
+      rules = compile(mergedDisplayRegexScripts());
+      if (!active || !turns.length) return;
+      $('messageList').replaceChildren();
+      const lastAssistIdx = turns.findLastIndex(t => t.role === 'assistant');
+      turns.forEach((t, idx) => renderTurn(t, idx === lastAssistIdx && idx > 0, turns.length - 1 - idx));
+      canvas(true);
+    }
     function renderPresetSelect(activeName) {
       const sel = $('cfgPresetSelect');
       if (!sel) return;
       const blank = node('option', '', '-- 自定义 / 未选预设 --');
       blank.value = '';
-      sel.replaceChildren(blank, ...presets.map(p => {
-        const opt = node('option', '', p.name);
-        opt.value = p.name;
-        return opt;
-      }));
+      const builtins = presets.filter(p => p.builtin);
+      const customs = presets.filter(p => !p.builtin);
+      const children = [blank];
+      if (builtins.length) {
+        const g1 = document.createElement('optgroup');
+        g1.label = '✨ 内置纯血 Agent 预设';
+        for (const p of builtins) {
+          const opt = node('option', '', p.name);
+          opt.value = p.name;
+          g1.append(opt);
+        }
+        children.push(g1);
+      }
+      if (customs.length) {
+        const g2 = document.createElement('optgroup');
+        g2.label = '📥 已导入酒馆预设 (.json)';
+        for (const p of customs) {
+          const opt = node('option', '', p.name);
+          opt.value = p.name;
+          g2.append(opt);
+        }
+        children.push(g2);
+      }
+      sel.replaceChildren(...children);
       sel.value = presets.some(p => p.name === activeName) ? activeName : '';
+      renderPresetWorkbench(sel.value);
+    }
+    function renderPresetWorkbench(presetName) {
+      const bar = $('presetSummaryBar');
+      const drawer = $('presetEntriesDrawer');
+      const btnEntries = $('btnTogglePresetEntries');
+      const btnDel = $('btnDeletePreset');
+      const found = presets.find(p => p.name === presetName);
+      if (!found) {
+        if (bar) bar.hidden = true;
+        if (drawer) drawer.hidden = true;
+        if (btnEntries) btnEntries.hidden = true;
+        if (btnDel) btnDel.hidden = true;
+        return;
+      }
+      const entries = Array.isArray(found.entries) ? found.entries : [];
+      const enabledPre = entries.filter(e => e.enabled && e.position === 'pre').length;
+      const enabledPost = entries.filter(e => e.enabled && e.position === 'post').length;
+      const rxCount = Array.isArray(found.regexScripts) ? found.regexScripts.length : 0;
+
+      if (btnEntries) {
+        btnEntries.hidden = entries.length === 0;
+        btnEntries.textContent = `🎛️ 条目开关 (${enabledPre + enabledPost}/${entries.length})`;
+      }
+      if (btnDel) {
+        btnDel.hidden = false;
+        btnDel.textContent = found.builtin ? '↺ 恢复默认' : '🗑️ 删除';
+      }
+      if (bar) {
+        bar.hidden = false;
+        bar.replaceChildren();
+        const statText = `前置文风 ${enabledPre} 条 · 后置破冰 ${enabledPost} 条` + (rxCount ? ` · 挂载清洗正则 ${rxCount} 条` : '');
+        bar.append(node('span', '', found.description ? `${found.description}（${statText}）` : statText));
+        if (found.hasRequestScript && found.scriptHint) {
+          const badge = node('span', 'preset-script-badge', '⚡ 含脚本层 · 已自动兼容');
+          badge.title = found.scriptHint;
+          bar.append(badge);
+        }
+      }
+      if (drawer && !drawer.hidden) {
+        renderPresetEntriesList(found);
+      }
+    }
+    function renderPresetEntriesList(presetObj) {
+      const drawer = $('presetEntriesDrawer');
+      if (!drawer || !presetObj) return;
+      const entries = Array.isArray(presetObj.entries) ? presetObj.entries : [];
+      if (!entries.length) {
+        drawer.hidden = true;
+        return;
+      }
+      drawer.replaceChildren(...entries.map((entry, idx) => {
+        const key = `${presetObj.name}::${entry.identifier || idx}`;
+        const row = node('div', `preset-entry-row${entry.enabled ? '' : ' is-disabled'}`);
+        const top = node('div', 'preset-entry-top');
+        const left = node('div', 'preset-entry-left');
+
+        const chk = document.createElement('input');
+        chk.type = 'checkbox';
+        chk.checked = !!entry.enabled;
+        chk.addEventListener('click', ev => ev.stopPropagation());
+        chk.addEventListener('change', () => {
+          run(async () => {
+            const nextEntries = entries.map((it, i) => i === idx ? { ...it, enabled: chk.checked } : it);
+            const res = await api('presets/entries', { name: presetObj.name, entries: nextEntries });
+            presets = res.presets || presets;
+            if (res.settings) settings = res.settings;
+            const updated = presets.find(p => p.name === presetObj.name);
+            if (updated && $('cfgPresetSelect').value === updated.name) {
+              $('cfgStylePrompt').value = updated.stylePrompt || '';
+            }
+            renderPresetWorkbench(presetObj.name);
+            $('settingsStatusText').textContent = `已${chk.checked ? '启用' : '停用'}条目：${entry.name}`;
+          });
+        });
+
+        const posTag = node('span', `preset-pos-tag ${entry.position === 'post' ? 'is-post' : 'is-pre'}`, entry.position === 'post' ? '后置破冰' : '前置');
+        const roleTag = node('span', 'preset-role-tag', entry.role || 'system');
+        const titleEl = node('span', 'preset-entry-name', entry.name || entry.identifier || `条目 #${idx + 1}`);
+        titleEl.title = entry.content || '';
+        left.append(chk, posTag, roleTag, titleEl);
+        left.addEventListener('click', () => {
+          if (expandedPresetEntryIds.has(key)) expandedPresetEntryIds.delete(key);
+          else expandedPresetEntryIds.add(key);
+          renderPresetEntriesList(presetObj);
+        });
+
+        const right = node('small', '', `${entry.charCount || (entry.content || '').length} 字`);
+        top.append(left, right);
+        row.append(top);
+        if (expandedPresetEntryIds.has(key)) {
+          row.append(node('div', 'preset-entry-preview', entry.content || ''));
+        }
+        return row;
+      }));
     }
     async function loadSettings() {
       const [res, pres] = await Promise.all([api('settings'), api('presets').catch(() => ({ presets: [] }))]);
@@ -2177,9 +2307,11 @@
       $('cfgKeyHint').textContent = settings.hasApiKey ? '（已存密钥）' : '（未设密钥）';
       $('cfgTemperature').value = settings.temperature ?? 0.85;
       $('cfgUserName').value = settings.userName || 'Player';
+      if ($('cfgThinkingLevel')) $('cfgThinkingLevel').value = settings.thinkingLevel || '';
       $('cfgUserPersona').value = settings.userPersona || '';
       $('cfgStylePrompt').value = settings.stylePrompt || '';
       $('cfgZhuyinCodec').checked = !!settings.enableZhuyinCodec;
+      rules = compile(mergedDisplayRegexScripts());
       renderMemoryPanel();
     }
     function openSettings() {
@@ -2214,6 +2346,7 @@
         models: currentModels,
         temperature: Number($('cfgTemperature').value) || 0.85,
         userName: $('cfgUserName').value.trim() || 'Player',
+        thinkingLevel: $('cfgThinkingLevel')?.value || '',
         userPersona: $('cfgUserPersona').value,
         activePresetName: $('cfgPresetSelect').value,
         stylePrompt: $('cfgStylePrompt').value,
@@ -2230,6 +2363,7 @@
       if (res.pi) piStatus = res.pi;
       populateModelSelects(settings.models, settings.defaultModel);
       syncPiRuntimeUI();
+      refreshActiveTurnRegexRendering();
       $('settingsStatusText').textContent = '设置已保存';
       setTimeout(closeSettings, 350);
     }
@@ -2245,6 +2379,7 @@
       renderPresetSelect(settings.activePresetName || '');
       $('cfgStylePrompt').value = settings.stylePrompt || '';
       $('cfgTemperature').value = settings.temperature ?? 0.85;
+      refreshActiveTurnRegexRendering();
       $('settingsStatusText').textContent = `已导入并应用预设：${settings.activePresetName}`;
     }
     async function send(content, fromComposer = false, regenerate = false, triggerExisting = false) {
@@ -2705,11 +2840,40 @@
     on('btnImportPreset', 'click', () => $('presetFileInput').click());
     on('presetFileInput', 'change', e => { const files = e.target.files; run(() => uploadPresets(files)); e.target.value = ''; });
     on('cfgPresetSelect', 'change', e => {
-      const found = presets.find(p => p.name === e.target.value);
+      const val = e.target.value;
+      const found = presets.find(p => p.name === val);
       if (found) {
-        $('cfgStylePrompt').value = found.stylePrompt;
+        $('cfgStylePrompt').value = found.stylePrompt || '';
         if (found.temperature > 0) $('cfgTemperature').value = found.temperature;
+      } else if (!val) {
+        $('cfgStylePrompt').value = '';
       }
+      renderPresetWorkbench(val);
+    });
+    on('btnTogglePresetEntries', 'click', () => {
+      const drawer = $('presetEntriesDrawer');
+      const found = presets.find(p => p.name === $('cfgPresetSelect').value);
+      if (!drawer || !found) return;
+      drawer.hidden = !drawer.hidden;
+      if (!drawer.hidden) renderPresetEntriesList(found);
+    });
+    on('btnDeletePreset', 'click', () => {
+      const name = $('cfgPresetSelect').value;
+      if (!name) return;
+      run(async () => {
+        const res = await fetch(`/api/presets?name=${encodeURIComponent(name)}`, { method: 'DELETE' });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data?.error || '操作失败');
+        presets = data.presets || [];
+        if (data.settings) settings = data.settings;
+        if ($('presetEntriesDrawer')) $('presetEntriesDrawer').hidden = true;
+        renderPresetSelect(settings?.activePresetName || '');
+        $('cfgStylePrompt').value = settings?.stylePrompt || '';
+        refreshActiveTurnRegexRendering();
+        $('settingsStatusText').textContent = presets.some(p => p.name === name && p.builtin)
+          ? `已恢复内置预设默认：${name}`
+          : `已移除预设：${name}`;
+      });
     });
     for (const chip of settingsModal.querySelectorAll('[data-preset]')) {
       chip.addEventListener('click', () => {
