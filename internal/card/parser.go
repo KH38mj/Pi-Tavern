@@ -1131,3 +1131,45 @@ func ApplyLoreOverrides(entries []LoreEntrySummary, overridesJSON string) []Lore
 	return out
 }
 
+// ParseWorldbookBytes parses a standalone SillyTavern World Info / Lorebook (.json) file.
+// It supports standard `{ "entries": { ... } }`, `{ "entries": [ ... ] }`, and top-level `{ "name": "...", "entries": ... }`.
+func ParseWorldbookBytes(rawJSON []byte, fallbackName string) (string, []LoreEntrySummary, error) {
+	trimmed := bytes.TrimSpace(rawJSON)
+	if len(trimmed) < 2 || trimmed[0] != '{' {
+		return "", nil, errors.New("不是有效的 JSON 对象文件")
+	}
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &probe); err != nil {
+		return "", nil, fmt.Errorf("JSON 解析失败: %w", err)
+	}
+	if _, hasPrompts := probe["prompts"]; hasPrompts {
+		return "", nil, errors.New("该文件是「酒馆预设 (Preset)」，请在设置 → 写作风格与酒馆预设中导入")
+	}
+	if _, hasSpec := probe["spec"]; hasSpec {
+		return "", nil, errors.New("该文件是「角色卡 (Character Card)」，请在卡片库中导入")
+	}
+	if _, hasFind := probe["findRegex"]; hasFind {
+		return "", nil, errors.New("该文件是「单条正则脚本」，而非世界书")
+	}
+
+	var meta struct {
+		Name string `json:"name"`
+	}
+	_ = json.Unmarshal(trimmed, &meta)
+	wbName := strings.TrimSpace(meta.Name)
+	if wbName == "" {
+		wbName = strings.TrimSpace(fallbackName)
+	}
+	if wbName == "" {
+		wbName = "未命名世界书"
+	}
+
+	var dummy CardSummary
+	entries := inspectWorldbook(trimmed, &dummy, wbName)
+	if len(entries) == 0 {
+		return "", nil, errors.New("未识别到有效的世界书词条 (缺少 entries 字段或词条为空)")
+	}
+	return wbName, entries, nil
+}
+
+

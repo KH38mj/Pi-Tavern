@@ -13,6 +13,28 @@ import (
 	"github.com/pi-tavern/pi-tavern/internal/store"
 )
 
+func toPiImages(atts []store.MediaAttachment) []pirpc.ImageContent {
+	if len(atts) == 0 {
+		return nil
+	}
+	out := make([]pirpc.ImageContent, 0, len(atts))
+	for _, a := range atts {
+		if strings.TrimSpace(a.Data) == "" {
+			continue
+		}
+		mt := strings.TrimSpace(a.MimeType)
+		if mt == "" {
+			mt = "image/png"
+		}
+		out = append(out, pirpc.ImageContent{
+			Type:     "image",
+			Data:     a.Data,
+			MimeType: mt,
+		})
+	}
+	return out
+}
+
 func (e *Engine) runTurnViaPiRPC(
 	ctx context.Context,
 	cfg store.AppSettings,
@@ -45,9 +67,10 @@ func (e *Engine) runTurnViaPiRPC(
 		tailForPi = gateway.EncodeNaturalText(tailForPi)
 	}
 
-	// Build historyMessages + active UserMessage from `msgs` (skipping msgs[0] system prompt and tailBlock)
+	// Build historyMessages + active UserMessage (+ UserImages) from `msgs` (skipping msgs[0] system prompt and tailBlock)
 	var history []pirpc.HistoryMsg
 	userPrompt := ""
+	var userImages []pirpc.ImageContent
 
 	// Locate the last user message index in `msgs`
 	lastUserIdx := -1
@@ -59,6 +82,10 @@ func (e *Engine) runTurnViaPiRPC(
 	}
 	if lastUserIdx >= 1 {
 		userPrompt = msgs[lastUserIdx].Content
+		userImages = toPiImages(msgs[lastUserIdx].Images)
+		if strings.TrimSpace(userPrompt) == "" && len(userImages) > 0 {
+			userPrompt = "（请查看附带图片）"
+		}
 	} else {
 		userPrompt = "（继续推进当前剧情）"
 		if cfg.EnableZhuyinCodec {
@@ -77,7 +104,7 @@ func (e *Engine) runTurnViaPiRPC(
 		}
 		switch m.Role {
 		case "user":
-			history = append(history, pirpc.NewUserHistoryMsg(m.Content, 0))
+			history = append(history, pirpc.NewUserHistoryMsgWithImages(m.Content, toPiImages(m.Images), 0))
 		case "assistant":
 			history = append(history, pirpc.NewAssistantHistoryMsg(m.Content, 0))
 		case "system":
@@ -100,10 +127,11 @@ func (e *Engine) runTurnViaPiRPC(
 		Model:           model,
 		ThinkingLevel:   cfg.ThinkingLevel,
 		UserMessage:     userPrompt,
+		UserImages:      userImages,
 		SystemPrompt:    sysForPi,
 		HistoryMessages: history,
 		TailContext:     tailForPi,
-		HasCardLore:     !isScratch && len(parsedCard.LoreEntries) > 0,
+		HasCardLore:     len(parsedCard.LoreEntries) > 0,
 		HasMVU:          !isScratch,
 		HasRecall:       coldCutIdx > 0,
 		Handlers: pirpc.ToolHandlers{

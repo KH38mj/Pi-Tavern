@@ -36,13 +36,51 @@ type HistoryMsg struct {
 	Usage      map[string]any `json:"usage,omitempty"`
 }
 
+// ImageContent matches `@earendil-works/pi-ai` ImageContent wire format for multimodal prompts & history.
+type ImageContent struct {
+	Type     string `json:"type"`               // always "image"
+	Data     string `json:"data"`               // raw base64 payload (no data:...;base64, prefix)
+	MimeType string `json:"mimeType"`           // e.g. "image/png", "image/jpeg", "image/webp"
+}
+
 func NewUserHistoryMsg(text string, tsMillis int64) HistoryMsg {
+	return NewUserHistoryMsgWithImages(text, nil, tsMillis)
+}
+
+func NewUserHistoryMsgWithImages(text string, images []ImageContent, tsMillis int64) HistoryMsg {
 	if tsMillis <= 0 {
 		tsMillis = time.Now().UnixMilli()
 	}
+	if len(images) == 0 {
+		return HistoryMsg{
+			Role:      "user",
+			Content:   text,
+			Timestamp: tsMillis,
+		}
+	}
+	parts := make([]map[string]any, 0, 1+len(images))
+	if strings.TrimSpace(text) != "" {
+		parts = append(parts, map[string]any{"type": "text", "text": text})
+	} else {
+		parts = append(parts, map[string]any{"type": "text", "text": "（请查看附带图片）"})
+	}
+	for _, im := range images {
+		if strings.TrimSpace(im.Data) == "" {
+			continue
+		}
+		mt := strings.TrimSpace(im.MimeType)
+		if mt == "" {
+			mt = "image/png"
+		}
+		parts = append(parts, map[string]any{
+			"type":     "image",
+			"data":     im.Data,
+			"mimeType": mt,
+		})
+	}
 	return HistoryMsg{
 		Role:      "user",
-		Content:   text,
+		Content:   parts,
 		Timestamp: tsMillis,
 	}
 }
@@ -113,6 +151,7 @@ type TurnRequest struct {
 	Model           string
 	ThinkingLevel   string
 	UserMessage     string
+	UserImages      []ImageContent
 	SystemPrompt    string
 	HistoryMessages []HistoryMsg
 	TailContext     string
@@ -1004,11 +1043,32 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 		c.turnMu.Unlock()
 	}()
 
-	// 4. Kick off prompt inside `pi --mode rpc`
-	pResp, err := c.sendCmd(ctx, map[string]any{
+	// 4. Kick off prompt inside `pi --mode rpc` (with optional multimodal ImageContent[])
+	promptPayload := map[string]any{
 		"type":    "prompt",
 		"message": req.UserMessage,
-	})
+	}
+	if len(req.UserImages) > 0 {
+		wireImgs := make([]ImageContent, 0, len(req.UserImages))
+		for _, im := range req.UserImages {
+			if strings.TrimSpace(im.Data) == "" {
+				continue
+			}
+			mt := strings.TrimSpace(im.MimeType)
+			if mt == "" {
+				mt = "image/png"
+			}
+			wireImgs = append(wireImgs, ImageContent{
+				Type:     "image",
+				Data:     im.Data,
+				MimeType: mt,
+			})
+		}
+		if len(wireImgs) > 0 {
+			promptPayload["images"] = wireImgs
+		}
+	}
+	pResp, err := c.sendCmd(ctx, promptPayload)
 	if err != nil {
 		return TurnResult{}, err
 	}

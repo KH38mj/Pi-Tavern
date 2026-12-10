@@ -2784,6 +2784,417 @@ body {
   color: var(--muted);
 }
 
+/* =========================================================================
+   1. Multi-Persona Library & Topbar Persona Switcher
+   ========================================================================= */
+.session-quick-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.persona-topbar-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 150px;
+}
+
+#topbarPersonaName {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.persona-mini-avatar {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: rgba(99, 102, 241, 0.2);
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.68rem;
+  font-weight: 700;
+  overflow: hidden;
+  flex: 0 0 auto;
+}
+
+.persona-avatar-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.persona-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--surface);
+  flex-shrink: 0;
+}
+
+.persona-drawer[hidden] {
+  display: none !important;
+}
+
+.persona-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.persona-bind-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.persona-drawer-title {
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.persona-session-bind-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.74rem;
+  color: var(--secondary);
+}
+
+.persona-session-bind-label select {
+  min-height: 26px;
+  padding: 2px 8px;
+  font-size: 0.75rem;
+}
+
+.persona-drawer-actions {
+  display: inline-flex;
+  gap: 6px;
+}
+
+.persona-chips-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.persona-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px !important;
+  padding: 3px 10px 3px 6px !important;
+  border-radius: 999px;
+  border: 1px solid var(--hairline) !important;
+  background: var(--bg) !important;
+  font-size: 0.74rem;
+  color: var(--text);
+}
+
+.persona-chip.is-editing {
+  border-color: rgba(99, 102, 241, 0.65) !important;
+  background: rgba(99, 102, 241, 0.14) !important;
+}
+
+.persona-chip.is-bound {
+  box-shadow: inset 0 0 0 1px rgba(16, 185, 129, 0.45);
+}
+
+.persona-bound-dot {
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.18);
+  color: #34d399;
+  font-size: 0.63rem;
+  font-weight: 600;
+}
+
+.persona-edit-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--hairline);
+  background: var(--bg);
+}
+
+.persona-edit-top {
+  display: flex;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.persona-avatar-picker {
+  width: 58px;
+  min-height: 62px !important;
+  padding: 6px 4px !important;
+  border-radius: 8px;
+  border: 1px dashed var(--hairline) !important;
+  background: var(--surface) !important;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  flex: 0 0 auto;
+}
+
+.persona-avatar-large {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: rgba(99, 102, 241, 0.18);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.95rem;
+  font-weight: 700;
+}
+
+.persona-avatar-picker small {
+  font-size: 0.65rem;
+  color: var(--secondary);
+}
+
+.persona-edit-fields {
+  flex: 1 1 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.persona-name-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.persona-name-row > input[type="text"] {
+  flex: 1 1 180px;
+  min-height: 28px;
+  padding: 4px 9px;
+  font-size: 0.78rem;
+}
+
+.persona-default-chk {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.73rem;
+  color: var(--secondary);
+  cursor: pointer;
+}
+
+#personaFormDesc {
+  width: 100%;
+  font-size: 0.76rem;
+  padding: 5px 9px;
+  resize: vertical;
+}
+
+.persona-edit-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.persona-foot-btns {
+  display: inline-flex;
+  gap: 6px;
+}
+
+.msg-user-avatar {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  object-fit: cover;
+  vertical-align: middle;
+  margin-right: 6px;
+}
+
+/* =========================================================================
+   2. External Standalone Worldbooks Box
+   ========================================================================= */
+.ext-wb-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.ext-wb-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ext-wb-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.ext-wb-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ext-wb-empty {
+  font-size: 0.71rem;
+  color: var(--secondary);
+}
+
+.ext-wb-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--hairline);
+  background: var(--surface);
+}
+
+.ext-wb-row.is-mounted {
+  border-color: rgba(59, 130, 246, 0.45);
+}
+
+.ext-wb-info {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ext-wb-name {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ext-wb-meta {
+  flex: 0 0 auto;
+  font-size: 0.68rem;
+  color: var(--secondary);
+}
+
+.ext-wb-ctrls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+/* =========================================================================
+   3. Multimodal Composer Image Strip & Chat Bubble Images
+   ========================================================================= */
+.composer-images-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 10px 0 10px;
+}
+
+.composer-images-strip[hidden] {
+  display: none !important;
+}
+
+.composer-img-chip {
+  position: relative;
+  width: 58px;
+  height: 58px;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--hairline);
+  background: var(--bg);
+}
+
+.composer-img-chip img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.composer-img-rm {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 18px !important;
+  min-height: 18px !important;
+  height: 18px !important;
+  padding: 0 !important;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.78) !important;
+  color: #fff !important;
+  font-size: 0.72rem;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.composer-icon-btn {
+  width: 28px;
+  min-height: 28px !important;
+  height: 28px;
+  padding: 0 !important;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--secondary);
+}
+
+.composer-icon-btn:hover {
+  color: var(--text);
+}
+
+.msg-images-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 4px 0 6px 0;
+}
+
+.msg-attached-img {
+  max-width: min(260px, 100%);
+  max-height: 220px;
+  border-radius: 8px;
+  border: 1px solid var(--hairline);
+  object-fit: cover;
+  cursor: zoom-in;
+}
+
+
 
 
 

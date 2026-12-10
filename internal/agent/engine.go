@@ -95,11 +95,57 @@ func (e *Engine) UsePiRPC(cfg store.AppSettings) bool {
 }
 
 type chatMsg struct {
-	Role       string     `json:"role"`
-	Content    string     `json:"content,omitempty"`
-	ToolCalls  []toolCall `json:"tool_calls,omitempty"`
-	ToolCallID string     `json:"tool_call_id,omitempty"`
-	Name       string     `json:"name,omitempty"`
+	Role       string                  `json:"role"`
+	Content    string                  `json:"content,omitempty"`
+	Images     []store.MediaAttachment `json:"-"`
+	ToolCalls  []toolCall              `json:"tool_calls,omitempty"`
+	ToolCallID string                  `json:"tool_call_id,omitempty"`
+	Name       string                  `json:"name,omitempty"`
+}
+
+func serializeOpenAIMessages(msgs []chatMsg) []map[string]any {
+	out := make([]map[string]any, 0, len(msgs))
+	for _, m := range msgs {
+		item := map[string]any{
+			"role": m.Role,
+		}
+		if len(m.Images) > 0 && m.Role == "user" {
+			parts := make([]map[string]any, 0, 1+len(m.Images))
+			txt := m.Content
+			if strings.TrimSpace(txt) == "" {
+				txt = "（请查看附带图片）"
+			}
+			parts = append(parts, map[string]any{
+				"type": "text",
+				"text": txt,
+			})
+			for _, im := range m.Images {
+				if strings.TrimSpace(im.Data) == "" {
+					continue
+				}
+				parts = append(parts, map[string]any{
+					"type": "image_url",
+					"image_url": map[string]any{
+						"url": im.DataURL(),
+					},
+				})
+			}
+			item["content"] = parts
+		} else if m.Content != "" || len(m.ToolCalls) == 0 {
+			item["content"] = m.Content
+		}
+		if len(m.ToolCalls) > 0 {
+			item["tool_calls"] = m.ToolCalls
+		}
+		if m.ToolCallID != "" {
+			item["tool_call_id"] = m.ToolCallID
+		}
+		if m.Name != "" {
+			item["name"] = m.Name
+		}
+		out = append(out, item)
+	}
+	return out
 }
 
 type toolCall struct {
@@ -148,6 +194,19 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 	cfg, err := e.store.GetSettings(ctx, true)
 	if err != nil {
 		return fmt.Errorf("读取设置失败: %w", err)
+	}
+	// 1. Resolve session-bound or default User Persona (overrides cfg.UserName & cfg.UserPersona cleanly)
+	effUserName, effPersonaDesc, _, _ := e.store.ResolveEffectivePersona(ctx, sess, cfg)
+	cfg.UserName = effUserName
+	cfg.UserPersona = effPersonaDesc
+
+	// 2. Merge active external Standalone Worldbooks (GlobalEnabled ∪ Session.WorldbookIDs) into parsedCard.LoreEntries
+	// and re-apply session-level LoreOverrides so external worldbook entries can also be toggled/edited per session!
+	if extEntries, _ := e.store.ResolveActiveWorldbookEntries(ctx, sess); len(extEntries) > 0 {
+		mergedLore := make([]card.LoreEntrySummary, 0, len(parsedCard.LoreEntries)+len(extEntries))
+		mergedLore = append(mergedLore, parsedCard.LoreEntries...)
+		mergedLore = append(mergedLore, extEntries...)
+		parsedCard.LoreEntries = card.ApplyLoreOverrides(mergedLore, sess.LoreOverridesJSON)
 	}
 	activePreset, _ := e.store.GetPreset(ctx, cfg.ActivePresetName)
 	if activePreset != nil {
@@ -299,7 +358,7 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 
 	var sysPrompt string
 	if isScratch {
-		sysPrompt = buildScratchSystemPrompt(sess.ScratchPrompt, cfg, macroEnv)
+		sysPrompt = buildScratchSystemPrompt(parsedCard, sess.ScratchPrompt, cfg, wiRes, macroEnv, evalCtx)
 	} else {
 		sysPrompt = buildStableSystemPrompt(parsedCard, cfg, wiRes, macroEnv, evalCtx)
 		if extra := strings.TrimSpace(sess.ScratchPrompt); extra != "" {
@@ -320,7 +379,7 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 		finalBuilder strings.Builder
 		currVarsJSON = preVarsJSON
 		varsDirty    = false
-		useTools     = !isScratch || coldCutIdx > 0
+		useTools     = !isScratch || coldCutIdx > 0 || len(parsedCard.LoreEntries) > 0
 	)
 	dynamicContextBlock, dynamicTitles := renderDynamicWorldInfoTail(parsedCard, wiRes, macroEnv, evalCtx)
 	if len(dynamicTitles) > 0 {
@@ -375,17 +434,18 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 	for i, t := range hotTurns {
 		depth := totalTurns - 1 - i
 		cleaned := cleanTurnForPrompt(t.Content, t.Role, depth, parsedCard.RegexScripts, macroEnv)
-		if strings.TrimSpace(cleaned) == "" {
+		turnImgs := store.ExtractTurnImages(t.StateJSON)
+		if strings.TrimSpace(cleaned) == "" && len(turnImgs) == 0 {
 			continue
 		}
-		if cfg.EnableZhuyinCodec {
+		if cfg.EnableZhuyinCodec && cleaned != "" {
 			cleaned = gateway.EncodeNaturalText(cleaned)
 		}
 		role := t.Role
 		if role != "user" && role != "assistant" {
 			role = "user"
 		}
-		msgs = append(msgs, chatMsg{Role: role, Content: cleaned})
+		msgs = append(msgs, chatMsg{Role: role, Content: cleaned, Images: turnImgs})
 	}
 	if strings.TrimSpace(dynamicContextBlock) != "" {
 		tailBlock := dynamicContextBlock
@@ -859,7 +919,7 @@ func renderDynamicWorldInfoTail(pc *card.ParsedCard, wiRes worldinfo.Result, mac
 	return "<worldinfo_active_context>\n以下为当前对话触发的世界书动态设定与实时状态补充：\n\n" + strings.Join(blocks, "\n\n") + "\n</worldinfo_active_context>", titles
 }
 
-func buildScratchSystemPrompt(scratchPrompt string, cfg store.AppSettings, macroEnv *macros.Env) string {
+func buildScratchSystemPrompt(pc *card.ParsedCard, scratchPrompt string, cfg store.AppSettings, wiRes worldinfo.Result, macroEnv *macros.Env, evalCtx *lorevm.EvalContext) string {
 	var b strings.Builder
 	if sp := strings.TrimSpace(macros.SubstituteParams(scratchPrompt, macroEnv)); sp != "" {
 		b.WriteString(sp)
@@ -869,6 +929,36 @@ func buildScratchSystemPrompt(scratchPrompt string, cfg store.AppSettings, macro
 	}
 	if style := strings.TrimSpace(macros.SubstituteParams(cfg.StylePrompt, macroEnv)); style != "" {
 		fmt.Fprintf(&b, "<writing_style_preset>\n%s\n</writing_style_preset>\n\n", style)
+	}
+	// Inject Constant entries from mounted External Standalone Worldbooks even in Scratch mode!
+	maxChars := cfg.ConstantLoreMaxChars
+	if maxChars <= 0 {
+		maxChars = 24000
+	}
+	used := 0
+	var pinned []string
+	for _, list := range [][]worldinfo.ActivatedEntry{wiRes.StaticBeforeChar, wiRes.StaticAfterChar} {
+		for _, item := range list {
+			var rules []card.RegexRule
+			if pc != nil {
+				rules = pc.RegexScripts
+			}
+			clean := renderLoreContent(item.CleanContent, rules, macroEnv, evalCtx)
+			if clean == "" {
+				continue
+			}
+			if used+len([]rune(clean)) <= maxChars || item.Entry.IgnoreBudget {
+				title := item.Entry.Comment
+				if title == "" {
+					title = "设定"
+				}
+				pinned = append(pinned, fmt.Sprintf("### %s\n%s", title, clean))
+				used += len([]rune(clean))
+			}
+		}
+	}
+	if len(pinned) > 0 {
+		fmt.Fprintf(&b, "<worldbook_constant>\n%s\n</worldbook_constant>\n\n", strings.Join(pinned, "\n\n"))
 	}
 	if up := strings.TrimSpace(cfg.UserPersona); up != "" {
 		userName := strings.TrimSpace(cfg.UserName)
@@ -1407,7 +1497,7 @@ func (e *Engine) streamOpenAIOnce(
 	url := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/") + "/chat/completions"
 	payload := map[string]any{
 		"model":          model,
-		"messages":       msgs,
+		"messages":       serializeOpenAIMessages(msgs),
 		"stream":         true,
 		"temperature":    cfg.Temperature,
 		"stream_options": map[string]any{"include_usage": true},
@@ -1598,10 +1688,35 @@ func (e *Engine) streamGeminiOnce(
 		case "system":
 			sysText = m.Content
 		case "user":
-			contents = append(contents, map[string]any{
-				"role":  "user",
-				"parts": []map[string]any{{"text": m.Content}},
-			})
+			parts := make([]map[string]any, 0, 1+len(m.Images))
+			txt := m.Content
+			if strings.TrimSpace(txt) == "" && len(m.Images) > 0 {
+				txt = "（请查看附带图片）"
+			}
+			if txt != "" {
+				parts = append(parts, map[string]any{"text": txt})
+			}
+			for _, im := range m.Images {
+				if strings.TrimSpace(im.Data) == "" {
+					continue
+				}
+				mt := strings.TrimSpace(im.MimeType)
+				if mt == "" {
+					mt = "image/png"
+				}
+				parts = append(parts, map[string]any{
+					"inlineData": map[string]any{
+						"mimeType": mt,
+						"data":     im.Data,
+					},
+				})
+			}
+			if len(parts) > 0 {
+				contents = append(contents, map[string]any{
+					"role":  "user",
+					"parts": parts,
+				})
+			}
 		case "assistant":
 			parts := make([]map[string]any, 0, 1+len(m.ToolCalls))
 			if m.Content != "" {
@@ -1761,7 +1876,22 @@ func (e *Engine) streamOpenAIResponsesOnce(
 		case "system":
 			instructions = m.Content
 		case "user":
-			input = append(input, map[string]any{"role": "user", "content": m.Content})
+			if len(m.Images) > 0 {
+				parts := make([]map[string]any, 0, 1+len(m.Images))
+				txt := m.Content
+				if strings.TrimSpace(txt) == "" {
+					txt = "（请查看附带图片）"
+				}
+				parts = append(parts, map[string]any{"type": "input_text", "text": txt})
+				for _, im := range m.Images {
+					if strings.TrimSpace(im.Data) != "" {
+						parts = append(parts, map[string]any{"type": "input_image", "image_url": im.DataURL()})
+					}
+				}
+				input = append(input, map[string]any{"role": "user", "content": parts})
+			} else {
+				input = append(input, map[string]any{"role": "user", "content": m.Content})
+			}
 		case "assistant":
 			if m.Content != "" {
 				input = append(input, map[string]any{"role": "assistant", "content": m.Content})

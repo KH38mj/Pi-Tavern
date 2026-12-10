@@ -439,6 +439,15 @@
     let loreOverrides = {}, loreModeFilter = 'all', inspectorSubTab = 'lore', expandedLoreKeys = new Set();
     let sessionChapters = [], expandedChapterIds = new Set(), rollupBusy = false;
     let piModels = [], piStatus = null, effectiveRuntimeMode = 'direct', selectedRuntimeMode = '';
+    let personas = [], editingPersonaId = '', editingPersonaAvatar = '', effectivePersona = null;
+    let worldbooks = [], externalEntries = [], pendingImages = [];
+
+    function activeUserName() {
+      return effectivePersona?.name || settings?.userName || 'Player';
+    }
+    function activeUserAvatar() {
+      return effectivePersona?.avatar || '';
+    }
 
     function showToast(msg) {
       const bar = $('toastBar');
@@ -670,19 +679,376 @@
       if (res.imported.length === 1) await create(res.imported[0].id);
     }
     async function uploadFileList(fileList) {
-      const valid = [...(fileList || [])].filter(f => /\.(png|json|charx)$/i.test(f.name));
+      const arr = [...(fileList || [])];
+      const jsonls = arr.filter(f => /\.jsonl$/i.test(f.name));
+      const imgsOnly = arr.filter(f => /^image\//i.test(f.type) && !/\.(png|charx)$/i.test(f.name));
+      if (jsonls.length) {
+        await uploadJsonlFiles(jsonls);
+      }
+      if (imgsOnly.length && active) {
+        await addComposerImageFiles(imgsOnly);
+      }
+      const valid = arr.filter(f => /\.(png|json|charx)$/i.test(f.name));
       if (!valid.length) return;
       $('cacheStatusBadge').textContent = `正在导入 ${valid.length} 个文件…`;
       const fd = new FormData();
       for (const f of valid) fd.append('files', f, f.name);
       const r = await fetch('/api/cards/upload', { method: 'POST', body: fd });
-      if (!r.ok) throw new Error(`上传失败：HTTP ${r.status}`);
+      if (!r.ok) {
+        // Check if the dropped .json is actually a standalone worldbook!
+        if (valid.length && valid.every(f => /\.json$/i.test(f.name))) {
+          await uploadWorldbooks(valid);
+          return;
+        }
+        throw new Error(`上传失败：HTTP ${r.status}`);
+      }
       const data = await r.json();
       await refreshCards();
       const msg = `已导入 ${data.count} 张角色卡`;
       $('scanStatusText').textContent = msg;
       $('cacheStatusBadge').textContent = msg;
       if (data.imported?.length === 1) await create(data.imported[0].id);
+    }
+
+    // =========================================================================
+    // 1. User Persona Library & Session Binding
+    // =========================================================================
+    function fillAvatarNode(el, avatarUrl, fallbackText = '👤') {
+      if (!el) return;
+      el.replaceChildren();
+      if (avatarUrl) {
+        const im = document.createElement('img');
+        im.src = avatarUrl;
+        im.alt = '';
+        im.className = 'persona-avatar-img';
+        el.append(im);
+      } else {
+        el.textContent = fallbackText;
+      }
+    }
+    function renderTopbarPersona() {
+      const nameEl = $('topbarPersonaName');
+      const avEl = $('topbarPersonaAvatar');
+      const nm = activeUserName();
+      if (nameEl) nameEl.textContent = nm;
+      fillAvatarNode(avEl, activeUserAvatar(), [...nm][0] || '👤');
+      const expBtn = $('btnExportJsonl');
+      if (expBtn) expBtn.hidden = !active;
+    }
+    function selectPersonaForEdit(p) {
+      if (!p) {
+        editingPersonaId = '';
+        editingPersonaAvatar = '';
+        if ($('personaFormName')) $('personaFormName').value = '';
+        if ($('personaFormDesc')) $('personaFormDesc').value = '';
+        if ($('personaFormDefault')) $('personaFormDefault').checked = personas.length === 0;
+        fillAvatarNode($('personaFormAvatarPreview'), '', '👤');
+        if ($('btnDeletePersonaCard')) $('btnDeletePersonaCard').hidden = true;
+      } else {
+        editingPersonaId = p.id;
+        editingPersonaAvatar = p.avatar || '';
+        if ($('personaFormName')) $('personaFormName').value = p.name || '';
+        if ($('personaFormDesc')) $('personaFormDesc').value = p.description || '';
+        if ($('personaFormDefault')) $('personaFormDefault').checked = !!p.isDefault;
+        fillAvatarNode($('personaFormAvatarPreview'), editingPersonaAvatar, [...(p.name || '👤')][0]);
+        if ($('btnDeletePersonaCard')) $('btnDeletePersonaCard').hidden = false;
+      }
+      renderPersonaChips();
+    }
+    function renderPersonaChips() {
+      const chipsEl = $('personaChipsList');
+      const bindSel = $('sessionPersonaSelect');
+      if (bindSel) {
+        const defP = personas.find(x => x.isDefault);
+        const defLabel = defP ? `跟随全局默认（${defP.name}）` : `跟随全局默认（${settings?.userName || 'Player'}）`;
+        const opts = [Object.assign(node('option', '', defLabel), { value: '' })];
+        for (const p of personas) {
+          const o = node('option', '', `${p.name}${p.isDefault ? ' ★默认' : ''}`);
+          o.value = p.id;
+          opts.push(o);
+        }
+        bindSel.replaceChildren(...opts);
+        bindSel.value = active?.personaId && personas.some(x => x.id === active.personaId) ? active.personaId : '';
+        bindSel.disabled = !active;
+      }
+      if (!chipsEl) return;
+      chipsEl.replaceChildren();
+      if (!personas.length) {
+        chipsEl.append(node('span', 'drop-hint', '尚无已存主控人设卡，在下方填写即可创建第一张主控卡'));
+        return;
+      }
+      for (const p of personas) {
+        const isBound = active?.personaId ? active.personaId === p.id : !!p.isDefault;
+        const isEditing = editingPersonaId === p.id;
+        const chip = node('button', `persona-chip${isEditing ? ' is-editing' : ''}${isBound ? ' is-bound' : ''}`);
+        chip.type = 'button';
+        const av = node('span', 'persona-mini-avatar');
+        fillAvatarNode(av, p.avatar, [...(p.name || '👤')][0]);
+        const txt = node('span', 'persona-chip-name', p.name + (p.isDefault ? ' ★' : ''));
+        chip.append(av, txt);
+        if (isBound && active) chip.append(node('span', 'persona-bound-dot', '本局'));
+        chip.addEventListener('click', () => selectPersonaForEdit(p));
+        chipsEl.append(chip);
+      }
+    }
+    function togglePersonaDrawer(force) {
+      const drawer = $('personaDrawer');
+      if (!drawer) return;
+      const nextOpen = typeof force === 'boolean' ? force : drawer.hidden;
+      drawer.hidden = !nextOpen;
+      $('btnTopbarPersona')?.setAttribute('aria-expanded', String(nextOpen));
+      if (nextOpen) {
+        const curBound = personas.find(p => p.id === active?.personaId) || personas.find(p => p.isDefault) || personas[0] || null;
+        selectPersonaForEdit(curBound);
+      }
+    }
+    async function bindSessionPersona(personaId, silent = false) {
+      if (!active) return;
+      const res = await api('sessions/persona', { sessionId: active.id, personaId: personaId || '' });
+      if (res?.session) {
+        active.personaId = res.session.personaId || '';
+        upsert(active);
+      }
+      if (res?.effectivePersona) effectivePersona = res.effectivePersona;
+      renderTopbarPersona();
+      renderPersonaChips();
+      refreshActiveTurnRegexRendering();
+      if (!silent) {
+        showToast(active.personaId ? `本局已切换主控为「${activeUserName()}」` : `本局已恢复跟随默认主控「${activeUserName()}」`);
+      }
+    }
+    async function savePersonaCard() {
+      const name = ($('personaFormName')?.value || '').trim();
+      if (!name) {
+        showToast('请填写主控名字');
+        $('personaFormName')?.focus();
+        return;
+      }
+      const payload = {
+        id: editingPersonaId,
+        name,
+        avatar: editingPersonaAvatar,
+        description: ($('personaFormDesc')?.value || '').trim(),
+        isDefault: !!$('personaFormDefault')?.checked
+      };
+      const res = await api('personas', payload);
+      personas = res.personas || personas;
+      if (res.settings) settings = res.settings;
+      if (res.persona) {
+        editingPersonaId = res.persona.id;
+        if (active) {
+          await bindSessionPersona(res.persona.id, true);
+        } else {
+          effectivePersona = {
+            name: res.persona.name,
+            description: res.persona.description,
+            avatar: res.persona.avatar,
+            persona: res.persona.description
+          };
+          renderTopbarPersona();
+        }
+        selectPersonaForEdit(res.persona);
+      }
+      showToast(active ? `已保存主控「${name}」并绑定到当前会话` : `已保存主控人设卡「${name}」`);
+    }
+    async function deletePersonaCard() {
+      if (!editingPersonaId) return;
+      const target = personas.find(p => p.id === editingPersonaId);
+      const res = await api(`personas?id=${encodeURIComponent(editingPersonaId)}`, undefined, 'DELETE');
+      personas = res.personas || [];
+      if (active && active.personaId === editingPersonaId) {
+        await bindSessionPersona('', true);
+      }
+      selectPersonaForEdit(personas[0] || null);
+      showToast(`已删除主控「${target?.name || ''}」`);
+    }
+    function readImageFileAsDataUrl(file, maxEdge = 1536) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error('读取图片失败'));
+        reader.onload = () => {
+          const rawUrl = String(reader.result || '');
+          if (!rawUrl.startsWith('data:image/')) return reject(new Error('不支持的图片格式'));
+          // Downscale huge screenshots/avatars cleanly via canvas if needed
+          const img = new Image();
+          img.onload = () => {
+            if (img.width <= maxEdge && img.height <= maxEdge && rawUrl.length < 2_400_000) {
+              return resolve({ dataUrl: rawUrl, mimeType: file.type || 'image/png', name: file.name || 'image.png' });
+            }
+            const scale = Math.min(1, maxEdge / Math.max(img.width, img.height));
+            const cv = document.createElement('canvas');
+            cv.width = Math.max(1, Math.round(img.width * scale));
+            cv.height = Math.max(1, Math.round(img.height * scale));
+            const ctx = cv.getContext('2d');
+            ctx.drawImage(img, 0, 0, cv.width, cv.height);
+            const outMime = file.type === 'image/png' && maxEdge <= 256 ? 'image/png' : 'image/jpeg';
+            const outUrl = cv.toDataURL(outMime, 0.88);
+            resolve({ dataUrl: outUrl, mimeType: outMime, name: file.name || 'image.jpg' });
+          };
+          img.onerror = () => resolve({ dataUrl: rawUrl, mimeType: file.type || 'image/png', name: file.name || 'image.png' });
+          img.src = rawUrl;
+        };
+        reader.readAsDataURL(file);
+      });
+    }
+
+    // =========================================================================
+    // 2. External Standalone Worldbooks (.json)
+    // =========================================================================
+    function renderExternalWorldbooks() {
+      const box = $('extWbList');
+      const cntEl = $('extWbActiveCount');
+      if (!box) return;
+      const boundSet = new Set(active?.worldbookIds || []);
+      let activeCnt = 0;
+      for (const wb of worldbooks) {
+        if (wb.globalEnabled || boundSet.has(wb.id)) activeCnt++;
+      }
+      if (cntEl) cntEl.textContent = String(activeCnt);
+      box.replaceChildren();
+      if (!worldbooks.length) {
+        box.append(node('div', 'ext-wb-empty', '支持挂载独立世界书 (.json)，可设为全局常驻或仅勾选挂载到本局'));
+        return;
+      }
+      for (const wb of worldbooks) {
+        const isGlobal = !!wb.globalEnabled;
+        const isSession = boundSet.has(wb.id);
+        const row = node('div', `ext-wb-row${(isGlobal || isSession) ? ' is-mounted' : ''}`);
+        const info = node('div', 'ext-wb-info');
+        info.append(
+          node('span', 'ext-wb-name', wb.name),
+          node('small', 'ext-wb-meta', `${wb.entryCount || 0} 条`)
+        );
+        const ctrls = node('div', 'ext-wb-ctrls');
+        const sessBtn = button(`lore-seg-btn${isSession ? ' is-selected' : ''}`, isSession ? '✓ 本局挂载' : '+ 本局', async () => {
+          if (!active) return showToast('请先打开一个会话');
+          const next = new Set(active.worldbookIds || []);
+          if (next.has(wb.id)) next.delete(wb.id);
+          else next.add(wb.id);
+          const res = await api('sessions/worldbooks', { sessionId: active.id, worldbookIds: [...next] });
+          if (res?.session) {
+            active.worldbookIds = res.session.worldbookIds || [];
+            upsert(active);
+          }
+          externalEntries = Array.isArray(res?.externalEntries) ? res.externalEntries : [];
+          renderExternalWorldbooks();
+          lore();
+          showToast(next.has(wb.id) ? `已将「${wb.name}」挂载到本局会话` : `已从本局卸载「${wb.name}」`);
+        });
+        sessBtn.disabled = !active;
+
+        const globBtn = button(`lore-seg-btn${isGlobal ? ' is-selected' : ''}`, isGlobal ? '🌐 全局常驻' : '全局', async () => {
+          const res = await api('worldbooks/toggle', { id: wb.id, globalEnabled: !isGlobal, sessionId: active?.id || '' });
+          worldbooks = res.worldbooks || worldbooks;
+          if (Array.isArray(res?.externalEntries)) externalEntries = res.externalEntries;
+          renderExternalWorldbooks();
+          lore();
+          showToast(!isGlobal ? `已设为全局常驻世界书：「${wb.name}」` : `已取消全局常驻：「${wb.name}」`);
+        });
+
+        const delBtn = button('lore-seg-btn', '×', async () => {
+          const res = await api(`worldbooks?id=${encodeURIComponent(wb.id)}&sessionId=${encodeURIComponent(active?.id || '')}`, undefined, 'DELETE');
+          worldbooks = res.worldbooks || [];
+          if (Array.isArray(res?.externalEntries)) externalEntries = res.externalEntries;
+          renderExternalWorldbooks();
+          lore();
+          showToast(`已移除独立世界书：「${wb.name}」`);
+        }, `移除世界书 ${wb.name}`);
+
+        ctrls.append(sessBtn, globBtn, delBtn);
+        row.append(info, ctrls);
+        box.append(row);
+      }
+    }
+    async function uploadWorldbooks(fileList) {
+      if (!fileList?.length) return;
+      const fd = new FormData();
+      for (const f of fileList) fd.append('files', f, f.name);
+      if (active?.id) fd.append('sessionId', active.id);
+      const res = await fetch('/api/worldbooks/upload', { method: 'POST', body: fd });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data?.error || '世界书导入失败');
+      worldbooks = data.worldbooks || worldbooks;
+      if (data.session && active && data.session.id === active.id) {
+        active.worldbookIds = data.session.worldbookIds || [];
+        upsert(active);
+      }
+      if (Array.isArray(data.externalEntries)) externalEntries = data.externalEntries;
+      renderExternalWorldbooks();
+      lore();
+      const names = (data.imported || []).map(w => w.name).join('、');
+      showToast(`📚 已导入并挂载世界书：${names}`);
+    }
+
+    // =========================================================================
+    // 3. Multimodal Composer Images (Paste / File Upload / Bubble Preview)
+    // =========================================================================
+    function renderPendingImages() {
+      const strip = $('composerImagesStrip');
+      if (!strip) return;
+      if (!pendingImages.length) {
+        strip.hidden = true;
+        strip.replaceChildren();
+        return;
+      }
+      strip.hidden = false;
+      strip.replaceChildren(...pendingImages.map((im, idx) => {
+        const item = node('div', 'composer-img-chip');
+        const img = document.createElement('img');
+        img.src = im.dataUrl;
+        img.alt = im.name || 'image';
+        const rm = button('composer-img-rm', '×', () => {
+          pendingImages.splice(idx, 1);
+          renderPendingImages();
+        }, '移除此图片');
+        item.append(img, rm);
+        return item;
+      }));
+    }
+    async function addComposerImageFiles(files) {
+      for (const f of files || []) {
+        if (!/^image\//i.test(f.type)) continue;
+        if (pendingImages.length >= 4) {
+          showToast('单轮最多附带 4 张参考图片');
+          break;
+        }
+        const parsed = await readImageFileAsDataUrl(f, 1536);
+        pendingImages.push(parsed);
+      }
+      renderPendingImages();
+    }
+
+    // =========================================================================
+    // 4. SillyTavern `.jsonl` Chat Import & Export
+    // =========================================================================
+    function exportActiveSessionJsonl() {
+      if (!active) return;
+      const a = document.createElement('a');
+      a.href = `/api/sessions/export?id=${encodeURIComponent(active.id)}`;
+      a.download = '';
+      document.body.append(a);
+      a.click();
+      a.remove();
+      showToast('💾 已导出 SillyTavern (.jsonl) 聊天存档');
+    }
+    async function uploadJsonlFiles(fileList) {
+      if (!fileList?.length) return;
+      const fd = new FormData();
+      for (const f of fileList) fd.append('files', f, f.name);
+      if (active?.cardId && active.cardId !== '__scratch__') {
+        fd.append('cardId', active.cardId);
+      }
+      const res = await fetch('/api/sessions/import-jsonl', { method: 'POST', body: fd });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data?.error || '导入 .jsonl 存档失败');
+      if (Array.isArray(data.sessions)) sessions = data.sessions;
+      else if (data.session) upsert(data.session);
+      tree();
+      if (data.session) {
+        collapsed.delete(data.session.cardId);
+        await select(data.session.id);
+        showToast(`📥 已无损导入存档：「${data.session.title}」（共 ${data.turns?.length || turns.length} 楼）`);
+      }
     }
 
     function tab(name) {
@@ -717,7 +1083,8 @@
     }
     function applyMacros(input) {
       return String(input ?? '')
-        .replace(/\{\{user\}\}|<user>/gi, () => settings?.userName || 'Player')
+        .replace(/\{\{user\}\}|<user>/gi, () => activeUserName())
+        .replace(/\{\{persona\}\}/gi, () => effectivePersona?.persona || settings?.userPersona || '')
         .replace(/\{\{char\}\}|<char>/gi, () => detail?.summary?.name || '')
         .replace(/\{\{lastMessageId\}\}/gi, () => String(Math.max(0, turns.length - 1)));
     }
@@ -935,7 +1302,7 @@
       html = replaceVhInContent(String(html ?? ''));
       const storeSeed = active ? (frameStorageMap.get(active.id) || {}) : {};
       const meta = {
-        user: settings?.userName || 'Player',
+        user: activeUserName(),
         char: detail?.summary?.name || 'Character',
         sessionId: active?.id || ''
       };
@@ -1166,16 +1533,43 @@
       const floorNum = idxInTurns >= 0 ? idxInTurns + 1 : 0;
       if (floorNum > 0) row.dataset.floor = String(floorNum);
       const { text, blocks } = extract(t.content, t.role, turnDepth);
-      const speakerLabel = user ? (settings?.userName || '你') : detail.summary.name;
-      row.append(node('div', 'msg-meta', floorNum > 0 ? `${speakerLabel} · #${floorNum}` : speakerLabel));
+      const speakerLabel = user ? activeUserName() : detail.summary.name;
+      const metaRow = node('div', 'msg-meta');
+      if (user && activeUserAvatar()) {
+        const av = document.createElement('img');
+        av.src = activeUserAvatar();
+        av.alt = '';
+        av.className = 'msg-user-avatar';
+        metaRow.append(av);
+      }
+      metaRow.append(node('span', '', floorNum > 0 ? `${speakerLabel} · #${floorNum}` : speakerLabel));
+      row.append(metaRow);
       let st = null;
-      if (!user && t.stateJson) {
+      if (t.stateJson) {
         try {
           st = JSON.parse(t.stateJson);
-          for (const tr of st?.traces || []) {
-            row.append(makeTraceNode(tr.title || tr.toolName, tr.detail || ''));
+          if (!user) {
+            for (const tr of st?.traces || []) {
+              row.append(makeTraceNode(tr.title || tr.toolName, tr.detail || ''));
+            }
           }
         } catch { /* Ignore non-trace stateJson */ }
+      }
+      const turnImages = Array.isArray(t.images) && t.images.length ? t.images : (Array.isArray(st?.images) ? st.images : []);
+      if (turnImages.length) {
+        const gal = node('div', 'msg-images-grid');
+        for (const im of turnImages) {
+          const src = im.dataUrl || (im.data ? `data:${im.mimeType || 'image/png'};base64,${im.data}` : '');
+          if (!src) continue;
+          const imgEl = document.createElement('img');
+          imgEl.src = src;
+          imgEl.alt = im.name || 'image';
+          imgEl.className = 'msg-attached-img';
+          imgEl.loading = 'lazy';
+          imgEl.addEventListener('click', () => window.open(src, '_blank', 'noopener'));
+          gal.append(imgEl);
+        }
+        if (gal.childNodes.length) row.append(gal);
       }
       const proseEl = node('div', 'msg-prose');
       const isRecentTurn = turnDepth <= 1;
@@ -1267,7 +1661,8 @@
       return e?.constant ? 'const' : 'key';
     }
     function getEffectiveLoreEntries() {
-      const baseList = (worldbookEntries && worldbookEntries.length) ? worldbookEntries : (detail?.loreEntries || []);
+      const cardBase = (worldbookEntries && worldbookEntries.length) ? worldbookEntries : (detail?.loreEntries || []);
+      const baseList = [...cardBase, ...(externalEntries || [])];
       return baseList.map((e, idx) => {
         const key = loreEntryKey(idx, e);
         const ov = loreOverrides?.[key];
@@ -1309,7 +1704,8 @@
     }
     async function persistLoreOverrides(nextMap, toastMsg) {
       if (!active) return;
-      const baseList = (worldbookEntries && worldbookEntries.length) ? worldbookEntries : (detail?.loreEntries || []);
+      const cardBase = (worldbookEntries && worldbookEntries.length) ? worldbookEntries : (detail?.loreEntries || []);
+      const baseList = [...cardBase, ...(externalEntries || [])];
       const cleaned = {};
       baseList.forEach((base, idx) => {
         const key = loreEntryKey(idx, base);
@@ -1921,6 +2317,15 @@
       upsert(active);
       detail = result.card;
       worldbookEntries = result.worldbookEntries || [];
+      externalEntries = Array.isArray(data.externalEntries) ? data.externalEntries : [];
+      if (data.effectivePersona) {
+        effectivePersona = data.effectivePersona;
+      } else {
+        const boundP = personas.find(p => p.id === active.personaId) || personas.find(p => p.isDefault);
+        effectivePersona = boundP
+          ? { name: boundP.name, description: boundP.description, avatar: boundP.avatar, persona: boundP.description }
+          : { name: settings?.userName || 'Player', description: settings?.userPersona || '', avatar: '', persona: settings?.userPersona || '' };
+      }
       turns = data.turns || [];
       if (Array.isArray(data.chapters)) {
         sessionChapters = data.chapters;
@@ -1954,6 +2359,9 @@
       const lastAssistIdx = turns.findLastIndex(t => t.role === 'assistant');
       turns.forEach((t, idx) => renderTurn(t, idx === lastAssistIdx && idx > 0, turns.length - 1 - idx));
       mountScriptHost();
+      renderTopbarPersona();
+      renderPersonaChips();
+      renderExternalWorldbooks();
       chrome(); inspector(); renderMemoryPanel(); diff(); tree(); canvas(true); bottom();
       $('cacheStatusBadge').textContent = active.ephemeral ? '临时无痕 · 已就绪' : '已就绪';
     }
@@ -2289,8 +2697,24 @@
       }));
     }
     async function loadSettings() {
-      const [res, pres] = await Promise.all([api('settings'), api('presets').catch(() => ({ presets: [] }))]);
+      const [res, pres, pRes, wbRes] = await Promise.all([
+        api('settings'),
+        api('presets').catch(() => ({ presets: [] })),
+        api('personas').catch(() => ({ personas: [] })),
+        api('worldbooks').catch(() => ({ worldbooks: [] }))
+      ]);
       settings = res.settings || {};
+      personas = pRes.personas || [];
+      worldbooks = wbRes.worldbooks || [];
+      if (!active) {
+        const defP = personas.find(p => p.isDefault);
+        effectivePersona = defP
+          ? { name: defP.name, description: defP.description, avatar: defP.avatar, persona: defP.description }
+          : { name: settings.userName || 'Player', description: settings.userPersona || '', avatar: '', persona: settings.userPersona || '' };
+      }
+      renderTopbarPersona();
+      renderPersonaChips();
+      renderExternalWorldbooks();
       effectiveRuntimeMode = res.effectiveRuntimeMode || settings.runtimeMode || 'direct';
       selectedRuntimeMode = effectiveRuntimeMode;
       if (res.pi) piStatus = res.pi;
@@ -2388,7 +2812,8 @@
         return;
       }
       const text = String(content ?? '').trim();
-      if ((!text && !regenerate && !triggerExisting) || !active) return;
+      const attachedImages = (fromComposer && !regenerate && !triggerExisting) ? [...pendingImages] : [];
+      if ((!text && !attachedImages.length && !regenerate && !triggerExisting) || !active) return;
 
       // Auto-sync unapplied scratch prompt edits before dispatching turn (even if drawer was collapsed)
       if ($('scratchPromptInput') && ($('scratchPromptInput').value || '').trim() !== String(active.scratchPrompt || '').trim()) {
@@ -2405,8 +2830,8 @@
 
       // Optimistically render user bubble immediately when typing from composer or /send
       let optimisticUserRow = null;
-      if (!regenerate && !triggerExisting && text) {
-        renderTurn({ role: 'user', content: text });
+      if (!regenerate && !triggerExisting && (text || attachedImages.length)) {
+        renderTurn({ role: 'user', content: text, images: attachedImages });
         optimisticUserRow = $('messageList').lastElementChild;
         bottom();
       }
@@ -2414,7 +2839,13 @@
       if (regenerate && turns.length > 1 && turns.at(-1).role === 'assistant') {
         $('messageList').lastElementChild?.remove();
       }
-      if (fromComposer && $('composerInput').value === content) $('composerInput').value = '';
+      if (fromComposer) {
+        if ($('composerInput').value === content) $('composerInput').value = '';
+        if (attachedImages.length) {
+          pendingImages = [];
+          renderPendingImages();
+        }
+      }
 
       let assistRow = null, traceSlot = null, proseNode = null;
       let streamedRaw = '', rafPending = 0;
@@ -2438,7 +2869,13 @@
         const res = await fetch('/api/chat/stream', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ sessionId: id, content: (regenerate || triggerExisting) ? '' : text, model, regenerate }),
+          body: JSON.stringify({
+            sessionId: id,
+            content: (regenerate || triggerExisting) ? '' : text,
+            model,
+            regenerate,
+            images: attachedImages.map(im => ({ dataUrl: im.dataUrl, mimeType: im.mimeType, name: im.name }))
+          }),
           signal: abortCtrl.signal
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -2752,6 +3189,39 @@
         $('composerForm').requestSubmit();
       }
     });
+    $('composerInput').addEventListener('paste', e => {
+      const items = [...(e.clipboardData?.items || [])];
+      const imgFiles = items.filter(it => it.kind === 'file' && /^image\//i.test(it.type)).map(it => it.getAsFile()).filter(Boolean);
+      if (imgFiles.length) {
+        e.preventDefault();
+        run(() => addComposerImageFiles(imgFiles));
+      }
+    });
+    on('btnAttachImage', 'click', () => $('composerImageInput')?.click());
+    on('composerImageInput', 'change', e => { const files = e.target.files; run(() => addComposerImageFiles(files)); e.target.value = ''; });
+    on('btnTopbarPersona', 'click', () => togglePersonaDrawer());
+    on('btnClosePersonaDrawer', 'click', () => togglePersonaDrawer(false));
+    on('btnNewPersonaCard', 'click', () => { selectPersonaForEdit(null); $('personaFormName')?.focus(); });
+    on('btnSavePersonaCard', 'click', savePersonaCard);
+    on('btnDeletePersonaCard', 'click', deletePersonaCard);
+    on('sessionPersonaSelect', 'change', e => bindSessionPersona(e.target.value, false));
+    on('btnPickPersonaAvatar', 'click', () => $('personaAvatarInput')?.click());
+    on('personaAvatarInput', 'change', e => {
+      const file = e.target.files?.[0];
+      e.target.value = '';
+      if (!file) return;
+      run(async () => {
+        const parsed = await readImageFileAsDataUrl(file, 160);
+        editingPersonaAvatar = parsed.dataUrl;
+        fillAvatarNode($('personaFormAvatarPreview'), editingPersonaAvatar, '👤');
+      });
+    });
+    on('btnUploadWorldbook', 'click', () => $('worldbookFileInput')?.click());
+    on('worldbookFileInput', 'change', e => { const files = e.target.files; run(() => uploadWorldbooks(files)); e.target.value = ''; });
+    on('btnExportJsonl', 'click', exportActiveSessionJsonl);
+    on('btnImportJsonl', 'click', () => $('jsonlFileInput')?.click());
+    on('btnEmptyImportJsonl', 'click', () => $('jsonlFileInput')?.click());
+    on('jsonlFileInput', 'change', e => { const files = e.target.files; run(() => uploadJsonlFiles(files)); e.target.value = ''; });
     const stTa = $('send_textarea');
     const stBtn = $('send_but');
     if (stTa) {

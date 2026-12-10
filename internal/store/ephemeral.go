@@ -56,6 +56,10 @@ func (s *Store) allocEphemeralTurnIDLocked(sessionID string) int64 {
 
 func cloneSession(src Session) *Session {
 	cp := src
+	if len(src.WorldbookIDs) > 0 {
+		cp.WorldbookIDs = make([]string, len(src.WorldbookIDs))
+		copy(cp.WorldbookIDs, src.WorldbookIDs)
+	}
 	return &cp
 }
 
@@ -546,6 +550,8 @@ func (s *Store) forkEphemeralSession(newID, srcSessionID string, upToTurnID int6
 			VarsJSON:          src.session.VarsJSON,
 			ScratchPrompt:     src.session.ScratchPrompt,
 			LoreOverridesJSON: src.session.LoreOverridesJSON,
+			PersonaID:         src.session.PersonaID,
+			WorldbookIDs:      append([]string(nil), src.session.WorldbookIDs...),
 			Ephemeral:         true,
 			CreatedAt:         now,
 			UpdatedAt:         now,
@@ -760,10 +766,15 @@ func (s *Store) PromoteSession(ctx context.Context, tmpSessionID, permID, custom
 	if loreOverrides == "" {
 		loreOverrides = "{}"
 	}
+	wbBytes, _ := json.Marshal(snapSession.WorldbookIDs)
+	wbJSON := string(wbBytes)
+	if len(snapSession.WorldbookIDs) == 0 {
+		wbJSON = "[]"
+	}
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO sessions (id, card_id, title, vars_json, wi_state_json, scratch_prompt, lore_overrides_json, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, permID, snapSession.CardID, title, snapSession.VarsJSON, snapWI, snapSession.ScratchPrompt, loreOverrides, snapSession.CreatedAt, now)
+		INSERT INTO sessions (id, card_id, title, vars_json, wi_state_json, scratch_prompt, lore_overrides_json, persona_id, worldbook_ids_json, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, permID, snapSession.CardID, title, snapSession.VarsJSON, snapWI, snapSession.ScratchPrompt, loreOverrides, snapSession.PersonaID, wbJSON, snapSession.CreatedAt, now)
 	if err != nil {
 		return nil, nil, err
 	}

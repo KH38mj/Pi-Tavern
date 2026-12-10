@@ -28,6 +28,9 @@
         <g id="icon-send" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5m-6 6 6-6 6 6"/></g>
         <g id="icon-reload" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 5v5h-5m4.6-.8A8 8 0 1 0 20 15"/></g>
         <g id="icon-upload" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4m-5 5 5-5 5 5"/><path d="M4 17v2a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-2"/></g>
+        <g id="icon-download" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v12m-5-5 5 5 5-5"/><path d="M4 17v2a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-2"/></g>
+        <g id="icon-image" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m21 15-5-5L5 20"/></g>
+        <g id="icon-user" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M5 20a7 7 0 0 1 14 0"/></g>
         <g id="icon-bolt" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z"/></g>
         <g id="icon-settings" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></g>
       </defs>
@@ -57,8 +60,11 @@
           <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-folder"/></svg>
           添加目录
         </button>
-        <button id="btnImportFiles" type="button" aria-label="导入角色卡文件" title="导入角色卡文件">
+        <button id="btnImportFiles" type="button" aria-label="导入角色卡或 .jsonl 存档" title="导入角色卡 (.png/.json) 或 SillyTavern 聊天记录 (.jsonl)">
           <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-upload"/></svg>
+        </button>
+        <button id="btnImportJsonl" type="button" aria-label="导入 .jsonl 聊天存档" title="导入 SillyTavern (.jsonl) 聊天记录存档">
+          📥
         </button>
         <button id="btnOpenSettings" type="button" aria-label="模型与人设设置" title="模型与人设设置" aria-haspopup="dialog" aria-controls="settingsModal">
           <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-settings"/></svg>
@@ -88,6 +94,13 @@
             <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-prev" transform="rotate(180 12 12)"/></svg>
           </button>
         </div>
+        <div id="sessionQuickBar" class="session-quick-bar" role="group" aria-label="主控与存档快捷操作">
+          <button type="button" id="btnTopbarPersona" class="topbar-pill persona-topbar-pill" aria-expanded="false" aria-controls="personaDrawer" title="切换本局主控人设 (User Persona) 或管理多套主控卡">
+            <span id="topbarPersonaAvatar" class="persona-mini-avatar" aria-hidden="true">👤</span>
+            <span id="topbarPersonaName">主控</span>
+          </button>
+          <button type="button" id="btnExportJsonl" class="topbar-pill" title="导出当前会话为 SillyTavern 兼容 .jsonl 存档" hidden>💾 导出</button>
+        </div>
         <div id="ephemeralToolbar" class="ephemeral-toolbar" role="group" aria-label="临时与灵感会话控制" hidden>
           <span id="ephemeralBadge" class="ephemeral-badge" title="纯内存临时会话，关闭或切走不污染侧栏存档">⚡ 临时无痕</span>
           <button type="button" id="btnToggleScratchPrompt" class="topbar-pill" aria-expanded="false" aria-controls="scratchPromptDrawer" title="编辑本局临时设定 / System Prompt">🎭 临时设定</button>
@@ -98,6 +111,47 @@
           <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-panel" transform="rotate(180 12 12)"/></svg>
         </button>
       </header>
+      <section id="personaDrawer" class="persona-drawer" aria-label="多主控人设库与本局绑定" hidden>
+        <div class="persona-drawer-head">
+          <div class="persona-bind-row">
+            <span class="persona-drawer-title">🎭 主控人设库</span>
+            <label class="persona-session-bind-label">
+              <span>当前会话绑定：</span>
+              <select id="sessionPersonaSelect" aria-label="当前会话绑定的主控人设"></select>
+            </label>
+          </div>
+          <div class="persona-drawer-actions">
+            <button type="button" id="btnNewPersonaCard" class="topbar-pill">+ 新建主控</button>
+            <button type="button" id="btnClosePersonaDrawer" class="topbar-pill">收起</button>
+          </div>
+        </div>
+        <div id="personaChipsList" class="persona-chips-list" role="listbox" aria-label="已保存的主控人设"></div>
+        <div id="personaEditForm" class="persona-edit-form">
+          <div class="persona-edit-top">
+            <button type="button" id="btnPickPersonaAvatar" class="persona-avatar-picker" title="点击上传主控头像图片">
+              <span id="personaFormAvatarPreview" class="persona-avatar-large">👤</span>
+              <small>换头像</small>
+            </button>
+            <div class="persona-edit-fields">
+              <div class="persona-name-row">
+                <input id="personaFormName" type="text" placeholder="主控名字 ({{user}}，如：老师 / 灰风 / 旅行者)">
+                <label class="persona-default-chk">
+                  <input id="personaFormDefault" type="checkbox">
+                  <span>设为全局默认</span>
+                </label>
+              </div>
+              <textarea id="personaFormDesc" rows="2" placeholder="主控详细设定 ({{persona}}：外貌、身份、性格或与角色的关系，自动注入顶层前缀与宏)"></textarea>
+            </div>
+          </div>
+          <div class="persona-edit-foot">
+            <span id="personaFormHint" class="drop-hint">每局对话可独立绑定不同主控，互不串戏</span>
+            <div class="persona-foot-btns">
+              <button type="button" id="btnDeletePersonaCard" class="topbar-pill" hidden>🗑️ 删除</button>
+              <button type="button" id="btnSavePersonaCard" class="topbar-pill topbar-pill-primary">💾 保存并应用到本局</button>
+            </div>
+          </div>
+        </div>
+      </section>
       <section id="scratchPromptDrawer" class="scratch-prompt-drawer" aria-label="本局临时设定" hidden>
         <textarea id="scratchPromptInput" rows="2" placeholder="选填：输入本局临时 System Prompt / 角色设定 / 试车指令（留空则自由对话，发消息时自动生效）"></textarea>
         <div class="scratch-prompt-actions">
@@ -113,6 +167,7 @@
           <div class="empty-actions">
             <button id="btnEmptyScratch" type="button">⚡ 灵感模式（临时会话）</button>
             <button id="btnEmptyPickCard" type="button" aria-haspopup="dialog" aria-controls="cardLibraryModal">卡片库</button>
+            <button id="btnEmptyImportJsonl" type="button">📥 导入酒馆存档 (.jsonl)</button>
             <button id="btnEmptyScanDir" type="button">选择文件夹</button>
             <button id="btnEmptyPickFiles" type="button">导入卡片文件</button>
           </div>
@@ -120,8 +175,12 @@
       </div>
       <div id="scriptButtonsBar" class="script-buttons-bar" role="toolbar" aria-label="脚本快捷操作" hidden></div>
       <form id="composerForm" class="composer-box">
-        <textarea id="composerInput" name="content" rows="2" placeholder="输入消息" aria-label="消息内容" required></textarea>
+        <div id="composerImagesStrip" class="composer-images-strip" aria-label="待发送图片附件" hidden></div>
+        <textarea id="composerInput" name="content" rows="2" placeholder="输入消息（支持直接 Ctrl+V 粘贴截图/立绘，或点下方 🖼️ 附图演戏）" aria-label="消息内容"></textarea>
         <div class="composer-toolbar">
+          <button type="button" id="btnAttachImage" class="composer-icon-btn" title="上传参考图 / 角色立绘 / 截图（也支持直接在输入框 Ctrl+V 粘贴）" aria-label="添加图片附件">
+            <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-image"/></svg>
+          </button>
           <button type="button" id="piRuntimeBadge" class="pi-runtime-badge" title="点击打开推理内核设置（原装本机 Pi / 内置直连）">🧠 原装 Pi</button>
           <select id="modelSelect" aria-label="选择模型">
             <option value="gemini-4-carbon">gemini-4-carbon</option>
@@ -178,6 +237,13 @@
         </div>
 
         <div id="inspSubLore" class="insp-subpanel">
+          <div class="ext-wb-box">
+            <div class="ext-wb-head">
+              <span class="ext-wb-title">📚 外置独立世界书 <span id="extWbActiveCount" class="subtab-count">0</span></span>
+              <button type="button" id="btnUploadWorldbook" class="topbar-pill" title="导入 SillyTavern 独立世界书 (.json)">+ 导入世界书</button>
+            </div>
+            <div id="extWbList" class="ext-wb-list"></div>
+          </div>
           <div class="lore-summary-bar">
             <span id="loreStatsText" class="lore-stats-text">暂无世界书词条</span>
             <button type="button" id="btnResetAllLore" class="lore-reset-all-btn" hidden title="恢复本局所有世界书开关与内容修改为原卡默认">↺ 恢复默认</button>
@@ -450,9 +516,13 @@
       </section>
     </div>
 
-    <input id="fallbackFileInput" type="file" accept=".png,.json,.charx" multiple hidden>
+    <input id="fallbackFileInput" type="file" accept=".png,.json,.charx,.jsonl" multiple hidden>
     <input id="fallbackDirInput" type="file" webkitdirectory directory multiple hidden>
     <input id="presetFileInput" type="file" accept=".json" multiple hidden>
+    <input id="worldbookFileInput" type="file" accept=".json" multiple hidden>
+    <input id="jsonlFileInput" type="file" accept=".jsonl" multiple hidden>
+    <input id="composerImageInput" type="file" accept="image/*" multiple hidden>
+    <input id="personaAvatarInput" type="file" accept="image/*" hidden>
     <textarea id="send_textarea" tabindex="-1" aria-hidden="true" style="position:fixed;left:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;"></textarea>
     <button id="send_but" type="button" tabindex="-1" aria-hidden="true" hidden></button>
     <iframe id="scriptHostFrame" class="script-host-frame" sandbox="allow-scripts allow-same-origin allow-forms" title="角色脚本宿主" hidden aria-hidden="true"></iframe>
@@ -460,7 +530,7 @@
     <div id="dropOverlay" class="drop-overlay" hidden>
       <div class="drop-card">
         <svg width="28" height="28" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-upload"/></svg>
-        <p>松开鼠标导入角色卡 (.png / .json / .charx)</p>
+        <p>松开鼠标导入角色卡 (.png / .json / .charx)、聊天存档 (.jsonl) 或在输入框贴图</p>
       </div>
     </div>
   </div>

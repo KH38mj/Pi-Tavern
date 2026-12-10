@@ -26,16 +26,18 @@ type Store struct {
 }
 
 type Session struct {
-	ID                string `json:"id"`
-	CardID            string `json:"cardId"`
-	CardName          string `json:"cardName"`
-	Title             string `json:"title"`
-	VarsJSON          string `json:"varsJson"`
-	ScratchPrompt     string `json:"scratchPrompt,omitempty"`
-	LoreOverridesJSON string `json:"loreOverridesJson,omitempty"`
-	Ephemeral         bool   `json:"ephemeral,omitempty"`
-	CreatedAt         int64  `json:"createdAt"`
-	UpdatedAt         int64  `json:"updatedAt"`
+	ID                string   `json:"id"`
+	CardID            string   `json:"cardId"`
+	CardName          string   `json:"cardName"`
+	Title             string   `json:"title"`
+	VarsJSON          string   `json:"varsJson"`
+	ScratchPrompt     string   `json:"scratchPrompt,omitempty"`
+	LoreOverridesJSON string   `json:"loreOverridesJson,omitempty"`
+	PersonaID         string   `json:"personaId,omitempty"`
+	WorldbookIDs      []string `json:"worldbookIds,omitempty"`
+	Ephemeral         bool     `json:"ephemeral,omitempty"`
+	CreatedAt         int64    `json:"createdAt"`
+	UpdatedAt         int64    `json:"updatedAt"`
 }
 
 type Turn struct {
@@ -155,6 +157,26 @@ func (s *Store) migrate() error {
 		FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
 	);
 	CREATE INDEX IF NOT EXISTS idx_session_chapters ON session_chapters(session_id, chapter_index);
+
+	CREATE TABLE IF NOT EXISTS personas (
+		id TEXT PRIMARY KEY,
+		name TEXT NOT NULL,
+		avatar TEXT NOT NULL DEFAULT '',
+		description TEXT NOT NULL DEFAULT '',
+		is_default INTEGER NOT NULL DEFAULT 0,
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL
+	);
+
+	CREATE TABLE IF NOT EXISTS worldbooks (
+		id TEXT PRIMARY KEY,
+		name TEXT NOT NULL,
+		entries_json TEXT NOT NULL,
+		entry_count INTEGER NOT NULL DEFAULT 0,
+		global_enabled INTEGER NOT NULL DEFAULT 0,
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL
+	);
 	`
 	_, err := s.db.Exec(schema)
 	if err != nil {
@@ -164,6 +186,8 @@ func (s *Store) migrate() error {
 	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN wi_state_json TEXT NOT NULL DEFAULT '{}'`)
 	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN scratch_prompt TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN lore_overrides_json TEXT NOT NULL DEFAULT '{}'`)
+	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN persona_id TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN worldbook_ids_json TEXT NOT NULL DEFAULT '[]'`)
 	_, _ = s.db.Exec(`ALTER TABLE presets ADD COLUMN entries_json TEXT NOT NULL DEFAULT '[]'`)
 	_, _ = s.db.Exec(`ALTER TABLE presets ADD COLUMN regex_json TEXT NOT NULL DEFAULT '[]'`)
 	_, _ = s.db.Exec(`ALTER TABLE presets ADD COLUMN has_script INTEGER NOT NULL DEFAULT 0`)
@@ -241,7 +265,7 @@ func (s *Store) GetCardPath(ctx context.Context, id string) (string, error) {
 // ListSessions returns all threads ordered by most recently active, joined with card name.
 func (s *Store) ListSessions(ctx context.Context) ([]Session, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT s.id, s.card_id, COALESCE(c.name, ''), s.title, s.vars_json, COALESCE(s.scratch_prompt, ''), COALESCE(s.lore_overrides_json, '{}'), s.created_at, s.updated_at
+		SELECT s.id, s.card_id, COALESCE(c.name, ''), s.title, s.vars_json, COALESCE(s.scratch_prompt, ''), COALESCE(s.lore_overrides_json, '{}'), COALESCE(s.persona_id, ''), COALESCE(s.worldbook_ids_json, '[]'), s.created_at, s.updated_at
 		FROM sessions s
 		LEFT JOIN card_index c ON c.id = s.card_id
 		ORDER BY s.updated_at DESC
@@ -253,11 +277,15 @@ func (s *Store) ListSessions(ctx context.Context) ([]Session, error) {
 	out := make([]Session, 0)
 	for rows.Next() {
 		var item Session
-		if err := rows.Scan(&item.ID, &item.CardID, &item.CardName, &item.Title, &item.VarsJSON, &item.ScratchPrompt, &item.LoreOverridesJSON, &item.CreatedAt, &item.UpdatedAt); err != nil {
+		var wbRaw string
+		if err := rows.Scan(&item.ID, &item.CardID, &item.CardName, &item.Title, &item.VarsJSON, &item.ScratchPrompt, &item.LoreOverridesJSON, &item.PersonaID, &wbRaw, &item.CreatedAt, &item.UpdatedAt); err != nil {
 			return nil, err
 		}
 		if item.LoreOverridesJSON == "{}" {
 			item.LoreOverridesJSON = ""
+		}
+		if wbRaw != "" && wbRaw != "[]" {
+			_ = json.Unmarshal([]byte(wbRaw), &item.WorldbookIDs)
 		}
 		if item.CardID == ScratchCardID && item.CardName == "" {
 			item.CardName = ScratchCardName
@@ -304,17 +332,21 @@ func (s *Store) GetSession(ctx context.Context, id string) (*Session, error) {
 		return s.getEphemeralSession(id)
 	}
 	var item Session
+	var wbRaw string
 	err := s.db.QueryRowContext(ctx, `
-		SELECT s.id, s.card_id, COALESCE(c.name, ''), s.title, s.vars_json, COALESCE(s.scratch_prompt, ''), COALESCE(s.lore_overrides_json, '{}'), s.created_at, s.updated_at
+		SELECT s.id, s.card_id, COALESCE(c.name, ''), s.title, s.vars_json, COALESCE(s.scratch_prompt, ''), COALESCE(s.lore_overrides_json, '{}'), COALESCE(s.persona_id, ''), COALESCE(s.worldbook_ids_json, '[]'), s.created_at, s.updated_at
 		FROM sessions s
 		LEFT JOIN card_index c ON c.id = s.card_id
 		WHERE s.id = ?
-	`, id).Scan(&item.ID, &item.CardID, &item.CardName, &item.Title, &item.VarsJSON, &item.ScratchPrompt, &item.LoreOverridesJSON, &item.CreatedAt, &item.UpdatedAt)
+	`, id).Scan(&item.ID, &item.CardID, &item.CardName, &item.Title, &item.VarsJSON, &item.ScratchPrompt, &item.LoreOverridesJSON, &item.PersonaID, &wbRaw, &item.CreatedAt, &item.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
 	if item.LoreOverridesJSON == "{}" {
 		item.LoreOverridesJSON = ""
+	}
+	if wbRaw != "" && wbRaw != "[]" {
+		_ = json.Unmarshal([]byte(wbRaw), &item.WorldbookIDs)
 	}
 	if item.CardID == ScratchCardID && item.CardName == "" {
 		item.CardName = ScratchCardName
@@ -639,13 +671,14 @@ type SwipeCandidate struct {
 }
 
 type TurnState struct {
-	Traces          json.RawMessage  `json:"traces,omitempty"`
-	Swipes          []SwipeCandidate `json:"swipes,omitempty"`
-	SwipeIndex      int              `json:"swipeIndex"`
-	PreVarsJSON     string           `json:"preVarsJson,omitempty"`
-	PreWIStateJSON  string           `json:"preWiStateJson,omitempty"`
-	PostVarsJSON    string           `json:"postVarsJson,omitempty"`
-	PostWIStateJSON string           `json:"postWiStateJson,omitempty"`
+	Images          []MediaAttachment `json:"images,omitempty"`
+	Traces          json.RawMessage   `json:"traces,omitempty"`
+	Swipes          []SwipeCandidate  `json:"swipes,omitempty"`
+	SwipeIndex      int               `json:"swipeIndex"`
+	PreVarsJSON     string            `json:"preVarsJson,omitempty"`
+	PreWIStateJSON  string            `json:"preWiStateJson,omitempty"`
+	PostVarsJSON    string            `json:"postVarsJson,omitempty"`
+	PostWIStateJSON string            `json:"postWiStateJson,omitempty"`
 }
 
 func (s *Store) GetTurn(ctx context.Context, turnID int64) (*Turn, error) {
@@ -944,10 +977,15 @@ func (s *Store) ForkSession(ctx context.Context, newID, srcSessionID string, upT
 	if strings.TrimSpace(loreOverrides) == "" {
 		loreOverrides = "{}"
 	}
+	wbBytes, _ := json.Marshal(src.WorldbookIDs)
+	wbJSON := string(wbBytes)
+	if len(src.WorldbookIDs) == 0 {
+		wbJSON = "[]"
+	}
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO sessions (id, card_id, title, vars_json, scratch_prompt, lore_overrides_json, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-	`, newID, src.CardID, title, src.VarsJSON, src.ScratchPrompt, loreOverrides, now, now)
+		INSERT INTO sessions (id, card_id, title, vars_json, scratch_prompt, lore_overrides_json, persona_id, worldbook_ids_json, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, newID, src.CardID, title, src.VarsJSON, src.ScratchPrompt, loreOverrides, src.PersonaID, wbJSON, now, now)
 	if err != nil {
 		return nil, err
 	}

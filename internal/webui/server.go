@@ -527,22 +527,59 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"models": models})
 	})
 
-	// Real-time SSE Agent Streaming + Tool Execution Loop (card_lore / update_vars / memory_store)
+	// Real-time SSE Agent Streaming + Tool Execution Loop (card_lore / update_vars / memory_store + Multimodal Images)
 	mux.HandleFunc("POST /api/chat/stream", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			SessionID  string `json:"sessionId"`
 			Content    string `json:"content"`
 			Model      string `json:"model"`
 			Regenerate bool   `json:"regenerate"`
+			Images     []struct {
+				DataURL  string `json:"dataUrl"`
+				Data     string `json:"data"`
+				MimeType string `json:"mimeType"`
+				Name     string `json:"name"`
+			} `json:"images"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.SessionID) == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing sessionId"})
 			return
 		}
 
+		var parsedImgs []store.MediaAttachment
+		for _, rawIm := range req.Images {
+			src := strings.TrimSpace(rawIm.DataURL)
+			if src == "" && strings.TrimSpace(rawIm.Data) != "" {
+				mt := strings.TrimSpace(rawIm.MimeType)
+				if mt == "" {
+					mt = "image/png"
+				}
+				if strings.HasPrefix(rawIm.Data, "data:") {
+					src = rawIm.Data
+				} else {
+					src = "data:" + mt + ";base64," + rawIm.Data
+				}
+			}
+			if src == "" {
+				continue
+			}
+			att, err := store.ParseDataURL(src, rawIm.Name)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+			parsedImgs = append(parsedImgs, att)
+		}
+
 		var userTurn *store.Turn
-		if !req.Regenerate && strings.TrimSpace(req.Content) != "" {
-			ut, err := st.AppendTurn(r.Context(), req.SessionID, "user", strings.TrimSpace(req.Content), "")
+		if !req.Regenerate && (strings.TrimSpace(req.Content) != "" || len(parsedImgs) > 0) {
+			stateStr := ""
+			if len(parsedImgs) > 0 {
+				if sb, sErr := json.Marshal(store.TurnState{Images: parsedImgs}); sErr == nil {
+					stateStr = string(sb)
+				}
+			}
+			ut, err := st.AppendTurn(r.Context(), req.SessionID, "user", strings.TrimSpace(req.Content), stateStr)
 			if err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 				return
@@ -679,10 +716,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		}
 		if opening != "" {
 			cfg, _ := st.GetSettings(r.Context(), false)
-			uName := strings.TrimSpace(cfg.UserName)
-			if uName == "" {
-				uName = "Player"
-			}
+			uName, _, _, _ := st.ResolveEffectivePersona(r.Context(), nil, cfg)
 			env := &macros.Env{
 				UserName: uName,
 				CharName: parsed.Summary.Name,
@@ -769,10 +803,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 					}
 					if opening != "" {
 						cfg, _ := st.GetSettings(r.Context(), false)
-						uName := strings.TrimSpace(cfg.UserName)
-						if uName == "" {
-							uName = "Player"
-						}
+						uName, _, _, _ := st.ResolveEffectivePersona(r.Context(), curr, cfg)
 						opening = macros.SubstituteParams(opening, &macros.Env{
 							UserName: uName,
 							CharName: parsed.Summary.Name,
@@ -855,10 +886,21 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			return
 		}
 		chapters, _ := st.ListSessionChapters(r.Context(), id)
+		extEntries, activeWBs := st.ResolveActiveWorldbookEntries(r.Context(), sess)
+		cfg, _ := st.GetSettings(r.Context(), false)
+		effName, effDesc, effAvatar, effPersona := st.ResolveEffectivePersona(r.Context(), sess, cfg)
 		writeJSON(w, http.StatusOK, map[string]any{
-			"session":  sess,
-			"turns":    turns,
-			"chapters": chapters,
+			"session":            sess,
+			"turns":              turns,
+			"chapters":           chapters,
+			"externalWorldbooks": activeWBs,
+			"externalEntries":    extEntries,
+			"effectivePersona": map[string]any{
+				"name":        effName,
+				"description": effDesc,
+				"avatar":      effAvatar,
+				"persona":     effPersona,
+			},
 		})
 	})
 
@@ -1211,6 +1253,308 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			"ok":       true,
 			"presets":  allPresets,
 			"settings": cfg,
+		})
+	})
+
+	// =========================================================================
+	// 1. User Persona Library & Session Persona Binding
+	// =========================================================================
+	mux.HandleFunc("GET /api/personas", func(w http.ResponseWriter, r *http.Request) {
+		list, err := st.ListPersonas(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"personas": list})
+	})
+
+	mux.HandleFunc("POST /api/personas", func(w http.ResponseWriter, r *http.Request) {
+		var p store.Persona
+		if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式无效"})
+			return
+		}
+		saved, err := st.UpsertPersona(r.Context(), p)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		all, _ := st.ListPersonas(r.Context())
+		cfg, _ := st.GetSettings(r.Context(), false)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"persona":  saved,
+			"personas": all,
+			"settings": cfg,
+		})
+	})
+
+	mux.HandleFunc("DELETE /api/personas", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimSpace(r.URL.Query().Get("id"))
+		if id == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing id"})
+			return
+		}
+		if err := st.DeletePersona(r.Context(), id); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		all, _ := st.ListPersonas(r.Context())
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "personas": all})
+	})
+
+	mux.HandleFunc("POST /api/sessions/persona", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			SessionID string `json:"sessionId"`
+			PersonaID string `json:"personaId"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.SessionID) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing sessionId"})
+			return
+		}
+		sess, err := st.UpdateSessionPersona(r.Context(), req.SessionID, req.PersonaID)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		cfg, _ := st.GetSettings(r.Context(), false)
+		effName, effDesc, effAvatar, effPersona := st.ResolveEffectivePersona(r.Context(), sess, cfg)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"session": sess,
+			"effectivePersona": map[string]any{
+				"name":        effName,
+				"description": effDesc,
+				"avatar":      effAvatar,
+				"persona":     effPersona,
+			},
+		})
+	})
+
+	// =========================================================================
+	// 2. External Standalone Worldbooks (.json) Upload, Global Toggle & Session Mount
+	// =========================================================================
+	mux.HandleFunc("GET /api/worldbooks", func(w http.ResponseWriter, r *http.Request) {
+		inc := r.URL.Query().Get("entries") == "1"
+		list, err := st.ListWorldbooks(r.Context(), inc)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"worldbooks": list})
+	})
+
+	mux.HandleFunc("POST /api/worldbooks/upload", func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(64 << 20); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		files := r.MultipartForm.File["files"]
+		globalFlag := r.FormValue("global") == "1" || r.FormValue("global") == "true"
+		sessionID := strings.TrimSpace(r.FormValue("sessionId"))
+		var imported []*store.StandaloneWorldbook
+		var lastErr error
+		for _, fh := range files {
+			f, err := fh.Open()
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			raw, _ := io.ReadAll(f)
+			f.Close()
+			baseName := strings.TrimSuffix(filepath.Base(fh.Filename), filepath.Ext(fh.Filename))
+			wbName, entries, err := card.ParseWorldbookBytes(raw, baseName)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			wb, err := st.UpsertWorldbook(r.Context(), "", wbName, entries, globalFlag)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			imported = append(imported, wb)
+		}
+		if len(imported) == 0 {
+			errMsg := "未识别到有效的独立世界书 (.json)"
+			if lastErr != nil {
+				errMsg = lastErr.Error()
+			}
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": errMsg})
+			return
+		}
+		var updatedSess *store.Session
+		var extEntries []card.LoreEntrySummary
+		if sessionID != "" && !globalFlag {
+			if currSess, sErr := st.GetSession(r.Context(), sessionID); sErr == nil && currSess != nil {
+				nextIDs := append([]string(nil), currSess.WorldbookIDs...)
+				for _, im := range imported {
+					nextIDs = append(nextIDs, im.ID)
+				}
+				updatedSess, _ = st.UpdateSessionWorldbooks(r.Context(), sessionID, nextIDs)
+				extEntries, _ = st.ResolveActiveWorldbookEntries(r.Context(), updatedSess)
+			}
+		} else if sessionID != "" {
+			if currSess, sErr := st.GetSession(r.Context(), sessionID); sErr == nil && currSess != nil {
+				updatedSess = currSess
+				extEntries, _ = st.ResolveActiveWorldbookEntries(r.Context(), updatedSess)
+			}
+		}
+		all, _ := st.ListWorldbooks(r.Context(), false)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"imported":        imported,
+			"worldbooks":      all,
+			"session":         updatedSess,
+			"externalEntries": extEntries,
+		})
+	})
+
+	mux.HandleFunc("POST /api/worldbooks/toggle", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID            string `json:"id"`
+			GlobalEnabled bool   `json:"globalEnabled"`
+			SessionID     string `json:"sessionId"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.ID) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing id"})
+			return
+		}
+		wb, err := st.SetWorldbookGlobal(r.Context(), req.ID, req.GlobalEnabled)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		all, _ := st.ListWorldbooks(r.Context(), false)
+		var extEntries []card.LoreEntrySummary
+		if strings.TrimSpace(req.SessionID) != "" {
+			if sess, sErr := st.GetSession(r.Context(), req.SessionID); sErr == nil && sess != nil {
+				extEntries, _ = st.ResolveActiveWorldbookEntries(r.Context(), sess)
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"worldbook":       wb,
+			"worldbooks":      all,
+			"externalEntries": extEntries,
+		})
+	})
+
+	mux.HandleFunc("DELETE /api/worldbooks", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimSpace(r.URL.Query().Get("id"))
+		sessionID := strings.TrimSpace(r.URL.Query().Get("sessionId"))
+		if id == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing id"})
+			return
+		}
+		if err := st.DeleteWorldbook(r.Context(), id); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		all, _ := st.ListWorldbooks(r.Context(), false)
+		var extEntries []card.LoreEntrySummary
+		if sessionID != "" {
+			if sess, sErr := st.GetSession(r.Context(), sessionID); sErr == nil && sess != nil {
+				extEntries, _ = st.ResolveActiveWorldbookEntries(r.Context(), sess)
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":              true,
+			"worldbooks":      all,
+			"externalEntries": extEntries,
+		})
+	})
+
+	mux.HandleFunc("POST /api/sessions/worldbooks", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			SessionID    string   `json:"sessionId"`
+			WorldbookIDs []string `json:"worldbookIds"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.SessionID) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing sessionId"})
+			return
+		}
+		sess, err := st.UpdateSessionWorldbooks(r.Context(), req.SessionID, req.WorldbookIDs)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		extEntries, activeWBs := st.ResolveActiveWorldbookEntries(r.Context(), sess)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"session":            sess,
+			"externalWorldbooks": activeWBs,
+			"externalEntries":    extEntries,
+		})
+	})
+
+	// =========================================================================
+	// 4. SillyTavern `.jsonl` Chat Import & Export
+	// =========================================================================
+	mux.HandleFunc("GET /api/sessions/export", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimSpace(r.URL.Query().Get("id"))
+		if id == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing id"})
+			return
+		}
+		raw, fileName, err := st.ExportSillyTavernJSONL(r.Context(), id)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", fileName))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(raw)
+	})
+
+	mux.HandleFunc("POST /api/sessions/import-jsonl", func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(64 << 20); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		targetCardID := strings.TrimSpace(r.FormValue("cardId"))
+		files := r.MultipartForm.File["files"]
+		if len(files) == 0 {
+			if fh := r.MultipartForm.File["file"]; len(fh) > 0 {
+				files = fh
+			}
+		}
+		if len(files) == 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请选择要导入的 .jsonl 聊天记录文件"})
+			return
+		}
+		var importedSessions []*store.Session
+		var firstTurns []store.Turn
+		var lastErr error
+		for i, fh := range files {
+			f, err := fh.Open()
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			raw, _ := io.ReadAll(f)
+			f.Close()
+			baseTitle := strings.TrimSuffix(filepath.Base(fh.Filename), filepath.Ext(fh.Filename))
+			sess, turns, err := st.ImportSillyTavernJSONL(r.Context(), newShortID(), raw, targetCardID, baseTitle)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			importedSessions = append(importedSessions, sess)
+			if i == 0 {
+				firstTurns = turns
+			}
+		}
+		if len(importedSessions) == 0 {
+			errMsg := "导入 .jsonl 存档失败"
+			if lastErr != nil {
+				errMsg = lastErr.Error()
+			}
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": errMsg})
+			return
+		}
+		allSessions, _ := st.ListSessions(r.Context())
+		writeJSON(w, http.StatusOK, map[string]any{
+			"imported": importedSessions,
+			"session":  importedSessions[0],
+			"turns":    firstTurns,
+			"sessions": allSessions,
 		})
 	})
 
