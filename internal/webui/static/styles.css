@@ -489,6 +489,7 @@ body {
 }
 
 .message-viewport {
+  container-type: inline-size;
   display: flex;
   flex: 1 1 0;
   flex-direction: column;
@@ -566,9 +567,20 @@ body {
 
 .msg-prose {
   min-width: 0;
+  font-size: 15px;
   line-height: 1.65;
   overflow-wrap: anywhere;
 }
+
+@supports (font-size: 1cqw) {
+  .msg-prose { font-size: clamp(14px, calc(12px + 0.75cqw), 18px); }
+}
+
+.msg-prose :where(h1, h2, h3, h4, h5, h6) { font-size: 1.12em; }
+.msg-prose h1 { font-size: 1.65em; }
+.msg-prose h2 { font-size: 1.4em; }
+.msg-prose h3 { font-size: 1.2em; }
+.msg-prose :where(pre, code, kbd, samp) { font-size: 0.86em; }
 
 .msg-prose:not(:has(> :is(p, pre, ul, ol, blockquote, table, h1, h2, h3, h4, h5, h6))) {
   white-space: pre-wrap;
@@ -2093,6 +2105,8 @@ body {
 .inline-iframe-embed {
   display: block;
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
   min-height: 32px;
   border: 0;
   background: transparent;

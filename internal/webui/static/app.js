@@ -1,3 +1,5 @@
+import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
+
 (() => {
   'use strict';
 
@@ -375,7 +377,7 @@
       });
       if(cfg.isInline){
         const st=document.createElement('style');
-        st.textContent='html,body{height:auto!important;min-height:0!important;background:transparent!important;overflow:hidden!important;}';
+        st.textContent='html{font-size:clamp(14px,calc(12px + 0.75vw),18px)}html,body{height:auto!important;min-height:0!important;width:100%!important;max-width:100%!important;min-width:0!important;background:transparent!important;overflow:hidden!important}body>:not(script):not(style){max-width:100%!important;min-width:0!important}:where(img,video,canvas,svg,iframe){max-width:100%;height:auto}';
         (document.head||document.documentElement).appendChild(st);
         let lastH=0;
         const reportH=()=>{
@@ -1067,7 +1069,7 @@
     function compile(list) {
       const out = [];
       for (const rule of list || []) {
-        if (rule.disabled || rule.promptOnly || !rule.findRegex) continue;
+        if (rule.disabled || !rule.markdownOnly || !rule.findRegex) continue;
         // Placement 2 = AI_OUTPUT (default when missing/empty), 1 = USER_INPUT
         const places = Array.isArray(rule.placement) && rule.placement.length ? rule.placement : [2];
         try {
@@ -1076,7 +1078,7 @@
           if (raw.startsWith('/') && !m) continue;
           const tpl = String(rule.replaceString ?? '');
           const trimStrings = Array.isArray(rule.trimStrings) ? rule.trimStrings : [];
-          out.push({ name: String(rule.scriptName || ''), re: new RegExp(m ? m[1] : raw, m ? m[2] : ''), tpl, places, trimStrings, minDepth: rule.minDepth, maxDepth: rule.maxDepth });
+          out.push({ name: String(rule.scriptName || ''), re: new RegExp(m ? m[1] : raw, m ? m[2] : ''), tpl, places, trimStrings, minDepth: rule.minDepth, maxDepth: rule.maxDepth, markdownOnly: !!rule.markdownOnly, promptOnly: !!rule.promptOnly, disabled: !!rule.disabled });
         } catch { /* Invalid patterns do not invalidate the rest of the card. */ }
       }
       return out;
@@ -1110,7 +1112,7 @@
             return idx - 1 < groups.length && groups[idx - 1] !== undefined ? clean(groups[idx - 1]) : tok;
           });
         out = applyMacros(out);
-        if (rule.name && /<(?:!doctype|html|style|div|details)\b/i.test(out)) {
+        if (rule.name && /<!doctype\s+html\b|<html\b/i.test(out)) {
           const tag = `<!-- PT_RULE:${rule.name.replace(/-->/g, '')} -->`;
           if (/<!doctype\s+html\b[^>]*>/i.test(out)) {
             out = out.replace(/<!doctype\s+html\b[^>]*>/i, m => `${m}\n${tag}`);
@@ -1132,97 +1134,6 @@
       if (cm) return cm[1].trim();
       return kind === 'inline' ? `内嵌交互 #${idx + 1}` : `前端面板 #${idx + 1}`;
     }
-    function findBalancedHtmlRanges(src) {
-      // Find standalone <style>...</style> + <div/details/section/article>...</...> blocks
-      // or standalone <div/details/section>...</...> blocks without swallowing prose between separate blocks!
-      const ranges = [];
-      const openRe = /<(style|div|details|section|article|table|nav|main|aside)\b[^>]*>/gi;
-      let pos = 0;
-      while (pos < src.length) {
-        openRe.lastIndex = pos;
-        const m = openRe.exec(src);
-        if (!m) break;
-        const start = m.index;
-        let cur = m.index + m[0].length;
-        const tag0 = m[1].toLowerCase();
-        if (tag0 === 'style') {
-          const closeStyle = /<\/style\s*>/i.exec(src.slice(cur));
-          if (!closeStyle) { pos = cur; continue; }
-          cur += closeStyle.index + closeStyle[0].length;
-          // Consume trailing whitespace and paired <script> or container tag immediately following <style>
-          while (cur < src.length) {
-            const ws = /^[ \t\r\n]*/.exec(src.slice(cur));
-            const afterWs = cur + (ws ? ws[0].length : 0);
-            const nextOpen = /^<(div|details|section|article|table|script)\b[^>]*>/i.exec(src.slice(afterWs));
-            if (!nextOpen) break;
-            const nTag = nextOpen[1].toLowerCase();
-            if (nTag === 'script') {
-              const cs = /<\/script\s*>/i.exec(src.slice(afterWs + nextOpen[0].length));
-              if (!cs) break;
-              cur = afterWs + nextOpen[0].length + cs.index + cs[0].length;
-              continue;
-            }
-            const endPos = matchClosingTagEnd(src, afterWs, nTag);
-            if (endPos < 0) break;
-            cur = endPos;
-          }
-          const snippet = src.slice(start, cur);
-          if (/<(?:div|details|section|article|table)\b/i.test(snippet)) {
-            ranges.push([start, cur, snippet]);
-            pos = cur;
-            continue;
-          }
-          pos = cur;
-          continue;
-        }
-        const endPos = matchClosingTagEnd(src, start, tag0);
-        if (endPos > start) {
-          const snippet = src.slice(start, endPos);
-          // Also swallow an immediately adjacent trailing <script>...</script> if present
-          const tailWs = /^[ \t\r\n]*<script\b[^>]*>[\s\S]*?<\/script\s*>/i.exec(src.slice(endPos));
-          const finalEnd = tailWs ? endPos + tailWs[0].length : endPos;
-          const fullSnippet = src.slice(start, finalEnd);
-          if (/<style\b|<script\b|style\s*=|class\s*=|data-/i.test(fullSnippet)) {
-            ranges.push([start, finalEnd, fullSnippet]);
-            pos = finalEnd;
-            continue;
-          }
-          pos = endPos;
-          continue;
-        }
-        pos = cur;
-      }
-      return ranges;
-    }
-    function matchClosingTagEnd(src, startIdx, tagName) {
-      const tagRe = new RegExp(`<(\\/?)${tagName}\\b[^>]*>`, 'gi');
-      tagRe.lastIndex = startIdx;
-      let depth = 0;
-      let m;
-      while ((m = tagRe.exec(src)) !== null) {
-        if (m[1] === '/') {
-          depth--;
-          if (depth === 0) return m.index + m[0].length;
-        } else if (!m[0].endsWith('/>')) {
-          depth++;
-        }
-      }
-      return -1;
-    }
-    function sanitizeStaticHtml(html) {
-      const tpl = document.createElement('template');
-      tpl.innerHTML = html;
-      const root = tpl.content;
-      root.querySelectorAll('script,iframe,object,embed,link[rel="import"],meta[http-equiv]').forEach(el => el.remove());
-      root.querySelectorAll('*').forEach(el => {
-        for (const attr of [...el.attributes]) {
-          if (/^on/i.test(attr.name) || (/^(href|src|action)$/i.test(attr.name) && /^\s*javascript:/i.test(attr.value))) {
-            el.removeAttribute(attr.name);
-          }
-        }
-      });
-      return root;
-    }
     function isTailWidget(html, title) {
       if (/yuzi-phone|xiaobaix|data-nvwa-tabs|StatusPlaceHolder|<nav\b|sidebar|tab-panel|dashboard/i.test(title + '\n' + html.slice(0, 800))) return false;
       if (html.length >= 45000) return false;
@@ -1235,53 +1146,39 @@
       const targetPlace = role === 'user' ? 1 : 2;
       if (role === 'assistant' && !/<StatusPlaceHolderImpl\s*\/?>/i.test(text) && !/^【开00始】\s*$/.test(text.trim())) {
         const hasStatusRule = rules.some(rule => {
-          if (!rule.places.includes(targetPlace)) return false;
-          if (rule.minDepth != null && depth < rule.minDepth) return false;
-          if (rule.maxDepth != null && depth > rule.maxDepth) return false;
+          if (!markdownRuleApplies(rule, targetPlace, depth)) return false;
           rule.re.lastIndex = 0;
           return rule.re.test('<StatusPlaceHolderImpl/>');
         });
         if (hasStatusRule) text += '\n<StatusPlaceHolderImpl/>';
       }
       for (const rule of rules) {
-        if (!rule.places.includes(targetPlace)) continue;
-        if (rule.minDepth != null && depth < rule.minDepth) continue;
-        if (rule.maxDepth != null && depth > rule.maxDepth) continue;
+        if (!markdownRuleApplies(rule, targetPlace, depth)) continue;
         text = safeReplace(text, rule);
       }
       // Fallback: strip any raw <UpdateVariable> block that wasn't transformed by card regex_scripts
       text = text.replace(/<UpdateVariables?>[\s\S]*?<\/UpdateVariables?>/gi, '');
       const blocks = [];
-      const pushBlock = (rawHtml, isFenced) => {
+      const pushBlock = rawHtml => {
         const html = String(rawHtml ?? '').trim();
         if (!html) return '\n';
-        const isFullDoc = /<!doctype\s+html\b|<html\b/i.test(html);
-        const hasScript = /<script\b/i.test(html);
         const rawTitle = extractBlockTitle(html, blocks.length, 'panel');
         const tailWidget = isTailWidget(html, rawTitle);
-        const isHeavy = !tailWidget && (isFullDoc || (isFenced && (hasScript || html.length > 3500)) || /class=["'][^"']*phone|yuzi-phone|xiaobaix|data-nvwa-tabs/i.test(html));
-        const kind = isHeavy ? 'canvas' : (hasScript || isFullDoc ? 'inline-iframe' : 'inline-shadow');
+        const isStatusWidget = /status[-_\s]?bar|状态栏|StatusPlaceHolder/i.test(rawTitle + '\n' + html.slice(0, 1600));
+        // Generated statusbars and ordinary card frontends belong in message order.
+        // Only known full-screen app shells are promoted to the side canvas.
+        const isHeavy = !isStatusWidget && !tailWidget && /class=["'][^"']*phone|yuzi-phone|xiaobaix|data-nvwa-tabs/i.test(html);
+        const kind = isHeavy ? 'canvas' : 'inline-iframe';
         const idx = blocks.length;
         blocks.push({ idx, kind, html, title: extractBlockTitle(html, idx, kind === 'canvas' ? 'canvas' : 'inline') });
         return `\n[[PT_BLOCK_${idx}]]\n`;
       };
-      // Pass 1: fenced ```html blocks (handles cards that wrap <!doctype html> inside markdown code fences)
-      // and standalone full HTML documents <!doctype html>...</html> or <html>...</html>
-      const fullPattern = /```html[ \t]*\r?\n?([\s\S]*?)```|(?:<!doctype\s+html\b[^>]*>[\s\S]*?|<html\b[^>]*>)[\s\S]*?<\/html\s*>/gi;
-      text = text.replace(fullPattern, (whole, fenced) => pushBlock(fenced ?? whole, !!fenced));
-
-      // Pass 2: segment-by-segment balanced HTML fragments (<style>+<div/details...>) keeping surrounding prose intact
-      const fragRanges = findBalancedHtmlRanges(text);
-      if (fragRanges.length) {
-        let out = '', cursor = 0;
-        for (const [s, e, snippet] of fragRanges) {
-          out += text.slice(cursor, s);
-          out += pushBlock(snippet, false);
-          cursor = e;
-        }
-        out += text.slice(cursor);
-        text = out;
-      }
+      // Treat an explicit HTML code fence as one widget block, consuming its
+      // delimiters too; leaving ```html around the panel makes the chat look broken.
+      const fencedHtmlPattern = /(^|\n)([ \t]*)(```|~~~)[ \t]*(?:html|xhtml)[ \t]*\r?\n([\s\S]*?)\r?\n\2\3(?=[ \t]*(?:\r?\n|$))/gi;
+      text = text.replace(fencedHtmlPattern, (_whole, prefix, _indent, _fence, fencedHtml) => `${prefix}${pushBlock(fencedHtml)}`);
+      const fullPattern = /(?:<!doctype\s+html\b[^>]*>[\s\S]*?|<html\b[^>]*>)[\s\S]*?<\/html\s*>/gi;
+      text = text.replace(fullPattern, whole => pushBlock(whole));
       return { text: text.trim(), blocks };
     }
     function replaceVhInContent(content) {
@@ -1449,14 +1346,6 @@
           canvas(true);
         });
       }
-      if (block.kind === 'inline-shadow') {
-        const host = node('div', 'inline-shadow-host');
-        const shadow = host.attachShadow({ mode: 'open' });
-        const baseStyle = document.createElement('style');
-        baseStyle.textContent = `:host{display:block;color:inherit;font:inherit;line-height:1.6}*{box-sizing:border-box;max-width:100%}`;
-        shadow.append(baseStyle, sanitizeStaticHtml(block.html));
-        return host;
-      }
       // inline-iframe: mount live iframe for the newest 2 turns; older turns collapse into a click-to-wake button
       if (!isRecentTurn) {
         const wakeBtn = button('inline-iframe-sleep', `▸ 唤醒内嵌交互面板 · ${block.title || '点击展开'}`, () => {
@@ -1526,6 +1415,20 @@
       host.srcdoc = withBridge(hostHtml, { isHost: true });
       renderScriptButtonsBar();
     }
+    function renderMessageProse(container, row, text, blocks, isRecentTurn, turnKey) {
+      container.replaceChildren();
+      for (const part of text.split(/(\[\[PT_BLOCK_\d+\]\])/)) {
+        const marker = /^\[\[PT_BLOCK_(\d+)\]\]$/.exec(part);
+        if (marker) {
+          const block = blocks[Number(marker[1])];
+          if (block) container.append(renderBlockInProse(row, block, isRecentTurn, turnKey));
+        } else if (part) {
+          const formatted = document.createElement('template');
+          formatted.innerHTML = formatSTMessage(part);
+          container.append(formatted.content);
+        }
+      }
+    }
     function renderTurn(t, isLatestAssistant = false, turnDepth = 0) {
       const user = t.role === 'user';
       const row = node('article', `msg-row msg-${user ? 'user' : 'assistant'}`);
@@ -1574,16 +1477,7 @@
       const proseEl = node('div', 'msg-prose');
       const isRecentTurn = turnDepth <= 1;
       const turnKey = String(t.id ?? `d${turnDepth}`);
-      const parts = text.split(/(\[\[PT_BLOCK_\d+\]\])/);
-      for (const part of parts) {
-        const bm = /^\[\[PT_BLOCK_(\d+)\]\]$/.exec(part);
-        if (bm) {
-          const blk = blocks[Number(bm[1])];
-          if (blk) proseEl.append(renderBlockInProse(row, blk, isRecentTurn, turnKey));
-        } else if (part) {
-          proseEl.append(document.createTextNode(part));
-        }
-      }
+      renderMessageProse(proseEl, row, text, blocks, isRecentTurn, turnKey);
       row.append(proseEl);
       const actions = node('div', 'msg-actions');
       if (!user && st?.swipes?.length > 1) {
@@ -2362,7 +2256,10 @@
       renderTopbarPersona();
       renderPersonaChips();
       renderExternalWorldbooks();
-      chrome(); inspector(); renderMemoryPanel(); diff(); tree(); canvas(true); bottom();
+      chrome(); inspector(); renderMemoryPanel(); diff(); tree();
+      if (artifact) canvas(true);
+      else { canvas(); shell.classList.add('right-collapsed'); }
+      bottom();
       $('cacheStatusBadge').textContent = active.ephemeral ? '临时无痕 · 已就绪' : '已就绪';
     }
     async function create(cardId, index = 0, ephemeral = false) {
@@ -2861,7 +2758,8 @@
       const flushProse = () => {
         rafPending = 0;
         if (!proseNode) return;
-        proseNode.textContent = streamedRaw;
+        const { text, blocks } = extract(streamedRaw, 'assistant', 0);
+        renderMessageProse(proseNode, assistRow, text, blocks, true, `stream-${active?.id || ''}`);
         bottom();
       };
 
@@ -3392,6 +3290,8 @@
     on('btnToggleRight', 'click', () => shell.classList.toggle('right-collapsed'));
     on('btnCloseRight', 'click', () => shell.classList.add('right-collapsed'));
     try { shell.dataset.theme = localStorage.getItem('pi-tavern-theme') === 'light' ? 'light' : 'dark'; } catch { shell.dataset.theme = 'dark'; }
+    // Start on the conversation rather than an empty canvas; explicit panels open it on demand.
+    if (!artifact) shell.classList.add('right-collapsed');
     on('btnThemeToggle', 'click', () => {
       shell.dataset.theme = shell.dataset.theme === 'dark' ? 'light' : 'dark';
       try { localStorage.setItem('pi-tavern-theme', shell.dataset.theme); } catch { /* Persistence unavailable. */ }
