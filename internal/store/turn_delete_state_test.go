@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -106,4 +107,41 @@ func TestDeleteEphemeralTurnRestoresVariablesAndRecordsLedger(t *testing.T) {
 	if len(events) == 0 || events[0].Source != "turn_delete" || events[0].AfterJSON != `{"hp":10}` {
 		t.Fatalf("ephemeral ledger missing turn_delete rollback event: %+v", events)
 	}
+}
+
+func TestDeleteTurnRemovesMemoriesSourcedFromDeletedFloorOnly(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "delete-memories.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	sess, _ := st.CreateSession(ctx, "sess_mem_del", ScratchCardID, "记忆回滚", "", `{}`)
+	u1, _ := st.AppendTurn(ctx, sess.ID, "user", "这一层会留下记忆", "")
+	a1, _ := st.AppendTurn(ctx, sess.ID, "assistant", "一层被删", "")
+	u2, _ := st.AppendTurn(ctx, sess.ID, "user", "保留层", "")
+	a2, _ := st.AppendTurn(ctx, sess.ID, "assistant", "保留回答", "")
+	if _, err := st.AddMemoryWithSource(ctx, ScratchCardID, "fact", "会话内层记忆", sess.ID, a1.ID); err != nil {
+		t.Fatalf("AddMemoryWithSource session: %v", err)
+	}
+	if _, err := st.AddMemoryWithSource(ctx, ScratchCardID, "fact", "另一会话同卡记忆", "other_session", a1.ID); err != nil {
+		t.Fatalf("AddMemoryWithSource other: %v", err)
+	}
+	if err := st.DeleteTurn(ctx, a1.ID, false); err != nil {
+		t.Fatalf("DeleteTurn a1: %v", err)
+	}
+	mems, _ := st.SearchMemories(ctx, ScratchCardID, "", 50)
+	joined := ""
+	for _, m := range mems {
+		joined += m.Content + "|"
+	}
+	if strings.Contains(joined, "会话内层记忆") {
+		t.Fatalf("memory sourced from deleted turn survived: %s", joined)
+	}
+	if !strings.Contains(joined, "另一会话同卡记忆") {
+		t.Fatalf("other session memory was incorrectly deleted: %s", joined)
+	}
+	_ = u1
+	_ = u2
+	_ = a2
 }

@@ -973,6 +973,9 @@ func (s *Store) DeleteTurn(ctx context.Context, turnID int64, truncateAfter bool
 	if err != nil {
 		return err
 	}
+	if err := deleteMemoriesForTurnTx(ctx, tx, t.SessionID, turnIDsOf(removed)); err != nil {
+		return err
+	}
 	now := time.Now().UnixMilli()
 	if varsSet || wiSet {
 		_, err = tx.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, wi_state_json = ?, updated_at = ? WHERE id = ?`, nextVars, nextWI, now, t.SessionID)

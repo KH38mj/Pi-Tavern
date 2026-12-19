@@ -1,6 +1,8 @@
 package store
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -62,4 +64,47 @@ func turnSnapshotFromState(stateJSON string, pre bool) (string, string, bool, bo
 
 func deleteReason(turnID int64) string {
 	return fmt.Sprintf("delete turn #%d", turnID)
+}
+
+// deleteMemoriesForTurnTx removes long-term memories whose provenance points at
+// turns being deleted, so deleting/truncating a floor also rolls back memory
+// distilled from that floor without touching other sessions or card-wide facts.
+func deleteMemoriesForTurnTx(ctx context.Context, tx *sql.Tx, sessionID string, turnIDs []int64) error {
+	if sessionID == "" || len(turnIDs) == 0 {
+		return nil
+	}
+	// SQLite default max variables is usually 999; chunk conservatively.
+	const chunk = 200
+	for start := 0; start < len(turnIDs); start += chunk {
+		end := start + chunk
+		if end > len(turnIDs) {
+			end = len(turnIDs)
+		}
+		args := make([]any, 0, end-start+1)
+		args = append(args, sessionID)
+		placeholders := make([]string, 0, end-start)
+		for _, id := range turnIDs[start:end] {
+			if id <= 0 {
+				continue
+			}
+			args = append(args, id)
+			placeholders = append(placeholders, "?")
+		}
+		if len(placeholders) == 0 {
+			continue
+		}
+		q := "DELETE FROM memories WHERE source_session_id = ? AND source_turn_id IN (" + strings.Join(placeholders, ",") + ")"
+		if _, err := tx.ExecContext(ctx, q, args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func turnIDsOf(turns []Turn) []int64 {
+	ids := make([]int64, 0, len(turns))
+	for _, t := range turns {
+		ids = append(ids, t.ID)
+	}
+	return ids
 }
