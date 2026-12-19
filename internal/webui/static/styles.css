@@ -3530,3 +3530,86 @@ body {
 @media (pointer: coarse) {
   .story-context-toggle, .app-shell :is(#btnPrevGreeting, #btnNextGreeting) { min-height: 44px; min-width: 44px; }
 }
+
+/* Long-term memory ledger + variable audit ledger */
+.mem-longterm-box, .vars-ledger-box {
+  margin: 12px 0;
+  padding: 10px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.025);
+}
+.mem-longterm-head, .vars-ledger-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.mem-longterm-tools { display: flex; gap: 6px; align-items: center; }
+.mem-longterm-tools input {
+  min-width: 120px;
+  max-width: 180px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(0, 0, 0, 0.2);
+  color: inherit;
+  font-size: 12px;
+}
+.mem-longterm-list, .vars-ledger {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 260px;
+  overflow: auto;
+}
+.mem-longterm-item {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  font-size: 12px;
+}
+.mem-longterm-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11px;
+  opacity: 0.65;
+}
+.mem-longterm-content { line-height: 1.55; white-space: pre-wrap; }
+.mem-longterm-item button {
+  align-self: flex-start;
+  padding: 3px 8px;
+  font-size: 11px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.vars-ledger-box { margin-top: 14px; }
+.vars-ledger-item {
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  font-size: 11px;
+}
+.vars-ledger-item .vars-ledger-head { margin-bottom: 4px; font-weight: 500; opacity: 0.8; }
+.vars-ledger-reason { margin-bottom: 4px; opacity: 0.7; }
+.vars-ledger-patch {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.22);
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 11px;
+  max-height: 120px;
+  overflow: auto;
+}

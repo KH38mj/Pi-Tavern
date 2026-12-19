@@ -246,6 +246,10 @@
         <label for="varsEditor">会话变量</label>
         <textarea id="varsEditor" class="vars-editor" rows="10" spellcheck="false">{}</textarea>
         <button id="btnApplyVars" type="button">应用变量</button>
+        <div class="vars-ledger-box">
+          <div class="vars-ledger-head"><span>变量变更账本</span><button type="button" id="btnRefreshVarsLedger">刷新</button></div>
+          <div id="varsLedgerView" class="vars-ledger" aria-live="polite">暂无账本记录</div>
+        </div>
       </section>
       <section id="panelInspector" class="tab-panel" role="tabpanel" aria-label="设定与世界书" hidden>
         <div class="inspector-subtabs" role="tablist" aria-label="设定子导航">
@@ -329,6 +333,16 @@
           <div id="memFlashResults" class="mem-flash-results" hidden></div>
         </div>
 
+        <div class="mem-longterm-box">
+          <div class="mem-longterm-head">
+            <span>长期记忆账本</span>
+            <span class="mem-longterm-tools">
+              <input id="memLongTermQuery" type="search" placeholder="筛选长期记忆…" autocomplete="off">
+              <button type="button" id="btnRefreshLongTerm">刷新</button>
+            </span>
+          </div>
+          <div id="memLongTermList" class="mem-longterm-list" aria-live="polite">选择会话后加载长期记忆</div>
+        </div>
         <div id="memoryChapterList" class="mem-chapter-list"></div>
       </section>
     </aside>

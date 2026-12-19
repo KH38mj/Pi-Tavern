@@ -34,6 +34,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
     let scriptButtonsMap = new Map();
     let loreOverrides = {}, loreModeFilter = 'all', inspectorSubTab = 'lore', expandedLoreKeys = new Set();
     let sessionChapters = [], expandedChapterIds = new Set(), rollupBusy = false;
+    let longTermMemories = [], varsLedger = [], ledgerRefreshSeq = 0;
     let piModels = [], piStatus = null, effectiveRuntimeMode = 'direct', selectedRuntimeMode = '';
     let personas = [], editingPersonaId = '', editingPersonaAvatar = '', effectivePersona = null;
     let worldbooks = [], externalEntries = [], pendingImages = [];
@@ -660,6 +661,8 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         panel.classList.toggle('is-active', selected);
         panel.classList.toggle('active', selected);
       }
+      if (name === 'memory') loadLongTermMemories();
+      if (name === 'diff') loadVarsLedger();
     }
     function compile(list) {
       const out = [];
@@ -1272,6 +1275,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         prevVars = currVars;
         currVars = next;
         diff();
+        loadVarsLedger();
       } finally { varsBusy = $('btnApplyVars').disabled = false; }
     }
     function loreEntryKey(idx, e) {
@@ -1838,6 +1842,102 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       }
     }
 
+    async function loadLongTermMemories() {
+      const session = active;
+      if (!session) {
+        longTermMemories = [];
+        renderLongTermMemories();
+        return;
+      }
+      const seq = ++ledgerRefreshSeq;
+      const q = ($('memLongTermQuery')?.value || '').trim();
+      const suffix = q ? `&query=${encodeURIComponent(q)}` : '';
+      try {
+        const res = await api(`memories?sessionId=${encodeURIComponent(session.id)}${suffix}`);
+        if (seq !== ledgerRefreshSeq || active !== session) return;
+        longTermMemories = Array.isArray(res?.memories) ? res.memories : [];
+        renderLongTermMemories(!!res?.ephemeral);
+      } catch {
+        if (seq === ledgerRefreshSeq && active === session) renderLongTermMemories();
+      }
+    }
+
+    function renderLongTermMemories(ephemeralHint = false) {
+      const listEl = $('memLongTermList');
+      if (!listEl) return;
+      listEl.replaceChildren();
+      if (!active) {
+        listEl.append(node('div', 'empty-hint', '选择会话后加载长期记忆'));
+        return;
+      }
+      if (active.ephemeral || active.cardId === 'scratch' || ephemeralHint) {
+        listEl.append(node('div', 'empty-hint', '当前为临时无痕会话：长期记忆写入已被隔离，不会落库'));
+        return;
+      }
+      if (!longTermMemories.length) {
+        listEl.append(node('div', 'empty-hint', '尚无长期记忆。Agent 可调用 memory_store 主动记录。'));
+        return;
+      }
+      const frag = document.createDocumentFragment();
+      for (const m of longTermMemories) {
+        const item = node('div', 'mem-longterm-item');
+        const meta = node('div', 'mem-longterm-meta');
+        meta.append(node('span', '', `#${m.id} · ${m.category || 'story'}`));
+        if (m.sourceSessionId) meta.append(node('span', '', `来源 ${String(m.sourceSessionId).slice(0, 14)}${m.sourceTurnId ? ` · 楼 ${m.sourceTurnId}` : ''}`));
+        if (m.updatedAt) meta.append(node('span', '', new Date(m.updatedAt).toLocaleString()));
+        const content = node('div', 'mem-longterm-content', m.content || '');
+        const del = button('遗忘', async () => {
+          if (!active) return;
+          const session = active;
+          try {
+            await api(`memories?id=${encodeURIComponent(m.id)}&sessionId=${encodeURIComponent(session.id)}`, undefined, 'DELETE');
+            if (active !== session) return;
+            longTermMemories = longTermMemories.filter(x => x.id !== m.id);
+            renderLongTermMemories();
+            showToast(`已遗忘长期记忆 #${m.id}`);
+          } catch (err) { showToast(`遗忘失败：${err.message}`); }
+        });
+        item.append(meta, content, del);
+        frag.append(item);
+      }
+      listEl.append(frag);
+    }
+
+    async function loadVarsLedger() {
+      const session = active;
+      if (!session) { varsLedger = []; renderVarsLedger(); return; }
+      const seq = ++ledgerRefreshSeq;
+      try {
+        const res = await api(`sessions/vars/events?sessionId=${encodeURIComponent(session.id)}&limit=30`);
+        if (seq !== ledgerRefreshSeq || active !== session) return;
+        varsLedger = Array.isArray(res?.events) ? res.events : [];
+        renderVarsLedger();
+      } catch {
+        if (seq === ledgerRefreshSeq && active === session) renderVarsLedger();
+      }
+    }
+
+    function renderVarsLedger() {
+      const box = $('varsLedgerView');
+      if (!box) return;
+      box.replaceChildren();
+      if (!active || !varsLedger.length) { box.textContent = '暂无账本记录'; return; }
+      const sourceLabels = { agent_tool: 'Agent 工具', mvu: 'MVU 结算', agent_tool_mvu: 'Agent + MVU', manual: '手动编辑', bridge: '桥接脚本', command: '聊天指令', swipe_switch: 'Swipe 切换', swipe_replace: 'Swipe 改写', runtime: '运行时' };
+      const frag = document.createDocumentFragment();
+      for (const ev of varsLedger) {
+        const item = node('div', 'vars-ledger-item');
+        const head = node('div', 'vars-ledger-head');
+        const when = ev.createdAt ? new Date(ev.createdAt).toLocaleString() : '';
+        head.append(node('span', '', `#${ev.id} · ${sourceLabels[ev.source] || ev.source || 'unknown'}${ev.turnId ? ` · 楼 ${ev.turnId}` : ''}`), node('span', '', when));
+        if (ev.reason) item.append(node('div', 'vars-ledger-reason', ev.reason));
+        let patchText = ev.patchJson || '';
+        try { patchText = JSON.stringify(JSON.parse(patchText), null, 2); } catch {}
+        item.append(head, node('pre', 'vars-ledger-patch', patchText || '{}'));
+        frag.append(item);
+      }
+      box.append(frag);
+    }
+
     function renderMemoryPanel() {
       const listEl = $('memoryChapterList');
       if (!listEl) return;
@@ -2055,6 +2155,8 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       renderPersonaChips();
       renderExternalWorldbooks();
       chrome(); inspector(); renderMemoryPanel(); diff(); tree();
+      loadLongTermMemories();
+      loadVarsLedger();
       if (artifact) canvas(true);
       else { canvas(); shell.classList.add('right-collapsed'); }
       bottom();
@@ -2703,6 +2805,8 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
               active.updatedAt = ev.turn.createdAt || Date.now();
               upsert(active);
               renderMemoryPanel();
+              loadLongTermMemories();
+              loadVarsLedger();
               tree();
               if (messageVirtual.stickToBottom) $('messageViewport').scrollTop = $('messageViewport').scrollHeight;
               if ($('cacheStatusBadge').textContent.startsWith('思考')) $('cacheStatusBadge').textContent = '已完成';
@@ -3239,6 +3343,14 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       });
     });
     on('btnApplyVars', 'click', saveVars);
+    on('btnRefreshLongTerm', 'click', loadLongTermMemories);
+    on('btnRefreshVarsLedger', 'click', loadVarsLedger);
+    let memQueryTimer = 0;
+    const memQueryInput = $('memLongTermQuery');
+    if (memQueryInput) memQueryInput.addEventListener('input', () => {
+      clearTimeout(memQueryTimer);
+      memQueryTimer = setTimeout(loadLongTermMemories, 200);
+    });
     on('btnPrevGreeting', 'click', () => switchGreeting(-1));
     on('btnNextGreeting', 'click', () => switchGreeting(1));
     on('btnCanvasReload', 'click', () => canvas(true));

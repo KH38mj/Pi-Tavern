@@ -1088,6 +1088,59 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"events": events})
 	})
 
+	mux.HandleFunc("GET /api/memories", func(w http.ResponseWriter, r *http.Request) {
+		sessionID := strings.TrimSpace(r.URL.Query().Get("sessionId"))
+		if sessionID == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing sessionId"})
+			return
+		}
+		sess, err := st.GetSession(r.Context(), sessionID)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "session not found"})
+			return
+		}
+		if store.IsEphemeralSession(sessionID) || sess.CardID == store.ScratchCardID {
+			writeJSON(w, http.StatusOK, map[string]any{"memories": []store.MemoryItem{}, "ephemeral": true, "cardId": sess.CardID})
+			return
+		}
+		limit := 100
+		if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+			if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 && parsed <= 300 {
+				limit = parsed
+			}
+		}
+		items, err := st.SearchMemories(r.Context(), sess.CardID, strings.TrimSpace(r.URL.Query().Get("query")), limit)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"memories": items, "ephemeral": false, "cardId": sess.CardID})
+	})
+
+	mux.HandleFunc("DELETE /api/memories", func(w http.ResponseWriter, r *http.Request) {
+		sessionID := strings.TrimSpace(r.URL.Query().Get("sessionId"))
+		id, _ := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("id")), 10, 64)
+		if sessionID == "" || id <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing sessionId or id"})
+			return
+		}
+		sess, err := st.GetSession(r.Context(), sessionID)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "session not found"})
+			return
+		}
+		if store.IsEphemeralSession(sessionID) || sess.CardID == store.ScratchCardID {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "临时无痕会话不写入长期记忆库"})
+			return
+		}
+		deleted, err := st.DeleteMemory(r.Context(), sess.CardID, id)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": deleted})
+	})
+
 	mux.HandleFunc("DELETE /api/sessions", func(w http.ResponseWriter, r *http.Request) {
 		id := strings.TrimSpace(r.URL.Query().Get("id"))
 		if id == "" {
