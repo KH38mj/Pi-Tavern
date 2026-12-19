@@ -10,10 +10,17 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
 )
+
+var storeIDSeq atomic.Uint64
+
+func nextStoreID(prefix string) string {
+	return fmt.Sprintf("%s_%d_%d", prefix, time.Now().UnixNano(), storeIDSeq.Add(1))
+}
 
 // MediaAttachment represents an inline base64 image attached to a user turn (for Pi RPC & OpenAI/Gemini vision).
 type MediaAttachment struct {
@@ -220,7 +227,7 @@ func (s *Store) ResolveEffectivePersona(ctx context.Context, sess *Session, cfg 
 func (s *Store) UpsertPersona(ctx context.Context, p Persona) (*Persona, error) {
 	p.ID = strings.TrimSpace(p.ID)
 	if p.ID == "" {
-		p.ID = fmt.Sprintf("p_%d", time.Now().UnixNano())
+		p.ID = nextStoreID("p")
 	}
 	p.Name = strings.TrimSpace(p.Name)
 	if p.Name == "" {
@@ -864,7 +871,7 @@ func (s *Store) ImportSillyTavernJSONL(ctx context.Context, newSessionID string,
 		}
 	}
 	if strings.TrimSpace(newSessionID) == "" {
-		newSessionID = fmt.Sprintf("imp_%d", time.Now().UnixNano())
+		newSessionID = nextStoreID("imp")
 	}
 	now := time.Now().UnixMilli()
 
