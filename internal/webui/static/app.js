@@ -1,4 +1,6 @@
 import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
+import { makeBridge } from './sandbox-bridge.js';
+import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list.js';
 
 (() => {
   'use strict';
@@ -10,431 +12,23 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
     const settingsModal = $('settingsModal');
     const viewport = $('libVirtualViewport');
     const spacer = $('libVirtualSpacer');
-    const dock = $('artifactFrame');
+    let dock = $('artifactFrame');
     const ROW_H = 56;
-    const sandbox = 'allow-scripts allow-same-origin allow-forms allow-modals';
+    const sandbox = 'allow-scripts allow-modals';
     const frameStorageMap = new Map();
-    const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => {
-      const bridgeCfg = {
-        vars: varsObj || { stat_data: {} },
-        seed: storeSeed || {},
-        msgCount: Number.isFinite(Number(msgCount)) ? Number(msgCount) : 0,
-        meta: metaObj || { user: 'Player', char: 'Character', sessionId: '' },
-        turns: Array.isArray(opts.turns) ? opts.turns : [],
-        worldbookEntries: Array.isArray(opts.worldbookEntries) ? opts.worldbookEntries : [],
-        scriptId: opts.scriptId || '',
-        scriptName: opts.scriptName || '',
-        buttons: Array.isArray(opts.buttons) ? opts.buttons : [],
-        isInline: !!opts.isInline,
-        blockIdx: Number.isFinite(opts.blockIdx) ? opts.blockIdx : -1,
-        frameKey: opts.frameKey || '',
-        roleName: opts.isHost ? 'script-host' : (opts.isInline ? 'inline-frame' : 'canvas-frame')
-      };
-      return `<script>(()=>{
-      const cfg=${JSON.stringify(bridgeCfg).replace(/</g,'\\u003c')};
-      const seed=cfg.seed||{};
-      const mk=(sync)=>{
-        const m=new Map(Object.entries(sync?seed:{}));
-        const push=()=>{if(sync)parent.postMessage({type:'pi-tavern-storage',entries:Object.fromEntries(m)},'*')};
-        return{getItem:k=>m.has(String(k))?m.get(String(k)):null,setItem:(k,v)=>{m.set(String(k),String(v));push()},removeItem:k=>{m.delete(String(k));push()},clear:()=>{m.clear();push()},key:i=>[...m.keys()][i]??null,get length(){return m.size}};
-      };
-      try{window.localStorage.getItem('_pt')}catch{try{Object.defineProperty(window,'localStorage',{value:mk(true)});Object.defineProperty(window,'sessionStorage',{value:mk(false)})}catch{}}
-      window.__VUE_PROD_DEVTOOLS__=true;
-      window.__VUE_OPTIONS_API__=true;
-      window.__VUE_PROD_HYDRATION_MISMATCH_DETAILS__=false;
-      window.__ptVars=cfg.vars||{stat_data:{}};
-      if(!window.__ptVars.stat_data)window.__ptVars={stat_data:structuredClone(window.__ptVars)};
-      window.__ptMeta=cfg.meta;
-      window.__ptMsgCount=cfg.msgCount;
-      window.__ptTurns=cfg.turns;
-      window.__ptLore=cfg.worldbookEntries;
-      window.__ptScriptId=cfg.scriptId;
-      window.__ptButtons=cfg.buttons;
-      let reqSeq=0;
-      const pending=new Map();
-      const askParent=(payload,timeoutMs=15000)=>new Promise(resolve=>{
-        const reqId='pt_'+(++reqSeq)+'_'+Date.now();
-        const timer=setTimeout(()=>{pending.delete(reqId);resolve(null)},timeoutMs);
-        pending.set(reqId,(res)=>{clearTimeout(timer);resolve(res)});
-        parent.postMessage({...payload,reqId,role:cfg.roleName,scriptId:cfg.scriptId,blockIdx:cfg.blockIdx},'*');
-      });
-      const listeners=new Map();
-      const globalResolvers=new Map();
-      const globals=new Map();
-      window.tavern_events={
-        MESSAGE_RECEIVED:'message_received',
-        MESSAGE_SENT:'message_sent',
-        MESSAGE_UPDATED:'message_updated',
-        MESSAGE_EDITED:'message_edited',
-        MESSAGE_DELETED:'message_deleted',
-        MESSAGE_SWIPED:'message_swiped',
-        CHAT_CHANGED:'chat_id_changed',
-        GENERATION_STARTED:'generation_started',
-        GENERATION_ENDED:'generation_ended',
-        GENERATION_STOPPED:'generation_stopped',
-        WORLDINFO_UPDATED:'worldinfo_updated'
-      };
-      window.iframe_events={
-        MESSAGE_IFRAME_RENDER_STARTED:'message_iframe_render_started',
-        MESSAGE_IFRAME_RENDER_ENDED:'message_iframe_render_ended'
-      };
-      window.eventOn=(ev,fn)=>{if(!listeners.has(ev))listeners.set(ev,[]);const list=listeners.get(ev);list.push(fn);return{stop:()=>{const i=list.indexOf(fn);if(i!==-1)list.splice(i,1)}}};
-      window.eventOnce=(ev,fn)=>{let h;h=window.eventOn(ev,(...a)=>{h.stop();fn(...a)});return h};
-      window.eventMakeLast=window.eventOn;
-      window.eventMakeFirst=(ev,fn)=>{if(!listeners.has(ev))listeners.set(ev,[]);listeners.get(ev).unshift(fn);return{stop:()=>{}}};
-      window.eventEmit=(ev,...args)=>{
-        for(const fn of [...(listeners.get(ev)||[])]){try{fn(...args)}catch(e){console.error(e)}}
-        if(!ev.startsWith('pt_local_')){
-          try{parent.postMessage({type:'pi-tavern-relay-event',eventName:ev,args:JSON.parse(JSON.stringify(args))},'*')}catch{}
-        }
-      };
-      window.eventEmitAndWait=async(ev,...args)=>{
-        for(const fn of [...(listeners.get(ev)||[])]){try{await fn(...args)}catch(e){console.error(e)}}
-        if(!ev.startsWith('pt_local_')){
-          try{parent.postMessage({type:'pi-tavern-relay-event',eventName:ev,args:JSON.parse(JSON.stringify(args))},'*')}catch{}
-        }
-      };
-      window.eventClearAll=()=>listeners.clear();
-      window.eventClearEvent=(ev)=>listeners.delete(ev);
-      window.eventOnButton=(name,fn)=>window.eventOn(window.getButtonEvent(name),fn);
-      window.getButtonEvent=(name)=>\`script_button_\${cfg.scriptId}_\${String(name??'')}\`;
-      window.getScriptId=()=>cfg.scriptId||'';
-      window.getScriptName=()=>cfg.scriptName||'';
-      window.getScriptButtons=()=>structuredClone(window.__ptButtons||[]);
-      window.replaceScriptButtons=(buttons)=>{window.__ptButtons=Array.isArray(buttons)?buttons:[];parent.postMessage({type:'pi-tavern-script-buttons',scriptId:cfg.scriptId,buttons:window.__ptButtons},'*')};
-      window.updateScriptButtonsWith=(fn)=>{const next=fn(window.getScriptButtons());if(Array.isArray(next))window.replaceScriptButtons(next);return window.getScriptButtons()};
-      window.appendInexistentScriptButtons=(btns)=>{const cur=window.getScriptButtons();const add=(Array.isArray(btns)?btns:[]).filter(b=>!cur.some(c=>c.name===b.name));if(add.length)window.replaceScriptButtons([...cur,...add])};
-      window.initializeGlobal=(name,val)=>{globals.set(name,val);try{window[name]=val}catch{};const ws=globalResolvers.get(name)||[];globalResolvers.delete(name);ws.forEach(r=>r(val));window.eventEmit('pt_global_initialized_'+name,val)};
-      window.waitGlobalInitialized=(name)=>new Promise(resolve=>{if(globals.has(name))return resolve(globals.get(name));if(window[name]!==undefined)return resolve(window[name]);if(!globalResolvers.has(name))globalResolvers.set(name,[]);globalResolvers.get(name).push(resolve)});
-      window.getCurrentMessageId=()=>Math.max(0,window.__ptMsgCount-1);
-      window.getLastMessageId=()=>Math.max(0,window.__ptMsgCount-1);
-      window.substitudeMacros=s=>String(s??'').replace(/\\{\\{user\\}\\}|<user>/gi,window.__ptMeta.user).replace(/\\{\\{char\\}\\}|<char>/gi,window.__ptMeta.char).replace(/\\{\\{lastMessageId\\}\\}/gi,String(window.getLastMessageId()));
-      window.substituteMacros=window.substitudeMacros;
-      window.getVariables=()=>structuredClone(window.__ptVars||{});
-      window.getAllVariables=()=>structuredClone(window.__ptVars||{});
-      window.getVariable=(k,o)=>window.getvar(k,o);
-      window.replaceVariables=(next)=>{
-        if(next&&typeof next==='object'){window.__ptVars=next.stat_data?structuredClone(next):{stat_data:structuredClone(next)}}
-        return askParent({type:'pi-tavern-vars',vars:window.__ptVars}).then(()=>window.__ptVars);
-      };
-      window.getvar=(k,o)=>{const root=window.__ptVars||{};if(!k||k==='stat_data')return root.stat_data??root??o?.defaults;const parts=String(k).replace(/^stat_data\\./,'').split('.').filter(Boolean);let c=root.stat_data??root;for(const p of parts){if(c==null||typeof c!=='object')return o?.defaults;c=c[p]}return c===undefined?o?.defaults:c};
-      window.insertOrAssignVariables=patch=>{Object.assign(window.__ptVars.stat_data||(window.__ptVars.stat_data={}),patch||{});askParent({type:'pi-tavern-vars',vars:window.__ptVars});return window.__ptVars};
-      window.insertVariables=patch=>{const target=window.__ptVars.stat_data||(window.__ptVars.stat_data={});for(const[k,v]of Object.entries(patch||{})){if(!(k in target))target[k]=v}askParent({type:'pi-tavern-vars',vars:window.__ptVars});return window.__ptVars};
-      window.deleteVariable=key=>{const target=window.__ptVars.stat_data||window.__ptVars;if(target&&typeof key==='string'){const parts=key.replace(/^stat_data\\./,'').split('.').filter(Boolean);let c=target;for(let i=0;i<parts.length-1;i++){if(c==null||typeof c!=='object')return window.__ptVars;c=c[parts[i]]}if(c&&parts.length)delete c[parts[parts.length-1]];askParent({type:'pi-tavern-vars',vars:window.__ptVars})}return window.__ptVars};
-      window.registerVariableSchema=()=>true;
-      window.updateVariablesWith=fn=>{const next=fn(structuredClone(window.__ptVars||{}));if(next&&typeof next==='object'){window.__ptVars=next;askParent({type:'pi-tavern-vars',vars:window.__ptVars})}return window.__ptVars};
-      window.createChatMessages=(msgs,opts)=>{
-        const arr=Array.isArray(msgs)?msgs:[msgs];
-        window.__ptMsgCount+=arr.length;
-        return askParent({type:'pi-tavern-create-msgs',msgs:arr,refresh:opts?.refresh});
-      };
-      window.setChatMessages=(msgs)=>askParent({type:'pi-tavern-set-msgs',msgs:Array.isArray(msgs)?msgs:[msgs]});
-      window.getChatMessages=(range)=>{
-        const list=Array.isArray(window.__ptTurns)?window.__ptTurns:[];
-        const varsSnap=structuredClone(window.__ptVars||{});
-        const mapTurn=(t,i)=>({message_id:i,id:t.id,name:t.role==='user'?window.__ptMeta.user:window.__ptMeta.char,role:t.role,is_user:t.role==='user',message:t.content||'',data:structuredClone(varsSnap),variables:[structuredClone(varsSnap)],swipe_id:0,swipes:[t.content||'']});
-        const mapped=list.map(mapTurn);
-        if(range===undefined||range===null||range==='')return mapped;
-        if(typeof range==='number'){const idx=range<0?mapped.length+range:range;return mapped[idx]?[mapped[idx]]:[]}
-        const s=window.substitudeMacros(String(range)).trim();
-        if(/^-?\\d+$/.test(s)){const n=Number(s);const idx=n<0?mapped.length+n:n;return mapped[idx]?[mapped[idx]]:[]}
-        const rm=/^(-?\\d+)\\s*-\\s*(-?\\d+)$/.exec(s);
-        if(rm){let a=Number(rm[1]),b=Number(rm[2]);if(a<0)a=mapped.length+a;if(b<0)b=mapped.length+b;return mapped.slice(Math.max(0,a),b+1)}
-        return mapped;
-      };
-      window.deleteChatMessages=(ids)=>askParent({type:'pi-tavern-delete-msgs',ids:Array.isArray(ids)?ids:[ids]});
-      window.triggerSlash=(cmd)=>askParent({type:'pi-tavern-slash',cmd:String(cmd??'')});
-      window.triggerSlashWithResult=window.triggerSlash;
-      window.generate=(opts)=>{
-        if(opts&&typeof opts==='object'&&(opts.ordered_prompts||opts.prompt||opts.user_input||opts.injects)){
-          return askParent({type:'pi-tavern-generate-raw',opts},120000);
-        }
-        return askParent({type:'pi-tavern-trigger'});
-      };
-      window.generateRaw=(opts)=>askParent({type:'pi-tavern-generate-raw',opts:opts||{}},120000);
-      window.stopGeneration=()=>askParent({type:'pi-tavern-stop'});
-      window.sendTavernMessage=(txt)=>askParent({type:'pi-tavern-send',text:String(txt??'')});
-      window.Mvu={
-        events:{
-          VARIABLE_INITIALIZED:'mag_variable_initialized',
-          VARIABLE_UPDATE_STARTED:'mag_variable_update_started',
-          COMMAND_PARSED:'mag_command_parsed',
-          VARIABLE_UPDATE_ENDED:'mag_variable_update_ended',
-          BEFORE_MESSAGE_UPDATE:'mag_before_message_update'
-        },
-        get data(){return window.__ptVars},
-        get variables(){return window.__ptVars},
-        getMvuData:()=>structuredClone(window.__ptVars||{stat_data:{}}),
-        replaceMvuData:(nextData)=>{
-          if(nextData&&typeof nextData==='object')window.__ptVars=structuredClone(nextData);
-          return askParent({type:'pi-tavern-vars',vars:window.__ptVars}).then(()=>{window.eventEmit('mag_variable_update_ended',window.__ptVars);window.eventEmit('mag_variable_updated',window.__ptVars);return window.__ptVars});
-        },
-        getMvuVariable:(p,o)=>window.getvar(p,o),
-        getVariables:()=>structuredClone(window.__ptVars||{}),
-        parseMessage:async(text,oldData)=>{
-          const src=String(text??'');
-          const m=new RegExp('<UpdateVariable>([\\\\s\\\\S]*?)<\\\\/UpdateVariable>','i').exec(src);
-          if(!m)return false;
-          const base=structuredClone((oldData&&typeof oldData==='object')?oldData:(window.__ptVars||{stat_data:{}}));
-          if(!base.stat_data||typeof base.stat_data!=='object')base.stat_data={};
-          const ops=m[1];
-          let touched=false;
-          const _lib=window._;
-          const callRe=/^_\\.(set|add|assign|merge|unset)\\s*\\(([\\s\\S]+)\\)\\s*;?$/i;
-          for(const ln of ops.split(/\\r?\\n/)){
-            const s=ln.trim();if(!s||s.startsWith('//'))continue;
-            const call=callRe.exec(s);
-            if(call&&_lib){
-              try{
-                const fn=new Function('_','stat_data','with(stat_data||{}){ _.'+call[1]+'(stat_data, '+call[2]+'); }');
-                fn(_lib,base.stat_data);
-                touched=true;
-              }catch{}
-            }
-          }
-          if(!touched)return false;
-          await window.Mvu.replaceMvuData(base);
-          return base;
-        },
-        isDuringExtraAnalysis:()=>false
-      };
-      const patchZod=(src)=>{
-        if(!src||typeof src!=='object')return src;
-        try{
-          if(src.ZodObject?.prototype&&!src.ZodObject.prototype.loose)src.ZodObject.prototype.loose=function(){return this.passthrough()};
-          if(src.ZodType?.prototype&&!src.ZodType.prototype.prefault)src.ZodType.prototype.prefault=function(v){return this.default(v)};
-          if(src.ZodType?.prototype&&!src.ZodType.prototype.overwrite)src.ZodType.prototype.overwrite=function(fn){return this.transform(fn)};
-        }catch{}
-        const base=(src.z&&typeof src.z==='object'&&src.z!==src)?src.z:src;
-        const wrapped=Object.assign({},src,base);
-        if(!wrapped.looseObject)wrapped.looseObject=(shape)=>wrapped.object(shape).passthrough();
-        if(!wrapped.strictObject)wrapped.strictObject=(shape)=>wrapped.object(shape).strict();
-        if(!wrapped.stringbool)wrapped.stringbool=()=>wrapped.preprocess(v=>v==='true'||v===true?true:(v==='false'||v===false?false:v),wrapped.boolean());
-        wrapped.z=wrapped;
-        return wrapped;
-      };
-      if(window.z){
-        try{window.z=patchZod(window.z)}catch{}
-      }
-      try{
-        const mvuObj=window.Mvu;
-        Object.defineProperty(window,'Mvu',{get:()=>mvuObj,set:()=>{},configurable:true});
-      }catch{}
-      globals.set('Mvu',window.Mvu);
-      if(!window.YAML){
-        const parseScalar=s=>{const t=s.trim();if(t==='true')return true;if(t==='false')return false;if(t==='null'||t==='~')return null;if(/^-?\\d+(?:\\.\\d+)?$/.test(t))return Number(t);if((t.startsWith('"')&&t.endsWith('"'))||(t.startsWith("'")&&t.endsWith("'")))return t.slice(1,-1);if((t.startsWith('{')&&t.endsWith('}'))||(t.startsWith('[')&&t.endsWith(']')))try{return JSON.parse(t)}catch{}return t};
-        window.YAML={
-          parse:src=>{
-            const s=String(src??'').trim();if(!s)return{};
-            if(s.startsWith('{')||s.startsWith('['))try{return JSON.parse(s)}catch{}
-            const root={};const stack=[{indent:-1,obj:root}];
-            for(const raw of s.split(/\\r?\\n/)){
-              if(!raw.trim()||raw.trim().startsWith('#'))continue;
-              const indent=raw.search(/\\S/);
-              while(stack.length>1&&indent<=stack[stack.length-1].indent)stack.pop();
-              const cur=stack[stack.length-1].obj;
-              const line=raw.trim();
-              const kv=/^([^:]+):(.*)$/.exec(line);
-              if(kv&&!Array.isArray(cur)){
-                const k=kv[1].trim().replace(/^['"]|['"]$/g,'');
-                const v=kv[2].trim();
-                if(!v){const child={};cur[k]=child;stack.push({indent,obj:child})}
-                else cur[k]=parseScalar(v);
-              }
-            }
-            return root;
-          },
-          stringify:v=>JSON.stringify(v,null,2)
-        };
-      }
-      if(!window.EjsTemplate){
-        window.EjsTemplate={
-          evalTemplate:async(tpl,ctx)=>{
-            let s=window.substitudeMacros(String(tpl??''));
-            if(s.includes('<%')){
-              const vars=Object.assign({},window.__ptVars||{},ctx||{},{getvar:window.getvar,setvar:window.setvar,_:window._});
-              s=s.replace(/<%[=-]\s*([\s\S]*?)\s*%>/g,(_,expr)=>{
-                try{const fn=new Function('vars','with(vars){return ('+expr+')}');const v=fn(vars);return v==null?'':String(v);}catch{return '';}
-              });
-            }
-            return s;
-          },
-          prepareContext:async()=>Object.assign({stat_data:window.__ptVars?.stat_data||{}},window.__ptVars||{})
-        };
-      }
-      window.TavernHelper={
-        builtin:{},
-        createChatMessages:window.createChatMessages,
-        setChatMessages:window.setChatMessages,
-        getChatMessages:window.getChatMessages,
-        deleteChatMessages:window.deleteChatMessages,
-        triggerSlash:window.triggerSlash,
-        triggerSlashWithResult:window.triggerSlashWithResult,
-        getVariables:window.getVariables,
-        getAllVariables:window.getAllVariables,
-        getVariable:window.getVariable,
-        replaceVariables:window.replaceVariables,
-        insertOrAssignVariables:window.insertOrAssignVariables,
-        insertVariables:window.insertVariables,
-        deleteVariable:window.deleteVariable,
-        registerVariableSchema:window.registerVariableSchema,
-        updateVariablesWith:window.updateVariablesWith,
-        generate:window.generate,
-        generateRaw:window.generateRaw,
-        stopGeneration:window.stopGeneration,
-        substitudeMacros:window.substitudeMacros,
-        substituteMacros:window.substituteMacros,
-        initializeGlobal:window.initializeGlobal,
-        waitGlobalInitialized:window.waitGlobalInitialized,
-        getScriptId:window.getScriptId,
-        getScriptName:window.getScriptName,
-        getScriptButtons:window.getScriptButtons,
-        replaceScriptButtons:window.replaceScriptButtons,
-        updateScriptButtonsWith:window.updateScriptButtonsWith,
-        appendInexistentScriptButtons:window.appendInexistentScriptButtons,
-        getButtonEvent:window.getButtonEvent,
-        eventOn:window.eventOn,
-        eventOnce:window.eventOnce,
-        eventMakeLast:window.eventMakeLast,
-        eventMakeFirst:window.eventMakeFirst,
-        eventEmit:window.eventEmit,
-        eventEmitAndWait:window.eventEmitAndWait,
-        eventOnButton:window.eventOnButton,
-        getTavernHelperVersion:()=>'3.4.3',
-        getTavernVersion:()=>'1.12.12',
-        updateTavernHelper:async()=>true,
-        errorCatched:fn=>fn,
-        getLorebooks:()=>[window.__ptMeta.char||'default'],
-        getCharWorldbookNames:()=>({primary:window.__ptMeta.char||'default',additional:[]}),
-        getCurrentCharPrimaryLorebook:()=>window.__ptMeta.char||'default',
-        getGlobalWorldbookNames:()=>[],
-        getWorldbook:()=>Promise.resolve(structuredClone(window.__ptLore||[])),
-        getLorebookEntries:()=>Promise.resolve(structuredClone(window.__ptLore||[])),
-        setLorebookEntries:()=>Promise.resolve(),
-        createLorebookEntries:()=>Promise.resolve([]),
-        deleteLorebookEntries:()=>Promise.resolve(),
-        updateWorldbookWith:()=>Promise.resolve([]),
-        updateWorldInfo:()=>Promise.resolve(),
-        getPreset:()=>({})
-      };
-      for(const[k,v]of Object.entries(window.TavernHelper)){
-        if(k!=='builtin'&&!(k in window))window[k]=v;
-      }
-      const stCtxFn=()=>{
-        const vw=(window.parent&&window.parent!==window?window.parent.innerWidth:window.innerWidth)||window.innerWidth;
-        const mob=vw<=768;
-        const msgs=window.getChatMessages();
-        const lore=(window.__ptLore||[]).reduce((acc,e,i)=>{acc[String(e.uid??i)]=e;return acc},{});
-        return {
-          chatId:window.__ptMeta.sessionId,
-          getCurrentChatId:()=>window.__ptMeta.sessionId||'',
-          name1:window.__ptMeta.user,
-          name2:window.__ptMeta.char,
-          characterId:0,
-          characters:[{name:window.__ptMeta.char,avatar:'char.png',data:{name:window.__ptMeta.char}}],
-          chat:msgs,
-          chatMetadata:{},
-          extensionSettings:{},
-          chatCompletionSettings:{},
-          getCharacterCardFields:()=>({name:window.__ptMeta.char,description:'',personality:'',scenario:'',first_mes:'',mes_example:''}),
-          getChatCompletionModel:()=>'',
-          getCurrentLocale:()=>'zh-CN',
-          getRequestHeaders:()=>({'Content-Type':'application/json'}),
-          loadWorldInfo:async()=>({entries:lore}),
-          registerMacro:()=>{},
-          unregisterMacro:()=>{},
-          ToolManager:{registerFunctionTool:()=>{},unregisterFunctionTool:()=>{}},
-          unregisterFunctionTool:()=>{},
-          POPUP_TYPE:{TEXT:1,CONFIRM:2,INPUT:3,DISPLAY:4},
-          POPUP_RESULT:{AFFIRMATIVE:1,NEGATIVE:0,CANCELLED:null},
-          callGenericPopup:async()=>1,
-          isMobile:mob,
-          device:{mobile:mob},
-          saveChat:async()=>{},
-          saveSettingsDebounced:()=>{},
-          saveMetadataDebounced:()=>{},
-          writeExtensionField:async()=>{},
-          substitudeMacros:window.substitudeMacros,
-          substituteMacros:window.substituteMacros,
-          generateQuietPrompt:(p)=>window.generateRaw({prompt:p}),
-          eventSource:{on:(e,fn)=>window.eventOn(e,fn),emit:(e,...a)=>window.eventEmit(e,...a),makeLast:(e,fn)=>window.eventMakeLast(e,fn),makeFirst:(e,fn)=>window.eventMakeFirst(e,fn),removeListener:()=>{}}
-        };
-      };
-      const stBase=stCtxFn();
-      window.SillyTavern={
-        ...stBase,
-        getContext:stCtxFn,
-        get chat(){return window.getChatMessages()},
-        get name1(){return window.__ptMeta.user},
-        get name2(){return window.__ptMeta.char},
-        get chatId(){return window.__ptMeta.sessionId},
-        reloadCurrentChat:async()=>{}
-      };
-      window.addEventListener('message',e=>{
-        if(e.data?.type==='TH_UPDATE_VIEWPORT_HEIGHT'&&Number.isFinite(e.data.height)){
-          document.documentElement?.style?.setProperty('--TH-viewport-height',e.data.height+'px');
-        }
-      });
-      if(cfg.isInline){
-        const st=document.createElement('style');
-        st.textContent='html{font-size:clamp(14px,calc(12px + 0.75vw),18px)}html,body{height:auto!important;min-height:0!important;width:100%!important;max-width:100%!important;min-width:0!important;background:transparent!important;overflow:hidden!important}body>:not(script):not(style){max-width:100%!important;min-width:0!important}:where(img,video,canvas,svg,iframe){max-width:100%;height:auto}';
-        (document.head||document.documentElement).appendChild(st);
-        let lastH=0;
-        const reportH=()=>{
-          const body=document.body;
-          let h=0;
-          if(body){
-            const cs=getComputedStyle(body);
-            const padB=parseFloat(cs.paddingBottom)||0;
-            for(const el of body.children){
-              if(el.hidden||el.tagName==='SCRIPT'||el.tagName==='STYLE'||el.tagName==='TEXTAREA')continue;
-              const est=getComputedStyle(el);
-              if(est.display==='none'||est.position==='absolute'||est.position==='fixed')continue;
-              const r=el.getBoundingClientRect();
-              if(r.height>0)h=Math.max(h,Math.ceil(r.bottom+padB));
-            }
-            if(!h)h=body.scrollHeight||48;
-          }
-          if(!h)h=36;
-          h=Math.max(32,Math.min(h,1400));
-          if(Math.abs(h-lastH)<=1)return;
-          lastH=h;
-          parent.postMessage({type:'pi-tavern-inline-height',frameKey:cfg.frameKey,blockIdx:cfg.blockIdx,height:h},'*');
-        };
-        window.addEventListener('load',reportH);
-        if(typeof ResizeObserver!=='undefined'){
-          const ro=new ResizeObserver(reportH);
-          if(document.body)ro.observe(document.body);
-          else window.addEventListener('DOMContentLoaded',()=>{if(document.body)ro.observe(document.body);reportH()});
-        }
-      }
-      window.addEventListener('message',e=>{
-        const d=e.data;
-        if(d?.type==='pi-tavern-ack'&&d.reqId&&pending.has(d.reqId)){const fn=pending.get(d.reqId);pending.delete(d.reqId);fn(d.result)}
-        if(d?.type==='pi-tavern-sync-vars'){
-          const prev=window.__ptVars;
-          window.__ptVars=d.vars||{stat_data:{}};
-          if(Number.isFinite(d.msgCount))window.__ptMsgCount=d.msgCount;
-          if(Array.isArray(d.turns))window.__ptTurns=d.turns;
-          const emitLocal=(ev,...args)=>{for(const fn of [...(listeners.get(ev)||[])]){try{fn(...args)}catch(err){console.error(err)}}};
-          emitLocal('mag_variable_update_ended',window.__ptVars,prev);
-          emitLocal('mag_variable_updated',window.__ptVars);
-          emitLocal('message_updated',Math.max(0,window.__ptMsgCount-1));
-        }
-        if(d?.type==='pi-tavern-event'&&d.eventName){
-          for(const fn of [...(listeners.get(d.eventName)||[])]){try{fn(...(Array.isArray(d.args)?d.args:[]))}catch(err){console.error(err)}}
-        }
-      });
-      window.toastr=window.toastr||{info:m=>parent.postMessage({type:'pi-tavern-toast',level:'info',message:String(m??'')},'*'),success:m=>parent.postMessage({type:'pi-tavern-toast',level:'success',message:String(m??'')},'*'),warning:m=>parent.postMessage({type:'pi-tavern-toast',level:'warning',message:String(m??'')},'*'),error:m=>parent.postMessage({type:'pi-tavern-toast',level:'error',message:String(m??'')},'*')};
-    })();<\/script>`;
-    };
     const collapsed = new Set();
     const greetingIndices = new Map();
     let cards = [], sessions = [], presets = [], filtered = [], filter = 'all';
     let active = null, detail = null, worldbookEntries = [], greetings = [], turns = [], greeting = 0;
     let prevVars = {}, currVars = {}, rules = [], settings = null;
-    let generation = 0, sending = false, abortCtrl = null, inline = false, inlineFrame = null;
-    let canvasItems = [], activeCanvasIdx = 0, inlineLiveFrames = new Map();
+    let generation = 0, activeGeneration = -1, sending = false, abortCtrl = null, inline = false, inlineFrame = null;
+    let canvasItems = [], activeCanvasIdx = 0, inlineLiveFrames = new Map(), canvasItemByKey = new Map();
+    let activeStreamRow = null;
+    let scriptHostSession = null;
+    const frameContexts = new WeakMap();
+    const bindFrame = frame => frameContexts.set(frame, { sessionId: active?.id, generation: activeGeneration });
+    const frameIsCurrent = frame => frame?.isConnected && frameContexts.get(frame)?.sessionId === active?.id && frameContexts.get(frame)?.generation === generation;
+    let renderedTurns = new Map();
     let artifact = null, frameTurn = null, animation = 0, modalOpener = null;
     let scanBusy = false, varsBusy = false, toastTimer = 0, swipeSeq = 0;
     let scriptButtonsMap = new Map();
@@ -515,7 +109,7 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
       const term = lower($('sidebarSearch').value.trim());
       const frag = document.createDocumentFragment();
       const names = new Map(cards.map(c => [c.id, c.name]));
-      names.set('__scratch__', '📌 灵感归档');
+      names.set('__scratch__', '灵感归档');
       for (const [id, items] of groups) {
         const isScratchGroup = id === '__scratch__';
         const name = names.get(id) || items[0]?.cardName || id;
@@ -523,7 +117,7 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
         if (!visible.length && !matches([name], term)) continue;
         const group = node('section', 'project-group');
         const head = node('div', 'project-header');
-        const icon = node('span', 'project-icon', isScratchGroup ? '⚡' : [...name][0]);
+        const icon = node('span', 'project-icon', [...name][0] || '');
         icon.style.cssText = 'width:18px;height:18px;flex:none';
         const toggle = () => {
           if (!items.length) return isScratchGroup ? createScratch() : create(id);
@@ -605,7 +199,7 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
         const info = node('div', 'lib-info');
         info.append(node('div', 'lib-title', c.name), node('div', 'lib-meta', [c.creator, c.spec].filter(Boolean).join(' · ')));
         const actWrap = node('div', 'lib-actions');
-        const trialBtn = button('btn-trial-card', '⚡ 试玩', () => create(c.id, 0, true), `无痕试玩 ${c.name}`);
+        const trialBtn = button('btn-trial-card', '试玩', () => create(c.id, 0, true), `无痕试玩 ${c.name}`);
         trialBtn.title = '无痕试玩（不留存档，满意可随时一键转正）';
         actWrap.append(trialBtn, button('btn-start-card', '开始', () => create(c.id, 0, false)));
         row.append(avatar, info, node('div', 'lib-tags', (c.tags || []).join(' · ')), actWrap);
@@ -715,7 +309,7 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
     // =========================================================================
     // 1. User Persona Library & Session Binding
     // =========================================================================
-    function fillAvatarNode(el, avatarUrl, fallbackText = '👤') {
+    function fillAvatarNode(el, avatarUrl, fallbackText = '?') {
       if (!el) return;
       el.replaceChildren();
       if (avatarUrl) {
@@ -733,7 +327,7 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
       const avEl = $('topbarPersonaAvatar');
       const nm = activeUserName();
       if (nameEl) nameEl.textContent = nm;
-      fillAvatarNode(avEl, activeUserAvatar(), [...nm][0] || '👤');
+      fillAvatarNode(avEl, activeUserAvatar(), [...nm][0] || '?');
       const expBtn = $('btnExportJsonl');
       if (expBtn) expBtn.hidden = !active;
     }
@@ -744,7 +338,7 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
         if ($('personaFormName')) $('personaFormName').value = '';
         if ($('personaFormDesc')) $('personaFormDesc').value = '';
         if ($('personaFormDefault')) $('personaFormDefault').checked = personas.length === 0;
-        fillAvatarNode($('personaFormAvatarPreview'), '', '👤');
+        fillAvatarNode($('personaFormAvatarPreview'), '', '?');
         if ($('btnDeletePersonaCard')) $('btnDeletePersonaCard').hidden = true;
       } else {
         editingPersonaId = p.id;
@@ -752,7 +346,7 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
         if ($('personaFormName')) $('personaFormName').value = p.name || '';
         if ($('personaFormDesc')) $('personaFormDesc').value = p.description || '';
         if ($('personaFormDefault')) $('personaFormDefault').checked = !!p.isDefault;
-        fillAvatarNode($('personaFormAvatarPreview'), editingPersonaAvatar, [...(p.name || '👤')][0]);
+        fillAvatarNode($('personaFormAvatarPreview'), editingPersonaAvatar, [...(p.name || '?')][0]);
         if ($('btnDeletePersonaCard')) $('btnDeletePersonaCard').hidden = false;
       }
       renderPersonaChips();
@@ -785,7 +379,7 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
         const chip = node('button', `persona-chip${isEditing ? ' is-editing' : ''}${isBound ? ' is-bound' : ''}`);
         chip.type = 'button';
         const av = node('span', 'persona-mini-avatar');
-        fillAvatarNode(av, p.avatar, [...(p.name || '👤')][0]);
+        fillAvatarNode(av, p.avatar, [...(p.name || '?')][0]);
         const txt = node('span', 'persona-chip-name', p.name + (p.isDefault ? ' ★' : ''));
         chip.append(av, txt);
         if (isBound && active) chip.append(node('span', 'persona-bound-dot', '本局'));
@@ -1055,6 +649,7 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
 
     function tab(name) {
       shell.classList.remove('right-collapsed');
+      $('btnToggleRight').setAttribute('aria-expanded', 'true');
       for (const b of document.querySelectorAll('.tab-btn[data-tab]')) {
         const selected = b.dataset.tab === name;
         b.classList.toggle('is-active', selected);
@@ -1201,7 +796,8 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
       const meta = {
         user: activeUserName(),
         char: detail?.summary?.name || 'Character',
-        sessionId: active?.id || ''
+        sessionId: active?.id || '',
+        viewportWidth: window.innerWidth
       };
       const origin = window.location.origin;
       const isDark = shell?.dataset?.theme !== 'light';
@@ -1223,7 +819,7 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
       const targets = [inlineFrame, dock, $('scriptHostFrame'), ...inlineLiveFrames.values()];
       for (const f of targets) {
         const win = f?.contentWindow;
-        if (!win || win === excludeWin || seen.has(win)) continue;
+        if (!frameIsCurrent(f) || !win || win === excludeWin || seen.has(win)) continue;
         if (f.id !== 'scriptHostFrame' && f.hidden) continue;
         seen.add(win);
         try { win.postMessage(payload, '*'); } catch {}
@@ -1253,7 +849,10 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
       inlineFrame?.remove();
       inlineFrame = null;
       frameTurn = null;
-      dock.removeAttribute('srcdoc');
+      const nextDock = dock.cloneNode(false);
+      nextDock.removeAttribute('srcdoc');
+      dock.replaceWith(nextDock);
+      dock = nextDock;
       dock.hidden = !artifact || inline;
       $('canvasLiveDot').classList.toggle('is-live', !!artifact);
       $('canvasLiveDot').classList.toggle('active', !!artifact);
@@ -1266,11 +865,18 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
       let frame = dock;
       if (inline) {
         inlineFrame = frame = node('iframe', 'artifact-frame inline-artifact');
-        ($('messageList').lastElementChild || artifact.row).append(frame);
+        if (!artifact.row?.isConnected) messageVirtual.scrollToIndex(artifact.turnIndex);
+        if (!artifact.row?.isConnected) {
+          inline = false;
+          inlineFrame = null;
+          return canvas(reveal);
+        }
+        artifact.row.append(frame);
       } else if (reveal) tab('canvas');
       frame.title = $('canvasTitle').textContent;
       frame.setAttribute('sandbox', sandbox);
       frame.referrerPolicy = 'no-referrer';
+      bindFrame(frame);
       frame.srcdoc = withBridge(artifact.html);
       frameTurn = active.id;
     }
@@ -1308,9 +914,10 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
     }
     async function deleteTurnItem(turnId) {
       if (!active) return;
+      const id = active.id, token = generation;
       const res = await fetch(`/api/turns?id=${encodeURIComponent(turnId)}`, { method: 'DELETE' });
-      if (!res.ok) return;
-      await select(active.id);
+      if (!res.ok || active?.id !== id || generation !== token) return;
+      await select(id);
     }
     function startEditTurn(row, proseEl, t) {
       if (row.querySelector('.turn-edit-area')) return;
@@ -1319,12 +926,13 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
       const bar = node('div', 'msg-actions');
       bar.append(
         button('', '保存修改', async () => {
+          const id = active?.id, token = generation;
           const res = await fetch('/api/turns', {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ id: t.id, content: area.value })
           });
-          if (res.ok && active) await select(active.id);
+          if (res.ok && active?.id === id && generation === token) await select(id);
         }),
         button('', '取消', () => { area.remove(); bar.remove(); proseEl.hidden = false; })
       );
@@ -1332,15 +940,37 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
       proseEl.after(area, bar);
       area.focus();
     }
-    function renderBlockInProse(row, block, isRecentTurn, turnKey = 't') {
+    // Canvas discovery must not depend on the virtual viewport.
+    function indexHistory({ preferNewest = false } = {}) {
+      const previousKey = artifact?.key;
+      const previousKeys = new Set(canvasItemByKey.keys());
+      renderedTurns = new Map();
+      canvasItems = [];
+      canvasItemByKey.clear();
+      const n = turns.length;
+      turns.forEach((turn, i) => {
+        if (turn.__pending) return;
+        const key = String(turn.id ?? `d${n - 1 - i}`);
+        const parsed = extract(turn.content, turn.role, n - 1 - i);
+        renderedTurns.set(turn, parsed);
+        for (const block of parsed.blocks) {
+          if (block.kind !== 'canvas') continue;
+          const item = { key: `${key}:${block.idx}`, row: null, html: block.html, title: block.title, turnIndex: i };
+          canvasItems.push(item);
+          canvasItemByKey.set(item.key, item);
+        }
+      });
+      const newest = canvasItems.at(-1);
+      artifact = (preferNewest && newest && !previousKeys.has(newest.key) ? newest : canvasItemByKey.get(previousKey)) || newest || null;
+      activeCanvasIdx = Math.max(0, canvasItems.indexOf(artifact));
+    }
+    function renderBlockInProse(row, block, isRecentTurn, turnKey = 't', turnIndex = -1) {
       if (block.kind === 'canvas') {
-        const idx = canvasItems.length;
-        const a = { row, html: block.html, title: block.title || `前端面板 #${idx + 1}` };
-        canvasItems.push(a);
-        activeCanvasIdx = idx;
-        artifact = a;
+        const a = canvasItemByKey.get(`${turnKey}:${block.idx}`);
+        if (!a) return node('span', 'artifact-chip', block.title || '前端面板');
+        a.row = row;
         return button('artifact-chip', `${a.title} · 在右侧画布查看`, () => {
-          activeCanvasIdx = idx;
+          activeCanvasIdx = canvasItems.indexOf(a);
           artifact = a;
           inline = false;
           canvas(true);
@@ -1363,6 +993,7 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
       frame.title = block.title || '内嵌交互面板';
       frame.setAttribute('sandbox', sandbox);
       frame.referrerPolicy = 'no-referrer';
+      bindFrame(frame);
       frame.srcdoc = withBridge(block.html, { isInline: true, blockIdx: block.idx, frameKey });
       inlineLiveFrames.set(frameKey, frame);
       wrap.append(frame);
@@ -1397,9 +1028,12 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
       })));
     }
     function mountScriptHost() {
-      const host = $('scriptHostFrame');
-      if (!host) return;
+      const oldHost = $('scriptHostFrame');
+      if (!oldHost) return;
+      const host = oldHost.cloneNode(false);
       host.removeAttribute('srcdoc');
+      oldHost.replaceWith(host);
+      scriptHostSession = active?.id || null;
       scriptButtonsMap = new Map();
       const activeScripts = (detail?.tavernScripts || []).filter(s => s.enabled && String(s.content || '').trim());
       if (!activeScripts.length || !active) {
@@ -1412,16 +1046,17 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
         return `<!-- script:${s.id} -->\n<script>(()=>{const _c=${JSON.stringify(cfg).replace(/</g,'\\u003c')};window.getScriptId=()=>_c.scriptId;window.getScriptName=()=>_c.scriptName;window.getButtonEvent=n=>\`script_button_\${_c.scriptId}_\${String(n??'')}\`;window.eventOnButton=(n,fn)=>window.eventOn(window.getButtonEvent(n),fn);window.getScriptButtons=()=>structuredClone(_c.buttons);window.replaceScriptButtons=bs=>{_c.buttons=Array.isArray(bs)?bs:[];parent.postMessage({type:'pi-tavern-script-buttons',scriptId:_c.scriptId,buttons:_c.buttons},'*')};})();<\/script>\n<script type="module">\n${safeCode}\n<\/script>`;
       }).join('\n');
       const hostHtml = `<!doctype html><html><head><meta charset="utf-8"></head><body>${chunks}</body></html>`;
+      bindFrame(host);
       host.srcdoc = withBridge(hostHtml, { isHost: true });
       renderScriptButtonsBar();
     }
-    function renderMessageProse(container, row, text, blocks, isRecentTurn, turnKey) {
+    function renderMessageProse(container, row, text, blocks, isRecentTurn, turnKey, turnIndex = -1) {
       container.replaceChildren();
       for (const part of text.split(/(\[\[PT_BLOCK_\d+\]\])/)) {
         const marker = /^\[\[PT_BLOCK_(\d+)\]\]$/.exec(part);
         if (marker) {
           const block = blocks[Number(marker[1])];
-          if (block) container.append(renderBlockInProse(row, block, isRecentTurn, turnKey));
+          if (block) container.append(renderBlockInProse(row, block, isRecentTurn, turnKey, turnIndex));
         } else if (part) {
           const formatted = document.createElement('template');
           formatted.innerHTML = formatSTMessage(part);
@@ -1429,13 +1064,13 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
         }
       }
     }
-    function renderTurn(t, isLatestAssistant = false, turnDepth = 0) {
+    function renderTurn(t, isLatestAssistant = false, turnDepth = 0, turnIndex = -1, appendTo = $('messageList')) {
       const user = t.role === 'user';
       const row = node('article', `msg-row msg-${user ? 'user' : 'assistant'}`);
-      const idxInTurns = turns.indexOf(t);
+      const idxInTurns = turnIndex >= 0 ? turnIndex : turns.indexOf(t);
       const floorNum = idxInTurns >= 0 ? idxInTurns + 1 : 0;
       if (floorNum > 0) row.dataset.floor = String(floorNum);
-      const { text, blocks } = extract(t.content, t.role, turnDepth);
+      const { text, blocks } = t.__pending ? { text: String(t.content || ''), blocks: [] } : (renderedTurns.get(t) || extract(t.content, t.role, turnDepth));
       const speakerLabel = user ? activeUserName() : detail.summary.name;
       const metaRow = node('div', 'msg-meta');
       if (user && activeUserAvatar()) {
@@ -1477,7 +1112,8 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
       const proseEl = node('div', 'msg-prose');
       const isRecentTurn = turnDepth <= 1;
       const turnKey = String(t.id ?? `d${turnDepth}`);
-      renderMessageProse(proseEl, row, text, blocks, isRecentTurn, turnKey);
+      if (t.__pending) proseEl.textContent = text;
+      else renderMessageProse(proseEl, row, text, blocks, isRecentTurn, turnKey, idxInTurns);
       row.append(proseEl);
       const actions = node('div', 'msg-actions');
       if (!user && st?.swipes?.length > 1) {
@@ -1493,7 +1129,7 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
       if (!user && isLatestAssistant) {
         actions.append(button('', '↻ 重新生成', () => send('', false, true)));
       }
-      if (t.id) {
+      if (t.id && !t.__pending) {
         actions.append(
           button('', '编辑', () => startEditTurn(row, proseEl, t)),
           button('', '从此处分支', () => forkFromTurn(t.id)),
@@ -1501,10 +1137,42 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
         );
       }
       if (actions.childNodes.length) row.append(actions);
-      $('messageList').append(row);
-      return blocks.some(b => b.kind === 'canvas');
+      if (appendTo) appendTo.append(row);
+      return row;
     }
-    const bottom = () => { $('messageViewport').scrollTop = $('messageViewport').scrollHeight; };
+
+    const messageVirtual = new MessageVirtualList({
+      viewport: $('messageViewport'),
+      list: $('messageList'),
+      getTurns: () => turns,
+      renderTurn: (turn, latest, depth, index) => renderTurn(turn, latest, depth, index, null),
+      getTrailingRow: () => activeStreamRow,
+      beforeDispose: row => {
+        if (inlineFrame && row.contains(inlineFrame)) {
+          inlineFrame = null;
+          frameTurn = null;
+        }
+        for (const frame of row.querySelectorAll('iframe')) {
+          for (const [key, value] of inlineLiveFrames) {
+            if (value === frame) inlineLiveFrames.delete(key);
+          }
+          frame.removeAttribute('srcdoc');
+        }
+        for (const item of canvasItems) if (item.row === row) item.row = null;
+      }
+    });
+    const messageRows = messageVirtual.rows;
+    const messageHeights = messageVirtual.heights;
+    const rebuildMessagePrefix = () => messageVirtual.rebuildPrefix();
+    const disposeMessageRow = (index, row) => messageVirtual.disposeRow(index, row);
+    const clearMessageRows = () => messageVirtual.clearRows();
+    const scheduleMessageWindow = () => messageVirtual.schedule();
+    const renderMessageWindow = force => messageVirtual.render(force);
+    const resetMessageWindow = options => {
+      indexHistory({ preferNewest: options?.preferNewest });
+      messageVirtual.reset(options);
+    };
+    const bottom = () => messageVirtual.bottom();
 
     function objectJSON(raw) {
       const obj = JSON.parse(raw || '{}');
@@ -1916,13 +1584,47 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
       setInspectorSubTab(inspectorSubTab);
       lore();
     }
+    function renderStoryIdentity() {
+      const isScratch = active?.cardId === '__scratch__';
+      const card = cards.find(c => c.id === active?.cardId);
+      const character = detail?.summary?.name || card?.name || (active ? '灵感模式' : '准备一段故事');
+      const portrait = $('storyCharacterPortrait');
+      $('storyCharacterName').textContent = character;
+      $('storySessionName').textContent = active?.title || '从左侧选择角色与会话，或挑一张卡片开始。';
+      $('storyProgress').textContent = active
+        ? `${isScratch ? '灵感会话' : '故事记录'} · ${turns.length} 楼${active.ephemeral ? ' · 临时' : ''}`
+        : '故事流 · 等待开始';
+      $('storyMasthead').classList.toggle('is-empty', !active);
+
+      const ribbons = ['#d9822b', '#9b6048', '#698d7e', '#687f9b', '#a38750', '#876d83', '#8b8d5d'];
+      let hash = 0;
+      for (const ch of String(active?.cardId || 'pi-tavern')) hash = (hash * 31 + ch.charCodeAt(0)) | 0;
+      shell.style.setProperty('--role-ribbon', ribbons[Math.abs(hash) % ribbons.length]);
+
+      const marker = card?.id || (isScratch ? '__scratch__' : '');
+      if (portrait.dataset.cardId !== marker) {
+        portrait.replaceChildren();
+        portrait.dataset.cardId = marker;
+        const fallback = document.createElement('span');
+        fallback.textContent = [...character][0] || 'P';
+        portrait.append(fallback);
+        if (card && /\.png$/i.test(card.filePath || '')) {
+          const img = document.createElement('img');
+          img.alt = '';
+          img.onload = () => { if (portrait.dataset.cardId === marker) portrait.replaceChildren(img); };
+          img.src = `/api/cards/avatar${query(card.id)}`;
+        }
+      }
+    }
     function chrome() {
       const isEph = !!active?.ephemeral;
       const isScratch = active?.cardId === '__scratch__';
+      renderStoryIdentity();
       $('breadcrumbCard').textContent = isScratch
         ? (isEph ? '⚡ 灵感模式' : '📌 灵感归档')
         : (detail?.summary.name || 'Pi-Tavern');
       $('breadcrumbThread').textContent = active?.title || '工作台';
+      $('btnToggleRight').setAttribute('aria-expanded', String(!shell.classList.contains('right-collapsed')));
       $('emptyWorkspace').hidden = !!active;
       $('greetingSwitcher').hidden = !greetings.length;
       $('greetingLabel').textContent = `开场白 ${greetings.length ? greeting + 1 : 0} / ${greetings.length}`;
@@ -1934,7 +1636,7 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
         $('btnPromoteSession').hidden = !isEph;
         $('btnResetEphemeral').hidden = !isEph;
         const hasPrompt = !!String(active?.scratchPrompt || '').trim();
-        $('btnToggleScratchPrompt').textContent = hasPrompt ? '🎭 临时设定 ●' : '🎭 临时设定';
+        $('btnToggleScratchPrompt').textContent = hasPrompt ? '临时设定 · 已应用' : '临时设定';
       }
       if (!(isEph || isScratch) && $('scratchPromptDrawer')) {
         $('scratchPromptDrawer').hidden = true;
@@ -1944,19 +1646,38 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
       btnSend.disabled = !active;
       btnSend.textContent = sending ? '■ 停止' : '↑ 发送';
     }
+    function cancelSendForNavigation() {
+      clearTimeout(autoTriggerTimer);
+      abortCtrl?.abort();
+      abortCtrl = null;
+      sending = false;
+      if (activeStreamRow) {
+        messageVirtual.observer?.unobserve(activeStreamRow);
+        activeStreamRow.remove();
+        activeStreamRow = null;
+      }
+      if (turns.some(t => t.__pending)) {
+        turns = turns.filter(t => !t.__pending);
+        resetMessageWindow({ stickToBottom: messageVirtual.stickToBottom });
+      }
+      chrome();
+    }
     function clear() {
       generation++;
+      cancelSendForNavigation();
+      activeGeneration = -1;
       active = detail = artifact = null;
       worldbookEntries = [];
       loreOverrides = {};
       expandedLoreKeys.clear();
       canvasItems = [];
+      canvasItemByKey.clear();
       activeCanvasIdx = 0;
       inlineLiveFrames.clear();
       greetings = turns = [];
       prevVars = currVars = {};
       greeting = 0;
-      $('messageList').replaceChildren();
+      resetMessageWindow();
       $('composerInput').value = '';
       if ($('scratchPromptInput')) $('scratchPromptInput').value = '';
       if ($('scratchPromptDrawer')) $('scratchPromptDrawer').hidden = true;
@@ -1964,14 +1685,18 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
       chrome(); canvas(); inspector(); diff(); tree();
     }
     function scrollToFloor(floorNum) {
-      const row = document.querySelector(`#messageList .msg-row[data-floor="${floorNum}"]`);
-      if (!row) {
+      const idx = floorNum - 1;
+      if (!Number.isInteger(idx) || idx < 0 || idx >= turns.length) {
         showToast(`未找到第 #${floorNum} 楼`);
         return;
       }
-      row.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      row.classList.add('is-flash-target');
-      setTimeout(() => row.classList.remove('is-flash-target'), 1800);
+      messageVirtual.scrollToIndex(idx);
+      requestAnimationFrame(() => {
+        const row = messageRows.get(idx);
+        if (!row) return;
+        row.classList.add('is-flash-target');
+        setTimeout(() => row.classList.remove('is-flash-target'), 1800);
+      });
     }
 
     async function persistMagicSettings(patch, toastMsg) {
@@ -2203,10 +1928,13 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
     }
 
     async function select(id, loaded, index, token = ++generation) {
+      if (token !== generation) return;
+      cancelSendForNavigation();
       const data = loaded || await api(`sessions/detail${query(id)}`);
       if (token !== generation) return;
       const result = await api(`cards/detail${query(data.session.cardId)}`);
       if (token !== generation) return;
+      cancelSendForNavigation();
       active = data.session;
       upsert(active);
       detail = result.card;
@@ -2225,8 +1953,10 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
         sessionChapters = data.chapters;
       } else {
         const chRes = await api(`sessions/chapters${query(id)}`).catch(() => ({ chapters: [] }));
+        if (token !== generation) return;
         sessionChapters = chRes.chapters || [];
       }
+      activeGeneration = token;
       expandedChapterIds.clear();
       if ($('memFlashResults')) { $('memFlashResults').hidden = true; $('memFlashResults').replaceChildren(); }
       if ($('memFlashQuery')) $('memFlashQuery').value = '';
@@ -2241,17 +1971,16 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
       prevVars = {};
       artifact = null;
       canvasItems = [];
+      canvasItemByKey.clear();
       activeCanvasIdx = 0;
       inlineLiveFrames.clear();
-      $('messageList').replaceChildren();
       $('composerInput').value = '';
       if ($('scratchPromptInput')) $('scratchPromptInput').value = active.scratchPrompt || '';
       if ($('scratchPromptDrawer')) {
         $('scratchPromptDrawer').hidden = true;
         $('btnToggleScratchPrompt')?.setAttribute('aria-expanded', 'false');
       }
-      const lastAssistIdx = turns.findLastIndex(t => t.role === 'assistant');
-      turns.forEach((t, idx) => renderTurn(t, idx === lastAssistIdx && idx > 0, turns.length - 1 - idx));
+      resetMessageWindow({ stickToBottom: true });
       mountScriptHost();
       renderTopbarPersona();
       renderPersonaChips();
@@ -2264,6 +1993,7 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
     }
     async function create(cardId, index = 0, ephemeral = false) {
       const token = ++generation;
+      cancelSendForNavigation();
       const name = cards.find(c => c.id === cardId)?.name || detail?.summary.name || cardId;
       const title = ephemeral ? `${name} · 无痕试玩 ${index + 1}` : `${name} · 开场白 ${index + 1}`;
       const data = await api('sessions', { cardId, title, greetingIndex: index, ephemeral });
@@ -2281,6 +2011,7 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
     }
     async function createScratch() {
       const token = ++generation;
+      cancelSendForNavigation();
       const data = await api('sessions', { cardId: '__scratch__', title: '灵感随手聊', ephemeral: true });
       closeModal();
       if (token === generation) {
@@ -2323,7 +2054,9 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
         if (!silent) toggleScratchDrawer(false);
         return;
       }
-      const res = await api('sessions/scratch-prompt', { sessionId: active.id, scratchPrompt: val });
+      const session = active;
+      const res = await api('sessions/scratch-prompt', { sessionId: session.id, scratchPrompt: val });
+      if (active !== session) return;
       if (res?.session) {
         active.scratchPrompt = res.session.scratchPrompt || '';
         upsert(active);
@@ -2399,10 +2132,10 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
       const badge = $('piRuntimeBadge');
       if (badge) {
         if (effectiveRuntimeMode === 'pi_rpc') {
-          badge.textContent = piStatus?.running ? '🧠 原装 Pi · 在线' : '🧠 原装 Pi';
+          badge.textContent = piStatus?.running ? '原装 Pi · 在线' : '原装 Pi';
           badge.classList.remove('is-direct');
         } else {
-          badge.textContent = '⚡ 内置直连';
+          badge.textContent = '内置直连';
           badge.classList.add('is-direct');
         }
       }
@@ -2462,9 +2195,11 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
     function refreshActiveTurnRegexRendering() {
       rules = compile(mergedDisplayRegexScripts());
       if (!active || !turns.length) return;
-      $('messageList').replaceChildren();
-      const lastAssistIdx = turns.findLastIndex(t => t.role === 'assistant');
-      turns.forEach((t, idx) => renderTurn(t, idx === lastAssistIdx && idx > 0, turns.length - 1 - idx));
+      canvasItems = [];
+      canvasItemByKey.clear();
+      artifact = null;
+      activeCanvasIdx = 0;
+      resetMessageWindow({ stickToBottom: messageVirtual.stickToBottom });
       canvas(true);
     }
     function renderPresetSelect(activeName) {
@@ -2710,31 +2445,38 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
       }
       const text = String(content ?? '').trim();
       const attachedImages = (fromComposer && !regenerate && !triggerExisting) ? [...pendingImages] : [];
-      if ((!text && !attachedImages.length && !regenerate && !triggerExisting) || !active) return;
+      if ((!text && !attachedImages.length && !regenerate && !triggerExisting) || !active || activeGeneration !== generation) return;
 
+      const id = active.id;
+      const token = generation;
+      const controller = new AbortController();
+      abortCtrl = controller;
+      sending = true;
+      const current = () => abortCtrl === controller && generation === token && active?.id === id;
       // Auto-sync unapplied scratch prompt edits before dispatching turn (even if drawer was collapsed)
       if ($('scratchPromptInput') && ($('scratchPromptInput').value || '').trim() !== String(active.scratchPrompt || '').trim()) {
-        await saveScratchPrompt(true);
+        try { await saveScratchPrompt(true); }
+        catch (err) {
+          if (current()) { sending = false; abortCtrl = null; chrome(); }
+          throw err;
+        }
       }
-
-      sending = true;
-      abortCtrl = new AbortController();
+      if (!current()) return;
       prevVars = structuredClone(currVars);
-      const id = active.id;
       const model = $('modelSelect').value || settings?.defaultModel || '';
       chrome();
       $('cacheStatusBadge').textContent = '思考与生成中…';
 
-      // Optimistically render user bubble immediately when typing from composer or /send
-      let optimisticUserRow = null;
+      // Keep an optimistic user turn in the same virtualized history model so its
+      // scroll position and floor number are stable while the stream starts.
+      let optimisticTurn = null;
+      const existingTurnIds = new Set(turns.map(t => t.id));
       if (!regenerate && !triggerExisting && (text || attachedImages.length)) {
-        renderTurn({ role: 'user', content: text, images: attachedImages });
-        optimisticUserRow = $('messageList').lastElementChild;
+        optimisticTurn = { id: `pending-${Date.now()}`, role: 'user', content: text, images: attachedImages, __pending: true };
+        turns.push(optimisticTurn);
+        rebuildMessagePrefix();
+        renderMessageWindow(true);
         bottom();
-      }
-      // On regenerate, hide the old bubble temporarily until the new swipe candidate arrives
-      if (regenerate && turns.length > 1 && turns.at(-1).role === 'assistant') {
-        $('messageList').lastElementChild?.remove();
       }
       if (fromComposer) {
         if ($('composerInput').value === content) $('composerInput').value = '';
@@ -2745,22 +2487,43 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
       }
 
       let assistRow = null, traceSlot = null, proseNode = null;
-      let streamedRaw = '', rafPending = 0;
+      let streamedRaw = '', pendingText = '', rafPending = 0, flushTimer = 0, lastFlushAt = 0, completed = false;
       const ensureAssistantRow = () => {
-        if (assistRow) return;
+        if (assistRow || !current()) return;
         assistRow = node('article', 'msg-row msg-assistant');
         traceSlot = node('div', 'msg-traces');
-        proseNode = node('div', 'msg-prose', '');
+        proseNode = node('div', 'msg-prose stream-preview', '');
         assistRow.append(node('div', 'msg-meta', detail?.summary.name || '角色'), traceSlot, proseNode);
+        assistRow.dataset.virtualIndex = String(turns.length);
+        assistRow.style.top = `${messageVirtual.prefix[turns.length] || 0}px`;
+        activeStreamRow = assistRow;
         $('messageList').append(assistRow);
-        bottom();
+        messageVirtual.observer?.observe(assistRow);
+        messageVirtual.updateExtent();
+        if (messageVirtual.stickToBottom) bottom();
       };
       const flushProse = () => {
         rafPending = 0;
-        if (!proseNode) return;
-        const { text, blocks } = extract(streamedRaw, 'assistant', 0);
-        renderMessageProse(proseNode, assistRow, text, blocks, true, `stream-${active?.id || ''}`);
-        bottom();
+        flushTimer = 0;
+        if (!proseNode || !current() || completed || !pendingText) return;
+        lastFlushAt = performance.now();
+        // Append inert text only; mount HTML panels from the saved turn, once.
+        proseNode.append(document.createTextNode(pendingText));
+        pendingText = '';
+        messageVirtual.updateExtent();
+        if (messageVirtual.stickToBottom) bottom();
+      };
+      const scheduleStreamFlush = () => {
+        if (rafPending || flushTimer) return;
+        const delay = Math.max(0, 64 - (performance.now() - lastFlushAt));
+        if (delay) {
+          flushTimer = setTimeout(() => {
+            flushTimer = 0;
+            rafPending = requestAnimationFrame(flushProse);
+          }, delay);
+        } else {
+          rafPending = requestAnimationFrame(flushProse);
+        }
       };
 
       try {
@@ -2774,7 +2537,7 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
             regenerate,
             images: attachedImages.map(im => ({ dataUrl: im.dataUrl, mimeType: im.mimeType, name: im.name }))
           }),
-          signal: abortCtrl.signal
+          signal: controller.signal
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
@@ -2794,22 +2557,30 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
             if (!raw || raw === '[DONE]') continue;
             let ev;
             try { ev = JSON.parse(raw); } catch { continue; }
-            if (id !== active?.id) continue;
+            if (!current()) return;
 
             if (ev.type === 'user_turn' && ev.turn) {
-              if (optimisticUserRow) {
-                optimisticUserRow.remove();
-                optimisticUserRow = null;
-              }
-              if (!turns.some(t => t.id === ev.turn.id)) {
+              const pendingIdx = turns.findIndex(t => t.__pending);
+              if (pendingIdx >= 0) {
+                const pending = turns[pendingIdx];
+                messageHeights.delete(String(pending.id));
+                const pendingRow = messageRows.get(pendingIdx);
+                if (pendingRow) disposeMessageRow(pendingIdx, pendingRow);
+                turns[pendingIdx] = ev.turn;
+                optimisticTurn = null;
+                rebuildMessagePrefix();
+                renderMessageWindow(true);
+              } else if (!turns.some(t => t.id === ev.turn.id)) {
                 turns.push(ev.turn);
-                renderTurn(ev.turn);
+                rebuildMessagePrefix();
+                renderMessageWindow(true);
               }
               ensureAssistantRow();
             } else if (ev.type === 'tool_trace') {
               ensureAssistantRow();
               traceSlot.append(makeTraceNode(ev.toolTitle || ev.toolName, ev.toolDetail || ''));
-              bottom();
+              messageVirtual.updateExtent();
+              if (messageVirtual.stickToBottom) $('messageViewport').scrollTop = $('messageViewport').scrollHeight;
             } else if (ev.type === 'vars_updated' && ev.varsJson) {
               active.varsJson = ev.varsJson;
               prevVars = currVars;
@@ -2824,33 +2595,38 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
             } else if (ev.type === 'delta' && ev.delta) {
               ensureAssistantRow();
               streamedRaw += ev.delta;
-              if (!rafPending) rafPending = requestAnimationFrame(flushProse);
+              pendingText += ev.delta;
+              scheduleStreamFlush();
             } else if (ev.type === 'usage' && ev.promptTokens) {
               const k = (ev.promptTokens / 1000).toFixed(1);
               $('cacheStatusBadge').textContent = ev.cachedTokens > 0
                 ? `缓存 ${ev.cacheRatio.toFixed(1)}% (${k}k)`
                 : `输入 ${k}k tokens`;
             } else if (ev.type === 'done' && ev.turn) {
-              if (rafPending) { cancelAnimationFrame(rafPending); rafPending = 0; }
-              assistRow?.remove();
+              if (flushTimer) clearTimeout(flushTimer);
+              if (rafPending) cancelAnimationFrame(rafPending);
+              rafPending = flushTimer = 0;
+              completed = true;
+              pendingText = '';
+              if (assistRow) {
+                messageVirtual.observer?.unobserve(assistRow);
+                assistRow.remove();
+              }
               assistRow = null;
-              const prevArtifactHtml = artifact?.html || null;
+              activeStreamRow = null;
+              const prevArtifact = artifact && { key: artifact.key, html: artifact.html };
+              const wasInline = inline;
               const existIdx = turns.findIndex(x => x.id === ev.turn.id);
               if (existIdx !== -1) turns[existIdx] = ev.turn;
               else turns.push(ev.turn);
               // Fetch latest turns so newly created user turn IDs are synced cleanly
               const refreshed = await api(`sessions/detail?id=${encodeURIComponent(id)}`).catch(() => null);
+              if (!current()) return;
               if (refreshed?.turns) turns = refreshed.turns;
               if (Array.isArray(refreshed?.chapters)) sessionChapters = refreshed.chapters;
-              $('messageList').replaceChildren();
-              canvasItems = [];
-              activeCanvasIdx = 0;
-              artifact = null;
-              inlineLiveFrames.clear();
-              const lastAssistIdx = turns.findLastIndex(t => t.role === 'assistant');
-              turns.forEach((t, idx) => renderTurn(t, idx === lastAssistIdx && idx > 0, turns.length - 1 - idx));
-              if (artifact && artifact.html !== prevArtifactHtml) canvas(true);
-              else syncCanvasVars();
+              resetMessageWindow({ stickToBottom: messageVirtual.stickToBottom, keepMeasurements: true, preferNewest: true });
+              if (!artifact || wasInline || artifact.key !== prevArtifact?.key || artifact.html !== prevArtifact?.html) canvas(!!artifact);
+              else { renderCanvasTabs(); syncCanvasVars(); }
               const host = $('scriptHostFrame');
               if (host?.contentWindow) {
                 try { host.contentWindow.postMessage({ type: 'pi-tavern-event', eventName: 'message_received', args: [turns.length - 1] }, '*'); } catch {}
@@ -2859,14 +2635,16 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
               upsert(active);
               renderMemoryPanel();
               tree();
-              bottom();
+              if (messageVirtual.stickToBottom) $('messageViewport').scrollTop = $('messageViewport').scrollHeight;
               if ($('cacheStatusBadge').textContent.startsWith('思考')) $('cacheStatusBadge').textContent = '已完成';
             } else if (ev.type === 'error') {
               throw new Error(ev.error || '生成中断');
             }
           }
         }
+        if (current() && !completed) throw new Error('生成连接提前结束');
       } catch (err) {
+        if (!current()) return;
         if (err.name === 'AbortError') {
           $('cacheStatusBadge').textContent = '已手动停止';
         } else {
@@ -2874,6 +2652,41 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
           if (proseNode && !streamedRaw) proseNode.textContent = `[请求失败] ${err.message}`;
         }
       } finally {
+        if (flushTimer) clearTimeout(flushTimer);
+        if (rafPending) cancelAnimationFrame(rafPending);
+        rafPending = flushTimer = 0;
+        if (!current()) return;
+        if (optimisticTurn) {
+          const pendingIdx = turns.indexOf(optimisticTurn);
+          if (pendingIdx >= 0) {
+            turns.splice(pendingIdx, 1);
+            messageHeights.delete(String(optimisticTurn.id));
+          }
+        }
+        if (activeStreamRow === assistRow && assistRow) {
+          messageVirtual.observer?.unobserve(assistRow);
+          assistRow.remove();
+          activeStreamRow = null;
+        }
+        if (!completed) {
+          // Reconcile against the stored history; never convert a failed preview to a saved turn.
+          const refreshed = await api(`sessions/detail?id=${encodeURIComponent(id)}`).catch(() => null);
+          if (!current()) return;
+          if (refreshed?.turns) turns = refreshed.turns;
+          if (refreshed?.session) {
+            active = refreshed.session;
+            try { currVars = objectJSON(active.varsJson); } catch {}
+            diff();
+          }
+          if (optimisticTurn && fromComposer && !$('composerInput').value && !turns.some(t => t.role === 'user' && !existingTurnIds.has(t.id) && t.content === text)) {
+            $('composerInput').value = text;
+            pendingImages = [...attachedImages, ...pendingImages];
+            renderPendingImages();
+          }
+          resetMessageWindow({ stickToBottom: messageVirtual.stickToBottom, keepMeasurements: true });
+          if (inline) canvas();
+          else { renderCanvasTabs(); syncCanvasVars(); }
+        }
         sending = false;
         abortCtrl = null;
         chrome();
@@ -2883,21 +2696,20 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
     window.addEventListener('message', e => {
       const hostFrame = $('scriptHostFrame');
       const mainFrame = inline ? inlineFrame : dock;
-      const isKnownFrame = (e.origin === 'null' || e.origin === window.location.origin) && (
-        (mainFrame && frameTurn === active?.id && e.source === mainFrame.contentWindow) ||
-        (hostFrame && e.source === hostFrame.contentWindow) ||
-        [...inlineLiveFrames.values()].some(f => f?.contentWindow === e.source)
-      );
-      if (!active || !isKnownFrame) return;
+      const sourceFrame = e.origin === 'null' && [mainFrame, hostFrame, ...inlineLiveFrames.values()]
+        .find(f => frameIsCurrent(f) && f.contentWindow === e.source);
+      if (!active || !sourceFrame) return;
       const d = e.data;
+      const reqSessionId = active.id, reqGeneration = generation;
+      const stillCurrent = () => active?.id === reqSessionId && generation === reqGeneration;
       const ack = result => {
-        if (d?.reqId && e.source) {
+        if (stillCurrent() && frameIsCurrent(sourceFrame) && d?.reqId && e.source) {
           try { e.source.postMessage({ type: 'pi-tavern-ack', reqId: d.reqId, result: result ?? true }, '*'); } catch {}
         }
       };
       if (d?.type === 'pi-tavern-inline-height' && Number.isFinite(d.height)) {
         const f = d.frameKey ? inlineLiveFrames.get(d.frameKey) : inlineLiveFrames.get(d.blockIdx);
-        if (f) f.style.height = `${Math.max(32, Math.min(1400, d.height))}px`;
+        if (f?.contentWindow === e.source) f.style.height = `${Math.max(32, Math.min(1400, d.height))}px`;
         return;
       }
       if (d?.type === 'pi-tavern-toast' && d.message) {
@@ -2921,7 +2733,7 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
       if (d?.type === 'pi-tavern-generate-raw' && d.opts) {
         run(async () => {
           const res = await api('agent/generate-raw', {
-            sessionId: active.id,
+            sessionId: reqSessionId,
             prompt: d.opts.prompt || d.opts.user_input || '',
             systemPrompt: d.opts.system_prompt || '',
             orderedPrompts: d.opts.ordered_prompts || null,
@@ -2935,21 +2747,20 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
       if (d?.type === 'pi-tavern-send' && typeof d.text === 'string') {
         clearTimeout(autoTriggerTimer);
         ack(true);
-        run(() => send(d.text));
+        run(() => stillCurrent() && send(d.text));
         return;
       }
       if (d?.type === 'pi-tavern-relay-event' && typeof d.eventName === 'string') {
         const payload = { type: 'pi-tavern-event', eventName: d.eventName, args: Array.isArray(d.args) ? d.args : [] };
         for (const f of [inlineFrame, dock, $('scriptHostFrame'), ...inlineLiveFrames.values()]) {
           const win = f?.contentWindow;
-          if (!win || win === e.source) continue;
+          if (!frameIsCurrent(f) || !win || win === e.source) continue;
           if (f.id !== 'scriptHostFrame' && f.hidden) continue;
           try { win.postMessage(payload, '*'); } catch {}
         }
         return;
       }
       if (d?.type === 'pi-tavern-vars' && d.vars && typeof d.vars === 'object') {
-        const reqSessionId = active.id;
         const varsJson = JSON.stringify(d.vars);
         active.varsJson = varsJson;
         prevVars = currVars;
@@ -2957,7 +2768,7 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
         diff(e.source);
         run(async () => {
           await api('sessions/vars', { sessionId: reqSessionId, varsJson });
-          ack(currVars);
+          ack(d.vars);
         });
         return;
       }
@@ -2968,10 +2779,13 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
             const role = m?.role === 'assistant' || m?.role === 'system' ? m.role : 'user';
             const content = String(m?.message ?? m?.mes ?? m?.content ?? '').trim();
             if (!content) continue;
-            const res = await api('sessions/turn', { sessionId: active.id, role, content });
+            if (!stillCurrent()) return;
+            const res = await api('sessions/turn', { sessionId: reqSessionId, role, content });
+            if (!stillCurrent()) return;
             if (res?.turn) {
               turns.push(res.turn);
-              renderTurn(res.turn, false, 0);
+              resetMessageWindow({ stickToBottom: true, preferNewest: true });
+              renderCanvasTabs();
               bottom();
               if (role === 'user') addedUser = true;
             }
@@ -2980,7 +2794,7 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
           if (addedUser) {
             clearTimeout(autoTriggerTimer);
             autoTriggerTimer = setTimeout(() => {
-              if (!sending) run(() => send('', false, false, true));
+              if (stillCurrent() && !sending) run(() => stillCurrent() && send('', false, false, true));
             }, 400);
           }
         });
@@ -2989,6 +2803,7 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
       if (d?.type === 'pi-tavern-set-msgs' && Array.isArray(d.msgs)) {
         run(async () => {
           for (const m of d.msgs) {
+            if (!stillCurrent()) return;
             const idx = Number(m?.message_id ?? m?.id);
             const target = Number.isFinite(idx) && turns[idx] ? turns[idx] : turns.find(t => t.id === m?.id);
             const content = String(m?.message ?? m?.content ?? '');
@@ -3000,26 +2815,29 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
               });
             }
           }
-          await select(active.id);
+          if (!stillCurrent()) return;
           ack(true);
+          await select(reqSessionId);
         });
         return;
       }
       if (d?.type === 'pi-tavern-delete-msgs' && Array.isArray(d.ids)) {
         run(async () => {
           for (const idOrIdx of d.ids) {
+            if (!stillCurrent()) return;
             const target = typeof idOrIdx === 'number' ? turns[idOrIdx] : turns.find(t => t.id === idOrIdx);
             if (target?.id) await fetch(`/api/turns?id=${encodeURIComponent(target.id)}`, { method: 'DELETE' });
           }
-          await select(active.id);
+          if (!stillCurrent()) return;
           ack(true);
+          await select(reqSessionId);
         });
         return;
       }
       if (d?.type === 'pi-tavern-trigger') {
         clearTimeout(autoTriggerTimer);
         ack(true);
-        run(() => send('', false, false, true));
+        run(() => stillCurrent() && send('', false, false, true));
         return;
       }
       if (d?.type === 'pi-tavern-slash' && typeof d.cmd === 'string') {
@@ -3027,14 +2845,14 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
         if (/^\/(trigger|continue)\b/i.test(cmd)) {
           clearTimeout(autoTriggerTimer);
           ack(true);
-          run(() => send('', false, false, true));
+          run(() => stillCurrent() && send('', false, false, true));
           return;
         }
         const mSend = /^\/(?:send|sendas\s+\S+)\s+([\s\S]+)$/i.exec(cmd);
         if (mSend) {
           clearTimeout(autoTriggerTimer);
           ack(true);
-          run(() => send(mSend[1]));
+          run(() => stillCurrent() && send(mSend[1]));
           return;
         }
         const mSetInput = /^\/setinput\s+([\s\S]+)$/i.exec(cmd);
@@ -3069,7 +2887,7 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
           currVars = next;
           diff();
           run(async () => {
-            await api('sessions/vars', { sessionId: active.id, varsJson });
+            await api('sessions/vars', { sessionId: reqSessionId, varsJson });
             ack(mSetVar[2]);
           });
           return;
@@ -3111,7 +2929,7 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
       run(async () => {
         const parsed = await readImageFileAsDataUrl(file, 160);
         editingPersonaAvatar = parsed.dataUrl;
-        fillAvatarNode($('personaFormAvatarPreview'), editingPersonaAvatar, '👤');
+        fillAvatarNode($('personaFormAvatarPreview'), editingPersonaAvatar, '?');
       });
     });
     on('btnUploadWorldbook', 'click', () => $('worldbookFileInput')?.click());
@@ -3286,9 +3104,29 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
     on('btnNextGreeting', 'click', () => switchGreeting(1));
     on('btnCanvasReload', 'click', () => canvas(true));
     on('btnCanvasInlineToggle', 'click', () => { inline = !inline; canvas(true); bottom(); });
-    on('btnToggleLeft', 'click', () => shell.classList.toggle('left-collapsed'));
-    on('btnToggleRight', 'click', () => shell.classList.toggle('right-collapsed'));
-    on('btnCloseRight', 'click', () => shell.classList.add('right-collapsed'));
+    const mobileSidebarQuery = window.matchMedia('(width < 820px)');
+    const syncSidebarForViewport = () => {
+      const toggle = $('btnToggleLeft');
+      if (!toggle) return;
+      // On narrow screens the story is the default; navigation opens as a drawer.
+      shell.classList.toggle('left-collapsed', mobileSidebarQuery.matches);
+      toggle.setAttribute('aria-expanded', String(!mobileSidebarQuery.matches));
+    };
+    syncSidebarForViewport();
+    mobileSidebarQuery.addEventListener?.('change', syncSidebarForViewport);
+
+    on('btnToggleLeft', 'click', () => {
+      shell.classList.toggle('left-collapsed');
+      $('btnToggleLeft').setAttribute('aria-expanded', String(!shell.classList.contains('left-collapsed')));
+    });
+    on('btnToggleRight', 'click', () => {
+      shell.classList.toggle('right-collapsed');
+      $('btnToggleRight').setAttribute('aria-expanded', String(!shell.classList.contains('right-collapsed')));
+    });
+    on('btnCloseRight', 'click', () => {
+      shell.classList.add('right-collapsed');
+      $('btnToggleRight').setAttribute('aria-expanded', 'false');
+    });
     try { shell.dataset.theme = localStorage.getItem('pi-tavern-theme') === 'light' ? 'light' : 'dark'; } catch { shell.dataset.theme = 'dark'; }
     // Start on the conversation rather than an empty canvas; explicit panels open it on demand.
     if (!artifact) shell.classList.add('right-collapsed');

@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -1608,7 +1609,30 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 
 	subFS, _ := fs.Sub(embeddedStatic, "static")
 	mux.Handle("/", http.FileServer(http.FS(subFS)))
-	return mux
+	return protectBrowserAPI(mux)
+}
+
+// Opaque-origin card frames only use the explicit postMessage bridge. Reject
+// direct browser access to API routes, including simple cross-origin requests
+// that do not require a CORS preflight. Native/CLI clients without browser
+// origin metadata continue to work.
+func protectBrowserAPI(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Wrap the entire mux so path canonicalization cannot bypass this check.
+		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(path.Clean(r.URL.Path), "/api/") {
+			scheme := "http"
+			if r.TLS != nil {
+				scheme = "https"
+			}
+			origin := r.Header.Get("Origin")
+			site := r.Header.Get("Sec-Fetch-Site")
+			if (origin != "" && origin != scheme+"://"+r.Host) || site == "cross-site" || site == "same-site" {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "cross-origin browser API access denied"})
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func parseSingleSummary(filePath string) (card.CardSummary, bool) {

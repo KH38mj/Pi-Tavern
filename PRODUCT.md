@@ -8,7 +8,7 @@ web
 
 ## Stack
 
-Go 1.27 single-binary (`egoist/mygo` system WebView2 desktop shell + `--web` LAN browser mode) + pure-Go SQLite (`modernc.org/sqlite`) + embedded Vite/React/TypeScript frontend (`@tanstack/react-virtual` + Web Worker regex pipeline + sandboxed iframe sleeper).
+Go 1.27 single-binary (`egoist/mygo` system WebView2 desktop shell + `--web` LAN browser mode) + pure-Go SQLite (`modernc.org/sqlite`) + embedded native JavaScript ES modules in `internal/webui/static` (`message-renderer.js`, `message-virtual-list.js`, `sandbox-bridge.js`). `web/package.json` currently contains unused React/Vite/TanStack Virtual scaffolding; the shipped UI does not use that toolchain today.
 
 ## Users
 
@@ -17,12 +17,12 @@ Go 1.27 single-binary (`egoist/mygo` system WebView2 desktop shell + `--web` LAN
 
 ## Product Purpose
 
-Deliver an instant-launch, 120fps zero-lag Agent-native Tavern that imports any era of SillyTavern character cards and worldbooks while keeping conversations, SQLite storage, and long-term memories 100% physically isolated in its own data directory.
+Deliver an instant-launch, Agent-native Tavern that imports any era of SillyTavern character cards and worldbooks while keeping conversations, SQLite storage, and long-term memories 100% physically isolated in its own data directory. The UI aims for smooth long-form reading; 120Hz performance is a target to benchmark, not a currently verified guarantee.
 
 ## Positioning
 
 - **0.24s cold scan for 850+ PNG/JSON cards & 1.5ms SQLite shelf reads** (seek-past-IDAT zero-pixel-decode header extraction vs. legacy single-threaded Node scanning).
-- **120Hz virtualized story stream with sleeping historical iframes** (at most the latest 1–2 interactive HTML status cards stay live; older turns freeze into lightweight summary strips, eliminating 100-iframe DOM lag).
+- **Windowed story stream with sleeping historical iframes** (the shipped `message-virtual-list.js` mounts viewport-visible turns plus overscan; interactive HTML stays live only in the newest 1–2 turns, with older panels available to wake on demand. 120Hz performance still needs device benchmarking).
 - **Agent-native dual-track worldbook & structured HUD** (constant lore pinned at prefix token-0 for ~98% prompt cache hit rate; dynamic lore and MVU state updates handled via structured Agent tools rather than fragile regex tags).
 
 ## Operating Context

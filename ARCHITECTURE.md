@@ -8,10 +8,10 @@
    - Token-0 (`systemInstruction` + tool declarations + constant `constant=true` worldbook entries) is byte-identical across turns.
    - Dynamic timestamps are stripped from system headers.
    - Memory sweep (`ctx_reduce` / compaction) is deferred until idle time exceeds `cache_ttl` (default `1h`).
-3. **120Hz UI Guarantee**:
-   - Chat history uses viewport virtualization (`@tanstack/react-virtual`).
+3. **Chat Rendering Performance (120Hz target; device benchmark pending)**:
+   - The shipped frontend is native JavaScript ES modules in `internal/webui/static`, with separate `message-renderer.js`, `message-virtual-list.js`, and `sandbox-bridge.js` modules; it does not use the unused `@tanstack/react-virtual` scaffold in `web/package.json`.
    - Active `<iframe srcdoc>` panels are capped at the newest `2` turns; historical panels collapse into zero-JS static summaries with click-to-hydrate.
-   - Streaming tokens render into an isolated `<StreamingTurn>` component throttled to `requestAnimationFrame` without re-rendering historical turns.
+   - Streaming prose updates are throttled to at most one render every `64ms`; historical rows are not re-rendered for each delta. When the reader scrolls away from the bottom, generation no longer forces them back down.
 
 ---
 

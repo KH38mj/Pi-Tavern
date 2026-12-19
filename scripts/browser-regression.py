@@ -1,0 +1,224 @@
+"""Pi-Tavern browser regression against a real built binary and isolated DB.
+
+Windows: python -m pip install websocket-client
+          python scripts/browser-regression.py --binary path/to/pi-tavern.exe
+Uses installed Edge (or --browser). All model responses are local fixtures.
+"""
+import argparse
+import http.server
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.request
+import urllib.error
+
+import websocket
+
+
+def port():
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+
+def wait(fn, description, timeout=15):
+    end = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < end:
+        try:
+            if (last := fn()):
+                return last
+        except (OSError, urllib.error.URLError):
+            pass
+        time.sleep(.1)
+    raise AssertionError(f'{description}: {last!r}')
+
+
+class Upstream(http.server.BaseHTTPRequestHandler):
+    mode = 'error'
+    began = threading.Event()
+    release = threading.Event()
+    response = 'Saved response marker'
+
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers['Content-Length']))
+        if self.mode == 'error':
+            self.send_error(503, 'fixture failure')
+            return
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.end_headers()
+        try:
+            for text in [self.response[:20], self.response[20:]]:
+                self.wfile.write(('data: ' + json.dumps({'choices': [{'index': 0, 'delta': {'content': text}}]}) + '\n\n').encode())
+                self.wfile.flush()
+                self.began.set()
+                self.release.wait(10)
+            self.wfile.write(b'data: [DONE]\n\n')
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+class Browser:
+    def __init__(self, socket_url):
+        self.ws = websocket.create_connection(socket_url, timeout=20, suppress_origin=True)
+        self.seq = 0
+
+    def call(self, method, **params):
+        self.seq += 1
+        self.ws.send(json.dumps({'id': self.seq, 'method': method, 'params': params}))
+        while True:
+            result = json.loads(self.ws.recv())
+            if result.get('id') == self.seq:
+                if 'error' in result:
+                    raise AssertionError(result['error'])
+                return result['result']
+
+    def js(self, code):
+        result = self.call('Runtime.evaluate', expression=code, returnByValue=True, awaitPromise=True)
+        if result.get('exceptionDetails'):
+            raise AssertionError(result['exceptionDetails'])
+        return result['result'].get('value')
+
+    def until(self, code, description, timeout=15):
+        return wait(lambda: self.js(code), description, timeout)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--binary', required=True, type=Path)
+    parser.add_argument('--browser', type=Path, default=Path(os.environ.get('ProgramFiles(x86)', 'C:/Program Files (x86)')) / 'Microsoft/Edge/Application/msedge.exe')
+    args = parser.parse_args()
+    upstream = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Upstream)
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    with tempfile.TemporaryDirectory(prefix='pi-tavern-regression-') as d:
+        root = Path(d)
+        ui_port, cdp_port = port(), port()
+        base = f'http://127.0.0.1:{ui_port}'
+        processes = []
+        browser = None
+        with (root / 'server.log').open('wb') as log:
+            try:
+                processes.append(subprocess.Popen([str(args.binary.resolve()), '--web', f'127.0.0.1:{ui_port}', '--data-dir', str(root / 'data')], stdout=log, stderr=log))
+
+                def api(path, data=None, headers=None):
+                    body = json.dumps(data).encode() if data is not None else None
+                    req = urllib.request.Request(base + '/api/' + path, body, headers={'Content-Type': 'application/json', **(headers or {})})
+                    with urllib.request.urlopen(req, timeout=5) as res:
+                        return json.load(res)
+
+                wait(lambda: api('health'), 'real server health')
+                api('settings', {'runtimeMode': 'direct', 'providerType': 'openai', 'baseUrl': f'http://127.0.0.1:{upstream.server_port}/v1', 'defaultModel': 'fixture', 'models': ['fixture'], 'magicContextEnabled': False})
+                b = api('sessions', {'cardId': '__scratch__', 'title': 'Regression B', 'ephemeral': False})['session']['id']
+                a = api('sessions', {'cardId': '__scratch__', 'title': 'Regression A', 'ephemeral': False})['session']['id']
+                def append(sid, role, content):
+                    api('sessions/turn', {'sessionId': sid, 'role': role, 'content': content})
+                append(b, 'assistant', 'SESSION_B_ONLY')
+                panel = lambda title: f'```html\n<html><head><title>{title}</title></head><body><div class="phone">{title}</div></body></html>\n```'
+                append(a, 'assistant', panel('Old canvas fixture'))
+                for i in range(100):
+                    append(a, 'user' if i % 2 == 0 else 'assistant', f'History {i} ' + ('Long history line. ' * 12))
+                append(a, 'assistant', panel('New canvas fixture'))
+                hostile = f'''```html
+<html><head><title>Bridge fixture</title></head><body><button id="bridge">Use bridge</button><script>
+const sid={json.dumps(a)};
+let denied=false;try{{parent.document.body}}catch(e){{denied=true}}
+document.body.dataset.opaque=String(denied);
+fetch({json.dumps(base+'/api/sessions/vars')},{{method:'POST',mode:'no-cors',headers:{{'Content-Type':'text/plain'}},body:JSON.stringify({{sessionId:sid,varsJson:'{{"directAttack":true}}'}})}}).catch(()=>{{}});
+document.querySelector('#bridge').onclick=()=>replaceVariables({{stat_data:{{bridgeOk:true}}}});
+</script></body></html>
+```'''
+                append(a, 'assistant', 'Original reply marker\n' + hostile)
+                # A direct opaque-origin simple POST must not reach the JSON handler.
+                try:
+                    api('sessions/vars', {'sessionId': a, 'varsJson': '{"attack":true}'}, {'Origin': 'null'})
+                    raise AssertionError('null origin accepted')
+                except urllib.error.HTTPError as exc:
+                    assert exc.code == 403, exc.code
+                processes.append(subprocess.Popen([str(args.browser), '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', f'--remote-debugging-port={cdp_port}', f'--user-data-dir={root / "edge"}', 'about:blank'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                def target():
+                    with urllib.request.urlopen(f'http://127.0.0.1:{cdp_port}/json', timeout=2) as res:
+                        return next((x['webSocketDebuggerUrl'] for x in json.load(res) if x['type'] == 'page'), None)
+                browser = Browser(wait(target, 'Edge CDP'))
+                browser.call('Emulation.setDeviceMetricsOverride', width=1440, height=900, deviceScaleFactor=1, mobile=False)
+                browser.call('Page.navigate', url=base)
+                browser.until("document.querySelector('#messageList')?.textContent.includes('Original reply marker')", 'initial session A')
+                browser.until("document.querySelectorAll('#canvasTabBar button').length === 2", 'all canvas tabs including offscreen history')
+                browser.js("document.querySelector('#canvasTabBar button').click()")
+                browser.until("document.querySelector('#canvasTitle').textContent.includes('Old canvas fixture')", 'offscreen canvas selection')
+                print('PASS canvas history indexing')
+                # Use actual sandbox frame executionContext via a click dispatched to the frame's button.
+                browser.call('Runtime.enable')
+                # A browser coordinate click is possible without accessing the opaque frame DOM.
+                box = browser.until("(()=>{const f=document.querySelector('.inline-iframe-embed');if(!f)return null;const r=f.getBoundingClientRect();return r.width&&r.height?{x:r.left+28,y:r.top+18}:null})()", 'inline frame mounted')
+                browser.js("document.querySelector('.inline-iframe-embed').scrollIntoView({block:'center'})")
+                time.sleep(.3)
+                box = browser.js("(()=>{const r=document.querySelector('.inline-iframe-embed').getBoundingClientRect();return {x:r.left+28,y:r.top+11}})()")
+                for kind in ['mousePressed', 'mouseReleased']:
+                    browser.call('Input.dispatchMouseEvent', type=kind, x=box['x'], y=box['y'], button='left', clickCount=1)
+                wait(lambda: json.loads(api(f'sessions/detail?id={a}')['session']['varsJson']).get('stat_data', {}).get('bridgeOk'), 'iframe bridge persisted variables')
+                assert not json.loads(api(f'sessions/detail?id={a}')['session']['varsJson']).get('directAttack')
+                assert browser.js("(()=>{try{return !document.querySelector('.inline-iframe-embed').contentWindow.document}catch(e){return true}})()")
+                print('PASS opaque iframe, same-session bridge and API rejection')
+                browser.js("(()=>{const r=[...document.querySelectorAll('#messageList .msg-row')].find(r=>r.textContent.includes('Original reply marker'));r.querySelector('button[ type=button ]');[...r.querySelectorAll('button')].find(b=>b.textContent==='编辑').click()})()")
+                browser.until("document.activeElement?.classList.contains('turn-edit-area')", 'edit row focused')
+                browser.js("document.querySelector('#messageViewport').scrollTop=0")
+                browser.until("document.querySelector('#messageList [data-floor=\"1\"]') && document.activeElement?.classList.contains('turn-edit-area') && document.querySelectorAll('#messageList .msg-row').length < 35", 'focused row pinned while new viewport renders')
+                browser.js("[...document.activeElement.parentElement.querySelectorAll('button')].find(b=>b.textContent==='取消').click();document.querySelector('#messageViewport').scrollTop=document.querySelector('#messageViewport').scrollHeight")
+                print('PASS focused virtual history scroll')
+                browser.until("[...document.querySelectorAll('#messageList button')].some(b=>b.textContent.includes('重新生成'))", 'regenerate button')
+                browser.js("[...document.querySelectorAll('#messageList button')].find(b=>b.textContent.includes('重新生成')).click()")
+                browser.until("document.querySelector('#cacheStatusBadge').textContent.includes('错误') && document.querySelector('#btnSend').textContent.includes('发送')", 'regenerate failure')
+                assert browser.js("document.querySelector('#messageList').textContent.includes('Original reply marker')")
+                assert api(f'sessions/detail?id={a}')['turns'][-1]['content'].startswith('Original reply marker')
+                print('PASS failed regenerate preserves original reply')
+                Upstream.mode = 'success'
+                Upstream.response = 'New stream marker\n```html\n<html><body><button>Saved widget</button></body></html>\n```'
+                Upstream.began.clear(); Upstream.release.clear()
+                browser.js("document.querySelector('#composerInput').value='Fixture user message';document.querySelector('#btnSend').click()")
+                browser.until("document.querySelector('.stream-preview')?.textContent.includes('New stream')", 'streaming preview')
+                assert browser.js("document.querySelector('.stream-preview').querySelectorAll('iframe').length === 0")
+                Upstream.release.set()
+                browser.until("document.querySelector('#messageList').textContent.includes('New stream marker') && !document.querySelector('.stream-preview') && document.querySelector('#btnSend').textContent.includes('发送')", 'saved turn')
+                assert api(f'sessions/detail?id={a}')['turns'][-1]['content'] == Upstream.response
+                print('PASS streaming text and saved final panel')
+                # Delay A's completion refresh after a persisted SSE done event; then select B.
+                browser.js(f'''(()=>{{const real=window.fetch;window.fetch=async (url,opts)=>{{const res=await real(url,opts);if(window.holdA&&String(url).includes('sessions/detail?id={a}')){{window.holdA=false;window.refreshHeld=true;await new Promise(resolve=>window.releaseRefresh=resolve)}}return res}};window.holdA=true}})()''')
+                Upstream.response = 'OLD_SESSION_RACE_MARKER'
+                browser.js("document.querySelector('#composerInput').value='Race message';document.querySelector('#btnSend').click()")
+                browser.until('window.refreshHeld === true', 'completion refresh delayed')
+                browser.js("[...document.querySelectorAll('.thread-title')].find(b=>b.textContent==='Regression B').click()")
+                browser.until("document.querySelector('#messageList').textContent.includes('SESSION_B_ONLY')", 'select B during A refresh')
+                browser.js('window.releaseRefresh()')
+                time.sleep(.4)
+                assert browser.js("document.querySelector('#messageList').textContent.includes('SESSION_B_ONLY') && !document.querySelector('#messageList').textContent.includes('OLD_SESSION_RACE_MARKER')")
+                print('PASS completion cannot overwrite another session')
+                for width, height in [(1024, 768), (390, 844)]:
+                    browser.call('Emulation.setDeviceMetricsOverride', width=width, height=height, deviceScaleFactor=1, mobile=width<500)
+                    browser.until("document.querySelector('#messageViewport').clientWidth > 150 && document.documentElement.scrollWidth <= innerWidth+1 && document.querySelector('#composerInput').getBoundingClientRect().width > 100", f'{width}px layout')
+                print('PASS desktop/tablet/mobile browser geometry')
+            finally:
+                Upstream.release.set()
+                if browser:
+                    try: browser.call('Browser.close')
+                    except Exception: pass
+                    browser.ws.close()
+                for process in reversed(processes):
+                    if process.poll() is None:
+                        process.terminate()
+                        try: process.wait(5)
+                        except subprocess.TimeoutExpired: process.kill(); process.wait()
+    upstream.shutdown()
+
+
+if __name__ == '__main__':
+    main()
