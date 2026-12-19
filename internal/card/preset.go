@@ -472,10 +472,10 @@ func buildPresetCompatibility(obj map[string]any, exts map[string]json.RawMessag
 		if samplingFloat(obj, "top_p", "topP") != nil {
 			report.SamplingMapped = append(report.SamplingMapped, "top_p")
 		}
-		if samplingFloat(obj, "frequency_penalty", "freq_pen", "frequencyPenalty") != nil {
+		if v := samplingFloat(obj, "frequency_penalty", "freq_pen", "frequencyPenalty"); v != nil {
 			report.SamplingMapped = append(report.SamplingMapped, "frequency_penalty")
 		}
-		if samplingFloat(obj, "presence_penalty", "presence_pen", "presencePenalty") != nil {
+		if v := samplingFloat(obj, "presence_penalty", "presence_pen", "presencePenalty"); v != nil {
 			report.SamplingMapped = append(report.SamplingMapped, "presence_penalty")
 		}
 		if samplingInt(obj, "openai_max_tokens", "max_tokens", "maxTokens", "max_new_tokens") != nil {
@@ -487,43 +487,178 @@ func buildPresetCompatibility(obj map[string]any, exts map[string]json.RawMessag
 		if samplingInt64(obj, "seed") != nil {
 			report.SamplingMapped = append(report.SamplingMapped, "seed")
 		}
-		if samplingInt(obj, "top_k", "topK") != nil {
-			report.SamplingWarnings = append(report.SamplingWarnings, "top_k 仅在 Gemini 协议生效；OpenAI 兼容端点未发送，避免严格接口报 400")
+		if v := samplingInt(obj, "top_k", "topK"); v != nil && *v > 0 {
+			report.SamplingWarnings = append(report.SamplingWarnings, fmt.Sprintf("top_k=%d 仅在 Gemini 协议生效；OpenAI 兼容端点未发送，避免严格接口报 400", *v))
 		}
-		if samplingFloat(obj, "min_p", "minP") != nil {
-			report.SamplingWarnings = append(report.SamplingWarnings, "min_p 当前未映射到上游请求")
+		if v := samplingFloat(obj, "min_p", "minP"); v != nil && *v > 0 {
+			report.SamplingWarnings = append(report.SamplingWarnings, fmt.Sprintf("min_p=%g 当前未映射到上游请求", *v))
 		}
-		if samplingFloat(obj, "repetition_penalty", "rep_pen", "repetitionPenalty") != nil {
-			report.SamplingWarnings = append(report.SamplingWarnings, "repetition_penalty 当前未映射到上游请求")
+		if v := samplingFloat(obj, "repetition_penalty", "rep_pen", "repetitionPenalty"); v != nil && *v != 1 {
+			report.SamplingWarnings = append(report.SamplingWarnings, fmt.Sprintf("repetition_penalty=%g 当前未映射到上游请求", *v))
 		}
-		for _, key := range []string{"top_a", "tfs", "typical_p", "typical"} {
-			if samplingFloat(obj, key) != nil {
-				report.SamplingWarnings = append(report.SamplingWarnings, key+" 当前未映射到上游请求")
+		if v := samplingFloat(obj, "top_a"); v != nil && *v > 0 {
+			report.SamplingWarnings = append(report.SamplingWarnings, fmt.Sprintf("top_a=%g 当前未映射到上游请求", *v))
+		}
+		for _, key := range []string{"tfs", "typical_p", "typical"} {
+			if v := samplingFloat(obj, key); v != nil && *v > 0 {
+				report.SamplingWarnings = append(report.SamplingWarnings, fmt.Sprintf("%s=%g 当前未映射到上游请求", key, *v))
 			}
 		}
 	}
-	if rawSP, ok := exts["SPreset"]; ok && len(rawSP) > 0 {
-		sp := string(rawSP)
-		if strings.Contains(sp, "FinalRequestProcessing") {
-			report.ScriptWarnings = append(report.ScriptWarnings, "SPreset FinalRequestProcessing 请求改写脚本：尚未执行，仅保留提示词拓扑与正则")
+	if rawSP, ok := exts["SPreset"]; ok && len(strings.TrimSpace(string(rawSP))) > 0 {
+		var sp map[string]json.RawMessage
+		if json.Unmarshal(rawSP, &sp) == nil {
+			if featureEnabled(sp["FinalRequestProcessing"]) {
+				report.ScriptWarnings = append(report.ScriptWarnings, "SPreset FinalRequestProcessing 请求改写脚本（已启用）：尚未执行，仅保留提示词拓扑与正则")
+			}
+			if objectEnabled(sp["ChatSquash"]) {
+				report.ScriptWarnings = append(report.ScriptWarnings, "SPreset ChatSquash 对话压缩（已启用）：尚未执行")
+			}
+			if featureEnabled(sp["OutputPreprocessing"]) {
+				report.ScriptWarnings = append(report.ScriptWarnings, "SPreset OutputPreprocessing 输出预处理（已启用）：尚未执行")
+			}
+			if n := activeToolBindingCount(sp["ToolBindings"]); n > 0 {
+				report.ScriptWarnings = append(report.ScriptWarnings, fmt.Sprintf("SPreset ToolBindings 工具绑定（%d 个已启用）：尚未并入宿主工具表", n))
+			}
+			if activeMessageInjectionCount(sp["MessageInjections"]) > 0 {
+				report.ScriptWarnings = append(report.ScriptWarnings, "SPreset MessageInjections 消息注入（已启用）：尚未并入请求")
+			}
 		}
-		if strings.Contains(sp, "ChatSquash") {
-			report.ScriptWarnings = append(report.ScriptWarnings, "SPreset ChatSquash 对话压缩：尚未执行")
-		}
-		if strings.Contains(sp, "ToolBindings") {
-			report.ScriptWarnings = append(report.ScriptWarnings, "SPreset ToolBindings 工具绑定：尚未并入宿主工具表")
-		}
-		if strings.Contains(sp, "OutputPreprocessing") {
-			report.ScriptWarnings = append(report.ScriptWarnings, "SPreset OutputPreprocessing 输出预处理：尚未执行")
+		// Legacy shape: plain function source string stored directly under the feature key.
+		raw := strings.TrimSpace(string(rawSP))
+		if !strings.HasPrefix(raw, "{") && strings.Contains(raw, "FinalRequestProcessing") {
+			report.ScriptWarnings = append(report.ScriptWarnings, "SPreset FinalRequestProcessing 请求改写脚本（已启用）：尚未执行，仅保留提示词拓扑与正则")
 		}
 	}
-	if rawTH, ok := exts["tavern_helper"]; ok && strings.Contains(string(rawTH), "\"scripts\"") && len(rawTH) > 512 {
-		report.ScriptWarnings = append(report.ScriptWarnings, "TavernHelper 预设脚本：尚未在生成请求中执行")
+	if rawTH, ok := exts["tavern_helper"]; ok && len(rawTH) > 0 {
+		if n, ok := activeTavernHelperScripts(rawTH); ok && n > 0 {
+			report.ScriptWarnings = append(report.ScriptWarnings, fmt.Sprintf("TavernHelper 预设脚本（%d 个已启用）：尚未在生成请求中执行", n))
+		}
 	}
 	if rawLWB, ok := exts["LittleWhiteBox"]; ok && len(rawLWB) > 256 {
 		report.ScriptWarnings = append(report.ScriptWarnings, "小白X 任务脚本：尚未在生成请求中执行")
 	}
 	return report
+}
+
+func objectEnabled(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return false
+	}
+	var obj struct {
+		Enabled bool `json:"enabled"`
+	}
+	return json.Unmarshal(raw, &obj) == nil && obj.Enabled
+}
+
+func activeMessageInjectionCount(raw json.RawMessage) int {
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return 0
+	}
+	var items map[string]struct {
+		Enabled     bool              `json:"enabled"`
+		ToolCalls   []json.RawMessage `json:"toolCalls"`
+		ToolResults []json.RawMessage `json:"toolResults"`
+	}
+	if json.Unmarshal(raw, &items) != nil {
+		return 0
+	}
+	count := 0
+	for _, it := range items {
+		if it.Enabled && (len(it.ToolCalls) > 0 || len(it.ToolResults) > 0) {
+			count++
+		}
+	}
+	return count
+}
+
+func featureEnabled(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" || trimmed == "false" || trimmed == "{}" || trimmed == "[]" {
+		return false
+	}
+	if strings.HasPrefix(trimmed, "\"") {
+		var s string
+		if json.Unmarshal(raw, &s) != nil {
+			return false
+		}
+		return strings.TrimSpace(s) != ""
+	}
+	var obj struct {
+		Enabled            bool   `json:"enabled"`
+		ConditionalEnabled bool   `json:"conditional_enabled"`
+		Script             string `json:"script"`
+		Code               string `json:"code"`
+	}
+	if json.Unmarshal(raw, &obj) == nil {
+		if !obj.Enabled && !obj.ConditionalEnabled {
+			return false
+		}
+		return strings.TrimSpace(obj.Script) != "" || strings.TrimSpace(obj.Code) != ""
+	}
+	var arr []json.RawMessage
+	if json.Unmarshal(raw, &arr) == nil {
+		for _, item := range arr {
+			if featureEnabled(item) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func activeToolBindingCount(raw json.RawMessage) int {
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return 0
+	}
+	var bindings map[string]struct {
+		Enabled bool            `json:"enabled"`
+		Code    string          `json:"code"`
+		Form    json.RawMessage `json:"form"`
+	}
+	if json.Unmarshal(raw, &bindings) != nil {
+		return 0
+	}
+	count := 0
+	for _, b := range bindings {
+		if b.Enabled && (strings.TrimSpace(b.Code) != "" || len(strings.TrimSpace(string(b.Form))) > 2) {
+			count++
+		}
+	}
+	return count
+}
+
+func activeTavernHelperScripts(raw json.RawMessage) (int, bool) {
+	count := 0
+	seen := false
+	var list []struct {
+		Enabled bool   `json:"enabled"`
+		Content string `json:"content"`
+	}
+	if json.Unmarshal(raw, &list) == nil {
+		seen = true
+		for _, s := range list {
+			if s.Enabled && strings.TrimSpace(s.Content) != "" {
+				count++
+			}
+		}
+		return count, seen
+	}
+	var obj struct {
+		Scripts json.RawMessage `json:"scripts"`
+	}
+	if json.Unmarshal(raw, &obj) == nil && len(obj.Scripts) > 0 {
+		seen = true
+		if json.Unmarshal(obj.Scripts, &list) == nil {
+			for _, s := range list {
+				if s.Enabled && strings.TrimSpace(s.Content) != "" {
+					count++
+				}
+			}
+		}
+	}
+	return count, seen
 }
 
 func detectPresetRequestScripts(exts map[string]json.RawMessage) (bool, string) {
