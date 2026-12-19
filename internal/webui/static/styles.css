@@ -3613,3 +3613,17 @@ body {
   max-height: 120px;
   overflow: auto;
 }
+
+/* Preset compatibility report */
+.preset-compat-report {
+  margin-top: 6px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 180, 70, 0.28);
+  background: rgba(255, 170, 40, 0.08);
+  font-size: 11px;
+  line-height: 1.55;
+}
+.preset-compat-title { font-weight: 600; margin-bottom: 3px; opacity: 0.9; }
+.preset-compat-line { opacity: 0.82; }
+.preset-compat-mapped { margin-top: 5px; font-size: 11px; opacity: 0.65; }

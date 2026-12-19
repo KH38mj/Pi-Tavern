@@ -153,6 +153,15 @@ func TestPresetSlot100001DualRegexDeterministicRandomAndPostHistory(t *testing.T
 	if parsed.Sampling.MaxTokens == nil || *parsed.Sampling.MaxTokens != 4096 || parsed.Sampling.FrequencyPenalty == nil || *parsed.Sampling.FrequencyPenalty != 0.25 {
 		t.Fatalf("preset sampling did not parse max_tokens/penalty: %+v", parsed.Sampling)
 	}
+	joinedWarnings := strings.Join(append(parsed.Compatibility.SamplingWarnings, parsed.Compatibility.ScriptWarnings...), " | ")
+	for _, want := range []string{"top_k", "min_p", "FinalRequestProcessing"} {
+		if !strings.Contains(joinedWarnings, want) {
+			t.Fatalf("compatibility report missing %q: %s", want, joinedWarnings)
+		}
+	}
+	if !strings.Contains(strings.Join(parsed.Compatibility.SamplingMapped, ","), "top_p") {
+		t.Fatalf("compatibility report should list mapped sampling fields: %+v", parsed.Compatibility)
+	}
 
 	if _, err := st.UpsertParsedPreset(ctx, parsed); err != nil {
 		t.Fatalf("UpsertParsedPreset: %v", err)

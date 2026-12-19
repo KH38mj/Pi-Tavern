@@ -36,23 +36,32 @@ type PresetSampling struct {
 	Seed              *int64   `json:"seed,omitempty"`
 }
 
+// PresetCompatibility records honest mapping gaps for a parsed preset so the
+// workbench can show what is applied and what has not been ported yet.
+type PresetCompatibility struct {
+	SamplingMapped   []string `json:"samplingMapped,omitempty"`
+	SamplingWarnings []string `json:"samplingWarnings,omitempty"`
+	ScriptWarnings   []string `json:"scriptWarnings,omitempty"`
+}
+
 // ParsedPreset holds the full topology of a SillyTavern Chat Completion preset:
 // - active slot `character_id == 100001` order,
 // - pre-history static blocks vs post-history role-preserving blocks (prefill / jailbreak tail),
 // - dual-channel preset regex scripts (`extensions.regex_scripts` + `extensions.SPreset.RegexBinding.regexes`),
 // - request-script detection badge (`SPreset.FinalRequestProcessing`, `tavern_helper`, `LittleWhiteBox`).
 type ParsedPreset struct {
-	Name             string         `json:"name"`
-	Builtin          bool           `json:"builtin,omitempty"`
-	Description      string         `json:"description,omitempty"`
-	Temperature      float64        `json:"temperature"`
-	StylePrompt      string         `json:"stylePrompt"` // Rendered Pre-History enabled blocks for backward compatibility
-	Entries          []PresetEntry  `json:"entries"`
-	RegexScripts     []RegexRule    `json:"regexScripts,omitempty"`
-	HasRequestScript bool           `json:"hasRequestScript,omitempty"`
-	ScriptHint       string         `json:"scriptHint,omitempty"`
-	Sampling         PresetSampling `json:"sampling,omitempty"`
-	PromptCount      int            `json:"promptCount"`
+	Name             string              `json:"name"`
+	Builtin          bool                `json:"builtin,omitempty"`
+	Description      string              `json:"description,omitempty"`
+	Temperature      float64             `json:"temperature"`
+	StylePrompt      string              `json:"stylePrompt"` // Rendered Pre-History enabled blocks for backward compatibility
+	Entries          []PresetEntry       `json:"entries"`
+	RegexScripts     []RegexRule         `json:"regexScripts,omitempty"`
+	HasRequestScript bool                `json:"hasRequestScript,omitempty"`
+	ScriptHint       string              `json:"scriptHint,omitempty"`
+	Sampling         PresetSampling      `json:"sampling,omitempty"`
+	Compatibility    PresetCompatibility `json:"compatibility,omitempty"`
+	PromptCount      int                 `json:"promptCount"`
 }
 
 var presetBuiltinMarkers = map[string]bool{
@@ -277,6 +286,7 @@ func ParsePresetBytes(raw []byte, fallbackName string) (*ParsedPreset, error) {
 		HasRequestScript: hasScript,
 		ScriptHint:       scriptHint,
 		Sampling:         parsePresetSampling(obj),
+		Compatibility:    buildPresetCompatibility(obj, decoded.Extensions),
 		PromptCount:      enabledCount,
 	}
 	out.StylePrompt = RenderPreHistoryPrompt(entries)
@@ -456,6 +466,66 @@ func extractPresetRegexRules(exts map[string]json.RawMessage) []RegexRule {
 	return merged
 }
 
+func buildPresetCompatibility(obj map[string]any, exts map[string]json.RawMessage) PresetCompatibility {
+	var report PresetCompatibility
+	if obj != nil {
+		if samplingFloat(obj, "top_p", "topP") != nil {
+			report.SamplingMapped = append(report.SamplingMapped, "top_p")
+		}
+		if samplingFloat(obj, "frequency_penalty", "freq_pen", "frequencyPenalty") != nil {
+			report.SamplingMapped = append(report.SamplingMapped, "frequency_penalty")
+		}
+		if samplingFloat(obj, "presence_penalty", "presence_pen", "presencePenalty") != nil {
+			report.SamplingMapped = append(report.SamplingMapped, "presence_penalty")
+		}
+		if samplingInt(obj, "openai_max_tokens", "max_tokens", "maxTokens", "max_new_tokens") != nil {
+			report.SamplingMapped = append(report.SamplingMapped, "max_tokens")
+		}
+		if samplingStrings(obj, "stop", "stop_sequences", "stopSequences") != nil {
+			report.SamplingMapped = append(report.SamplingMapped, "stop")
+		}
+		if samplingInt64(obj, "seed") != nil {
+			report.SamplingMapped = append(report.SamplingMapped, "seed")
+		}
+		if samplingInt(obj, "top_k", "topK") != nil {
+			report.SamplingWarnings = append(report.SamplingWarnings, "top_k 仅在 Gemini 协议生效；OpenAI 兼容端点未发送，避免严格接口报 400")
+		}
+		if samplingFloat(obj, "min_p", "minP") != nil {
+			report.SamplingWarnings = append(report.SamplingWarnings, "min_p 当前未映射到上游请求")
+		}
+		if samplingFloat(obj, "repetition_penalty", "rep_pen", "repetitionPenalty") != nil {
+			report.SamplingWarnings = append(report.SamplingWarnings, "repetition_penalty 当前未映射到上游请求")
+		}
+		for _, key := range []string{"top_a", "tfs", "typical_p", "typical"} {
+			if samplingFloat(obj, key) != nil {
+				report.SamplingWarnings = append(report.SamplingWarnings, key+" 当前未映射到上游请求")
+			}
+		}
+	}
+	if rawSP, ok := exts["SPreset"]; ok && len(rawSP) > 0 {
+		sp := string(rawSP)
+		if strings.Contains(sp, "FinalRequestProcessing") {
+			report.ScriptWarnings = append(report.ScriptWarnings, "SPreset FinalRequestProcessing 请求改写脚本：尚未执行，仅保留提示词拓扑与正则")
+		}
+		if strings.Contains(sp, "ChatSquash") {
+			report.ScriptWarnings = append(report.ScriptWarnings, "SPreset ChatSquash 对话压缩：尚未执行")
+		}
+		if strings.Contains(sp, "ToolBindings") {
+			report.ScriptWarnings = append(report.ScriptWarnings, "SPreset ToolBindings 工具绑定：尚未并入宿主工具表")
+		}
+		if strings.Contains(sp, "OutputPreprocessing") {
+			report.ScriptWarnings = append(report.ScriptWarnings, "SPreset OutputPreprocessing 输出预处理：尚未执行")
+		}
+	}
+	if rawTH, ok := exts["tavern_helper"]; ok && strings.Contains(string(rawTH), "\"scripts\"") && len(rawTH) > 512 {
+		report.ScriptWarnings = append(report.ScriptWarnings, "TavernHelper 预设脚本：尚未在生成请求中执行")
+	}
+	if rawLWB, ok := exts["LittleWhiteBox"]; ok && len(rawLWB) > 256 {
+		report.ScriptWarnings = append(report.ScriptWarnings, "小白X 任务脚本：尚未在生成请求中执行")
+	}
+	return report
+}
+
 func detectPresetRequestScripts(exts map[string]json.RawMessage) (bool, string) {
 	if len(exts) == 0 {
 		return false, ""
@@ -473,7 +543,7 @@ func detectPresetRequestScripts(exts map[string]json.RawMessage) (bool, string) 
 	if len(kinds) == 0 {
 		return false, ""
 	}
-	return true, "检测到原预设附带前端脚本（" + strings.Join(kinds, " / ") + "），已自动挂载其提示词拓扑与清洗正则，工具编排由 Pi-Tavern Agent 内核接管"
+	return true, "检测到原预设附带前端脚本（" + strings.Join(kinds, " / ") + "）：已挂载提示词拓扑与清洗正则，请求/工具脚本本体尚未执行"
 }
 
 // BuiltinAgentPresets provides 3 out-of-the-box pure Agent writing presets so collaborators

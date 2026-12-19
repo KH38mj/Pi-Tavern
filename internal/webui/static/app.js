@@ -2436,10 +2436,21 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         bar.replaceChildren();
         const statText = `前置文风 ${enabledPre} 条 · 后置破冰 ${enabledPost} 条` + (rxCount ? ` · 挂载清洗正则 ${rxCount} 条` : '');
         bar.append(node('span', '', found.description ? `${found.description}（${statText}）` : statText));
+        const compat = found.compatibility || {};
+        const warnings = [...(compat.samplingWarnings || []), ...(compat.scriptWarnings || [])];
         if (found.hasRequestScript && found.scriptHint) {
-          const badge = node('span', 'preset-script-badge', '⚡ 含脚本层 · 已自动兼容');
+          const badge = node('span', 'preset-script-badge', warnings.length ? '⚠ 含未执行脚本层' : '⚡ 含脚本层');
           badge.title = found.scriptHint;
           bar.append(badge);
+        }
+        if (warnings.length) {
+          const report = node('div', 'preset-compat-report');
+          report.append(node('div', 'preset-compat-title', '兼容报告（以下能力尚未映射，未静默启用）'));
+          for (const warning of warnings) report.append(node('div', 'preset-compat-line', `• ${warning}`));
+          bar.append(report);
+        }
+        if (compat.samplingMapped?.length) {
+          bar.append(node('div', 'preset-compat-mapped', `已映射采样参数：${compat.samplingMapped.join(' / ')}`));
         }
       }
       if (drawer && !drawer.hidden) {

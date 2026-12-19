@@ -209,6 +209,7 @@ func (s *Store) migrate() error {
 	_, _ = s.db.Exec(`ALTER TABLE presets ADD COLUMN has_script INTEGER NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE presets ADD COLUMN script_hint TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE presets ADD COLUMN sampling_json TEXT NOT NULL DEFAULT '{}'`)
+	_, _ = s.db.Exec(`ALTER TABLE presets ADD COLUMN compat_json TEXT NOT NULL DEFAULT '{}'`)
 	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN source_session_id TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN source_turn_id INTEGER NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0`)
@@ -1249,17 +1250,18 @@ func (s *Store) ForkSession(ctx context.Context, newID, srcSessionID string, upT
 }
 
 type SavedPreset struct {
-	Name             string              `json:"name"`
-	Builtin          bool                `json:"builtin,omitempty"`
-	Description      string              `json:"description,omitempty"`
-	StylePrompt      string              `json:"stylePrompt"`
-	Temperature      float64             `json:"temperature"`
-	Entries          []card.PresetEntry  `json:"entries,omitempty"`
-	RegexScripts     []card.RegexRule    `json:"regexScripts,omitempty"`
-	HasRequestScript bool                `json:"hasRequestScript,omitempty"`
-	ScriptHint       string              `json:"scriptHint,omitempty"`
-	Sampling         card.PresetSampling `json:"sampling,omitempty"`
-	UpdatedAt        int64               `json:"updatedAt"`
+	Name             string                   `json:"name"`
+	Builtin          bool                     `json:"builtin,omitempty"`
+	Description      string                   `json:"description,omitempty"`
+	StylePrompt      string                   `json:"stylePrompt"`
+	Temperature      float64                  `json:"temperature"`
+	Entries          []card.PresetEntry       `json:"entries,omitempty"`
+	RegexScripts     []card.RegexRule         `json:"regexScripts,omitempty"`
+	HasRequestScript bool                     `json:"hasRequestScript,omitempty"`
+	ScriptHint       string                   `json:"scriptHint,omitempty"`
+	Sampling         card.PresetSampling      `json:"sampling,omitempty"`
+	Compatibility    card.PresetCompatibility `json:"compatibility,omitempty"`
+	UpdatedAt        int64                    `json:"updatedAt"`
 }
 
 func (s *Store) UpsertPreset(ctx context.Context, name, stylePrompt string, temp float64) (*SavedPreset, error) {
@@ -1299,9 +1301,13 @@ func (s *Store) UpsertParsedPreset(ctx context.Context, parsed *card.ParsedPrese
 	if len(samplingBytes) == 0 || string(samplingBytes) == "null" {
 		samplingBytes = []byte("{}")
 	}
+	compatBytes, _ := json.Marshal(parsed.Compatibility)
+	if len(compatBytes) == 0 || string(compatBytes) == "null" {
+		compatBytes = []byte("{}")
+	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO presets (name, style_prompt, temperature, entries_json, regex_json, has_script, script_hint, sampling_json, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO presets (name, style_prompt, temperature, entries_json, regex_json, has_script, script_hint, sampling_json, compat_json, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(name) DO UPDATE SET
 			style_prompt=excluded.style_prompt,
 			temperature=excluded.temperature,
@@ -1310,8 +1316,9 @@ func (s *Store) UpsertParsedPreset(ctx context.Context, parsed *card.ParsedPrese
 			has_script=excluded.has_script,
 			script_hint=excluded.script_hint,
 			sampling_json=excluded.sampling_json,
+			compat_json=excluded.compat_json,
 			updated_at=excluded.updated_at
-	`, parsed.Name, style, temp, string(entriesBytes), string(regexBytes), hasScriptInt, parsed.ScriptHint, string(samplingBytes), now)
+	`, parsed.Name, style, temp, string(entriesBytes), string(regexBytes), hasScriptInt, parsed.ScriptHint, string(samplingBytes), string(compatBytes), now)
 	if err != nil {
 		return nil, err
 	}
@@ -1326,6 +1333,7 @@ func (s *Store) UpsertParsedPreset(ctx context.Context, parsed *card.ParsedPrese
 		HasRequestScript: parsed.HasRequestScript,
 		ScriptHint:       parsed.ScriptHint,
 		Sampling:         parsed.Sampling,
+		Compatibility:    parsed.Compatibility,
 		UpdatedAt:        now,
 	}, nil
 }
@@ -1345,6 +1353,7 @@ func (s *Store) UpdatePresetEntries(ctx context.Context, name string, entries []
 		HasRequestScript: existing.HasRequestScript,
 		ScriptHint:       existing.ScriptHint,
 		Sampling:         existing.Sampling,
+		Compatibility:    existing.Compatibility,
 	})
 }
 
@@ -1367,7 +1376,7 @@ func (s *Store) GetPreset(ctx context.Context, name string) (*SavedPreset, error
 
 func (s *Store) ListPresets(ctx context.Context) ([]SavedPreset, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT name, style_prompt, temperature, entries_json, regex_json, has_script, script_hint, sampling_json, updated_at
+		SELECT name, style_prompt, temperature, entries_json, regex_json, has_script, script_hint, sampling_json, compat_json, updated_at
 		FROM presets ORDER BY updated_at DESC
 	`)
 	if err != nil {
@@ -1383,13 +1392,17 @@ func (s *Store) ListPresets(ctx context.Context) ([]SavedPreset, error) {
 			entriesJSON  string
 			regexJSON    string
 			samplingJSON string
+			compatJSON   string
 			hasScript    int
 		)
-		if err := rows.Scan(&p.Name, &p.StylePrompt, &p.Temperature, &entriesJSON, &regexJSON, &hasScript, &p.ScriptHint, &samplingJSON, &p.UpdatedAt); err != nil {
+		if err := rows.Scan(&p.Name, &p.StylePrompt, &p.Temperature, &entriesJSON, &regexJSON, &hasScript, &p.ScriptHint, &samplingJSON, &compatJSON, &p.UpdatedAt); err != nil {
 			return nil, err
 		}
 		if samplingJSON != "" && samplingJSON != "{}" {
 			_ = json.Unmarshal([]byte(samplingJSON), &p.Sampling)
+		}
+		if compatJSON != "" && compatJSON != "{}" {
+			_ = json.Unmarshal([]byte(compatJSON), &p.Compatibility)
 		}
 		if entriesJSON != "" && entriesJSON != "[]" {
 			_ = json.Unmarshal([]byte(entriesJSON), &p.Entries)
@@ -1416,13 +1429,14 @@ func (s *Store) ListPresets(ctx context.Context) ([]SavedPreset, error) {
 			out = append(out, custom)
 		} else {
 			out = append(out, SavedPreset{
-				Name:        bp.Name,
-				Builtin:     true,
-				Description: bp.Description,
-				StylePrompt: bp.StylePrompt,
-				Temperature: bp.Temperature,
-				Entries:     bp.Entries,
-				Sampling:    bp.Sampling,
+				Name:          bp.Name,
+				Builtin:       true,
+				Description:   bp.Description,
+				StylePrompt:   bp.StylePrompt,
+				Temperature:   bp.Temperature,
+				Entries:       bp.Entries,
+				Sampling:      bp.Sampling,
+				Compatibility: bp.Compatibility,
 			})
 		}
 	}
