@@ -91,6 +91,10 @@ func TestOutputPreprocessingExecutesInEngineAndPersistsAcrossStore(t *testing.T)
 		},
 		"extensions": map[string]any{
 			"SPreset": map[string]any{
+				"FinalRequestProcessing": map[string]any{
+					"enabled": true,
+					"script":  `({ request }) => { request.messages.push({ role: "system", content: "REQ_INJECTED" }); return request; }`,
+				},
 				"OutputPreprocessing": map[string]any{
 					"enabled": true,
 					"script":  `({ buffer, final, state = {} }) => ({ output: buffer.toUpperCase(), hold: "", state })`,
@@ -102,8 +106,8 @@ func TestOutputPreprocessingExecutesInEngineAndPersistsAcrossStore(t *testing.T)
 	if err != nil {
 		t.Fatalf("ParsePresetBytes: %v", err)
 	}
-	if parsed.Scripts.OutputPreprocessing == "" {
-		t.Fatalf("output preprocessing script did not survive parsing: %+v", parsed.Scripts)
+	if parsed.Scripts.OutputPreprocessing == "" || parsed.Scripts.FinalRequestProcessing == "" {
+		t.Fatalf("preset scripts did not survive parsing: %+v", parsed.Scripts)
 	}
 	if _, err := st.UpsertParsedPreset(ctx, parsed); err != nil {
 		t.Fatalf("UpsertParsedPreset: %v", err)
@@ -141,11 +145,49 @@ func TestOutputPreprocessingExecutesInEngineAndPersistsAcrossStore(t *testing.T)
 	if gotReq == "" {
 		t.Fatalf("mock upstream never received request")
 	}
+	if !strings.Contains(gotReq, "REQ_INJECTED") {
+		t.Fatalf("FinalRequestProcessing script did not rewrite upstream request: %s", gotReq)
+	}
 	if deltaText.String() != "HELLO WORLD" {
 		t.Fatalf("expected preset output preprocessing applied to stream, got %q", deltaText.String())
 	}
 	turns, _ := st.ListTurns(ctx, sess.ID)
 	if len(turns) == 0 || !strings.Contains(turns[len(turns)-1].Content, "HELLO WORLD") {
 		t.Fatalf("persisted turn did not get processed text: %+v", turns)
+	}
+}
+
+func TestPresetRequestProcessorRewritesAndFallsBackOnHostError(t *testing.T) {
+	msgs := []chatMsg{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: "hello"},
+	}
+	proc, err := newPresetRequestProcessor(`({ request }) => {
+		const ctx = window.SillyTavern.getContext();
+		request.messages.push({ role: "system", content: "INJECTED:" + ctx.name2 });
+		return request;
+	}`)
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	next, changed, err := proc.Process(msgs, "m", "user", "char", "sess", nil)
+	if err != nil || !changed || len(next) != 3 {
+		t.Fatalf("request script did not rewrite: err=%v changed=%v next=%+v", err, changed, next)
+	}
+	if next[2].Role != "system" || next[2].Content != "INJECTED:char" {
+		t.Fatalf("unexpected rewritten message: %+v", next[2])
+	}
+
+	bad, err := newPresetRequestProcessor(`({ request }) => { return SillyTavern.getContext().missing.deep.value; }`)
+	if err != nil {
+		t.Fatalf("compile bad: %v", err)
+	}
+	orig := append([]chatMsg(nil), msgs...)
+	unchanged, changed, err := bad.Process(orig, "m", "user", "char", "sess", nil)
+	if err == nil {
+		t.Fatalf("expected host-dependent script to return an error so caller falls back")
+	}
+	if changed || len(unchanged) != len(orig) || unchanged[1].Content != "hello" {
+		t.Fatalf("fallback must keep original request intact: changed=%v msgs=%+v", changed, unchanged)
 	}
 }

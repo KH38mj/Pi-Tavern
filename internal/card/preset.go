@@ -53,6 +53,7 @@ type PresetCompatibility struct {
 type PresetScripts struct {
 	OutputPreprocessing     string `json:"outputPreprocessing,omitempty"`
 	OutputToolCallFormatter string `json:"outputToolCallFormatter,omitempty"`
+	FinalRequestProcessing  string `json:"finalRequestProcessing,omitempty"`
 }
 
 type ParsedPreset struct {
@@ -517,7 +518,7 @@ func buildPresetCompatibility(obj map[string]any, exts map[string]json.RawMessag
 		var sp map[string]json.RawMessage
 		if json.Unmarshal(rawSP, &sp) == nil {
 			if featureEnabled(sp["FinalRequestProcessing"]) {
-				report.ScriptWarnings = append(report.ScriptWarnings, "SPreset FinalRequestProcessing 请求改写脚本（已启用）：尚未执行，仅保留提示词拓扑与正则")
+				report.ScriptWarnings = append(report.ScriptWarnings, "SPreset FinalRequestProcessing 请求改写脚本（已启用）：依赖宿主上下文的脚本可能回退原请求")
 			}
 			if objectEnabled(sp["ChatSquash"]) {
 				report.ScriptWarnings = append(report.ScriptWarnings, "SPreset ChatSquash 对话压缩（已启用）：尚未执行")
@@ -542,7 +543,7 @@ func buildPresetCompatibility(obj map[string]any, exts map[string]json.RawMessag
 		// Legacy shape: plain function source string stored directly under the feature key.
 		raw := strings.TrimSpace(string(rawSP))
 		if !strings.HasPrefix(raw, "{") && strings.Contains(raw, "FinalRequestProcessing") {
-			report.ScriptWarnings = append(report.ScriptWarnings, "SPreset FinalRequestProcessing 请求改写脚本（已启用）：尚未执行，仅保留提示词拓扑与正则")
+			report.ScriptWarnings = append(report.ScriptWarnings, "SPreset FinalRequestProcessing 请求改写脚本（已启用）：依赖宿主上下文的脚本可能回退原请求")
 		}
 	}
 	if rawTH, ok := exts["tavern_helper"]; ok && len(rawTH) > 0 {
@@ -685,6 +686,13 @@ func extractPresetScripts(exts map[string]json.RawMessage) PresetScripts {
 	var sp map[string]json.RawMessage
 	if json.Unmarshal(rawSP, &sp) != nil {
 		return out
+	}
+	var frp struct {
+		Enabled bool   `json:"enabled"`
+		Script  string `json:"script"`
+	}
+	if json.Unmarshal(sp["FinalRequestProcessing"], &frp) == nil && frp.Enabled && strings.TrimSpace(frp.Script) != "" {
+		out.FinalRequestProcessing = frp.Script
 	}
 	var op struct {
 		Enabled           bool   `json:"enabled"`

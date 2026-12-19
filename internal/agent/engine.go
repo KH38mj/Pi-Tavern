@@ -531,6 +531,30 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 	}
 	msgs = applyDepthInjections(msgs, depthInjects, cfg.EnableZhuyinCodec)
 	msgs = applyPresetPostEntries(msgs, &dynamicContextBlock, activePreset, sessionID, macroEnv, evalCtx, cfg.EnableZhuyinCodec)
+	if activePreset != nil && strings.TrimSpace(activePreset.Scripts.FinalRequestProcessing) != "" {
+		reqProc, reqErr := newPresetRequestProcessor(activePreset.Scripts.FinalRequestProcessing)
+		if reqErr != nil {
+			tr := TraceRecord{ToolName: "preset_request_script", Title: "请求改写脚本编译失败 · 已回退原请求", Detail: reqErr.Error()}
+			traces = append(traces, tr)
+			emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+		} else if reqProc != nil {
+			var tools []map[string]any
+			if useTools {
+				tools = openAIToolDefs()
+			}
+			nextMsgs, changed, pErr := reqProc.Process(msgs, model, cfg.UserName, parsedCard.Summary.Name, sessionID, tools)
+			if pErr != nil {
+				tr := TraceRecord{ToolName: "preset_request_script", Title: "请求改写脚本执行失败 · 已回退原请求", Detail: pErr.Error()}
+				traces = append(traces, tr)
+				emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+			} else if changed {
+				msgs = nextMsgs
+				tr := TraceRecord{ToolName: "preset_request_script", Title: "请求改写脚本已执行 · 已更新本次请求"}
+				traces = append(traces, tr)
+				emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+			}
+		}
+	}
 
 	if usePi {
 		err = e.runTurnViaPiRPC(ctx, cfg, model, sess, isScratch, parsedCard, promptTurns, coldCutIdx, sysPrompt, dynamicContextBlock, msgs, &currVarsJSON, &varsDirty, &traces, &finalBuilder, lastUserMsg, outputScript, emit)
