@@ -45,11 +45,13 @@ func canonicalToolSpecs() []toolSpec {
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"action":   map[string]any{"type": "string", "enum": []string{"search", "save", "forget"}},
-					"query":    map[string]any{"type": "string", "description": "search 时的查询词"},
-					"category": map[string]any{"type": "string", "description": "save 时的分类，如 promise / event / fact"},
-					"content":  map[string]any{"type": "string", "description": "save 时要记住的一句话事实"},
-					"id":       map[string]any{"type": "integer", "description": "forget 时要移除的长期记忆编号"},
+					"action":     map[string]any{"type": "string", "enum": []string{"search", "save", "forget"}},
+					"query":      map[string]any{"type": "string", "description": "search 时的查询词"},
+					"category":   map[string]any{"type": "string", "description": "save 时的分类，如 promise / event / fact"},
+					"content":    map[string]any{"type": "string", "description": "save 时要记住的一句话事实"},
+					"importance": map[string]any{"type": "integer", "description": "可选：重要度 1-100（默认 50），影响召回排序"},
+					"confidence": map[string]any{"type": "number", "description": "可选：置信度 0-1（默认 0.8）"},
+					"id":         map[string]any{"type": "integer", "description": "forget 时要移除的长期记忆编号"},
 				},
 				"required": []string{"action"},
 			},

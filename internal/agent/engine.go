@@ -1548,11 +1548,13 @@ func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *
 
 	case "memory_store":
 		var args struct {
-			Action   string `json:"action"`
-			Query    string `json:"query"`
-			Category string `json:"category"`
-			Content  string `json:"content"`
-			ID       int64  `json:"id"`
+			Action     string  `json:"action"`
+			Query      string  `json:"query"`
+			Category   string  `json:"category"`
+			Content    string  `json:"content"`
+			Importance int     `json:"importance"`
+			Confidence float64 `json:"confidence"`
+			ID         int64   `json:"id"`
 		}
 		_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
 		if strings.EqualFold(args.Action, "save") && strings.TrimSpace(args.Content) != "" {
@@ -1567,7 +1569,7 @@ func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *
 			if len(allTurns) > 0 {
 				sourceTurnID = allTurns[len(allTurns)-1].ID
 			}
-			item, err := e.store.AddMemoryWithSource(ctx, cardID, args.Category, strings.TrimSpace(args.Content), sessionID, sourceTurnID)
+			item, err := e.store.AddMemoryWithMeta(ctx, cardID, args.Category, strings.TrimSpace(args.Content), sessionID, sourceTurnID, args.Importance, args.Confidence)
 			if err != nil {
 				return "保存记忆失败: " + err.Error(), TraceRecord{ToolName: "memory_store", Title: "保存记忆失败", Detail: err.Error()}, ""
 			}

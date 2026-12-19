@@ -120,6 +120,8 @@ func (s *Store) migrate() error {
 		content TEXT NOT NULL,
 		source_session_id TEXT NOT NULL DEFAULT '',
 		source_turn_id INTEGER NOT NULL DEFAULT 0,
+		importance INTEGER NOT NULL DEFAULT 50,
+		confidence REAL NOT NULL DEFAULT 0.8,
 		created_at INTEGER NOT NULL,
 		updated_at INTEGER NOT NULL DEFAULT 0
 	);
@@ -215,6 +217,8 @@ func (s *Store) migrate() error {
 	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN source_session_id TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN source_turn_id INTEGER NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN importance INTEGER NOT NULL DEFAULT 50`)
+	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN confidence REAL NOT NULL DEFAULT 0.8`)
 	return nil
 }
 
@@ -657,14 +661,16 @@ func (s *Store) SaveSettings(ctx context.Context, next AppSettings) (AppSettings
 }
 
 type MemoryItem struct {
-	ID              int64  `json:"id"`
-	CardID          string `json:"cardId"`
-	Category        string `json:"category"`
-	Content         string `json:"content"`
-	SourceSessionID string `json:"sourceSessionId,omitempty"`
-	SourceTurnID    int64  `json:"sourceTurnId,omitempty"`
-	CreatedAt       int64  `json:"createdAt"`
-	UpdatedAt       int64  `json:"updatedAt,omitempty"`
+	ID              int64   `json:"id"`
+	CardID          string  `json:"cardId"`
+	Category        string  `json:"category"`
+	Content         string  `json:"content"`
+	SourceSessionID string  `json:"sourceSessionId,omitempty"`
+	SourceTurnID    int64   `json:"sourceTurnId,omitempty"`
+	Importance      int     `json:"importance,omitempty"`
+	Confidence      float64 `json:"confidence,omitempty"`
+	CreatedAt       int64   `json:"createdAt"`
+	UpdatedAt       int64   `json:"updatedAt,omitempty"`
 }
 
 // AddMemory preserves the original card-scoped API while routing through the
@@ -676,6 +682,31 @@ func (s *Store) AddMemory(ctx context.Context, cardID, category, content string)
 // AddMemoryWithSource saves one long-term memory. Saving an identical fact for
 // the same card updates its category/provenance instead of creating duplicates.
 func (s *Store) AddMemoryWithSource(ctx context.Context, cardID, category, content, sourceSessionID string, sourceTurnID int64) (*MemoryItem, error) {
+	return s.addMemory(ctx, cardID, category, content, sourceSessionID, sourceTurnID, 50, 0.8, false)
+}
+
+// AddMemoryWithMeta saves a memory with explicit importance (1..100) and
+// confidence (0..1). On duplicate content it updates the metadata too.
+func (s *Store) AddMemoryWithMeta(ctx context.Context, cardID, category, content, sourceSessionID string, sourceTurnID int64, importance int, confidence float64) (*MemoryItem, error) {
+	if importance <= 0 {
+		importance = 50
+	}
+	if importance > 100 {
+		importance = 100
+	}
+	if confidence < 0 {
+		confidence = 0
+	}
+	if confidence > 1 {
+		confidence = 1
+	}
+	if confidence == 0 {
+		confidence = 0.8
+	}
+	return s.addMemory(ctx, cardID, category, content, sourceSessionID, sourceTurnID, importance, confidence, true)
+}
+
+func (s *Store) addMemory(ctx context.Context, cardID, category, content, sourceSessionID string, sourceTurnID int64, importance int, confidence float64, setMeta bool) (*MemoryItem, error) {
 	content = strings.TrimSpace(content)
 	if category == "" {
 		category = "story"
@@ -683,13 +714,17 @@ func (s *Store) AddMemoryWithSource(ctx context.Context, cardID, category, conte
 	now := time.Now().UnixMilli()
 	var existing MemoryItem
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, card_id, category, content, source_session_id, source_turn_id, created_at, updated_at
+		SELECT id, card_id, category, content, source_session_id, source_turn_id, importance, confidence, created_at, updated_at
 		FROM memories WHERE card_id = ? AND content = ? ORDER BY id ASC LIMIT 1
-	`, cardID, content).Scan(&existing.ID, &existing.CardID, &existing.Category, &existing.Content, &existing.SourceSessionID, &existing.SourceTurnID, &existing.CreatedAt, &existing.UpdatedAt)
+	`, cardID, content).Scan(&existing.ID, &existing.CardID, &existing.Category, &existing.Content, &existing.SourceSessionID, &existing.SourceTurnID, &existing.Importance, &existing.Confidence, &existing.CreatedAt, &existing.UpdatedAt)
 	if err == nil {
+		if setMeta {
+			existing.Importance = importance
+			existing.Confidence = confidence
+		}
 		_, _ = s.db.ExecContext(ctx, `
-			UPDATE memories SET category = ?, source_session_id = ?, source_turn_id = ?, updated_at = ? WHERE id = ?
-		`, category, sourceSessionID, sourceTurnID, now, existing.ID)
+			UPDATE memories SET category = ?, source_session_id = ?, source_turn_id = ?, importance = ?, confidence = ?, updated_at = ? WHERE id = ?
+		`, category, sourceSessionID, sourceTurnID, existing.Importance, existing.Confidence, now, existing.ID)
 		existing.Category = category
 		existing.SourceSessionID = sourceSessionID
 		existing.SourceTurnID = sourceTurnID
@@ -697,16 +732,17 @@ func (s *Store) AddMemoryWithSource(ctx context.Context, cardID, category, conte
 		return &existing, nil
 	}
 	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO memories (card_id, category, content, source_session_id, source_turn_id, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
-	`, cardID, category, content, sourceSessionID, sourceTurnID, now, now)
+		INSERT INTO memories (card_id, category, content, source_session_id, source_turn_id, importance, confidence, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, cardID, category, content, sourceSessionID, sourceTurnID, importance, confidence, now, now)
 	if err != nil {
 		return nil, err
 	}
 	id, _ := res.LastInsertId()
 	return &MemoryItem{
 		ID: id, CardID: cardID, Category: category, Content: content,
-		SourceSessionID: sourceSessionID, SourceTurnID: sourceTurnID, CreatedAt: now, UpdatedAt: now,
+		SourceSessionID: sourceSessionID, SourceTurnID: sourceTurnID,
+		Importance: importance, Confidence: confidence, CreatedAt: now, UpdatedAt: now,
 	}, nil
 }
 
@@ -717,7 +753,7 @@ func (s *Store) SearchMemories(ctx context.Context, cardID, query string, limit 
 	query = strings.TrimSpace(query)
 	if query == "" {
 		rows, err := s.db.QueryContext(ctx, `
-			SELECT id, card_id, category, content, source_session_id, source_turn_id, created_at, updated_at
+			SELECT id, card_id, category, content, source_session_id, source_turn_id, importance, confidence, created_at, updated_at
 			FROM memories WHERE card_id = ? ORDER BY id DESC LIMIT ?
 		`, cardID, limit)
 		if err != nil {
@@ -727,7 +763,7 @@ func (s *Store) SearchMemories(ctx context.Context, cardID, query string, limit 
 		out := make([]MemoryItem, 0, limit)
 		for rows.Next() {
 			var m MemoryItem
-			if err := rows.Scan(&m.ID, &m.CardID, &m.Category, &m.Content, &m.SourceSessionID, &m.SourceTurnID, &m.CreatedAt, &m.UpdatedAt); err != nil {
+			if err := rows.Scan(&m.ID, &m.CardID, &m.Category, &m.Content, &m.SourceSessionID, &m.SourceTurnID, &m.Importance, &m.Confidence, &m.CreatedAt, &m.UpdatedAt); err != nil {
 				return nil, err
 			}
 			out = append(out, m)
@@ -737,7 +773,7 @@ func (s *Store) SearchMemories(ctx context.Context, cardID, query string, limit 
 	// Relevance-scored retrieval in Go: exact phrase > term hits > CJK bigram overlap.
 	// This keeps Chinese multi-keyword recall working without requiring an FTS tokenizer.
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, card_id, category, content, source_session_id, source_turn_id, created_at, updated_at
+		SELECT id, card_id, category, content, source_session_id, source_turn_id, importance, confidence, created_at, updated_at
 		FROM memories WHERE card_id = ? ORDER BY id DESC
 	`, cardID)
 	if err != nil {
@@ -747,7 +783,7 @@ func (s *Store) SearchMemories(ctx context.Context, cardID, query string, limit 
 	var all []MemoryItem
 	for rows.Next() {
 		var m MemoryItem
-		if err := rows.Scan(&m.ID, &m.CardID, &m.Category, &m.Content, &m.SourceSessionID, &m.SourceTurnID, &m.CreatedAt, &m.UpdatedAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.CardID, &m.Category, &m.Content, &m.SourceSessionID, &m.SourceTurnID, &m.Importance, &m.Confidence, &m.CreatedAt, &m.UpdatedAt); err != nil {
 			return nil, err
 		}
 		all = append(all, m)
@@ -787,6 +823,15 @@ func (s *Store) SearchMemories(ctx context.Context, cardID, query string, limit 
 			}
 		}
 		if score > 0 {
+			// Importance/confidence gently break ties without overriding lexical relevance.
+			imp := m.Importance
+			if imp <= 0 {
+				imp = 50
+			}
+			score += imp / 25
+			if m.Confidence > 0 {
+				score += int(m.Confidence * 2)
+			}
 			ranked = append(ranked, scored{item: m, score: score})
 		}
 	}

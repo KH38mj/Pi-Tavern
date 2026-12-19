@@ -73,3 +73,31 @@ func TestSearchMemoriesRanksMultiKeywordAndChineseBigrams(t *testing.T) {
 		t.Fatalf("expected multi-term hit first, got %+v err=%v", items2, err)
 	}
 }
+
+func TestMemoryMetaPersistsAndDuplicateUpdatesMeta(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "memmeta.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	item, err := st.AddMemoryWithMeta(ctx, "card_meta", "fact", "钥匙藏在钟楼地下", "s1", 7, 88, 0.45)
+	if err != nil {
+		t.Fatalf("AddMemoryWithMeta: %v", err)
+	}
+	if item.Importance != 88 || item.Confidence != 0.45 {
+		t.Fatalf("importance/confidence not saved: %+v", item)
+	}
+	// Default writer on duplicate must preserve existing importance/confidence.
+	dup, err := st.AddMemoryWithSource(ctx, "card_meta", "promise", "钥匙藏在钟楼地下", "s2", 9)
+	if err != nil {
+		t.Fatalf("AddMemoryWithSource duplicate: %v", err)
+	}
+	if dup.ID != item.ID || dup.Importance != 88 || dup.Confidence != 0.45 || dup.Category != "promise" {
+		t.Fatalf("duplicate update lost metadata: %+v", dup)
+	}
+	mems, err := st.SearchMemories(ctx, "card_meta", "钟楼钥匙", 5)
+	if err != nil || len(mems) != 1 || mems[0].Importance != 88 {
+		t.Fatalf("SearchMemories meta missing: %+v err=%v", mems, err)
+	}
+}

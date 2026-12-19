@@ -1883,6 +1883,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         const item = node('div', 'mem-longterm-item');
         const meta = node('div', 'mem-longterm-meta');
         meta.append(node('span', '', `#${m.id} · ${m.category || 'story'}`));
+        if (m.importance || m.confidence) meta.append(node('span', '', `重要度 ${m.importance ?? 50} · 置信 ${Math.round((m.confidence ?? 0.8) * 100)}%`));
         if (m.sourceSessionId) meta.append(node('span', '', `来源 ${String(m.sourceSessionId).slice(0, 14)}${m.sourceTurnId ? ` · 回合 #${m.sourceTurnId}` : ''}`));
         if (m.updatedAt) meta.append(node('span', '', new Date(m.updatedAt).toLocaleString()));
         const content = node('div', 'mem-longterm-content', m.content || '');
