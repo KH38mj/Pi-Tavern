@@ -1922,7 +1922,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       if (!box) return;
       box.replaceChildren();
       if (!active || !varsLedger.length) { box.textContent = '暂无账本记录'; return; }
-      const sourceLabels = { agent_tool: 'Agent 工具', mvu: 'MVU 结算', agent_tool_mvu: 'Agent + MVU', manual: '手动编辑', bridge: '桥接脚本', command: '聊天指令', swipe_switch: 'Swipe 切换', swipe_replace: 'Swipe 改写', runtime: '运行时' };
+      const sourceLabels = { agent_tool: 'Agent 工具', mvu: 'MVU 结算', agent_tool_mvu: 'Agent + MVU', manual: '手动编辑', bridge: '桥接脚本', command: '聊天指令', swipe_switch: 'Swipe 切换', swipe_replace: 'Swipe 改写', ledger_rollback: '账本回滚', runtime: '运行时' };
       const frag = document.createDocumentFragment();
       for (const ev of varsLedger) {
         const item = node('div', 'vars-ledger-item');
@@ -1932,7 +1932,24 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         if (ev.reason) item.append(node('div', 'vars-ledger-reason', ev.reason));
         let patchText = ev.patchJson || '';
         try { patchText = JSON.stringify(JSON.parse(patchText), null, 2); } catch {}
-        item.append(head, node('pre', 'vars-ledger-patch', patchText || '{}'));
+        const rollback = button('撤销此步（回到变更前）', async () => {
+          if (!active) return;
+          const session = active;
+          try {
+            const res = await api('sessions/vars/rollback', { sessionId: session.id, eventId: ev.id, useAfter: false });
+            if (active !== session) return;
+            if (res?.varsJson) {
+              active.varsJson = res.varsJson;
+              prevVars = currVars;
+              try { currVars = objectJSON(res.varsJson); } catch {}
+              diff();
+            }
+            loadVarsLedger();
+            showToast(`已撤销变量账本 #${ev.id}，并记录回滚审计`);
+          } catch (err) { showToast(`回滚失败：${err.message}`); }
+        });
+        rollback.classList.add('vars-ledger-rollback');
+        item.append(head, node('pre', 'vars-ledger-patch', patchText || '{}'), rollback);
         frag.append(item);
       }
       box.append(frag);

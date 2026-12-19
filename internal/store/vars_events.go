@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"time"
@@ -131,6 +132,54 @@ func appendEphemeralVariableEventLocked(entry *ephemeralEntry, sessionID string,
 		CreatedAt:  time.Now().UnixMilli(),
 	}
 	entry.varEvents = append(entry.varEvents, ev)
+}
+
+// RollbackVariableEvent restores the session's vars to the snapshot recorded
+// before or after one ledger event and appends a new audited rollback event.
+func (s *Store) RollbackVariableEvent(ctx context.Context, sessionID string, eventID int64, useAfter bool) (*VariableEvent, string, error) {
+	sess, err := s.GetSession(ctx, sessionID)
+	if err != nil {
+		return nil, "", err
+	}
+	events, err := s.ListVariableEvents(ctx, sessionID, 5000)
+	if err != nil {
+		return nil, "", err
+	}
+	var target *VariableEvent
+	for i := range events {
+		if events[i].ID == eventID {
+			target = &events[i]
+			break
+		}
+	}
+	if target == nil {
+		return nil, "", fmt.Errorf("未找到变量账本事件 #%d", eventID)
+	}
+	nextVars := target.BeforeJSON
+	if useAfter {
+		nextVars = target.AfterJSON
+	}
+	if strings.TrimSpace(nextVars) == "" {
+		nextVars = "{}"
+	}
+	var probe map[string]any
+	if err := json.Unmarshal([]byte(nextVars), &probe); err != nil {
+		return nil, "", fmt.Errorf("账本快照不是合法 JSON 对象: %w", err)
+	}
+	if err := s.UpdateSessionVars(ctx, sessionID, nextVars); err != nil {
+		return nil, "", err
+	}
+	ev, err := s.RecordVariableEvent(ctx, VariableEvent{
+		SessionID:  sessionID,
+		Source:     "ledger_rollback",
+		Reason:     fmt.Sprintf("rollback event #%d (%s)", eventID, map[bool]string{true: "after", false: "before"}[useAfter]),
+		BeforeJSON: sess.VarsJSON,
+		AfterJSON:  nextVars,
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	return ev, nextVars, nil
 }
 
 // ListVariableEvents returns the newest events first.

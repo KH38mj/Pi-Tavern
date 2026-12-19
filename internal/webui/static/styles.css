@@ -3627,3 +3627,13 @@ body {
 .preset-compat-title { font-weight: 600; margin-bottom: 3px; opacity: 0.9; }
 .preset-compat-line { opacity: 0.82; }
 .preset-compat-mapped { margin-top: 5px; font-size: 11px; opacity: 0.65; }
+.vars-ledger-rollback {
+  margin-top: 5px;
+  padding: 3px 8px;
+  font-size: 11px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}

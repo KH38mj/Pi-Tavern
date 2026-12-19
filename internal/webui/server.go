@@ -1088,6 +1088,25 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"events": events})
 	})
 
+	mux.HandleFunc("POST /api/sessions/vars/rollback", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			SessionID string `json:"sessionId"`
+			EventID   int64  `json:"eventId"`
+			UseAfter  bool   `json:"useAfter"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.SessionID) == "" || req.EventID <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing sessionId or eventId"})
+			return
+		}
+		ev, nextVars, err := st.RollbackVariableEvent(r.Context(), strings.TrimSpace(req.SessionID), req.EventID, req.UseAfter)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		sess, _ := st.GetSession(r.Context(), req.SessionID)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "event": ev, "varsJson": nextVars, "session": sess})
+	})
+
 	mux.HandleFunc("GET /api/memories", func(w http.ResponseWriter, r *http.Request) {
 		sessionID := strings.TrimSpace(r.URL.Query().Get("sessionId"))
 		if sessionID == "" {

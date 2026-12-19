@@ -186,3 +186,67 @@ func TestEphemeralSwipeRecordsLedgerInMemoryOnly(t *testing.T) {
 		t.Fatalf("ephemeral swipe event leaked into SQLite (%d rows)", count)
 	}
 }
+
+func TestRollbackVariableEventRestoresSnapshotAndAudits(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "vars_rollback.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	sess, err := st.CreateSession(ctx, "s_rollback", ScratchCardID, "回滚测试", "", `{"gold":1,"items":["key"]}`)
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	ev, err := st.RecordVariableEvent(ctx, VariableEvent{
+		SessionID:  sess.ID,
+		Source:     "agent_tool",
+		Reason:     "spend gold",
+		BeforeJSON: `{"gold":1,"items":["key"]}`,
+		AfterJSON:  `{"gold":0,"items":["key","map"]}`,
+	})
+	if err != nil || ev == nil {
+		t.Fatalf("RecordVariableEvent: %v %+v", err, ev)
+	}
+	if err := st.UpdateSessionVars(ctx, sess.ID, `{"gold":0,"items":["key","map"]}`); err != nil {
+		t.Fatalf("UpdateSessionVars: %v", err)
+	}
+	undo, vars, err := st.RollbackVariableEvent(ctx, sess.ID, ev.ID, false)
+	if err != nil || undo == nil || undo.Source != "ledger_rollback" || !strings.Contains(vars, `"gold":1`) || strings.Contains(vars, `"map"`) {
+		t.Fatalf("rollback before failed: vars=%s ev=%+v err=%v", vars, undo, err)
+	}
+	got, _ := st.GetSession(ctx, sess.ID)
+	if !strings.Contains(got.VarsJSON, `"gold":1`) || strings.Contains(got.VarsJSON, `"map"`) {
+		t.Fatalf("session state not restored: %s", got.VarsJSON)
+	}
+	events, _ := st.ListVariableEvents(ctx, sess.ID, 10)
+	if len(events) != 2 || events[0].Source != "ledger_rollback" || events[0].Reason == "" {
+		t.Fatalf("rollback event not audited: %+v", events)
+	}
+}
+
+func TestRollbackEphemeralVariableEventStaysInMemory(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "vars_rollback_eph.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	sess, err := st.CreateEphemeralSession(ctx, "tmp_rollback", ScratchCardID, ScratchActiveName, "无痕回滚", "", `{"hp":10}`, "")
+	if err != nil {
+		t.Fatalf("CreateEphemeralSession: %v", err)
+	}
+	ev, err := st.RecordVariableEvent(ctx, VariableEvent{SessionID: sess.ID, Source: "bridge", BeforeJSON: `{"hp":10}`, AfterJSON: `{"hp":5}`})
+	if err != nil || ev == nil {
+		t.Fatalf("Record ephemeral: %v %+v", err, ev)
+	}
+	_ = st.UpdateSessionVars(ctx, sess.ID, `{"hp":5}`)
+	undo, vars, err := st.RollbackVariableEvent(ctx, sess.ID, ev.ID, false)
+	if err != nil || undo == nil || vars != `{"hp":10}` {
+		t.Fatalf("ephemeral rollback failed: vars=%s ev=%+v err=%v", vars, undo, err)
+	}
+	var count int
+	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM session_var_events WHERE session_id = ?`, sess.ID).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("ephemeral rollback leaked rows: count=%d err=%v", count, err)
+	}
+}
