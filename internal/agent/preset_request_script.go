@@ -39,7 +39,8 @@ func newPresetRequestProcessor(script string) (*presetRequestProcessor, error) {
 	_ = rt.Set("window", window)
 	_ = rt.Set("SillyTavern", silly)
 	_ = rt.Set("TavernHelper", rt.NewObject())
-	value, err := rt.RunString("(" + script + ")")
+	expr := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(script), ";"))
+	value, err := rt.RunString("(" + expr + ")")
 	if err != nil {
 		return nil, fmt.Errorf("编译请求改写脚本失败: %w", err)
 	}

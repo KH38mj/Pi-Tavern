@@ -220,6 +220,21 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 		}
 		samplingCopy := activePreset.Sampling
 		cfg.Sampling = &samplingCopy
+		if cs := activePreset.Scripts.ChatSquash; cs != nil && cs.Enabled && cs.EnableStopString && strings.TrimSpace(cs.StopString) != "" {
+			stops := []string{strings.TrimSpace(cs.StopString)}
+			var parsedStops []string
+			if json.Unmarshal([]byte(cs.StopString), &parsedStops) == nil && len(parsedStops) > 0 {
+				stops = parsedStops
+			}
+			existing := append([]string(nil), samplingCopy.Stop...)
+			for _, stop := range stops {
+				if strings.TrimSpace(stop) != "" {
+					existing = append(existing, stop)
+				}
+			}
+			samplingCopy.Stop = existing
+			cfg.Sampling = &samplingCopy
+		}
 		if len(activePreset.RegexScripts) > 0 {
 			mergedRx := make([]card.RegexRule, 0, len(parsedCard.RegexScripts)+len(activePreset.RegexScripts))
 			mergedRx = append(mergedRx, parsedCard.RegexScripts...)
@@ -515,6 +530,23 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 			role = "user"
 		}
 		msgs = append(msgs, chatMsg{Role: role, Content: cleaned, Images: turnImgs})
+	}
+	if activePreset != nil && activePreset.Scripts.ChatSquash != nil && activePreset.Scripts.ChatSquash.Enabled {
+		nextMsgs, merged, skipped, sqErr := applyPresetChatSquash(msgs, activePreset.Scripts.ChatSquash, macroEnv)
+		if sqErr != nil {
+			tr := TraceRecord{ToolName: "preset_chat_squash", Title: "ChatSquash 执行失败 · 已保留原历史", Detail: sqErr.Error()}
+			traces = append(traces, tr)
+			emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+		} else if skipped {
+			tr := TraceRecord{ToolName: "preset_chat_squash", Title: "ChatSquash 已跳过 · 历史含图片以保留多模态附件"}
+			traces = append(traces, tr)
+			emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+		} else if merged > 0 {
+			msgs = nextMsgs
+			tr := TraceRecord{ToolName: "preset_chat_squash", Title: fmt.Sprintf("ChatSquash 对话压缩已执行 · 合并 %d 条历史", merged)}
+			traces = append(traces, tr)
+			emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+		}
 	}
 	if strings.TrimSpace(dynamicContextBlock) != "" {
 		tailBlock := dynamicContextBlock

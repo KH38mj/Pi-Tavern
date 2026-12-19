@@ -59,11 +59,33 @@ type PresetToolBinding struct {
 	Code        string `json:"code"`
 }
 
+type PresetChatSquash struct {
+	Enabled                  bool   `json:"enabled"`
+	SeparateChatHistory      bool   `json:"separateChatHistory,omitempty"`
+	ParseClewd               bool   `json:"parseClewd,omitempty"`
+	Role                     string `json:"role,omitempty"`
+	StopString               string `json:"stopString,omitempty"`
+	UserPrefix               string `json:"userPrefix,omitempty"`
+	UserSuffix               string `json:"userSuffix,omitempty"`
+	CharPrefix               string `json:"charPrefix,omitempty"`
+	CharSuffix               string `json:"charSuffix,omitempty"`
+	PrefixSystem             string `json:"prefixSystem,omitempty"`
+	SuffixSystem             string `json:"suffixSystem,omitempty"`
+	EnableSquashedSeparator  bool   `json:"enableSquashedSeparator,omitempty"`
+	SquashedSeparatorRegex   bool   `json:"squashedSeparatorRegex,omitempty"`
+	SquashedSeparatorString  string `json:"squashedSeparatorString,omitempty"`
+	SquashedPostScriptEnable bool   `json:"squashedPostScriptEnable,omitempty"`
+	SquashedPostScript       string `json:"squashedPostScript,omitempty"`
+	UserRoleSystem           bool   `json:"userRoleSystem,omitempty"`
+	EnableStopString         bool   `json:"enableStopString,omitempty"`
+}
+
 type PresetScripts struct {
 	OutputPreprocessing     string              `json:"outputPreprocessing,omitempty"`
 	OutputToolCallFormatter string              `json:"outputToolCallFormatter,omitempty"`
 	FinalRequestProcessing  string              `json:"finalRequestProcessing,omitempty"`
 	ToolBindings            []PresetToolBinding `json:"toolBindings,omitempty"`
+	ChatSquash              *PresetChatSquash   `json:"chatSquash,omitempty"`
 }
 
 type ParsedPreset struct {
@@ -530,8 +552,16 @@ func buildPresetCompatibility(obj map[string]any, exts map[string]json.RawMessag
 			if featureEnabled(sp["FinalRequestProcessing"]) {
 				report.ScriptWarnings = append(report.ScriptWarnings, "SPreset FinalRequestProcessing 请求改写脚本（已启用）：依赖宿主上下文的脚本可能回退原请求")
 			}
-			if objectEnabled(sp["ChatSquash"]) {
-				report.ScriptWarnings = append(report.ScriptWarnings, "SPreset ChatSquash 对话压缩（已启用）：尚未执行")
+			if cs := parsePresetChatSquashRaw(sp["ChatSquash"]); cs != nil && cs.Enabled {
+				if cs.SeparateChatHistory {
+					report.ScriptWarnings = append(report.ScriptWarnings, "SPreset ChatSquash separate_chat_history=true 尚未支持：按合并压缩模式处理")
+				}
+				if cs.ParseClewd {
+					report.ScriptWarnings = append(report.ScriptWarnings, "SPreset ChatSquash parse_clewd=true 尚未模拟：按原消息内容压缩")
+				}
+				if cs.SquashedSeparatorRegex {
+					report.ScriptWarnings = append(report.ScriptWarnings, "SPreset ChatSquash squashed_separator_regex=true 尚未支持：按字面分隔符处理")
+				}
 			}
 			var op struct {
 				Enabled           bool `json:"enabled"`
@@ -701,6 +731,9 @@ func extractPresetScripts(exts map[string]json.RawMessage) PresetScripts {
 	if json.Unmarshal(sp["FinalRequestProcessing"], &frp) == nil && frp.Enabled && strings.TrimSpace(frp.Script) != "" {
 		out.FinalRequestProcessing = frp.Script
 	}
+	if cs := parsePresetChatSquashRaw(sp["ChatSquash"]); cs != nil {
+		out.ChatSquash = cs
+	}
 	if rawTB, ok := sp["ToolBindings"]; ok && len(strings.TrimSpace(string(rawTB))) > 0 {
 		var bindings map[string]json.RawMessage
 		if json.Unmarshal(rawTB, &bindings) == nil {
@@ -760,6 +793,43 @@ func extractPresetScripts(exts map[string]json.RawMessage) PresetScripts {
 		}
 	}
 	return out
+}
+
+func parsePresetChatSquashRaw(raw json.RawMessage) *PresetChatSquash {
+	if len(strings.TrimSpace(string(raw))) == 0 || strings.TrimSpace(string(raw)) == "null" {
+		return nil
+	}
+	var cs struct {
+		Enabled                  bool   `json:"enabled"`
+		SeparateChatHistory      bool   `json:"separate_chat_history"`
+		ParseClewd               bool   `json:"parse_clewd"`
+		Role                     string `json:"role"`
+		StopString               string `json:"stop_string"`
+		UserPrefix               string `json:"user_prefix"`
+		UserSuffix               string `json:"user_suffix"`
+		CharPrefix               string `json:"char_prefix"`
+		CharSuffix               string `json:"char_suffix"`
+		PrefixSystem             string `json:"prefix_system"`
+		SuffixSystem             string `json:"suffix_system"`
+		EnableSquashedSeparator  bool   `json:"enable_squashed_separator"`
+		SquashedSeparatorRegex   bool   `json:"squashed_separator_regex"`
+		SquashedSeparatorString  string `json:"squashed_separator_string"`
+		SquashedPostScriptEnable bool   `json:"squashed_post_script_enable"`
+		SquashedPostScript       string `json:"squashed_post_script"`
+		UserRoleSystem           bool   `json:"user_role_system"`
+		EnableStopString         bool   `json:"enable_stop_string"`
+	}
+	if json.Unmarshal(raw, &cs) != nil || !cs.Enabled {
+		return nil
+	}
+	return &PresetChatSquash{
+		Enabled: cs.Enabled, SeparateChatHistory: cs.SeparateChatHistory, ParseClewd: cs.ParseClewd,
+		Role: cs.Role, StopString: cs.StopString, UserPrefix: cs.UserPrefix, UserSuffix: cs.UserSuffix,
+		CharPrefix: cs.CharPrefix, CharSuffix: cs.CharSuffix, PrefixSystem: cs.PrefixSystem, SuffixSystem: cs.SuffixSystem,
+		EnableSquashedSeparator: cs.EnableSquashedSeparator, SquashedSeparatorRegex: cs.SquashedSeparatorRegex,
+		SquashedSeparatorString: cs.SquashedSeparatorString, SquashedPostScriptEnable: cs.SquashedPostScriptEnable,
+		SquashedPostScript: cs.SquashedPostScript, UserRoleSystem: cs.UserRoleSystem, EnableStopString: cs.EnableStopString,
+	}
 }
 
 func detectPresetRequestScripts(exts map[string]json.RawMessage) (bool, string) {
