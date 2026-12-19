@@ -1266,7 +1266,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       const varsJson = JSON.stringify(next);
       varsBusy = $('btnApplyVars').disabled = true;
       try {
-        await api('sessions/vars', { sessionId: id, varsJson });
+        await api('sessions/vars', { sessionId: id, varsJson, source: 'manual' });
         if (active?.id !== id) return;
         active.varsJson = varsJson;
         prevVars = currVars;
@@ -2856,7 +2856,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         currVars = d.vars;
         diff(e.source);
         run(async () => {
-          await api('sessions/vars', { sessionId: reqSessionId, varsJson });
+          await api('sessions/vars', { sessionId: reqSessionId, varsJson, source: 'bridge' });
           ack(d.vars);
         });
         return;
@@ -3026,7 +3026,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
           currVars = next;
           diff();
           run(async () => {
-            await api('sessions/vars', { sessionId: reqSessionId, varsJson });
+            await api('sessions/vars', { sessionId: reqSessionId, varsJson, source: 'command' });
             ack(mSetVar[2]);
           });
           return;

@@ -123,10 +123,10 @@ func TestEngineStreamingWithToolLoop(t *testing.T) {
 	}
 
 	var (
-		gotText    strings.Builder
-		gotTraces  []string
-		gotVars    string
-		gotCache   float64
+		gotText   strings.Builder
+		gotTraces []string
+		gotVars   string
+		gotCache  float64
 	)
 	err = eng.RunTurn(context.Background(), sess.ID, "", false, func(ev StreamEvent) {
 		switch ev.Type {
@@ -155,6 +155,13 @@ func TestEngineStreamingWithToolLoop(t *testing.T) {
 	}
 	if gotCache < 97.9 {
 		t.Fatalf("expected ~98%% cache ratio, got %.2f", gotCache)
+	}
+	events, err := st.ListVariableEvents(context.Background(), sess.ID, 10)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("expected one variable ledger event after update_vars, got %+v err=%v", events, err)
+	}
+	if events[0].Source != "agent_tool" || !strings.Contains(events[0].BeforeJSON, "1200") || !strings.Contains(events[0].AfterJSON, "880") || !strings.Contains(events[0].PatchJSON, "880") {
+		t.Fatalf("unexpected variable ledger event: %+v", events[0])
 	}
 
 	// Verify sidecar GenerateRaw works without mutating session turns
@@ -496,6 +503,3 @@ func TestMagicContextEnginePrefixFlashbackAndMVUAvoidance(t *testing.T) {
 		t.Fatalf("expected recall_history tool to be exposed when cold turns exist, got: %s", turnReq)
 	}
 }
-
-
-

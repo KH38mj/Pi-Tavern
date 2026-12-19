@@ -649,6 +649,15 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 	if err != nil {
 		return err
 	}
+	if currVarsJSON != preVarsJSON {
+		_, _ = e.store.RecordVariableEvent(ctx, store.VariableEvent{
+			SessionID:  sessionID,
+			TurnID:     saved.ID,
+			Source:     inferVariableChangeSource(traces),
+			BeforeJSON: preVarsJSON,
+			AfterJSON:  currVarsJSON,
+		})
+	}
 	if commitVars != "" {
 		emit(StreamEvent{Type: "vars_updated", VarsJSON: currVarsJSON})
 	}
@@ -659,6 +668,28 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 	}
 	emit(StreamEvent{Type: "done", Turn: saved})
 	return nil
+}
+
+func inferVariableChangeSource(traces []TraceRecord) string {
+	hasTool, hasMVU := false, false
+	for _, tr := range traces {
+		switch tr.ToolName {
+		case "update_vars":
+			hasTool = true
+		case "mvu_settle":
+			hasMVU = true
+		}
+	}
+	switch {
+	case hasTool && hasMVU:
+		return "agent_tool+mvu"
+	case hasTool:
+		return "agent_tool"
+	case hasMVU:
+		return "mvu"
+	default:
+		return "runtime"
+	}
 }
 
 // FetchModels queries /models (OpenAI) or /v1beta/models (Gemini) so users never have to hand-type model IDs.

@@ -139,6 +139,19 @@ func (s *Store) migrate() error {
 		updated_at INTEGER NOT NULL
 	);
 
+	CREATE TABLE IF NOT EXISTS session_var_events (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		session_id TEXT NOT NULL,
+		turn_id INTEGER NOT NULL DEFAULT 0,
+		source TEXT NOT NULL DEFAULT '',
+		reason TEXT NOT NULL DEFAULT '',
+		patch_json TEXT NOT NULL DEFAULT '',
+		before_json TEXT NOT NULL DEFAULT '{}',
+		after_json TEXT NOT NULL DEFAULT '{}',
+		created_at INTEGER NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_var_events_session ON session_var_events(session_id, id);
+
 	CREATE TABLE IF NOT EXISTS session_chapters (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		session_id TEXT NOT NULL,
@@ -463,6 +476,7 @@ func (s *Store) DeleteSession(ctx context.Context, sessionID string) error {
 		return s.deleteEphemeralSession(sessionID)
 	}
 	_, _ = s.db.ExecContext(ctx, `DELETE FROM turns WHERE session_id = ?`, sessionID)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM session_var_events WHERE session_id = ?`, sessionID)
 	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, sessionID)
 	return err
 }

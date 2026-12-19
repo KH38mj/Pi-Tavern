@@ -1039,16 +1039,53 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		var req struct {
 			SessionID string `json:"sessionId"`
 			VarsJSON  string `json:"varsJson"`
+			Source    string `json:"source"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.SessionID == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid payload"})
 			return
 		}
+		beforeJSON := ""
+		if cur, gErr := st.GetSession(r.Context(), req.SessionID); gErr == nil && cur != nil {
+			beforeJSON = cur.VarsJSON
+		}
 		if err := st.UpdateSessionVars(r.Context(), req.SessionID, req.VarsJSON); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
+		source := strings.TrimSpace(req.Source)
+		if source == "" {
+			source = "manual"
+		}
+		if beforeJSON != "" {
+			_, _ = st.RecordVariableEvent(r.Context(), store.VariableEvent{
+				SessionID:  req.SessionID,
+				Source:     source,
+				BeforeJSON: beforeJSON,
+				AfterJSON:  req.VarsJSON,
+			})
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("GET /api/sessions/vars/events", func(w http.ResponseWriter, r *http.Request) {
+		sessionID := strings.TrimSpace(r.URL.Query().Get("sessionId"))
+		if sessionID == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing sessionId"})
+			return
+		}
+		limit := 50
+		if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+			if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 && parsed <= 200 {
+				limit = parsed
+			}
+		}
+		events, err := st.ListVariableEvents(r.Context(), sessionID, limit)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"events": events})
 	})
 
 	mux.HandleFunc("DELETE /api/sessions", func(w http.ResponseWriter, r *http.Request) {

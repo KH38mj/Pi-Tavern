@@ -32,6 +32,7 @@ type ephemeralEntry struct {
 	wiStateJSON string
 	turns       []Turn
 	chapters    []SessionChapter
+	varEvents   []VariableEvent
 }
 
 func (s *Store) ensureEphemeralLocked() {
@@ -596,6 +597,14 @@ func (s *Store) forkEphemeralSession(newID, srcSessionID string, upToTurnID int6
 		cp.EndTurnID = turnIDMap[ch.EndTurnID]
 		next.chapters = append(next.chapters, cp)
 	}
+	for _, ev := range src.varEvents {
+		cp := ev
+		cp.SessionID = newID
+		if mapped, ok := turnIDMap[ev.TurnID]; ok {
+			cp.TurnID = mapped
+		}
+		next.varEvents = append(next.varEvents, cp)
+	}
 	s.ephSessions[newID] = next
 	return cloneSession(next.session), nil
 }
@@ -623,6 +632,7 @@ func (s *Store) ResetEphemeralSessionWithSwipes(_ context.Context, sessionID str
 	}
 	entry.turns = entry.turns[:0]
 	entry.chapters = nil
+	entry.varEvents = nil
 	if strings.TrimSpace(initialVarsJSON) == "" {
 		initialVarsJSON = "{}"
 	}
