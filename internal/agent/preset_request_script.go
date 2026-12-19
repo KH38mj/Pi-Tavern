@@ -99,6 +99,21 @@ func (p *presetRequestProcessor) Process(msgs []chatMsg, model, userName, charNa
 	if err != nil {
 		return msgs, false, err
 	}
+	if res != nil {
+		if promise, ok := res.Export().(*goja.Promise); ok {
+			switch promise.State() {
+			case goja.PromiseStateFulfilled:
+				res = promise.Result()
+			case goja.PromiseStateRejected:
+				if r := promise.Result(); r != nil {
+					return msgs, false, fmt.Errorf("异步请求改写脚本驳回: %v", r)
+				}
+				return msgs, false, fmt.Errorf("异步请求改写脚本驳回")
+			default:
+				return msgs, false, fmt.Errorf("异步请求改写脚本返回未完成的 Promise")
+			}
+		}
+	}
 	if res == nil || goja.IsUndefined(res) || goja.IsNull(res) {
 		return msgs, false, nil
 	}
