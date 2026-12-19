@@ -68,3 +68,18 @@ func TestPresetSamplingNilIsNoOp(t *testing.T) {
 		t.Fatalf("nil sampling mutated payload: %+v", chat)
 	}
 }
+
+func TestPresetSamplingRandomSeedSentinelIsOmitted(t *testing.T) {
+	// Real SillyTavern presets almost universally store seed=-1 to mean "random".
+	sampling := &card.PresetSampling{TopP: f64(0.95), Seed: i64(-1)}
+	chat := map[string]any{}
+	applyPresetSamplingOpenAI(chat, sampling, false)
+	if _, ok := chat["seed"]; ok {
+		t.Fatalf("seed=-1 random sentinel must not be sent to OpenAI-compatible endpoints: %+v", chat)
+	}
+	gemini := map[string]any{}
+	applyPresetSamplingGemini(gemini, sampling)
+	if _, ok := gemini["seed"]; ok {
+		t.Fatalf("seed=-1 random sentinel must not be sent to Gemini: %+v", gemini)
+	}
+}

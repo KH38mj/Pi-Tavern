@@ -52,6 +52,7 @@ func (e *Engine) runTurnViaPiRPC(
 	traces *[]TraceRecord,
 	finalBuilder *strings.Builder,
 	lastUserMsg string,
+	outputScript string,
 	emit func(StreamEvent),
 ) error {
 	if e.piClient == nil {
@@ -121,6 +122,18 @@ func (e *Engine) runTurnViaPiRPC(
 	)
 	if cfg.EnableZhuyinCodec {
 		decoder = gateway.NewStreamDecoder()
+	}
+	var outProc *presetOutputProcessor
+	if strings.TrimSpace(outputScript) != "" {
+		if proc, pErr := newPresetOutputProcessor(outputScript); pErr != nil {
+			tr := TraceRecord{ToolName: "preset_output_script", Title: "预输出脚本编译失败 · 已回退原文", Detail: pErr.Error()}
+			stateMu.Lock()
+			*traces = append(*traces, tr)
+			stateMu.Unlock()
+			emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+		} else {
+			outProc = proc
+		}
 	}
 
 	res, err := e.piClient.RunTurn(ctx, pirpc.TurnRequest{
@@ -219,6 +232,9 @@ func (e *Engine) runTurnViaPiRPC(
 				if decoder != nil {
 					chunk = decoder.Push(rawDelta)
 				}
+				if outProc != nil && chunk != "" {
+					chunk = outProc.Feed(chunk, false)
+				}
 				if chunk != "" {
 					finalBuilder.WriteString(chunk)
 				}
@@ -287,6 +303,21 @@ func (e *Engine) runTurnViaPiRPC(
 	stateMu.Lock()
 	if decoder != nil {
 		if tail := decoder.Flush(); tail != "" {
+			if outProc != nil {
+				tail = outProc.Feed(tail, false)
+			}
+			if tail != "" {
+				finalBuilder.WriteString(tail)
+				emit(StreamEvent{Type: "delta", Delta: tail})
+			}
+		}
+	}
+	if outProc != nil {
+		if tail := outProc.Feed("", true); tail != "" {
+			finalBuilder.WriteString(tail)
+			emit(StreamEvent{Type: "delta", Delta: tail})
+		}
+		if tail := outProc.Flush(); tail != "" {
 			finalBuilder.WriteString(tail)
 			emit(StreamEvent{Type: "delta", Delta: tail})
 		}
@@ -297,8 +328,13 @@ func (e *Engine) runTurnViaPiRPC(
 			d2 := gateway.NewStreamDecoder()
 			txt = d2.Push(txt) + d2.Flush()
 		}
-		finalBuilder.WriteString(txt)
-		emit(StreamEvent{Type: "delta", Delta: txt})
+		if outProc != nil {
+			txt = outProc.Feed(txt, true)
+		}
+		if txt != "" {
+			finalBuilder.WriteString(txt)
+			emit(StreamEvent{Type: "delta", Delta: txt})
+		}
 	}
 	stateMu.Unlock()
 

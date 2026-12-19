@@ -49,6 +49,12 @@ type PresetCompatibility struct {
 // - pre-history static blocks vs post-history role-preserving blocks (prefill / jailbreak tail),
 // - dual-channel preset regex scripts (`extensions.regex_scripts` + `extensions.SPreset.RegexBinding.regexes`),
 // - request-script detection badge (`SPreset.FinalRequestProcessing`, `tavern_helper`, `LittleWhiteBox`).
+// PresetScripts holds executable preset script bodies extracted from extensions.SPreset.
+type PresetScripts struct {
+	OutputPreprocessing     string `json:"outputPreprocessing,omitempty"`
+	OutputToolCallFormatter string `json:"outputToolCallFormatter,omitempty"`
+}
+
 type ParsedPreset struct {
 	Name             string              `json:"name"`
 	Builtin          bool                `json:"builtin,omitempty"`
@@ -61,6 +67,7 @@ type ParsedPreset struct {
 	ScriptHint       string              `json:"scriptHint,omitempty"`
 	Sampling         PresetSampling      `json:"sampling,omitempty"`
 	Compatibility    PresetCompatibility `json:"compatibility,omitempty"`
+	Scripts          PresetScripts       `json:"scripts,omitempty"`
 	PromptCount      int                 `json:"promptCount"`
 }
 
@@ -287,6 +294,7 @@ func ParsePresetBytes(raw []byte, fallbackName string) (*ParsedPreset, error) {
 		ScriptHint:       scriptHint,
 		Sampling:         parsePresetSampling(obj),
 		Compatibility:    buildPresetCompatibility(obj, decoded.Extensions),
+		Scripts:          extractPresetScripts(decoded.Extensions),
 		PromptCount:      enabledCount,
 	}
 	out.StylePrompt = RenderPreHistoryPrompt(entries)
@@ -514,9 +522,6 @@ func buildPresetCompatibility(obj map[string]any, exts map[string]json.RawMessag
 			if objectEnabled(sp["ChatSquash"]) {
 				report.ScriptWarnings = append(report.ScriptWarnings, "SPreset ChatSquash 对话压缩（已启用）：尚未执行")
 			}
-			if featureEnabled(sp["OutputPreprocessing"]) {
-				report.ScriptWarnings = append(report.ScriptWarnings, "SPreset OutputPreprocessing 输出预处理（已启用）：尚未执行")
-			}
 			if n := activeToolBindingCount(sp["ToolBindings"]); n > 0 {
 				report.ScriptWarnings = append(report.ScriptWarnings, fmt.Sprintf("SPreset ToolBindings 工具绑定（%d 个已启用）：尚未并入宿主工具表", n))
 			}
@@ -659,6 +664,36 @@ func activeTavernHelperScripts(raw json.RawMessage) (int, bool) {
 		}
 	}
 	return count, seen
+}
+
+func extractPresetScripts(exts map[string]json.RawMessage) PresetScripts {
+	var out PresetScripts
+	rawSP, ok := exts["SPreset"]
+	if !ok || len(strings.TrimSpace(string(rawSP))) == 0 {
+		return out
+	}
+	var sp map[string]json.RawMessage
+	if json.Unmarshal(rawSP, &sp) != nil {
+		return out
+	}
+	var op struct {
+		Enabled           bool   `json:"enabled"`
+		Script            string `json:"script"`
+		ConsumeToolCalls  bool   `json:"consumeToolCalls"`
+		ToolCallFormatter struct {
+			Enabled bool   `json:"enabled"`
+			Script  string `json:"script"`
+		} `json:"toolCallFormatter"`
+	}
+	if json.Unmarshal(sp["OutputPreprocessing"], &op) == nil && op.Enabled {
+		if strings.TrimSpace(op.Script) != "" {
+			out.OutputPreprocessing = op.Script
+		}
+		if op.ToolCallFormatter.Enabled && strings.TrimSpace(op.ToolCallFormatter.Script) != "" {
+			out.OutputToolCallFormatter = op.ToolCallFormatter.Script
+		}
+	}
+	return out
 }
 
 func detectPresetRequestScripts(exts map[string]json.RawMessage) (bool, string) {

@@ -209,7 +209,9 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 		parsedCard.LoreEntries = card.ApplyLoreOverrides(mergedLore, sess.LoreOverridesJSON)
 	}
 	activePreset, _ := e.store.GetPreset(ctx, cfg.ActivePresetName)
+	outputScript := ""
 	if activePreset != nil {
+		outputScript = activePreset.Scripts.OutputPreprocessing
 		if len(activePreset.Entries) > 0 {
 			cfg.StylePrompt = card.RenderPreHistoryPrompt(activePreset.Entries)
 		}
@@ -531,7 +533,7 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 	msgs = applyPresetPostEntries(msgs, &dynamicContextBlock, activePreset, sessionID, macroEnv, evalCtx, cfg.EnableZhuyinCodec)
 
 	if usePi {
-		err = e.runTurnViaPiRPC(ctx, cfg, model, sess, isScratch, parsedCard, promptTurns, coldCutIdx, sysPrompt, dynamicContextBlock, msgs, &currVarsJSON, &varsDirty, &traces, &finalBuilder, lastUserMsg, emit)
+		err = e.runTurnViaPiRPC(ctx, cfg, model, sess, isScratch, parsedCard, promptTurns, coldCutIdx, sysPrompt, dynamicContextBlock, msgs, &currVarsJSON, &varsDirty, &traces, &finalBuilder, lastUserMsg, outputScript, emit)
 		if err != nil {
 			return err
 		}
@@ -542,11 +544,24 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 			if cfg.EnableZhuyinCodec {
 				decoder = gateway.NewStreamDecoder()
 			}
+			var outProc *presetOutputProcessor
+			if strings.TrimSpace(outputScript) != "" {
+				if proc, pErr := newPresetOutputProcessor(outputScript); pErr != nil {
+					tr := TraceRecord{ToolName: "preset_output_script", Title: "预输出脚本编译失败 · 已回退原文", Detail: pErr.Error()}
+					traces = append(traces, tr)
+					emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+				} else {
+					outProc = proc
+				}
+			}
 
 			onTextDelta := func(rawDelta string) {
 				chunk := rawDelta
 				if decoder != nil {
 					chunk = decoder.Push(rawDelta)
+				}
+				if outProc != nil && chunk != "" {
+					chunk = outProc.Feed(chunk, false)
 				}
 				if chunk != "" {
 					stepBuilder.WriteString(chunk)
@@ -579,6 +594,13 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 
 			if decoder != nil {
 				if tail := decoder.Flush(); tail != "" {
+					stepBuilder.WriteString(tail)
+					finalBuilder.WriteString(tail)
+					emit(StreamEvent{Type: "delta", Delta: tail})
+				}
+			}
+			if outProc != nil {
+				if tail := outProc.Feed("", true); tail != "" {
 					stepBuilder.WriteString(tail)
 					finalBuilder.WriteString(tail)
 					emit(StreamEvent{Type: "delta", Delta: tail})
@@ -1567,7 +1589,7 @@ func applyPresetSamplingOpenAI(payload map[string]any, sampling *card.PresetSamp
 	if len(sampling.Stop) > 0 {
 		payload["stop"] = append([]string(nil), sampling.Stop...)
 	}
-	if sampling.Seed != nil {
+	if sampling.Seed != nil && *sampling.Seed >= 0 {
 		payload["seed"] = *sampling.Seed
 	}
 }
@@ -1594,7 +1616,7 @@ func applyPresetSamplingGemini(genCfg map[string]any, sampling *card.PresetSampl
 	if len(sampling.Stop) > 0 {
 		genCfg["stopSequences"] = append([]string(nil), sampling.Stop...)
 	}
-	if sampling.Seed != nil {
+	if sampling.Seed != nil && *sampling.Seed >= 0 {
 		genCfg["seed"] = *sampling.Seed
 	}
 }
