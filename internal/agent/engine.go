@@ -405,6 +405,21 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 		varsDirty    = false
 		useTools     = !isScratch || coldCutIdx > 0 || len(parsedCard.LoreEntries) > 0
 	)
+	var presetToolRuntimes []*presetToolRuntime
+	if activePreset != nil && len(activePreset.Scripts.ToolBindings) > 0 {
+		var warnings []string
+		presetToolRuntimes, warnings = compilePresetToolRuntimes(activePreset.Scripts.ToolBindings)
+		for _, warning := range warnings {
+			tr := TraceRecord{ToolName: "preset_tool_binding", Title: "预设工具绑定未装载 · 已跳过", Detail: warning}
+			traces = append(traces, tr)
+			emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+		}
+	}
+	extraToolDefs := presetToolDefs(presetToolRuntimes)
+	extraToolRuntime := presetToolRuntimeMap(presetToolRuntimes)
+	if len(extraToolDefs) > 0 {
+		useTools = true
+	}
 	dynamicContextBlock, dynamicTitles := renderDynamicWorldInfoTail(parsedCard, wiRes, macroEnv, evalCtx)
 	if len(dynamicTitles) > 0 {
 		tr := TraceRecord{
@@ -540,7 +555,7 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 		} else if reqProc != nil {
 			var tools []map[string]any
 			if useTools {
-				tools = openAIToolDefs()
+				tools = append(openAIToolDefs(), extraToolDefs...)
 			}
 			nextMsgs, changed, pErr := reqProc.Process(msgs, model, cfg.UserName, parsedCard.Summary.Name, sessionID, tools)
 			if pErr != nil {
@@ -602,17 +617,17 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 			)
 
 			if strings.EqualFold(cfg.ProviderType, "gemini") {
-				calls, promptTok, cachedTok, callErr = e.streamGeminiOnce(ctx, cfg, model, msgs, useTools, onTextDelta)
+				calls, promptTok, cachedTok, callErr = e.streamGeminiOnce(ctx, cfg, model, msgs, useTools, onTextDelta, extraToolDefs)
 			} else {
-				calls, promptTok, cachedTok, callErr = e.streamOpenAIOnce(ctx, cfg, model, msgs, useTools, onTextDelta)
+				calls, promptTok, cachedTok, callErr = e.streamOpenAIOnce(ctx, cfg, model, msgs, useTools, onTextDelta, extraToolDefs)
 				// If an OpenAI Responses-only model (e.g. gpt-6.2-astra) requires /v1/responses for function tools, switch to /responses automatically!
 				if callErr != nil && useTools && stepBuilder.Len() == 0 && strings.Contains(strings.ToLower(callErr.Error()), "/v1/responses") {
-					calls, promptTok, cachedTok, callErr = e.streamOpenAIResponsesOnce(ctx, cfg, model, msgs, true, onTextDelta)
+					calls, promptTok, cachedTok, callErr = e.streamOpenAIResponsesOnce(ctx, cfg, model, msgs, true, onTextDelta, extraToolDefs)
 				}
 				// Graceful fallback if an upstream OpenAI-compatible channel does not support tools at all
 				if callErr != nil && useTools && step == 0 && stepBuilder.Len() == 0 && isToolUnsupportedErr(callErr) {
 					useTools = false
-					calls, promptTok, cachedTok, callErr = e.streamOpenAIOnce(ctx, cfg, model, msgs, false, onTextDelta)
+					calls, promptTok, cachedTok, callErr = e.streamOpenAIOnce(ctx, cfg, model, msgs, false, onTextDelta, nil)
 				}
 			}
 
@@ -659,7 +674,7 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 				ToolCalls: calls,
 			})
 			for _, tc := range calls {
-				resText, trace, nextVars := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, currVarsJSON, lastUserMsg, cfg.UserName, tc)
+				resText, trace, nextVars := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, currVarsJSON, lastUserMsg, cfg.UserName, tc, extraToolRuntime)
 				if nextVars != "" && nextVars != currVarsJSON {
 					currVarsJSON = nextVars
 					varsDirty = true
@@ -1345,9 +1360,9 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 
 	var callErr error
 	if strings.EqualFold(cfg.ProviderType, "gemini") {
-		_, _, _, callErr = e.streamGeminiOnce(ctx, cfg, model, msgs, false, onDelta)
+		_, _, _, callErr = e.streamGeminiOnce(ctx, cfg, model, msgs, false, onDelta, nil)
 	} else {
-		_, _, _, callErr = e.streamOpenAIOnce(ctx, cfg, model, msgs, false, onDelta)
+		_, _, _, callErr = e.streamOpenAIOnce(ctx, cfg, model, msgs, false, onDelta, nil)
 	}
 	if decoder != nil {
 		out.WriteString(decoder.Flush())
@@ -1358,8 +1373,17 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 	return strings.TrimSpace(out.String()), nil
 }
 
-func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *card.ParsedCard, allTurns []store.Turn, coldCutIdx int, currVarsJSON, lastUserMsg, userName string, tc toolCall) (string, TraceRecord, string) {
+func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *card.ParsedCard, allTurns []store.Turn, coldCutIdx int, currVarsJSON, lastUserMsg, userName string, tc toolCall, extraTools ...map[string]*presetToolRuntime) (string, TraceRecord, string) {
 	name := tc.Function.Name
+	if len(extraTools) > 0 && extraTools[0] != nil {
+		if rt, ok := extraTools[0][name]; ok {
+			out, err := rt.invoke(tc.Function.Arguments)
+			if err != nil {
+				return "预设工具执行失败: " + err.Error(), TraceRecord{ToolName: name, Title: "调用预设工具失败 · " + name, Detail: err.Error()}, ""
+			}
+			return out, TraceRecord{ToolName: name, Title: "调用预设工具 · " + name, Detail: tc.Function.Arguments}, ""
+		}
+	}
 	switch name {
 	case "recall_history":
 		var args struct {
@@ -1652,6 +1676,7 @@ func (e *Engine) streamOpenAIOnce(
 	msgs []chatMsg,
 	useTools bool,
 	onDelta func(string),
+	extraTools []map[string]any,
 ) ([]toolCall, int, int, error) {
 	url := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/") + "/chat/completions"
 	payload := map[string]any{
@@ -1662,7 +1687,7 @@ func (e *Engine) streamOpenAIOnce(
 		"stream_options": map[string]any{"include_usage": true},
 	}
 	if useTools {
-		payload["tools"] = openAIToolDefs()
+		payload["tools"] = append(openAIToolDefs(), extraTools...)
 	}
 	applyPresetSamplingOpenAI(payload, cfg.Sampling, false)
 	applyOpenAIThinkingLevel(payload, model, cfg.ThinkingLevel)
@@ -1834,6 +1859,7 @@ func (e *Engine) streamGeminiOnce(
 	msgs []chatMsg,
 	useTools bool,
 	onDelta func(string),
+	extraTools []map[string]any,
 ) ([]toolCall, int, int, error) {
 	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
 	if !strings.Contains(base, "/v1beta") {
@@ -1926,8 +1952,9 @@ func (e *Engine) streamGeminiOnce(
 		}
 	}
 	if useTools {
-		decls := make([]map[string]any, 0, 3)
-		for _, td := range openAIToolDefs() {
+		allTools := append(openAIToolDefs(), extraTools...)
+		decls := make([]map[string]any, 0, len(allTools))
+		for _, td := range allTools {
 			fn := td["function"].(map[string]any)
 			decls = append(decls, fn)
 		}
@@ -2028,6 +2055,7 @@ func (e *Engine) streamOpenAIResponsesOnce(
 	msgs []chatMsg,
 	useTools bool,
 	onDelta func(string),
+	extraTools []map[string]any,
 ) ([]toolCall, int, int, error) {
 	url := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/") + "/responses"
 	var instructions string
@@ -2083,8 +2111,9 @@ func (e *Engine) streamOpenAIResponsesOnce(
 		payload["instructions"] = instructions
 	}
 	if useTools {
-		rTools := make([]map[string]any, 0, 3)
-		for _, td := range openAIToolDefs() {
+		allTools := append(openAIToolDefs(), extraTools...)
+		rTools := make([]map[string]any, 0, len(allTools))
+		for _, td := range allTools {
 			fn := td["function"].(map[string]any)
 			rTools = append(rTools, map[string]any{
 				"type":        "function",

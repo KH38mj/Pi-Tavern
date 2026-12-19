@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 )
 
@@ -50,10 +51,19 @@ type PresetCompatibility struct {
 // - dual-channel preset regex scripts (`extensions.regex_scripts` + `extensions.SPreset.RegexBinding.regexes`),
 // - request-script detection badge (`SPreset.FinalRequestProcessing`, `tavern_helper`, `LittleWhiteBox`).
 // PresetScripts holds executable preset script bodies extracted from extensions.SPreset.
+type PresetToolBinding struct {
+	UUID        string `json:"uuid,omitempty"`
+	Name        string `json:"name,omitempty"`
+	DisplayName string `json:"displayName,omitempty"`
+	Description string `json:"description,omitempty"`
+	Code        string `json:"code"`
+}
+
 type PresetScripts struct {
-	OutputPreprocessing     string `json:"outputPreprocessing,omitempty"`
-	OutputToolCallFormatter string `json:"outputToolCallFormatter,omitempty"`
-	FinalRequestProcessing  string `json:"finalRequestProcessing,omitempty"`
+	OutputPreprocessing     string              `json:"outputPreprocessing,omitempty"`
+	OutputToolCallFormatter string              `json:"outputToolCallFormatter,omitempty"`
+	FinalRequestProcessing  string              `json:"finalRequestProcessing,omitempty"`
+	ToolBindings            []PresetToolBinding `json:"toolBindings,omitempty"`
 }
 
 type ParsedPreset struct {
@@ -533,9 +543,6 @@ func buildPresetCompatibility(obj map[string]any, exts map[string]json.RawMessag
 			if json.Unmarshal(sp["OutputPreprocessing"], &op) == nil && op.Enabled && op.ToolCallFormatter.Enabled && strings.TrimSpace(op.ToolCallFormatter.Script) != "" {
 				report.ScriptWarnings = append(report.ScriptWarnings, "SPreset OutputPreprocessing.toolCallFormatter 工具调用格式化（已启用）：尚未执行")
 			}
-			if n := activeToolBindingCount(sp["ToolBindings"]); n > 0 {
-				report.ScriptWarnings = append(report.ScriptWarnings, fmt.Sprintf("SPreset ToolBindings 工具绑定（%d 个已启用）：尚未并入宿主工具表", n))
-			}
 			if activeMessageInjectionCount(sp["MessageInjections"]) > 0 {
 				report.ScriptWarnings = append(report.ScriptWarnings, "SPreset MessageInjections 消息注入（已启用）：尚未并入请求")
 			}
@@ -693,6 +700,47 @@ func extractPresetScripts(exts map[string]json.RawMessage) PresetScripts {
 	}
 	if json.Unmarshal(sp["FinalRequestProcessing"], &frp) == nil && frp.Enabled && strings.TrimSpace(frp.Script) != "" {
 		out.FinalRequestProcessing = frp.Script
+	}
+	if rawTB, ok := sp["ToolBindings"]; ok && len(strings.TrimSpace(string(rawTB))) > 0 {
+		var bindings map[string]json.RawMessage
+		if json.Unmarshal(rawTB, &bindings) == nil {
+			keys := make([]string, 0, len(bindings))
+			for k := range bindings {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, key := range keys {
+				var tb struct {
+					Enabled      bool   `json:"enabled"`
+					Code         string `json:"code"`
+					ResolvedName string `json:"resolvedName"`
+					UUID         string `json:"uuid"`
+					Form         struct {
+						Name        string `json:"name"`
+						DisplayName string `json:"displayName"`
+						Description string `json:"description"`
+					} `json:"form"`
+				}
+				if json.Unmarshal(bindings[key], &tb) != nil || !tb.Enabled || strings.TrimSpace(tb.Code) == "" {
+					continue
+				}
+				name := strings.TrimSpace(tb.ResolvedName)
+				if name == "" {
+					name = strings.TrimSpace(tb.Form.Name)
+				}
+				uuid := strings.TrimSpace(tb.UUID)
+				if uuid == "" {
+					uuid = key
+				}
+				out.ToolBindings = append(out.ToolBindings, PresetToolBinding{
+					UUID:        uuid,
+					Name:        name,
+					DisplayName: strings.TrimSpace(tb.Form.DisplayName),
+					Description: strings.TrimSpace(tb.Form.Description),
+					Code:        tb.Code,
+				})
+			}
+		}
 	}
 	var op struct {
 		Enabled           bool   `json:"enabled"`
