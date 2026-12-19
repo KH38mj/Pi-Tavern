@@ -109,6 +109,30 @@ func (s *Store) RecordVariableEvent(ctx context.Context, ev VariableEvent) (*Var
 	return &cp, nil
 }
 
+func appendEphemeralVariableEventLocked(entry *ephemeralEntry, sessionID string, turnID int64, source, reason, beforeJSON, afterJSON string) {
+	if beforeJSON == "" {
+		beforeJSON = "{}"
+	}
+	if afterJSON == "" {
+		afterJSON = "{}"
+	}
+	if beforeJSON == afterJSON {
+		return
+	}
+	ev := VariableEvent{
+		ID:         int64(len(entry.varEvents) + 1),
+		SessionID:  sessionID,
+		TurnID:     turnID,
+		Source:     source,
+		Reason:     reason,
+		PatchJSON:  BuildVariablePatch(beforeJSON, afterJSON),
+		BeforeJSON: beforeJSON,
+		AfterJSON:  afterJSON,
+		CreatedAt:  time.Now().UnixMilli(),
+	}
+	entry.varEvents = append(entry.varEvents, ev)
+}
+
 // ListVariableEvents returns the newest events first.
 func (s *Store) ListVariableEvents(ctx context.Context, sessionID string, limit int) ([]VariableEvent, error) {
 	if limit <= 0 {

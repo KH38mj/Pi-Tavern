@@ -213,6 +213,11 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 		if len(activePreset.Entries) > 0 {
 			cfg.StylePrompt = card.RenderPreHistoryPrompt(activePreset.Entries)
 		}
+		if activePreset.Temperature > 0 {
+			cfg.Temperature = activePreset.Temperature
+		}
+		samplingCopy := activePreset.Sampling
+		cfg.Sampling = &samplingCopy
 		if len(activePreset.RegexScripts) > 0 {
 			mergedRx := make([]card.RegexRule, 0, len(parsedCard.RegexScripts)+len(activePreset.RegexScripts))
 			mergedRx = append(mergedRx, parsedCard.RegexScripts...)
@@ -1479,6 +1484,65 @@ func deepMerge(dst, src map[string]any) {
 	}
 }
 
+// applyPresetSamplingOpenAI maps portable preset sampling fields onto standard
+// Chat Completions / Responses parameters. Non-standard sampler fields (top_k,
+// min_p, repetition_penalty) are intentionally left to provider-native paths
+// instead of being sent blindly to strict OpenAI-compatible endpoints.
+func applyPresetSamplingOpenAI(payload map[string]any, sampling *card.PresetSampling, responses bool) {
+	if sampling == nil {
+		return
+	}
+	if sampling.TopP != nil {
+		payload["top_p"] = *sampling.TopP
+	}
+	if sampling.FrequencyPenalty != nil {
+		payload["frequency_penalty"] = *sampling.FrequencyPenalty
+	}
+	if sampling.PresencePenalty != nil {
+		payload["presence_penalty"] = *sampling.PresencePenalty
+	}
+	if sampling.MaxTokens != nil && *sampling.MaxTokens > 0 {
+		if responses {
+			payload["max_output_tokens"] = *sampling.MaxTokens
+		} else {
+			payload["max_tokens"] = *sampling.MaxTokens
+		}
+	}
+	if len(sampling.Stop) > 0 {
+		payload["stop"] = append([]string(nil), sampling.Stop...)
+	}
+	if sampling.Seed != nil {
+		payload["seed"] = *sampling.Seed
+	}
+}
+
+func applyPresetSamplingGemini(genCfg map[string]any, sampling *card.PresetSampling) {
+	if sampling == nil {
+		return
+	}
+	if sampling.TopP != nil {
+		genCfg["topP"] = *sampling.TopP
+	}
+	if sampling.TopK != nil && *sampling.TopK > 0 {
+		genCfg["topK"] = *sampling.TopK
+	}
+	if sampling.MaxTokens != nil && *sampling.MaxTokens > 0 {
+		genCfg["maxOutputTokens"] = *sampling.MaxTokens
+	}
+	if sampling.FrequencyPenalty != nil {
+		genCfg["frequencyPenalty"] = *sampling.FrequencyPenalty
+	}
+	if sampling.PresencePenalty != nil {
+		genCfg["presencePenalty"] = *sampling.PresencePenalty
+	}
+	if len(sampling.Stop) > 0 {
+		genCfg["stopSequences"] = append([]string(nil), sampling.Stop...)
+	}
+	if sampling.Seed != nil {
+		genCfg["seed"] = *sampling.Seed
+	}
+}
+
 func (e *Engine) streamOpenAIOnce(
 	ctx context.Context,
 	cfg store.AppSettings,
@@ -1498,6 +1562,7 @@ func (e *Engine) streamOpenAIOnce(
 	if useTools {
 		payload["tools"] = openAIToolDefs()
 	}
+	applyPresetSamplingOpenAI(payload, cfg.Sampling, false)
 	applyOpenAIThinkingLevel(payload, model, cfg.ThinkingLevel)
 
 	rawBody, _ := json.Marshal(payload)
@@ -1747,6 +1812,7 @@ func (e *Engine) streamGeminiOnce(
 	genCfg := map[string]any{
 		"temperature": cfg.Temperature,
 	}
+	applyPresetSamplingGemini(genCfg, cfg.Sampling)
 	applyGeminiThinkingConfig(genCfg, model, cfg.ThinkingLevel)
 	payload := map[string]any{
 		"contents":         contents,
@@ -1928,6 +1994,7 @@ func (e *Engine) streamOpenAIResponsesOnce(
 		payload["tools"] = rTools
 	}
 
+	applyPresetSamplingOpenAI(payload, cfg.Sampling, true)
 	rawBody, _ := json.Marshal(payload)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(rawBody))
 	if err != nil {

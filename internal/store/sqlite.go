@@ -208,6 +208,7 @@ func (s *Store) migrate() error {
 	_, _ = s.db.Exec(`ALTER TABLE presets ADD COLUMN regex_json TEXT NOT NULL DEFAULT '[]'`)
 	_, _ = s.db.Exec(`ALTER TABLE presets ADD COLUMN has_script INTEGER NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE presets ADD COLUMN script_hint TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE presets ADD COLUMN sampling_json TEXT NOT NULL DEFAULT '{}'`)
 	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN source_session_id TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN source_turn_id INTEGER NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0`)
@@ -531,25 +532,26 @@ func (s *Store) RemoveWatchedDir(ctx context.Context, dirPath string) error {
 
 // AppSettings holds LLM endpoint, persona, and prompt-cache guard parameters in isolated SQLite.
 type AppSettings struct {
-	RuntimeMode          string   `json:"runtimeMode"`  // "pi_rpc" | "direct" (empty = auto)
-	ProviderType         string   `json:"providerType"` // "openai" | "gemini"
-	BaseURL              string   `json:"baseUrl"`
-	APIKey               string   `json:"apiKey,omitempty"`
-	HasAPIKey            bool     `json:"hasApiKey"`
-	DefaultModel         string   `json:"defaultModel"`
-	Models               []string `json:"models"`
-	UserName             string   `json:"userName"`
-	UserPersona          string   `json:"userPersona"`
-	StylePrompt          string   `json:"stylePrompt"`
-	ActivePresetName     string   `json:"activePresetName"`
-	ThinkingLevel        string   `json:"thinkingLevel,omitempty"` // "" | "off" | "minimal" | "low" | "medium" | "high"
-	EnableZhuyinCodec    bool     `json:"enableZhuyinCodec"`
-	Temperature          float64  `json:"temperature"`
-	ConstantLoreMaxChars int      `json:"constantLoreMaxChars"`
-	MagicContextEnabled  bool     `json:"magicContextEnabled"`
-	HotWindowTurns       int      `json:"hotWindowTurns"`
-	RollupChunkTurns     int      `json:"rollupChunkTurns"`
-	SummaryModel         string   `json:"summaryModel,omitempty"`
+	RuntimeMode          string               `json:"runtimeMode"`  // "pi_rpc" | "direct" (empty = auto)
+	ProviderType         string               `json:"providerType"` // "openai" | "gemini"
+	BaseURL              string               `json:"baseUrl"`
+	APIKey               string               `json:"apiKey,omitempty"`
+	HasAPIKey            bool                 `json:"hasApiKey"`
+	DefaultModel         string               `json:"defaultModel"`
+	Models               []string             `json:"models"`
+	UserName             string               `json:"userName"`
+	UserPersona          string               `json:"userPersona"`
+	StylePrompt          string               `json:"stylePrompt"`
+	ActivePresetName     string               `json:"activePresetName"`
+	ThinkingLevel        string               `json:"thinkingLevel,omitempty"` // "" | "off" | "minimal" | "low" | "medium" | "high"
+	EnableZhuyinCodec    bool                 `json:"enableZhuyinCodec"`
+	Temperature          float64              `json:"temperature"`
+	ConstantLoreMaxChars int                  `json:"constantLoreMaxChars"`
+	MagicContextEnabled  bool                 `json:"magicContextEnabled"`
+	HotWindowTurns       int                  `json:"hotWindowTurns"`
+	RollupChunkTurns     int                  `json:"rollupChunkTurns"`
+	SummaryModel         string               `json:"summaryModel,omitempty"`
+	Sampling             *card.PresetSampling `json:"-"`
 }
 
 func DefaultAppSettings() AppSettings {
@@ -1022,6 +1024,8 @@ func (s *Store) SwitchTurnSwipeWithSession(ctx context.Context, turnID int64, ta
 	if _, err := tx.ExecContext(ctx, `UPDATE turns SET content = ?, state_json = ? WHERE id = ?`, cand.Content, string(stateBytes), turnID); err != nil {
 		return nil, nil, err
 	}
+	beforeVars := "{}"
+	_ = tx.QueryRowContext(ctx, `SELECT COALESCE(vars_json, '{}') FROM sessions WHERE id = ?`, t.SessionID).Scan(&beforeVars)
 	now := time.Now().UnixMilli()
 	if cand.PostVarsJSON != "" && cand.PostWIStateJSON != "" {
 		_, err = tx.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, wi_state_json = ?, updated_at = ? WHERE id = ?`, cand.PostVarsJSON, cand.PostWIStateJSON, now, t.SessionID)
@@ -1036,6 +1040,18 @@ func (s *Store) SwitchTurnSwipeWithSession(ctx context.Context, turnID int64, ta
 	if err := tx.Commit(); err != nil {
 		return nil, nil, err
 	}
+	afterVars := beforeVars
+	if cand.PostVarsJSON != "" {
+		afterVars = cand.PostVarsJSON
+	}
+	_, _ = s.RecordVariableEvent(ctx, VariableEvent{
+		SessionID:  t.SessionID,
+		TurnID:     t.ID,
+		Source:     "swipe_switch",
+		Reason:     fmt.Sprintf("swipe %d", idx),
+		BeforeJSON: beforeVars,
+		AfterJSON:  afterVars,
+	})
 	t.Content = cand.Content
 	t.StateJSON = string(stateBytes)
 	sess, _ := s.GetSession(ctx, t.SessionID)
@@ -1091,6 +1107,8 @@ func (s *Store) ReplaceTurnSwipes(ctx context.Context, turnID int64, swipes []st
 	if _, err := tx.ExecContext(ctx, `UPDATE turns SET content = ?, state_json = ? WHERE id = ?`, cand.Content, string(stateBytes), turnID); err != nil {
 		return nil, nil, err
 	}
+	beforeVars := "{}"
+	_ = tx.QueryRowContext(ctx, `SELECT COALESCE(vars_json, '{}') FROM sessions WHERE id = ?`, t.SessionID).Scan(&beforeVars)
 	if cand.PostVarsJSON != "" && cand.PostWIStateJSON != "" {
 		_, err = tx.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, wi_state_json = ?, updated_at = ? WHERE id = ?`, cand.PostVarsJSON, cand.PostWIStateJSON, now, t.SessionID)
 	} else if cand.PostVarsJSON != "" {
@@ -1104,6 +1122,18 @@ func (s *Store) ReplaceTurnSwipes(ctx context.Context, turnID int64, swipes []st
 	if err := tx.Commit(); err != nil {
 		return nil, nil, err
 	}
+	afterVars := beforeVars
+	if cand.PostVarsJSON != "" {
+		afterVars = cand.PostVarsJSON
+	}
+	_, _ = s.RecordVariableEvent(ctx, VariableEvent{
+		SessionID:  t.SessionID,
+		TurnID:     t.ID,
+		Source:     "swipe_replace",
+		Reason:     fmt.Sprintf("swipe %d", idx),
+		BeforeJSON: beforeVars,
+		AfterJSON:  afterVars,
+	})
 	t.Content = cand.Content
 	t.StateJSON = string(stateBytes)
 	sess, _ := s.GetSession(ctx, t.SessionID)
@@ -1183,6 +1213,27 @@ func (s *Store) ForkSession(ctx context.Context, newID, srcSessionID string, upT
 			return nil, err
 		}
 	}
+	// Copy the source session's variable ledger so the fork remains auditable.
+	evRows, evErr := tx.QueryContext(ctx, `SELECT session_id, turn_id, source, reason, patch_json, before_json, after_json, created_at FROM session_var_events WHERE session_id = ? ORDER BY id ASC`, srcSessionID)
+	if evErr == nil {
+		type rawVarEvent struct {
+			turnID                                       int64
+			source, reason, patch, beforeJSON, afterJSON string
+			createdAt                                    int64
+		}
+		var events []rawVarEvent
+		for evRows.Next() {
+			var re rawVarEvent
+			var ignoredSession string
+			if err := evRows.Scan(&ignoredSession, &re.turnID, &re.source, &re.reason, &re.patch, &re.beforeJSON, &re.afterJSON, &re.createdAt); err == nil {
+				events = append(events, re)
+			}
+		}
+		_ = evRows.Close()
+		for _, re := range events {
+			_, _ = tx.ExecContext(ctx, `INSERT INTO session_var_events (session_id, turn_id, source, reason, patch_json, before_json, after_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, newID, turnIDMap[re.turnID], re.source, re.reason, re.patch, re.beforeJSON, re.afterJSON, re.createdAt)
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -1190,16 +1241,17 @@ func (s *Store) ForkSession(ctx context.Context, newID, srcSessionID string, upT
 }
 
 type SavedPreset struct {
-	Name             string             `json:"name"`
-	Builtin          bool               `json:"builtin,omitempty"`
-	Description      string             `json:"description,omitempty"`
-	StylePrompt      string             `json:"stylePrompt"`
-	Temperature      float64            `json:"temperature"`
-	Entries          []card.PresetEntry `json:"entries,omitempty"`
-	RegexScripts     []card.RegexRule   `json:"regexScripts,omitempty"`
-	HasRequestScript bool               `json:"hasRequestScript,omitempty"`
-	ScriptHint       string             `json:"scriptHint,omitempty"`
-	UpdatedAt        int64              `json:"updatedAt"`
+	Name             string              `json:"name"`
+	Builtin          bool                `json:"builtin,omitempty"`
+	Description      string              `json:"description,omitempty"`
+	StylePrompt      string              `json:"stylePrompt"`
+	Temperature      float64             `json:"temperature"`
+	Entries          []card.PresetEntry  `json:"entries,omitempty"`
+	RegexScripts     []card.RegexRule    `json:"regexScripts,omitempty"`
+	HasRequestScript bool                `json:"hasRequestScript,omitempty"`
+	ScriptHint       string              `json:"scriptHint,omitempty"`
+	Sampling         card.PresetSampling `json:"sampling,omitempty"`
+	UpdatedAt        int64               `json:"updatedAt"`
 }
 
 func (s *Store) UpsertPreset(ctx context.Context, name, stylePrompt string, temp float64) (*SavedPreset, error) {
@@ -1235,9 +1287,13 @@ func (s *Store) UpsertParsedPreset(ctx context.Context, parsed *card.ParsedPrese
 	if parsed.HasRequestScript {
 		hasScriptInt = 1
 	}
+	samplingBytes, _ := json.Marshal(parsed.Sampling)
+	if len(samplingBytes) == 0 || string(samplingBytes) == "null" {
+		samplingBytes = []byte("{}")
+	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO presets (name, style_prompt, temperature, entries_json, regex_json, has_script, script_hint, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO presets (name, style_prompt, temperature, entries_json, regex_json, has_script, script_hint, sampling_json, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(name) DO UPDATE SET
 			style_prompt=excluded.style_prompt,
 			temperature=excluded.temperature,
@@ -1245,8 +1301,9 @@ func (s *Store) UpsertParsedPreset(ctx context.Context, parsed *card.ParsedPrese
 			regex_json=excluded.regex_json,
 			has_script=excluded.has_script,
 			script_hint=excluded.script_hint,
+			sampling_json=excluded.sampling_json,
 			updated_at=excluded.updated_at
-	`, parsed.Name, style, temp, string(entriesBytes), string(regexBytes), hasScriptInt, parsed.ScriptHint, now)
+	`, parsed.Name, style, temp, string(entriesBytes), string(regexBytes), hasScriptInt, parsed.ScriptHint, string(samplingBytes), now)
 	if err != nil {
 		return nil, err
 	}
@@ -1260,6 +1317,7 @@ func (s *Store) UpsertParsedPreset(ctx context.Context, parsed *card.ParsedPrese
 		RegexScripts:     parsed.RegexScripts,
 		HasRequestScript: parsed.HasRequestScript,
 		ScriptHint:       parsed.ScriptHint,
+		Sampling:         parsed.Sampling,
 		UpdatedAt:        now,
 	}, nil
 }
@@ -1278,6 +1336,7 @@ func (s *Store) UpdatePresetEntries(ctx context.Context, name string, entries []
 		RegexScripts:     existing.RegexScripts,
 		HasRequestScript: existing.HasRequestScript,
 		ScriptHint:       existing.ScriptHint,
+		Sampling:         existing.Sampling,
 	})
 }
 
@@ -1300,7 +1359,7 @@ func (s *Store) GetPreset(ctx context.Context, name string) (*SavedPreset, error
 
 func (s *Store) ListPresets(ctx context.Context) ([]SavedPreset, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT name, style_prompt, temperature, entries_json, regex_json, has_script, script_hint, updated_at
+		SELECT name, style_prompt, temperature, entries_json, regex_json, has_script, script_hint, sampling_json, updated_at
 		FROM presets ORDER BY updated_at DESC
 	`)
 	if err != nil {
@@ -1312,13 +1371,17 @@ func (s *Store) ListPresets(ctx context.Context) ([]SavedPreset, error) {
 	dbList := make([]SavedPreset, 0)
 	for rows.Next() {
 		var (
-			p           SavedPreset
-			entriesJSON string
-			regexJSON   string
-			hasScript   int
+			p            SavedPreset
+			entriesJSON  string
+			regexJSON    string
+			samplingJSON string
+			hasScript    int
 		)
-		if err := rows.Scan(&p.Name, &p.StylePrompt, &p.Temperature, &entriesJSON, &regexJSON, &hasScript, &p.ScriptHint, &p.UpdatedAt); err != nil {
+		if err := rows.Scan(&p.Name, &p.StylePrompt, &p.Temperature, &entriesJSON, &regexJSON, &hasScript, &p.ScriptHint, &samplingJSON, &p.UpdatedAt); err != nil {
 			return nil, err
+		}
+		if samplingJSON != "" && samplingJSON != "{}" {
+			_ = json.Unmarshal([]byte(samplingJSON), &p.Sampling)
 		}
 		if entriesJSON != "" && entriesJSON != "[]" {
 			_ = json.Unmarshal([]byte(entriesJSON), &p.Entries)
@@ -1351,6 +1414,7 @@ func (s *Store) ListPresets(ctx context.Context) ([]SavedPreset, error) {
 				StylePrompt: bp.StylePrompt,
 				Temperature: bp.Temperature,
 				Entries:     bp.Entries,
+				Sampling:    bp.Sampling,
 			})
 		}
 	}

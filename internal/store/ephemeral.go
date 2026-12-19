@@ -528,12 +528,14 @@ func (s *Store) switchEphemeralTurnSwipe(turnID int64, targetIdx int) (*Turn, *S
 		stateBytes, _ := json.Marshal(st)
 		t.Content = cand.Content
 		t.StateJSON = string(stateBytes)
+		beforeVars := entry.session.VarsJSON
 		if cand.PostVarsJSON != "" {
 			entry.session.VarsJSON = cand.PostVarsJSON
 		}
 		if cand.PostWIStateJSON != "" {
 			entry.wiStateJSON = cand.PostWIStateJSON
 		}
+		appendEphemeralVariableEventLocked(entry, sid, turnID, "swipe_switch", fmt.Sprintf("swipe %d", idx), beforeVars, entry.session.VarsJSON)
 		entry.session.UpdatedAt = time.Now().UnixMilli()
 		cp := *t
 		return &cp, cloneSession(entry.session), nil
@@ -700,12 +702,14 @@ func (s *Store) replaceEphemeralTurnSwipes(turnID int64, swipes []string, swipeI
 		stateBytes, _ := json.Marshal(st)
 		t.Content = cand.Content
 		t.StateJSON = string(stateBytes)
+		beforeVars := entry.session.VarsJSON
 		if cand.PostVarsJSON != "" {
 			entry.session.VarsJSON = cand.PostVarsJSON
 		}
 		if cand.PostWIStateJSON != "" {
 			entry.wiStateJSON = cand.PostWIStateJSON
 		}
+		appendEphemeralVariableEventLocked(entry, sid, turnID, "swipe_replace", fmt.Sprintf("swipe %d", idx), beforeVars, entry.session.VarsJSON)
 		entry.session.UpdatedAt = now
 		cp := *t
 		return &cp, cloneSession(entry.session), nil

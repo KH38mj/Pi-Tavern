@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 )
 
@@ -20,40 +21,56 @@ type PresetEntry struct {
 	CharCount         int    `json:"charCount"`
 }
 
+// PresetSampling carries the model sampling parameters found in a SillyTavern
+// preset. Pointers preserve whether a value was explicitly present so absent
+// fields never override the user's own endpoint defaults.
+type PresetSampling struct {
+	TopP              *float64 `json:"topP,omitempty"`
+	TopK              *int     `json:"topK,omitempty"`
+	MinP              *float64 `json:"minP,omitempty"`
+	MaxTokens         *int     `json:"maxTokens,omitempty"`
+	FrequencyPenalty  *float64 `json:"frequencyPenalty,omitempty"`
+	PresencePenalty   *float64 `json:"presencePenalty,omitempty"`
+	RepetitionPenalty *float64 `json:"repetitionPenalty,omitempty"`
+	Stop              []string `json:"stop,omitempty"`
+	Seed              *int64   `json:"seed,omitempty"`
+}
+
 // ParsedPreset holds the full topology of a SillyTavern Chat Completion preset:
 // - active slot `character_id == 100001` order,
 // - pre-history static blocks vs post-history role-preserving blocks (prefill / jailbreak tail),
 // - dual-channel preset regex scripts (`extensions.regex_scripts` + `extensions.SPreset.RegexBinding.regexes`),
 // - request-script detection badge (`SPreset.FinalRequestProcessing`, `tavern_helper`, `LittleWhiteBox`).
 type ParsedPreset struct {
-	Name             string        `json:"name"`
-	Builtin          bool          `json:"builtin,omitempty"`
-	Description      string        `json:"description,omitempty"`
-	Temperature      float64       `json:"temperature"`
-	StylePrompt      string        `json:"stylePrompt"` // Rendered Pre-History enabled blocks for backward compatibility
-	Entries          []PresetEntry `json:"entries"`
-	RegexScripts     []RegexRule   `json:"regexScripts,omitempty"`
-	HasRequestScript bool          `json:"hasRequestScript,omitempty"`
-	ScriptHint       string        `json:"scriptHint,omitempty"`
-	PromptCount      int           `json:"promptCount"`
+	Name             string         `json:"name"`
+	Builtin          bool           `json:"builtin,omitempty"`
+	Description      string         `json:"description,omitempty"`
+	Temperature      float64        `json:"temperature"`
+	StylePrompt      string         `json:"stylePrompt"` // Rendered Pre-History enabled blocks for backward compatibility
+	Entries          []PresetEntry  `json:"entries"`
+	RegexScripts     []RegexRule    `json:"regexScripts,omitempty"`
+	HasRequestScript bool           `json:"hasRequestScript,omitempty"`
+	ScriptHint       string         `json:"scriptHint,omitempty"`
+	Sampling         PresetSampling `json:"sampling,omitempty"`
+	PromptCount      int            `json:"promptCount"`
 }
 
 var presetBuiltinMarkers = map[string]bool{
-	"main":                true,
-	"nsfw":                true,
-	"jailbreak":           true,
-	"enhanceDefinitions":  true,
-	"worldInfoBefore":     true,
-	"worldInfoAfter":      true,
-	"charDescription":     true,
-	"charPersonality":     true,
-	"scenario":            true,
-	"personaDescription":  true,
-	"dialogueExamples":    true,
-	"chatHistory":         true,
-	"agentSystemPrompt":   true,
-	"agentTask":           true,
-	"agentResults":        true,
+	"main":               true,
+	"nsfw":               true,
+	"jailbreak":          true,
+	"enhanceDefinitions": true,
+	"worldInfoBefore":    true,
+	"worldInfoAfter":     true,
+	"charDescription":    true,
+	"charPersonality":    true,
+	"scenario":           true,
+	"personaDescription": true,
+	"dialogueExamples":   true,
+	"chatHistory":        true,
+	"agentSystemPrompt":  true,
+	"agentTask":          true,
+	"agentResults":       true,
 }
 
 type rawSTPresetPrompt struct {
@@ -259,10 +276,116 @@ func ParsePresetBytes(raw []byte, fallbackName string) (*ParsedPreset, error) {
 		RegexScripts:     regexRules,
 		HasRequestScript: hasScript,
 		ScriptHint:       scriptHint,
+		Sampling:         parsePresetSampling(obj),
 		PromptCount:      enabledCount,
 	}
 	out.StylePrompt = RenderPreHistoryPrompt(entries)
 	return out, nil
+}
+
+func samplingFloat(m map[string]any, keys ...string) *float64 {
+	for _, k := range keys {
+		raw, ok := m[k]
+		if !ok || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case float64:
+			return &v
+		case int:
+			f := float64(v)
+			return &f
+		case json.Number:
+			if f, err := v.Float64(); err == nil {
+				return &f
+			}
+		case string:
+			var f float64
+			if _, err := fmt.Sscanf(strings.TrimSpace(v), "%f", &f); err == nil {
+				return &f
+			}
+		}
+	}
+	return nil
+}
+
+func samplingInt(m map[string]any, keys ...string) *int {
+	for _, k := range keys {
+		raw, ok := m[k]
+		if !ok || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case float64:
+			if v == math.Trunc(v) {
+				n := int(v)
+				return &n
+			}
+		case int:
+			n := v
+			return &n
+		case string:
+			var n int
+			if _, err := fmt.Sscanf(strings.TrimSpace(v), "%d", &n); err == nil {
+				return &n
+			}
+		}
+	}
+	return nil
+}
+
+func samplingInt64(m map[string]any, keys ...string) *int64 {
+	n := samplingInt(m, keys...)
+	if n == nil {
+		return nil
+	}
+	v := int64(*n)
+	return &v
+}
+
+func samplingStrings(m map[string]any, keys ...string) []string {
+	for _, k := range keys {
+		raw, ok := m[k]
+		if !ok || raw == nil {
+			continue
+		}
+		switch list := raw.(type) {
+		case []any:
+			out := make([]string, 0, len(list))
+			for _, item := range list {
+				if str, ok := item.(string); ok && strings.TrimSpace(str) != "" {
+					out = append(out, str)
+				}
+			}
+			if len(out) > 0 {
+				return out
+			}
+		case string:
+			if strings.TrimSpace(list) != "" {
+				return []string{list}
+			}
+		}
+	}
+	return nil
+}
+
+// parsePresetSampling reads the common SillyTavern Chat Completion sampling keys
+// (covering both legacy and newer aliases) without inventing values for absent keys.
+func parsePresetSampling(m map[string]any) PresetSampling {
+	if len(m) == 0 {
+		return PresetSampling{}
+	}
+	return PresetSampling{
+		TopP:              samplingFloat(m, "top_p", "topP"),
+		TopK:              samplingInt(m, "top_k", "topK"),
+		MinP:              samplingFloat(m, "min_p", "minP"),
+		MaxTokens:         samplingInt(m, "openai_max_tokens", "max_tokens", "maxTokens", "max_new_tokens"),
+		FrequencyPenalty:  samplingFloat(m, "frequency_penalty", "freq_pen", "frequencyPenalty"),
+		PresencePenalty:   samplingFloat(m, "presence_penalty", "presence_pen", "presencePenalty"),
+		RepetitionPenalty: samplingFloat(m, "repetition_penalty", "rep_pen", "repetitionPenalty"),
+		Stop:              samplingStrings(m, "stop", "stop_sequences", "stopSequences"),
+		Seed:              samplingInt64(m, "seed"),
+	}
 }
 
 // RenderPreHistoryPrompt joins enabled "pre" entries into a clean static system style block.

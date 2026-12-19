@@ -38,7 +38,15 @@ func TestPresetSlot100001DualRegexDeterministicRandomAndPostHistory(t *testing.T
 	// - Post-History user+assistant prefill pair + system tail instruction
 	// - Dual regex channels: extensions.regex_scripts + extensions.SPreset.RegexBinding.regexes
 	rawPreset := map[string]any{
-		"temperature": 0.92,
+		"temperature":       0.92,
+		"top_p":             0.93,
+		"top_k":             42,
+		"min_p":             0.05,
+		"openai_max_tokens": 4096,
+		"frequency_penalty": 0.25,
+		"presence_penalty":  0.15,
+		"stop":              []string{"</END>"},
+		"seed":              12345,
 		"prompts": []map[string]any{
 			{
 				"identifier": "pre_style",
@@ -139,6 +147,12 @@ func TestPresetSlot100001DualRegexDeterministicRandomAndPostHistory(t *testing.T
 	if !parsed.HasRequestScript {
 		t.Fatalf("expected HasRequestScript=true when SPreset.FinalRequestProcessing exists")
 	}
+	if parsed.Sampling.TopP == nil || *parsed.Sampling.TopP != 0.93 || parsed.Sampling.TopK == nil || *parsed.Sampling.TopK != 42 {
+		t.Fatalf("preset sampling did not parse top_p/top_k: %+v", parsed.Sampling)
+	}
+	if parsed.Sampling.MaxTokens == nil || *parsed.Sampling.MaxTokens != 4096 || parsed.Sampling.FrequencyPenalty == nil || *parsed.Sampling.FrequencyPenalty != 0.25 {
+		t.Fatalf("preset sampling did not parse max_tokens/penalty: %+v", parsed.Sampling)
+	}
 
 	if _, err := st.UpsertParsedPreset(ctx, parsed); err != nil {
 		t.Fatalf("UpsertParsedPreset: %v", err)
@@ -195,6 +209,18 @@ func TestPresetSlot100001DualRegexDeterministicRandomAndPostHistory(t *testing.T
 	}
 	if capturedPayloads[0]["reasoning_effort"] != "low" {
 		t.Fatalf("expected reasoning_effort=low for gemini-4-neon with minimal thinkingLevel, got %v", capturedPayloads[0]["reasoning_effort"])
+	}
+	if capturedPayloads[0]["temperature"] != 0.92 {
+		t.Fatalf("expected preset temperature 0.92 applied, got %v", capturedPayloads[0]["temperature"])
+	}
+	if capturedPayloads[0]["top_p"] != 0.93 || capturedPayloads[0]["max_tokens"] != float64(4096) {
+		t.Fatalf("expected preset sampling applied to upstream payload, got top_p=%v max_tokens=%v", capturedPayloads[0]["top_p"], capturedPayloads[0]["max_tokens"])
+	}
+	if capturedPayloads[0]["frequency_penalty"] != 0.25 || capturedPayloads[0]["presence_penalty"] != 0.15 {
+		t.Fatalf("expected preset penalties applied, got %v/%v", capturedPayloads[0]["frequency_penalty"], capturedPayloads[0]["presence_penalty"])
+	}
+	if _, leaked := capturedPayloads[0]["top_k"]; leaked {
+		t.Fatalf("top_k must not be sent to generic OpenAI-compatible endpoint")
 	}
 
 	msgs1 := capturedPayloads[0]["messages"].([]any)

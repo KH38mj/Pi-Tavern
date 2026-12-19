@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -96,5 +97,92 @@ func TestVariableEventLedgerKeepsEphemeralSessionsInMemory(t *testing.T) {
 	events, _ = st.ListVariableEvents(ctx, sess.ID, 10)
 	if len(events) != 0 {
 		t.Fatalf("expected ephemeral ledger cleared on delete, got %+v", events)
+	}
+}
+
+func TestVariableLedgerRecordsSwipeSwitchAndForkCopy(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "vars_swipe.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	sess, err := st.CreateSession(ctx, "s_swipe", ScratchCardID, "Swipe 账本", "", `{"scene":"a"}`)
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	stateBytes, _ := json.Marshal(TurnState{
+		SwipeIndex:   0,
+		PostVarsJSON: `{"scene":"a"}`,
+		Swipes: []SwipeCandidate{
+			{Content: "版本 A", PreVarsJSON: `{"scene":"a"}`, PostVarsJSON: `{"scene":"a"}`},
+			{Content: "版本 B", PreVarsJSON: `{"scene":"a"}`, PostVarsJSON: `{"scene":"b"}`},
+		},
+	})
+	turn, err := st.AppendTurn(ctx, sess.ID, "assistant", "版本 A", string(stateBytes))
+	if err != nil {
+		t.Fatalf("AppendTurn: %v", err)
+	}
+	switched, updated, err := st.SwitchTurnSwipeWithSession(ctx, turn.ID, 1)
+	if err != nil || switched.Content != "版本 B" || updated.VarsJSON != `{"scene":"b"}` {
+		t.Fatalf("SwitchTurnSwipeWithSession: turn=%+v sess=%+v err=%v", switched, updated, err)
+	}
+	events, err := st.ListVariableEvents(ctx, sess.ID, 10)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("expected one swipe ledger event, got %+v err=%v", events, err)
+	}
+	ev := events[0]
+	if ev.Source != "swipe_switch" || ev.TurnID != turn.ID || !strings.Contains(ev.BeforeJSON, `"a"`) || !strings.Contains(ev.AfterJSON, `"b"`) || !strings.Contains(ev.PatchJSON, `"b"`) {
+		t.Fatalf("unexpected swipe ledger event: %+v", ev)
+	}
+	fork, err := st.ForkSession(ctx, "s_swipe_fork", sess.ID, turn.ID)
+	if err != nil {
+		t.Fatalf("ForkSession: %v", err)
+	}
+	forkEvents, err := st.ListVariableEvents(ctx, fork.ID, 10)
+	if err != nil || len(forkEvents) != 1 || forkEvents[0].Source != "swipe_switch" || forkEvents[0].SessionID != fork.ID {
+		t.Fatalf("fork did not copy variable ledger: %+v err=%v", forkEvents, err)
+	}
+}
+
+func TestEphemeralSwipeRecordsLedgerInMemoryOnly(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "vars_swipe_eph.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	sess, err := st.CreateEphemeralSession(ctx, "tmp_swipe", ScratchCardID, ScratchActiveName, "无痕 Swipe", "", `{"scene":"a"}`, "")
+	if err != nil {
+		t.Fatalf("CreateEphemeralSession: %v", err)
+	}
+	stateBytes, _ := json.Marshal(TurnState{
+		SwipeIndex:   0,
+		PostVarsJSON: `{"scene":"a"}`,
+		Swipes: []SwipeCandidate{
+			{Content: "版本 A", PreVarsJSON: `{"scene":"a"}`, PostVarsJSON: `{"scene":"a"}`},
+			{Content: "版本 B", PreVarsJSON: `{"scene":"a"}`, PostVarsJSON: `{"scene":"b"}`},
+		},
+	})
+	turn, err := st.AppendTurn(ctx, sess.ID, "assistant", "版本 A", string(stateBytes))
+	if err != nil {
+		t.Fatalf("AppendTurn ephemeral: %v", err)
+	}
+	_, updated, err := st.SwitchTurnSwipeWithSession(ctx, turn.ID, 1)
+	if err != nil || updated.VarsJSON != `{"scene":"b"}` {
+		t.Fatalf("SwitchTurnSwipeWithSession ephemeral: sess=%+v err=%v", updated, err)
+	}
+	events, _ := st.ListVariableEvents(ctx, sess.ID, 10)
+	if len(events) != 1 || events[0].Source != "swipe_switch" || !strings.Contains(events[0].PatchJSON, `"b"`) {
+		t.Fatalf("ephemeral swipe ledger missing: %+v", events)
+	}
+	var count int
+	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM session_var_events WHERE session_id = ?`, sess.ID).Scan(&count); err != nil {
+		t.Fatalf("count ephemeral swipe events: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("ephemeral swipe event leaked into SQLite (%d rows)", count)
 	}
 }
