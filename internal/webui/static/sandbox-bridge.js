@@ -113,11 +113,45 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         window.__ptMsgCount+=arr.length;
         return askParent({type:'pi-tavern-create-msgs',msgs:arr,refresh:opts?.refresh});
       };
-      window.setChatMessages=(msgs)=>askParent({type:'pi-tavern-set-msgs',msgs:Array.isArray(msgs)?msgs:[msgs]});
+      const parseTurnState=(t)=>{if(t&&t.stateJson){try{return JSON.parse(t.stateJson)||{}}catch{}}return{}};
+      window.setChatMessages=(msgs,opts)=>{
+        const arr=Array.isArray(msgs)?msgs:[msgs];
+        const list=Array.isArray(window.__ptTurns)?window.__ptTurns:[];
+        for(const m of arr){
+          const idx=Number(m?.message_id??m?.id);
+          const t=Number.isFinite(idx)?list[idx]:null;
+          if(!t)continue;
+          const st=parseTurnState(t);
+          if(Array.isArray(m.swipes)){
+            const old=Array.isArray(st.swipes)?st.swipes:[];
+            st.swipes=m.swipes.map((c,j)=>Object.assign({},old[j]||{}, {content:String(typeof c==='string'?c:(c?.content??''))}));
+          }
+          if(m.swipe_id!==undefined&&Number.isFinite(Number(m.swipe_id))){
+            const n=Array.isArray(st.swipes)&&st.swipes.length?st.swipes.length:1;
+            st.swipeIndex=((Number(m.swipe_id)%n)+n)%n;
+          }
+          if(Array.isArray(st.swipes)&&st.swipes.length){
+            const si=Number.isFinite(Number(st.swipeIndex))?Number(st.swipeIndex):0;
+            t.content=st.swipes[si]?.content??t.content;
+          }
+          if(m.message!==undefined)t.content=String(m.message);
+          else if(m.content!==undefined)t.content=String(m.content);
+          t.stateJson=JSON.stringify(st);
+        }
+        return askParent({type:'pi-tavern-set-msgs',msgs:arr,refresh:opts?.refresh});
+      };
       window.getChatMessages=(range)=>{
         const list=Array.isArray(window.__ptTurns)?window.__ptTurns:[];
         const varsSnap=structuredClone(window.__ptVars||{});
-        const mapTurn=(t,i)=>({message_id:i,id:t.id,name:t.role==='user'?window.__ptMeta.user:window.__ptMeta.char,role:t.role,is_user:t.role==='user',message:t.content||'',data:structuredClone(varsSnap),variables:[structuredClone(varsSnap)],swipe_id:0,swipes:[t.content||'']});
+        const mapTurn=(t,i)=>{
+          const st=parseTurnState(t);
+          let swipes=Array.isArray(st.swipes)?st.swipes.map(sc=>String(sc?.content??'')):[];
+          if(!swipes.length)swipes=[t.content||''];
+          let swipeId=Number.isFinite(Number(st.swipeIndex))?Number(st.swipeIndex):0;
+          swipeId=((swipeId%swipes.length)+swipes.length)%swipes.length;
+          const variables=swipes.map((_,j)=>{if(j===swipeId)return structuredClone(varsSnap);const sc=st.swipes?.[j];if(sc?.postVarsJson){try{return JSON.parse(sc.postVarsJson)}catch{}}return structuredClone(varsSnap)});
+          return {message_id:i,id:t.id,name:t.role==='user'?window.__ptMeta.user:window.__ptMeta.char,role:t.role,is_user:t.role==='user',message:t.content||'',data:structuredClone(varsSnap),variables,swipe_id:swipeId,swipes};
+        };
         const mapped=list.map(mapTurn);
         if(range===undefined||range===null||range==='')return mapped;
         if(typeof range==='number'){const idx=range<0?mapped.length+range:range;return mapped[idx]?[mapped[idx]]:[]}
@@ -247,6 +281,53 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
           prepareContext:async()=>Object.assign({stat_data:window.__ptVars?.stat_data||{}},window.__ptVars||{})
         };
       }
+      const loreEntryToTH=(e,idx)=>{
+        const title=String(e?.comment??e?.name??'');
+        const enabled=typeof e?.enabled==='boolean'?e.enabled:!(e?.disable===true);
+        return Object.assign({},e,{uid:e?.uid??e?._key??idx,name:title,comment:title,enabled,disable:!enabled,content:String(e?.content??e?.preview??''),keys:Array.isArray(e?.keys)?e.keys:[]});
+      };
+      const bookFilter=(book)=>{
+        const name=String(book??'').trim();
+        const list=Array.isArray(window.__ptLore)?window.__ptLore:[];
+        const mine=window.__ptMeta.char||'';
+        return list.filter((e,i)=>{
+          if(!name)return true;
+          const w=String(e?.world||'').trim();
+          if(w)return w===name;
+          return name===mine;
+        }).map(loreEntryToTH);
+      };
+      window.getWorldbookNames=()=>Promise.resolve((window.__ptMeta.worldbookNames||[window.__ptMeta.char||'default']).slice());
+      window.getLorebooks=()=>window.getWorldbookNames();
+      window.getCharWorldbookNames=()=>Promise.resolve({primary:window.__ptMeta.worldName||window.__ptMeta.char||'default',additional:[]});
+      window.getCurrentCharPrimaryLorebook=()=>window.__ptMeta.worldName||window.__ptMeta.char||'default';
+      window.getGlobalWorldbookNames=()=>Promise.resolve([]);
+      window.getWorldbook=(book)=>Promise.resolve(bookFilter(book));
+      window.getLorebookEntries=window.getWorldbook;
+      const applyWorldbookEntries=async(entries,book)=>{
+        const res=await askParent({type:'pi-tavern-worldbook-update',book:String(book??''),entries:Array.isArray(entries)?entries:[]});
+        if(res&&Array.isArray(res.entries))window.__ptLore=res.entries;
+        return bookFilter(book);
+      };
+      window.setLorebookEntries=async(entries)=>{
+        const arr=Array.isArray(entries)?entries:[entries];
+        const current=bookFilter(arr[0]?.world||window.__ptMeta.worldName||window.__ptMeta.char);
+        const byUid=new Map(current.map(e=>[String(e.uid),e]));
+        for(const e of arr){const uid=String(e?.uid??'');if(byUid.has(uid))byUid.set(uid,Object.assign({},byUid.get(uid),e));}
+        return applyWorldbookEntries([...byUid.values()],arr[0]?.world||window.__ptMeta.worldName||window.__ptMeta.char);
+      };
+      window.updateWorldbookWith=async(book,updater,opts)=>{
+        const cur=bookFilter(book);
+        const work=structuredClone(cur);
+        let res;try{res=await updater(work)}catch(e){console.error(e);throw e}
+        const next=Array.isArray(res)?res:work;
+        return applyWorldbookEntries(next,book);
+      };
+      window.createLorebookEntries=()=>Promise.resolve([]);
+      window.deleteLorebookEntries=()=>Promise.resolve();
+      window.updateWorldInfo=()=>Promise.resolve();
+      window.injectPrompts=(arr)=>{window.__ptInjects=Array.isArray(arr)?arr:[];return true};
+      window.uninjectPrompts=()=>{window.__ptInjects=[];return true};
       window.TavernHelper={
         builtin:{},
         createChatMessages:window.createChatMessages,
@@ -289,17 +370,20 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         getTavernVersion:()=>'1.12.12',
         updateTavernHelper:async()=>true,
         errorCatched:fn=>fn,
-        getLorebooks:()=>[window.__ptMeta.char||'default'],
-        getCharWorldbookNames:()=>({primary:window.__ptMeta.char||'default',additional:[]}),
-        getCurrentCharPrimaryLorebook:()=>window.__ptMeta.char||'default',
-        getGlobalWorldbookNames:()=>[],
-        getWorldbook:()=>Promise.resolve(structuredClone(window.__ptLore||[])),
-        getLorebookEntries:()=>Promise.resolve(structuredClone(window.__ptLore||[])),
-        setLorebookEntries:()=>Promise.resolve(),
-        createLorebookEntries:()=>Promise.resolve([]),
-        deleteLorebookEntries:()=>Promise.resolve(),
-        updateWorldbookWith:()=>Promise.resolve([]),
-        updateWorldInfo:()=>Promise.resolve(),
+        getWorldbookNames:window.getWorldbookNames,
+        getLorebooks:window.getLorebooks,
+        getCharWorldbookNames:window.getCharWorldbookNames,
+        getCurrentCharPrimaryLorebook:window.getCurrentCharPrimaryLorebook,
+        getGlobalWorldbookNames:window.getGlobalWorldbookNames,
+        getWorldbook:window.getWorldbook,
+        getLorebookEntries:window.getLorebookEntries,
+        setLorebookEntries:window.setLorebookEntries,
+        createLorebookEntries:window.createLorebookEntries,
+        deleteLorebookEntries:window.deleteLorebookEntries,
+        updateWorldbookWith:window.updateWorldbookWith,
+        updateWorldInfo:window.updateWorldInfo,
+        injectPrompts:window.injectPrompts,
+        uninjectPrompts:window.uninjectPrompts,
         getPreset:()=>({})
       };
       for(const[k,v]of Object.entries(window.TavernHelper)){
@@ -310,18 +394,26 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         const mob=vw<=768;
         const msgs=window.getChatMessages();
         const lore=(window.__ptLore||[]).reduce((acc,e,i)=>{acc[String(e.uid??i)]=e;return acc},{});
+        const regex=Array.isArray(window.__ptMeta.regexScripts)?window.__ptMeta.regexScripts:[];
+        const cardFields=Object.assign({name:window.__ptMeta.char,description:'',personality:'',scenario:'',first_mes:'',mes_example:'',system_prompt:'',post_history_instructions:'',alternate_greetings:[]},window.__ptMeta.cardFields||{});
+        const worldNames=Array.isArray(window.__ptMeta.worldbookNames)?window.__ptMeta.worldbookNames:[window.__ptMeta.worldName||window.__ptMeta.char||'default'];
+        const book=window.__ptMeta.characterBook||{name:window.__ptMeta.worldName||window.__ptMeta.char||'default',entries:[]};
+        const charExt=Object.assign({regex_scripts:regex,world:window.__ptMeta.worldName||window.__ptMeta.char||'default',world_info:[]},window.__ptMeta.charExtensions||{});
+        const charData=Object.assign({name:window.__ptMeta.char,avatar:'char.png',description:cardFields.description,personality:cardFields.personality,scenario:cardFields.scenario,first_mes:cardFields.first_mes,mes_example:cardFields.mes_example,extensions:charExt,character_book:book},window.__ptMeta.charData||{});
         return {
           chatId:window.__ptMeta.sessionId,
           getCurrentChatId:()=>window.__ptMeta.sessionId||'',
           name1:window.__ptMeta.user,
           name2:window.__ptMeta.char,
           characterId:0,
-          characters:[{name:window.__ptMeta.char,avatar:'char.png',data:{name:window.__ptMeta.char}}],
+          this_chid:0,
+          characters:[{name:window.__ptMeta.char,avatar:'char.png',data:charData}],
           chat:msgs,
           chatMetadata:{},
-          extensionSettings:{},
+          extensionSettings:{regex,world_info:{world_names:worldNames}},
+          world_info:{world_names:worldNames},
           chatCompletionSettings:{},
-          getCharacterCardFields:()=>({name:window.__ptMeta.char,description:'',personality:'',scenario:'',first_mes:'',mes_example:''}),
+          getCharacterCardFields:()=>cardFields,
           getChatCompletionModel:()=>'',
           getCurrentLocale:()=>'zh-CN',
           getRequestHeaders:()=>({'Content-Type':'application/json'}),
@@ -413,5 +505,51 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         }
       });
       window.toastr=window.toastr||{info:m=>parent.postMessage({type:'pi-tavern-toast',level:'info',message:String(m??'')},'*'),success:m=>parent.postMessage({type:'pi-tavern-toast',level:'success',message:String(m??'')},'*'),warning:m=>parent.postMessage({type:'pi-tavern-toast',level:'warning',message:String(m??'')},'*'),error:m=>parent.postMessage({type:'pi-tavern-toast',level:'error',message:String(m??'')},'*')};
+      if(window.parent&&window.parent!==window){
+        document.addEventListener('pointermove',e=>{parent.postMessage({type:'pi-tavern-pointermove',x:e.clientX,y:e.clientY},'*')},{passive:true,capture:true});
+      }
+      if(cfg.roleName==='script-host'){
+        const probe=(x,y)=>{
+          if(!Number.isFinite(x)||!Number.isFinite(y)||typeof document.elementsFromPoint!=='function')return false;
+          const list=document.elementsFromPoint(x,y)||[];
+          for(const el of list){
+            if(!el||el===document.documentElement||el===document.body)continue;
+            const cs=getComputedStyle(el);
+            if(cs.display==='none'||cs.visibility==='hidden'||cs.pointerEvents==='none'||parseFloat(cs.opacity||'1')<0.02)continue;
+            const tag=el.tagName||'';
+            if(/^(BUTTON|A|INPUT|TEXTAREA|SELECT|LABEL|SUMMARY|VIDEO|CANVAS|IMG)$/i.test(tag))return true;
+            if(el.isContentEditable)return true;
+            const role=el.getAttribute&&el.getAttribute('role');
+            if(role&&/^(button|link|menuitem|tab|checkbox|radio|switch|option|dialog|slider)$/i.test(role))return true;
+            if((el.hasAttribute&&el.hasAttribute('onclick'))||cs.cursor==='pointer')return true;
+            const bg=cs.backgroundColor||'';
+            const hasBg=bg&&bg!=='transparent'&&!/rgba\(0, 0, 0, 0\)/.test(bg);
+            if(hasBg||(cs.backgroundImage&&cs.backgroundImage!=='none'))return true;
+            const bw=(parseFloat(cs.borderTopWidth)||0)+(parseFloat(cs.borderRightWidth)||0)+(parseFloat(cs.borderBottomWidth)||0)+(parseFloat(cs.borderLeftWidth)||0);
+            if(bw>0||(cs.boxShadow&&cs.boxShadow!=='none'))return true;
+            if(el.childElementCount===0){for(const n of el.childNodes){if(n.nodeType===3&&n.nodeValue&&n.nodeValue.trim())return true;}}
+          }
+          return false;
+        };
+        let hostActive=false,lastX=-1,lastY=-1;
+        const postActive=a=>{if(a===hostActive)return;hostActive=a;parent.postMessage({type:'pi-tavern-host-active',active:a},'*')};
+        const recheck=()=>{if(lastX>=0)postActive(probe(lastX,lastY));else if(hostActive)postActive(false)};
+        window.addEventListener('message',e=>{
+          if(e.source!==parent)return;
+          const d=e.data;
+          if(d?.type==='pi-tavern-host-probe'){lastX=Number(d.x);lastY=Number(d.y);postActive(probe(lastX,lastY))}
+          else if(d?.type==='pi-tavern-host-forward-click'){
+            const list=document.elementsFromPoint?document.elementsFromPoint(Number(d.x),Number(d.y)):[];
+            const target=list.find(el=>el&&el!==document.body&&el!==document.documentElement&&getComputedStyle(el).pointerEvents!=='none');
+            if(target){try{target.click()}catch{}}
+          }
+        });
+        document.addEventListener('mousemove',e=>{lastX=e.clientX;lastY=e.clientY;postActive(probe(lastX,lastY))},true);
+        document.addEventListener('mouseleave',()=>postActive(false),true);
+        try{new MutationObserver(()=>recheck()).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['style','class','hidden']})}catch{}
+        window.addEventListener('load',()=>{setTimeout(()=>{try{const n=document.createComment('pi-tavern-host-ready');document.body.appendChild(n);n.remove()}catch{}},160)});
+        window.__ptHostProbe=probe;
+        window.__ptHostPostActive=postActive;
+      }
     })();<\/script>`;
     };

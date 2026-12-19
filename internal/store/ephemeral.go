@@ -70,7 +70,17 @@ func cloneTurns(src []Turn) []Turn {
 }
 
 // CreateEphemeralSession creates an in-memory temporary session (either cardless __scratch__ or card trial) with zero SQLite writes.
-func (s *Store) CreateEphemeralSession(_ context.Context, id, cardID, cardName, title, openingText, initialVarsJSON, scratchPrompt string) (*Session, error) {
+func (s *Store) CreateEphemeralSession(ctx context.Context, id, cardID, cardName, title, openingText, initialVarsJSON, scratchPrompt string) (*Session, error) {
+	var swipes []string
+	if openingText != "" {
+		swipes = []string{openingText}
+	}
+	return s.CreateEphemeralSessionWithSwipes(ctx, id, cardID, cardName, title, swipes, 0, initialVarsJSON, scratchPrompt)
+}
+
+// CreateEphemeralSessionWithSwipes creates an ephemeral session whose opening turn carries all greetings as swipes.
+func (s *Store) CreateEphemeralSessionWithSwipes(_ context.Context, id, cardID, cardName, title string, swipes []string, swipeIndex int, initialVarsJSON, scratchPrompt string) (*Session, error) {
+	openingText, stateJSON := buildGreetingTurnState(swipes, swipeIndex, time.Now().UnixMilli())
 	id = strings.TrimSpace(id)
 	if id == "" {
 		id = fmt.Sprintf("%s%d", EphemeralPrefix, time.Now().UnixNano())
@@ -125,7 +135,7 @@ func (s *Store) CreateEphemeralSession(_ context.Context, id, cardID, cardName, 
 			SessionID: id,
 			Role:      "assistant",
 			Content:   openingText,
-			StateJSON: "",
+			StateJSON: stateJSON,
 			CreatedAt: now,
 		})
 	}
@@ -591,7 +601,17 @@ func (s *Store) forkEphemeralSession(newID, srcSessionID string, upToTurnID int6
 }
 
 // ResetEphemeralSession wipes turns and restores initial opening/vars inside an ephemeral session while preserving its ScratchPrompt.
-func (s *Store) ResetEphemeralSession(_ context.Context, sessionID, openingText, initialVarsJSON string) (*Session, []Turn, error) {
+func (s *Store) ResetEphemeralSession(ctx context.Context, sessionID, openingText, initialVarsJSON string) (*Session, []Turn, error) {
+	var swipes []string
+	if openingText != "" {
+		swipes = []string{openingText}
+	}
+	return s.ResetEphemeralSessionWithSwipes(ctx, sessionID, swipes, 0, initialVarsJSON)
+}
+
+// ResetEphemeralSessionWithSwipes clears an ephemeral thread and reseeds its greeting turn with swipes.
+func (s *Store) ResetEphemeralSessionWithSwipes(_ context.Context, sessionID string, swipes []string, swipeIndex int, initialVarsJSON string) (*Session, []Turn, error) {
+	openingText, stateJSON := buildGreetingTurnState(swipes, swipeIndex, time.Now().UnixMilli())
 	s.ephMu.Lock()
 	defer s.ephMu.Unlock()
 	entry, ok := s.ephSessions[sessionID]
@@ -617,11 +637,70 @@ func (s *Store) ResetEphemeralSession(_ context.Context, sessionID, openingText,
 			SessionID: sessionID,
 			Role:      "assistant",
 			Content:   openingText,
-			StateJSON: "",
+			StateJSON: stateJSON,
 			CreatedAt: now,
 		})
 	}
 	return cloneSession(entry.session), cloneTurns(entry.turns), nil
+}
+
+func (s *Store) replaceEphemeralTurnSwipes(turnID int64, swipes []string, swipeIndex int) (*Turn, *Session, error) {
+	if len(swipes) == 0 {
+		return nil, nil, fmt.Errorf("swipes cannot be empty")
+	}
+	s.ephMu.Lock()
+	defer s.ephMu.Unlock()
+	sid, ok := s.ephTurnToSess[turnID]
+	if !ok {
+		return nil, nil, sql.ErrNoRows
+	}
+	entry, ok := s.ephSessions[sid]
+	if !ok {
+		return nil, nil, sql.ErrNoRows
+	}
+	for i := range entry.turns {
+		if entry.turns[i].ID != turnID {
+			continue
+		}
+		t := &entry.turns[i]
+		var st TurnState
+		if t.StateJSON != "" {
+			_ = json.Unmarshal([]byte(t.StateJSON), &st)
+		}
+		now := time.Now().UnixMilli()
+		n := len(swipes)
+		idx := ((swipeIndex % n) + n) % n
+		cands := make([]SwipeCandidate, n)
+		for j, content := range swipes {
+			if j < len(st.Swipes) {
+				cands[j] = st.Swipes[j]
+			} else {
+				cands[j] = SwipeCandidate{CreatedAt: now}
+			}
+			cands[j].Content = content
+		}
+		st.Swipes = cands
+		st.SwipeIndex = idx
+		cand := cands[idx]
+		st.Traces = cand.Traces
+		st.PreVarsJSON = cand.PreVarsJSON
+		st.PreWIStateJSON = cand.PreWIStateJSON
+		st.PostVarsJSON = cand.PostVarsJSON
+		st.PostWIStateJSON = cand.PostWIStateJSON
+		stateBytes, _ := json.Marshal(st)
+		t.Content = cand.Content
+		t.StateJSON = string(stateBytes)
+		if cand.PostVarsJSON != "" {
+			entry.session.VarsJSON = cand.PostVarsJSON
+		}
+		if cand.PostWIStateJSON != "" {
+			entry.wiStateJSON = cand.PostWIStateJSON
+		}
+		entry.session.UpdatedAt = now
+		cp := *t
+		return &cp, cloneSession(entry.session), nil
+	}
+	return nil, nil, sql.ErrNoRows
 }
 
 // UpdateSessionScratchPrompt updates the optional custom system prompt (and optionally title) on either ephemeral or persisted sessions.

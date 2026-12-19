@@ -790,21 +790,69 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       });
       return content;
     }
+    const LOCAL_CDN_IMPORT_REWRITES = [
+      [/https?:\/\/[^'"\s)]*MagVarUpdate[^'"\s)]*bundle(?:\.min)?\.js/gi, '/vendor/mvu-bundle-shim.js'],
+      [/https?:\/\/[^'"\s)]*mvu_zod(?:\.min)?\.js/gi, '/vendor/mvu_zod.js']
+    ];
+    function rewriteCardCDNImports(text) {
+      let out = String(text ?? '');
+      for (const [re, target] of LOCAL_CDN_IMPORT_REWRITES) out = out.replace(re, target);
+      return out;
+    }
+    function bridgeCardMeta() {
+      const charName = detail?.summary?.name || 'Character';
+      const card = detail || {};
+      const lore = getEffectiveLoreEntries();
+      const regexScripts = (card.regexScripts || []).map(r => ({
+        id: r.id || '', scriptName: r.scriptName || '', findRegex: r.findRegex || '', replaceString: r.replaceString || '',
+        disabled: !!r.disabled, placement: r.placement || [], markdownOnly: !!r.markdownOnly, promptOnly: !!r.promptOnly
+      }));
+      const entries = lore.filter(e => !e.world || e.world === charName).map(e => ({
+        id: e.uid, comment: e.comment || '', content: e.content || e.preview || '', enabled: e.enabled !== false,
+        constant: !!e.constant, keys: Array.isArray(e.keys) ? e.keys : []
+      }));
+      const worldbookNames = [charName, ...new Set((externalEntries || []).map(e => e.world).filter(Boolean))];
+      const normalizedLore = lore.map(e => Object.assign({}, e, { world: e.world || charName }));
+      return {
+        charName,
+        worldbookNames,
+        normalizedLore,
+        meta: {
+          regexScripts,
+          worldName: charName,
+          worldbookNames,
+          characterBook: { name: charName, entries },
+          cardFields: {
+            name: charName,
+            description: card.description || '',
+            personality: card.personality || '',
+            scenario: card.scenario || '',
+            first_mes: card.firstMessage || '',
+            mes_example: card.mesExample || '',
+            system_prompt: card.systemPrompt || '',
+            post_history_instructions: card.postHistoryInstructions || '',
+            alternate_greetings: Array.isArray(card.altGreetings) ? card.altGreetings : []
+          }
+        }
+      };
+    }
     function withBridge(html, opts = {}) {
-      html = replaceVhInContent(String(html ?? ''));
+      html = rewriteCardCDNImports(replaceVhInContent(String(html ?? '')));
       const storeSeed = active ? (frameStorageMap.get(active.id) || {}) : {};
+      const cardMeta = bridgeCardMeta();
       const meta = {
         user: activeUserName(),
-        char: detail?.summary?.name || 'Character',
+        char: cardMeta.charName,
         sessionId: active?.id || '',
-        viewportWidth: window.innerWidth
+        viewportWidth: window.innerWidth,
+        ...cardMeta.meta
       };
       const origin = window.location.origin;
       const isDark = shell?.dataset?.theme !== 'light';
       const vendorHead = `<base href="${origin}/"><meta name="color-scheme" content="${isDark ? 'dark' : 'light'}"><style>*,*::before,*::after{box-sizing:border-box;}html{--TH-viewport-height:${window.innerHeight || 800}px;color-scheme:${isDark ? 'dark' : 'light'};}html,body{margin:0;max-width:100%;background:transparent;}</style><script src="${origin}/vendor/lodash.min.js"><\/script><script src="${origin}/vendor/jquery-3.5.1.min.js"><\/script><script src="${origin}/vendor/showdown.min.js"><\/script><script src="${origin}/vendor/vue.global.prod.min.js"><\/script><script src="${origin}/vendor/zod-yaml.min.js"><\/script>`;
       const b = vendorHead + makeBridge(currVars, storeSeed, turns.length, meta, {
         turns,
-        worldbookEntries: getEffectiveLoreEntries(),
+        worldbookEntries: cardMeta.normalizedLore,
         ...opts
       });
       const head = /<head(?:\s[^>]*)?>/i;
@@ -899,7 +947,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         active = res.session;
         upsert(active);
       }
-      await select(reqSessionId, { session: active, turns }, greeting);
+      await select(reqSessionId, { session: active, turns }, undefined, generation, { keepScriptHost: true });
     }
     async function forkFromTurn(turnId) {
       if (!active) return;
@@ -1027,11 +1075,23 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         }
       })));
     }
+    let scriptHostActive = false, hostProbeRaf = 0, hostProbeX = -1, hostProbeY = -1;
+    function setScriptHostInteractive(on, host = $('scriptHostFrame')) {
+      scriptHostActive = !!on;
+      if (host) host.style.pointerEvents = on ? 'auto' : 'none';
+    }
+    function probeScriptHostAt(x, y) {
+      const host = $('scriptHostFrame');
+      if (!host || !host.contentWindow || scriptHostActive) return;
+      try { host.contentWindow.postMessage({ type: 'pi-tavern-host-probe', x, y }, '*'); } catch { /* ignore */ }
+    }
     function mountScriptHost() {
       const oldHost = $('scriptHostFrame');
       if (!oldHost) return;
       const host = oldHost.cloneNode(false);
       host.removeAttribute('srcdoc');
+      host.style.pointerEvents = 'none';
+      scriptHostActive = false;
       oldHost.replaceWith(host);
       scriptHostSession = active?.id || null;
       scriptButtonsMap = new Map();
@@ -1042,7 +1102,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       }
       const chunks = activeScripts.map(s => {
         const cfg = { scriptId: s.id, scriptName: s.name || s.id, buttons: s.buttons || [] };
-        const safeCode = String(s.content || '').replace(/<\/script>/gi, '<\\/script>');
+        const safeCode = rewriteCardCDNImports(String(s.content || '')).replace(/<\/script>/gi, '<\\/script>');
         return `<!-- script:${s.id} -->\n<script>(()=>{const _c=${JSON.stringify(cfg).replace(/</g,'\\u003c')};window.getScriptId=()=>_c.scriptId;window.getScriptName=()=>_c.scriptName;window.getButtonEvent=n=>\`script_button_\${_c.scriptId}_\${String(n??'')}\`;window.eventOnButton=(n,fn)=>window.eventOn(window.getButtonEvent(n),fn);window.getScriptButtons=()=>structuredClone(_c.buttons);window.replaceScriptButtons=bs=>{_c.buttons=Array.isArray(bs)?bs:[];parent.postMessage({type:'pi-tavern-script-buttons',scriptId:_c.scriptId,buttons:_c.buttons},'*')};})();<\/script>\n<script type="module">\n${safeCode}\n<\/script>`;
       }).join('\n');
       const hostHtml = `<!doctype html><html><head><meta charset="utf-8"></head><body>${chunks}</body></html>`;
@@ -1927,7 +1987,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       listEl.append(frag);
     }
 
-    async function select(id, loaded, index, token = ++generation) {
+    async function select(id, loaded, index, token = ++generation, opts = {}) {
       if (token !== generation) return;
       cancelSendForNavigation();
       const data = loaded || await api(`sessions/detail${query(id)}`);
@@ -1961,8 +2021,17 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       if ($('memFlashResults')) { $('memFlashResults').hidden = true; $('memFlashResults').replaceChildren(); }
       if ($('memFlashQuery')) $('memFlashQuery').value = '';
       greetings = result.greetings || [detail.firstMessage, ...(detail.altGreetings || [])].filter(Boolean);
-      greeting = index ?? greetingIndices.get(id) ?? active.greetingIndex ?? greetings.indexOf(turns.find(t => t.role === 'assistant')?.content);
-      greeting = Math.max(0, Math.min(greeting, greetings.length - 1));
+      let turnGreeting = null;
+      if (turns[0]?.role === 'assistant' && turns[0].stateJson) {
+        try {
+          const st = JSON.parse(turns[0].stateJson);
+          if (Number.isFinite(Number(st.swipeIndex)) && Number(st.swipeIndex) >= 0) turnGreeting = Number(st.swipeIndex);
+        } catch { /* ignore */ }
+      }
+      const foundGreeting = greetings.indexOf(turns.find(t => t.role === 'assistant')?.content);
+      greeting = index ?? turnGreeting ?? greetingIndices.get(id) ?? active.greetingIndex ?? foundGreeting;
+      if (!Number.isFinite(greeting) || greeting < 0) greeting = 0;
+      greeting = Math.max(0, Math.min(greeting, Math.max(0, greetings.length - 1)));
       greetingIndices.set(id, greeting);
       rules = compile(mergedDisplayRegexScripts());
       try { currVars = objectJSON(active.varsJson); } catch { currVars = {}; }
@@ -1981,7 +2050,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         $('btnToggleScratchPrompt')?.setAttribute('aria-expanded', 'false');
       }
       resetMessageWindow({ stickToBottom: true });
-      mountScriptHost();
+      if (!(opts.keepScriptHost && scriptHostSession === id && $('scriptHostFrame')?.isConnected)) mountScriptHost();
       renderTopbarPersona();
       renderPersonaChips();
       renderExternalWorldbooks();
@@ -2712,6 +2781,26 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         if (f?.contentWindow === e.source) f.style.height = `${Math.max(32, Math.min(1400, d.height))}px`;
         return;
       }
+      if (d?.type === 'pi-tavern-host-active') {
+        if (sourceFrame === hostFrame) setScriptHostInteractive(!!d.active, hostFrame);
+        return;
+      }
+      if (d?.type === 'pi-tavern-pointermove' && Number.isFinite(d.x) && Number.isFinite(d.y)) {
+        if (sourceFrame !== hostFrame) {
+          const rect = sourceFrame.getBoundingClientRect();
+          const sx = sourceFrame.clientWidth ? rect.width / sourceFrame.clientWidth : 1;
+          const sy = sourceFrame.clientHeight ? rect.height / sourceFrame.clientHeight : 1;
+          hostProbeX = rect.left + d.x * sx;
+          hostProbeY = rect.top + d.y * sy;
+          if (!scriptHostActive && !hostProbeRaf) {
+            hostProbeRaf = requestAnimationFrame(() => {
+              hostProbeRaf = 0;
+              probeScriptHostAt(hostProbeX, hostProbeY);
+            });
+          }
+        }
+        return;
+      }
       if (d?.type === 'pi-tavern-toast' && d.message) {
         showToast(d.message);
         return;
@@ -2800,24 +2889,74 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         });
         return;
       }
+      if (d?.type === 'pi-tavern-worldbook-update' && Array.isArray(d.entries)) {
+        run(async () => {
+          const eff = getEffectiveLoreEntries();
+          const byKey = new Map(eff.map(e => [e._key, e]));
+          const byUid = new Map();
+          eff.forEach(e => byUid.set(String(e.uid), e));
+          const nextMap = JSON.parse(JSON.stringify(loreOverrides || {}));
+          for (const up of d.entries) {
+            let cur = up?._key ? byKey.get(up._key) : null;
+            if (!cur && up?.uid !== undefined && up?.uid !== null) cur = byUid.get(String(up.uid));
+            if (!cur && up?.comment !== undefined) cur = eff.find(e => (e.comment || '') === String(up.comment));
+            if (!cur) continue;
+            const ov = { ...(nextMap[cur._key] || {}) };
+            const enabled = typeof up.enabled === 'boolean' ? up.enabled : !(up.disable === true);
+            const desired = enabled ? (up.constant ? 'const' : 'key') : 'off';
+            if (desired !== cur._origMode) ov.mode = desired; else delete ov.mode;
+            const upTitle = typeof up.comment === 'string' ? up.comment : (typeof up.name === 'string' ? up.name : cur._baseComment);
+            if (upTitle.trim() !== (cur._baseComment || '').trim()) ov.comment = upTitle; else delete ov.comment;
+            if (Array.isArray(up.keys)) {
+              const ks = up.keys.map(x => String(x || ''));
+              if (ks.join('\x00') !== (cur._baseKeys || []).join('\x00')) ov.keys = ks; else delete ov.keys;
+            }
+            if (typeof up.content === 'string' && up.content !== cur._baseContent) ov.content = up.content; else delete ov.content;
+            if (Object.keys(ov).length) nextMap[cur._key] = ov; else delete nextMap[cur._key];
+          }
+          await persistLoreOverrides(nextMap);
+          if (!stillCurrent()) return;
+          ack({ entries: getEffectiveLoreEntries() });
+        });
+        return;
+      }
       if (d?.type === 'pi-tavern-set-msgs' && Array.isArray(d.msgs)) {
         run(async () => {
+          let touched = false;
           for (const m of d.msgs) {
             if (!stillCurrent()) return;
             const idx = Number(m?.message_id ?? m?.id);
-            const target = Number.isFinite(idx) && turns[idx] ? turns[idx] : turns.find(t => t.id === m?.id);
-            const content = String(m?.message ?? m?.content ?? '');
-            if (target?.id && content) {
-              await fetch('/api/turns', {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ id: target.id, content })
-              });
+            const target = Number.isFinite(idx) && turns[idx] ? turns[idx] : turns.find(t => m?.id !== undefined && t.id === m.id);
+            if (!target?.id) continue;
+            const rawSwipes = Array.isArray(m.swipes) ? m.swipes.map(x => typeof x === 'string' ? x : String(x?.content ?? '')) : null;
+            if (rawSwipes && rawSwipes.length) {
+              const swipeIndex = Number.isFinite(Number(m.swipe_id)) ? Number(m.swipe_id) : (Number.isFinite(Number(m.swipeIndex)) ? Number(m.swipeIndex) : 0);
+              const res = await api('turns/swipes', { id: target.id, swipes: rawSwipes, swipeIndex });
+              if (!stillCurrent()) return;
+              if (res?.turn) {
+                const ti = turns.findIndex(t => t.id === target.id);
+                if (ti !== -1) turns[ti] = res.turn;
+                Object.assign(target, res.turn);
+              }
+              if (res?.session) { active = res.session; upsert(active); }
+              touched = true;
+            } else if (m?.message !== undefined || m?.content !== undefined) {
+              const content = String(m?.message ?? m?.content ?? '');
+              if (content && content !== target.content) {
+                await fetch('/api/turns', {
+                  method: 'PUT',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ id: target.id, content })
+                });
+                if (!stillCurrent()) return;
+                target.content = content;
+                touched = true;
+              }
             }
           }
           if (!stillCurrent()) return;
           ack(true);
-          await select(reqSessionId);
+          if (touched) await select(reqSessionId, { session: active, turns }, undefined, generation, { keepScriptHost: true });
         });
         return;
       }
@@ -3146,6 +3285,15 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
     });
     viewport.addEventListener('scroll', schedule, { passive: true });
     new ResizeObserver(schedule).observe(viewport);
+    window.addEventListener('pointermove', e => {
+      hostProbeX = e.clientX;
+      hostProbeY = e.clientY;
+      if (scriptHostActive || hostProbeRaf) return;
+      hostProbeRaf = requestAnimationFrame(() => {
+        hostProbeRaf = 0;
+        probeScriptHostAt(hostProbeX, hostProbeY);
+      });
+    }, { passive: true, capture: true });
     document.addEventListener('keydown', e => {
       if (e.isComposing) return;
       if (e.key === 'Escape') { closeModal(); closeSettings(); }

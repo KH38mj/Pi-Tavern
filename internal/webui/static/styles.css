@@ -2046,11 +2046,14 @@ body {
 }
 
 .script-host-frame {
-  display: none;
-  width: 0;
-  height: 0;
+  display: block;
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
   border: 0;
-  position: absolute;
+  background: transparent;
+  z-index: 50;
   pointer-events: none;
 }
 

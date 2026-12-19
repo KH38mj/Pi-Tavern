@@ -295,12 +295,40 @@ func (s *Store) ListSessions(ctx context.Context) ([]Session, error) {
 	return out, rows.Err()
 }
 
+// buildGreetingTurnState serializes SillyTavern-style greeting swipes for floor 0.
+func buildGreetingTurnState(swipes []string, swipeIndex int, now int64) (content, stateJSON string) {
+	clean := make([]SwipeCandidate, 0, len(swipes))
+	for _, s := range swipes {
+		if strings.TrimSpace(s) == "" {
+			continue
+		}
+		clean = append(clean, SwipeCandidate{Content: s, CreatedAt: now})
+	}
+	if len(clean) == 0 {
+		return "", ""
+	}
+	idx := ((swipeIndex % len(clean)) + len(clean)) % len(clean)
+	st := TurnState{Swipes: clean, SwipeIndex: idx}
+	b, _ := json.Marshal(st)
+	return clean[idx].Content, string(b)
+}
+
 // CreateSession creates an isolated thread under a card and optionally seeds the opening turn.
 func (s *Store) CreateSession(ctx context.Context, id, cardID, title, openingText, initialVarsJSON string) (*Session, error) {
+	var swipes []string
+	if openingText != "" {
+		swipes = []string{openingText}
+	}
+	return s.CreateSessionWithSwipes(ctx, id, cardID, title, swipes, 0, initialVarsJSON)
+}
+
+// CreateSessionWithSwipes creates a persisted session whose opening turn carries all greetings as swipes.
+func (s *Store) CreateSessionWithSwipes(ctx context.Context, id, cardID, title string, swipes []string, swipeIndex int, initialVarsJSON string) (*Session, error) {
 	now := time.Now().UnixMilli()
 	if initialVarsJSON == "" {
 		initialVarsJSON = "{}"
 	}
+	openingText, stateJSON := buildGreetingTurnState(swipes, swipeIndex, now)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -316,8 +344,8 @@ func (s *Store) CreateSession(ctx context.Context, id, cardID, title, openingTex
 	if openingText != "" {
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO turns (session_id, role, content, state_json, created_at)
-			VALUES (?, 'assistant', ?, '', ?)
-		`, id, openingText, now); err != nil {
+			VALUES (?, 'assistant', ?, ?, ?)
+		`, id, openingText, stateJSON, now); err != nil {
 			return nil, err
 		}
 	}
@@ -661,13 +689,13 @@ func (s *Store) DeleteLastAssistantTurn(ctx context.Context, sessionID string) e
 
 // SwipeCandidate stores one generated alternative inside Turn.StateJSON.
 type SwipeCandidate struct {
-	Content        string          `json:"content"`
-	Traces         json.RawMessage `json:"traces,omitempty"`
-	PreVarsJSON    string          `json:"preVarsJson,omitempty"`
-	PreWIStateJSON string          `json:"preWiStateJson,omitempty"`
-	PostVarsJSON   string          `json:"postVarsJson,omitempty"`
-	PostWIStateJSON string         `json:"postWiStateJson,omitempty"`
-	CreatedAt      int64           `json:"createdAt"`
+	Content         string          `json:"content"`
+	Traces          json.RawMessage `json:"traces,omitempty"`
+	PreVarsJSON     string          `json:"preVarsJson,omitempty"`
+	PreWIStateJSON  string          `json:"preWiStateJson,omitempty"`
+	PostVarsJSON    string          `json:"postVarsJson,omitempty"`
+	PostWIStateJSON string          `json:"postWiStateJson,omitempty"`
+	CreatedAt       int64           `json:"createdAt"`
 }
 
 type TurnState struct {
@@ -952,6 +980,74 @@ func (s *Store) SwitchTurnSwipeWithSession(ctx context.Context, turnID int64, ta
 	return &t, sess, nil
 }
 
+// ReplaceTurnSwipes replaces a turn's swipe candidates and selects swipeIndex, syncing content and post-turn snapshots.
+func (s *Store) ReplaceTurnSwipes(ctx context.Context, turnID int64, swipes []string, swipeIndex int) (*Turn, *Session, error) {
+	if IsEphemeralTurn(turnID) {
+		return s.replaceEphemeralTurnSwipes(turnID, swipes, swipeIndex)
+	}
+	if len(swipes) == 0 {
+		return nil, nil, fmt.Errorf("swipes cannot be empty")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var t Turn
+	err = tx.QueryRowContext(ctx, `
+		SELECT id, session_id, role, content, state_json, created_at FROM turns WHERE id = ?
+	`, turnID).Scan(&t.ID, &t.SessionID, &t.Role, &t.Content, &t.StateJSON, &t.CreatedAt)
+	if err != nil {
+		return nil, nil, err
+	}
+	var st TurnState
+	if t.StateJSON != "" {
+		_ = json.Unmarshal([]byte(t.StateJSON), &st)
+	}
+	now := time.Now().UnixMilli()
+	n := len(swipes)
+	idx := ((swipeIndex % n) + n) % n
+	cands := make([]SwipeCandidate, n)
+	for i, content := range swipes {
+		if i < len(st.Swipes) {
+			cands[i] = st.Swipes[i]
+		} else {
+			cands[i] = SwipeCandidate{CreatedAt: now}
+		}
+		cands[i].Content = content
+	}
+	st.Swipes = cands
+	st.SwipeIndex = idx
+	cand := cands[idx]
+	st.Traces = cand.Traces
+	st.PreVarsJSON = cand.PreVarsJSON
+	st.PreWIStateJSON = cand.PreWIStateJSON
+	st.PostVarsJSON = cand.PostVarsJSON
+	st.PostWIStateJSON = cand.PostWIStateJSON
+	stateBytes, _ := json.Marshal(st)
+	if _, err := tx.ExecContext(ctx, `UPDATE turns SET content = ?, state_json = ? WHERE id = ?`, cand.Content, string(stateBytes), turnID); err != nil {
+		return nil, nil, err
+	}
+	if cand.PostVarsJSON != "" && cand.PostWIStateJSON != "" {
+		_, err = tx.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, wi_state_json = ?, updated_at = ? WHERE id = ?`, cand.PostVarsJSON, cand.PostWIStateJSON, now, t.SessionID)
+	} else if cand.PostVarsJSON != "" {
+		_, err = tx.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, updated_at = ? WHERE id = ?`, cand.PostVarsJSON, now, t.SessionID)
+	} else if cand.PostWIStateJSON != "" {
+		_, err = tx.ExecContext(ctx, `UPDATE sessions SET wi_state_json = ?, updated_at = ? WHERE id = ?`, cand.PostWIStateJSON, now, t.SessionID)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	t.Content = cand.Content
+	t.StateJSON = string(stateBytes)
+	sess, _ := s.GetSession(ctx, t.SessionID)
+	return &t, sess, nil
+}
+
 func (s *Store) ForkSession(ctx context.Context, newID, srcSessionID string, upToTurnID int64) (*Session, error) {
 	if IsEphemeralSession(srcSessionID) {
 		return s.forkEphemeralSession(newID, srcSessionID, upToTurnID)
@@ -1209,4 +1305,3 @@ func (s *Store) DeletePreset(ctx context.Context, name string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM presets WHERE name = ?`, name)
 	return err
 }
-

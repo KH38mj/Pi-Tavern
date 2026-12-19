@@ -690,13 +690,11 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 				greetings = append(greetings, g)
 			}
 		}
-		opening := ""
+		swipeIdx := 0
 		if len(greetings) > 0 {
-			idx := req.GreetingIndex
-			if idx < 0 || idx >= len(greetings) {
-				idx = 0
+			if req.GreetingIndex >= 0 && req.GreetingIndex < len(greetings) {
+				swipeIdx = req.GreetingIndex
 			}
-			opening = greetings[idx]
 		}
 		isEph := req.Ephemeral != nil && *req.Ephemeral
 		title := strings.TrimSpace(req.Title)
@@ -715,7 +713,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 				initVarsJSON = string(b)
 			}
 		}
-		if opening != "" {
+		if len(greetings) > 0 {
 			cfg, _ := st.GetSettings(r.Context(), false)
 			uName, _, _, _ := st.ResolveEffectivePersona(r.Context(), nil, cfg)
 			env := &macros.Env{
@@ -723,13 +721,15 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 				CharName: parsed.Summary.Name,
 				Vars:     initMap,
 			}
-			opening = macros.SubstituteParams(opening, env)
+			for i := range greetings {
+				greetings[i] = macros.SubstituteParams(greetings[i], env)
+			}
 		}
 		var sess *store.Session
 		if isEph {
-			sess, err = st.CreateEphemeralSession(r.Context(), store.EphemeralPrefix+newShortID(), cardID, parsed.Summary.Name, title, opening, initVarsJSON, req.ScratchPrompt)
+			sess, err = st.CreateEphemeralSessionWithSwipes(r.Context(), store.EphemeralPrefix+newShortID(), cardID, parsed.Summary.Name, title, greetings, swipeIdx, initVarsJSON, req.ScratchPrompt)
 		} else {
-			sess, err = st.CreateSession(r.Context(), newShortID(), cardID, title, opening, initVarsJSON)
+			sess, err = st.CreateSessionWithSwipes(r.Context(), newShortID(), cardID, title, greetings, swipeIdx, initVarsJSON)
 		}
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
@@ -774,12 +774,13 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "only ephemeral sessions support reset"})
 			return
 		}
-		opening := ""
+		greetings := []string{}
+		swipeIdx := 0
 		initVarsJSON := "{}"
 		if curr.CardID != store.ScratchCardID {
 			if filePath, err := st.GetCardPath(r.Context(), curr.CardID); err == nil {
 				if parsed, err := card.ParseFile(filePath); err == nil {
-					greetings := make([]string, 0, 1+len(parsed.AltGreetings))
+					greetings = make([]string, 0, 1+len(parsed.AltGreetings))
 					if strings.TrimSpace(parsed.FirstMessage) != "" {
 						greetings = append(greetings, parsed.FirstMessage)
 					}
@@ -788,12 +789,8 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 							greetings = append(greetings, g)
 						}
 					}
-					if len(greetings) > 0 {
-						idx := req.GreetingIndex
-						if idx < 0 || idx >= len(greetings) {
-							idx = 0
-						}
-						opening = greetings[idx]
+					if len(greetings) > 0 && req.GreetingIndex >= 0 && req.GreetingIndex < len(greetings) {
+						swipeIdx = req.GreetingIndex
 					}
 					var initMap map[string]any
 					if m, ok := lorevm.BuildInitialSessionVars(parsed); ok {
@@ -802,19 +799,22 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 							initVarsJSON = string(b)
 						}
 					}
-					if opening != "" {
+					if len(greetings) > 0 {
 						cfg, _ := st.GetSettings(r.Context(), false)
 						uName, _, _, _ := st.ResolveEffectivePersona(r.Context(), curr, cfg)
-						opening = macros.SubstituteParams(opening, &macros.Env{
+						env := &macros.Env{
 							UserName: uName,
 							CharName: parsed.Summary.Name,
 							Vars:     initMap,
-						})
+						}
+						for i := range greetings {
+							greetings[i] = macros.SubstituteParams(greetings[i], env)
+						}
 					}
 				}
 			}
 		}
-		sess, turns, err := st.ResetEphemeralSession(r.Context(), curr.ID, opening, initVarsJSON)
+		sess, turns, err := st.ResetEphemeralSessionWithSwipes(r.Context(), curr.ID, greetings, swipeIdx, initVarsJSON)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
@@ -1094,6 +1094,24 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("POST /api/turns/swipes", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID         int64    `json:"id"`
+			Swipes     []string `json:"swipes"`
+			SwipeIndex int      `json:"swipeIndex"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ID <= 0 || len(req.Swipes) == 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid payload"})
+			return
+		}
+		turn, sess, err := st.ReplaceTurnSwipes(r.Context(), req.ID, req.Swipes, req.SwipeIndex)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"turn": turn, "session": sess})
 	})
 
 	mux.HandleFunc("POST /api/turns/swipe", func(w http.ResponseWriter, r *http.Request) {
