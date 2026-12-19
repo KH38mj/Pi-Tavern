@@ -849,7 +849,7 @@ func detectPresetRequestScripts(exts map[string]json.RawMessage) (bool, string) 
 	if len(kinds) == 0 {
 		return false, ""
 	}
-	return true, "检测到原预设附带前端脚本（" + strings.Join(kinds, " / ") + "）：已挂载提示词拓扑与清洗正则，请求/工具脚本本体尚未执行"
+	return true, "检测到原预设附带前端脚本（" + strings.Join(kinds, " / ") + "）：已挂载提示词拓扑与清洗正则，并接入 FinalRequestProcessing / ChatSquash / ToolBindings；其余浏览器扩展脚本仅作兼容提示"
 }
 
 // BuiltinAgentPresets provides 3 out-of-the-box pure Agent writing presets so collaborators
