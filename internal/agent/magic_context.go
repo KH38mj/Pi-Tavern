@@ -18,6 +18,7 @@ var (
 	reChapterSummary = regexp.MustCompile(`(?is)<summary>\s*(.*?)\s*</summary>`)
 	reChapterState   = regexp.MustCompile(`(?is)<state>\s*(.*?)\s*</state>`)
 	reChapterHooks   = regexp.MustCompile(`(?is)<hooks>\s*(.*?)\s*</hooks>`)
+	reChapterMemItem = regexp.MustCompile(`(?is)<item\s+category=["']?([a-zA-Z0-9_\-]+)["']?\s*>(.*?)</item>`)
 )
 
 // CardHasMVU detects whether a card or session already maintains structured MVU / stat_data state,
@@ -305,8 +306,7 @@ func (e *Engine) rollupSessionChapterLimited(ctx context.Context, sessionID stri
 	}
 
 	sys := "你是专业的小说与角色扮演剧情归档编辑。请将给定的历史对话片段忠实浓缩为一张结构化「章节记忆卡」，保留具体事件、台词锚点、亲密或冲突细节与伏笔，绝不进行道德评判或删减关键情节。严格只输出以下 XML 标签结构：\n" +
-		"<chapter_card>\n<title>8~16字富有画面感的章节标题</title>\n<summary>120~260字核心剧情脉络（按发生顺序客观提炼关键行动、转折与情感互动）</summary>\n<state>状态或关系定格</state>\n<hooks>关键约定、秘密或未回收伏笔（无则填“暂无”）</hooks>\n</chapter_card>"
-
+		"<chapter_card>\n<title>8~16字富有画面感的章节标题</title>\n<summary>120~260字核心剧情脉络（按发生顺序客观提炼关键行动、转折与情感互动）</summary>\n<state>状态或关系定格</state>\n<hooks>关键约定、秘密或未回收伏笔（无则填“暂无”）</hooks>\n<memories><item category=\"promise\">值得跨楼长期记住的一句话事实或约定（1~4 条，无则省略 memories 标签）</item></memories>\n</chapter_card>"
 	userPrompt := fmt.Sprintf(
 		"请归档以下第 #%d ~ #%d 楼的剧情记录（主角：%s / 角色：%s）：\n要求：\n1. <title>：简练有辨识度；\n2. <summary>：准确保留谁做了什么、达成了什么结果、具体关键台词或信物；\n%s\n4. <hooks>：记录承诺、秘密或后续待触发的线索。\n\n--- 原始对话片段 ---\n%s",
 		startFloor, endFloor, userName, charName, stateInstruction, transcript.String(),
@@ -343,7 +343,47 @@ func (e *Engine) rollupSessionChapterLimited(ctx context.Context, sessionID stri
 		Hooks:        hooks,
 		Pinned:       true,
 	}
-	return e.store.AppendSessionChapter(ctx, ch)
+	chapter, err := e.store.AppendSessionChapter(ctx, ch)
+	if err != nil {
+		return nil, err
+	}
+	if sess.CardID != store.ScratchCardID && !store.IsEphemeralSession(sessionID) {
+		sourceTurnID := targetTurns[len(targetTurns)-1].ID
+		for _, mi := range parseChapterMemories(rawOut) {
+			_, _ = e.store.AddMemoryWithSource(ctx, sess.CardID, mi.Category, mi.Content, sessionID, sourceTurnID)
+		}
+	}
+	return chapter, nil
+}
+
+// parseChapterMemories extracts long-term memory items the archiver distilled
+// from an archived chapter slice. Missing/malformed tags gracefully yield nil.
+func parseChapterMemories(raw string) []struct{ Category, Content string } {
+	var out []struct{ Category, Content string }
+	for _, m := range reChapterMemItem.FindAllStringSubmatch(raw, -1) {
+		if len(m) < 3 {
+			continue
+		}
+		cat := strings.ToLower(strings.TrimSpace(m[1]))
+		content := strings.TrimSpace(m[2])
+		if len(content) < 4 {
+			continue
+		}
+		if cat == "" {
+			cat = "event"
+		}
+		if len([]rune(cat)) > 24 {
+			cat = cat[:24]
+		}
+		if len([]rune(content)) > 400 {
+			content = string([]rune(content)[:400])
+		}
+		out = append(out, struct{ Category, Content string }{cat, content})
+		if len(out) >= 8 {
+			break
+		}
+	}
+	return out
 }
 
 func parseChapterCardXML(raw string, chapIdx, startFloor, endFloor int) (title, summary, stateNote, hooks string) {
