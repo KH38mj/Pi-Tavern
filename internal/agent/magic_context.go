@@ -184,6 +184,10 @@ func cleanHTMLForRollup(s string) string {
 // When forceManual is false, it triggers only when unarchived turns >= HotWindowTurns + RollupChunkTurns.
 // When forceManual is true, it archives up to RollupChunkTurns from the oldest unarchived floors (keeping at least 2 live turns).
 func (e *Engine) RollupSessionChapter(ctx context.Context, sessionID string, forceManual bool) (*store.SessionChapter, error) {
+	return e.rollupSessionChapterLimited(ctx, sessionID, forceManual, 0)
+}
+
+func (e *Engine) rollupSessionChapterLimited(ctx context.Context, sessionID string, forceManual bool, maxTurns int) (*store.SessionChapter, error) {
 	sess, err := e.store.GetSession(ctx, sessionID)
 	if err != nil {
 		return nil, err
@@ -199,6 +203,9 @@ func (e *Engine) RollupSessionChapter(ctx context.Context, sessionID string, for
 	turns, err := e.store.ListTurns(ctx, sessionID)
 	if err != nil {
 		return nil, err
+	}
+	if maxTurns > 0 && len(turns) > maxTurns {
+		turns = turns[:maxTurns]
 	}
 	chapters, err := e.store.ListSessionChapters(ctx, sessionID)
 	if err != nil {

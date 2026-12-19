@@ -245,6 +245,23 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 	if err != nil {
 		return err
 	}
+	// Prefix-cache guard: defer chapter rollup until the conversation has been
+	// idle longer than the cache TTL. The pending newest user turn is excluded
+	// from the rollup source so it can still be answered in this turn.
+	if !regenerate && cfg.MagicContextEnabled && cfg.CacheTTLSeconds > 0 {
+		if lastAssistant := lastAssistantTurnTime(turns); lastAssistant > 0 && time.Now().UnixMilli()-lastAssistant >= int64(cfg.CacheTTLSeconds)*1000 {
+			limitTurns := len(turns)
+			if limitTurns > 0 && turns[limitTurns-1].Role == "user" {
+				limitTurns--
+			}
+			if rolled, rErr := e.rollupSessionChapterLimited(ctx, sessionID, false, limitTurns); rErr == nil && rolled != nil {
+				emit(StreamEvent{Type: "chapter_rollup", Chapter: rolled})
+				if refreshed, lErr := e.store.ListTurns(ctx, sessionID); lErr == nil {
+					turns = refreshed
+				}
+			}
+		}
+	}
 	promptTurns := turns
 	if regenerate && len(promptTurns) > 1 && promptTurns[len(promptTurns)-1].Role == "assistant" {
 		promptTurns = promptTurns[:len(promptTurns)-1]
@@ -666,13 +683,19 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 	if commitVars != "" {
 		emit(StreamEvent{Type: "vars_updated", VarsJSON: currVarsJSON})
 	}
-	if !regenerate && cfg.MagicContextEnabled {
-		if rolled, rErr := e.RollupSessionChapter(ctx, sessionID, false); rErr == nil && rolled != nil {
-			emit(StreamEvent{Type: "chapter_rollup", Chapter: rolled})
-		}
-	}
 	emit(StreamEvent{Type: "done", Turn: saved})
 	return nil
+}
+
+// lastAssistantTurnTime returns the created-at timestamp of the newest
+// assistant turn, which represents the end of the previous completed exchange.
+func lastAssistantTurnTime(turns []store.Turn) int64 {
+	for i := len(turns) - 1; i >= 0; i-- {
+		if turns[i].Role == "assistant" {
+			return turns[i].CreatedAt
+		}
+	}
+	return 0
 }
 
 func inferVariableChangeSource(traces []TraceRecord) string {

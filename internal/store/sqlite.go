@@ -550,6 +550,7 @@ type AppSettings struct {
 	MagicContextEnabled  bool                 `json:"magicContextEnabled"`
 	HotWindowTurns       int                  `json:"hotWindowTurns"`
 	RollupChunkTurns     int                  `json:"rollupChunkTurns"`
+	CacheTTLSeconds      int                  `json:"cacheTtlSeconds"`
 	SummaryModel         string               `json:"summaryModel,omitempty"`
 	Sampling             *card.PresetSampling `json:"-"`
 }
@@ -568,6 +569,7 @@ func DefaultAppSettings() AppSettings {
 		MagicContextEnabled:  true,
 		HotWindowTurns:       30,
 		RollupChunkTurns:     20,
+		CacheTTLSeconds:      3600,
 	}
 }
 
@@ -592,6 +594,9 @@ func (s *Store) GetSettings(ctx context.Context, includeSecret bool) (AppSetting
 	}
 	if cfg.RollupChunkTurns <= 0 {
 		cfg.RollupChunkTurns = 20
+	}
+	if cfg.CacheTTLSeconds <= 0 {
+		cfg.CacheTTLSeconds = 3600
 	}
 	if cfg.Temperature <= 0 {
 		cfg.Temperature = 0.85
@@ -630,6 +635,9 @@ func (s *Store) SaveSettings(ctx context.Context, next AppSettings) (AppSettings
 	}
 	if next.RollupChunkTurns <= 0 {
 		next.RollupChunkTurns = 20
+	}
+	if next.CacheTTLSeconds <= 0 {
+		next.CacheTTLSeconds = 3600
 	}
 	b, err := json.Marshal(next)
 	if err != nil {
