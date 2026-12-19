@@ -1461,7 +1461,11 @@ func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *
 					Detail:   strings.TrimSpace(args.Content),
 				}, ""
 			}
-			item, err := e.store.AddMemoryWithSource(ctx, cardID, args.Category, strings.TrimSpace(args.Content), sessionID, 0)
+			var sourceTurnID int64
+			if len(allTurns) > 0 {
+				sourceTurnID = allTurns[len(allTurns)-1].ID
+			}
+			item, err := e.store.AddMemoryWithSource(ctx, cardID, args.Category, strings.TrimSpace(args.Content), sessionID, sourceTurnID)
 			if err != nil {
 				return "保存记忆失败: " + err.Error(), TraceRecord{ToolName: "memory_store", Title: "保存记忆失败", Detail: err.Error()}, ""
 			}
