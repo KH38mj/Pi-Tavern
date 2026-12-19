@@ -80,12 +80,42 @@ type PresetChatSquash struct {
 	EnableStopString         bool   `json:"enableStopString,omitempty"`
 }
 
+type PresetInjectedToolCall struct {
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments,omitempty"`
+}
+
+type PresetInjectedToolResult struct {
+	ToolCallID string `json:"toolCallId"`
+	Name       string `json:"name,omitempty"`
+	Content    string `json:"content,omitempty"`
+	IsError    bool   `json:"isError,omitempty"`
+}
+
+type PresetMessageInjection struct {
+	Enabled     bool                       `json:"enabled"`
+	Reasoning   string                     `json:"reasoning,omitempty"`
+	ToolCalls   []PresetInjectedToolCall   `json:"toolCalls,omitempty"`
+	ToolResults []PresetInjectedToolResult `json:"toolResults,omitempty"`
+}
+
 type PresetScripts struct {
-	OutputPreprocessing     string              `json:"outputPreprocessing,omitempty"`
-	OutputToolCallFormatter string              `json:"outputToolCallFormatter,omitempty"`
-	FinalRequestProcessing  string              `json:"finalRequestProcessing,omitempty"`
-	ToolBindings            []PresetToolBinding `json:"toolBindings,omitempty"`
-	ChatSquash              *PresetChatSquash   `json:"chatSquash,omitempty"`
+	OutputPreprocessing     string                     `json:"outputPreprocessing,omitempty"`
+	OutputToolCallFormatter string                     `json:"outputToolCallFormatter,omitempty"`
+	ConsumeToolCalls        bool                       `json:"consumeToolCalls,omitempty"`
+	FinalRequestProcessing  string                     `json:"finalRequestProcessing,omitempty"`
+	ToolBindings            []PresetToolBinding        `json:"toolBindings,omitempty"`
+	ChatSquash              *PresetChatSquash          `json:"chatSquash,omitempty"`
+	MessageInjections       []PresetMessageInjection   `json:"messageInjections,omitempty"`
+	TavernHelperScripts     []PresetTavernHelperScript `json:"tavernHelperScripts,omitempty"`
+}
+
+type PresetTavernHelperScript struct {
+	ID      string `json:"id,omitempty"`
+	Name    string `json:"name,omitempty"`
+	Enabled bool   `json:"enabled"`
+	Content string `json:"content,omitempty"`
 }
 
 type ParsedPreset struct {
@@ -552,30 +582,7 @@ func buildPresetCompatibility(obj map[string]any, exts map[string]json.RawMessag
 			if featureEnabled(sp["FinalRequestProcessing"]) {
 				report.ScriptWarnings = append(report.ScriptWarnings, "SPreset FinalRequestProcessing 请求改写脚本（已启用）：依赖宿主上下文的脚本可能回退原请求")
 			}
-			if cs := parsePresetChatSquashRaw(sp["ChatSquash"]); cs != nil && cs.Enabled {
-				if cs.SeparateChatHistory {
-					report.ScriptWarnings = append(report.ScriptWarnings, "SPreset ChatSquash separate_chat_history=true 尚未支持：按合并压缩模式处理")
-				}
-				if cs.ParseClewd {
-					report.ScriptWarnings = append(report.ScriptWarnings, "SPreset ChatSquash parse_clewd=true 尚未模拟：按原消息内容压缩")
-				}
-				if cs.SquashedSeparatorRegex {
-					report.ScriptWarnings = append(report.ScriptWarnings, "SPreset ChatSquash squashed_separator_regex=true 尚未支持：按字面分隔符处理")
-				}
-			}
-			var op struct {
-				Enabled           bool `json:"enabled"`
-				ToolCallFormatter struct {
-					Enabled bool   `json:"enabled"`
-					Script  string `json:"script"`
-				} `json:"toolCallFormatter"`
-			}
-			if json.Unmarshal(sp["OutputPreprocessing"], &op) == nil && op.Enabled && op.ToolCallFormatter.Enabled && strings.TrimSpace(op.ToolCallFormatter.Script) != "" {
-				report.ScriptWarnings = append(report.ScriptWarnings, "SPreset OutputPreprocessing.toolCallFormatter 工具调用格式化（已启用）：尚未执行")
-			}
-			if activeMessageInjectionCount(sp["MessageInjections"]) > 0 {
-				report.ScriptWarnings = append(report.ScriptWarnings, "SPreset MessageInjections 消息注入（已启用）：尚未并入请求")
-			}
+
 		}
 		// Legacy shape: plain function source string stored directly under the feature key.
 		raw := strings.TrimSpace(string(rawSP))
@@ -585,11 +592,11 @@ func buildPresetCompatibility(obj map[string]any, exts map[string]json.RawMessag
 	}
 	if rawTH, ok := exts["tavern_helper"]; ok && len(rawTH) > 0 {
 		if n, ok := activeTavernHelperScripts(rawTH); ok && n > 0 {
-			report.ScriptWarnings = append(report.ScriptWarnings, fmt.Sprintf("TavernHelper 预设脚本（%d 个已启用）：尚未在生成请求中执行", n))
+			report.ScriptWarnings = append(report.ScriptWarnings, fmt.Sprintf("TavernHelper 预设脚本（%d 个已启用）：请求事件钩子在沙箱可用性运行；浏览器 DOM/UI 扩展不在后端复制", n))
 		}
 	}
 	if rawLWB, ok := exts["LittleWhiteBox"]; ok && len(rawLWB) > 256 {
-		report.ScriptWarnings = append(report.ScriptWarnings, "小白X 任务脚本：尚未在生成请求中执行")
+		report.ScriptWarnings = append(report.ScriptWarnings, "小白X 任务脚本：依赖浏览器 DOM 宿主，后端不执行")
 	}
 	return report
 }
@@ -682,6 +689,31 @@ func activeToolBindingCount(raw json.RawMessage) int {
 	return count
 }
 
+func parseTavernHelperScripts(raw json.RawMessage) []PresetTavernHelperScript {
+	var list []struct {
+		ID      string `json:"id"`
+		Name    string `json:"name"`
+		Enabled bool   `json:"enabled"`
+		Content string `json:"content"`
+	}
+	if json.Unmarshal(raw, &list) != nil {
+		var obj struct {
+			Scripts json.RawMessage `json:"scripts"`
+		}
+		if json.Unmarshal(raw, &obj) == nil && len(obj.Scripts) > 0 {
+			_ = json.Unmarshal(obj.Scripts, &list)
+		}
+	}
+	out := make([]PresetTavernHelperScript, 0, len(list))
+	for _, s := range list {
+		if !s.Enabled || strings.TrimSpace(s.Content) == "" {
+			continue
+		}
+		out = append(out, PresetTavernHelperScript{ID: s.ID, Name: s.Name, Enabled: true, Content: s.Content})
+	}
+	return out
+}
+
 func activeTavernHelperScripts(raw json.RawMessage) (int, bool) {
 	count := 0
 	seen := false
@@ -716,6 +748,9 @@ func activeTavernHelperScripts(raw json.RawMessage) (int, bool) {
 
 func extractPresetScripts(exts map[string]json.RawMessage) PresetScripts {
 	var out PresetScripts
+	if rawTH, ok := exts["tavern_helper"]; ok && len(rawTH) > 0 {
+		out.TavernHelperScripts = parseTavernHelperScripts(rawTH)
+	}
 	rawSP, ok := exts["SPreset"]
 	if !ok || len(strings.TrimSpace(string(rawSP))) == 0 {
 		return out
@@ -733,6 +768,26 @@ func extractPresetScripts(exts map[string]json.RawMessage) PresetScripts {
 	}
 	if cs := parsePresetChatSquashRaw(sp["ChatSquash"]); cs != nil {
 		out.ChatSquash = cs
+	}
+	if rawMI, ok := sp["MessageInjections"]; ok && len(strings.TrimSpace(string(rawMI))) > 0 {
+		var miMap map[string]json.RawMessage
+		if json.Unmarshal(rawMI, &miMap) == nil {
+			keys := make([]string, 0, len(miMap))
+			for k := range miMap {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, key := range keys {
+				var mi PresetMessageInjection
+				if json.Unmarshal(miMap[key], &mi) != nil || !mi.Enabled {
+					continue
+				}
+				if len(mi.ToolCalls) == 0 && len(mi.ToolResults) == 0 {
+					continue
+				}
+				out.MessageInjections = append(out.MessageInjections, mi)
+			}
+		}
 	}
 	if rawTB, ok := sp["ToolBindings"]; ok && len(strings.TrimSpace(string(rawTB))) > 0 {
 		var bindings map[string]json.RawMessage
@@ -790,6 +845,7 @@ func extractPresetScripts(exts map[string]json.RawMessage) PresetScripts {
 		}
 		if op.ToolCallFormatter.Enabled && strings.TrimSpace(op.ToolCallFormatter.Script) != "" {
 			out.OutputToolCallFormatter = op.ToolCallFormatter.Script
+			out.ConsumeToolCalls = op.ConsumeToolCalls
 		}
 	}
 	return out

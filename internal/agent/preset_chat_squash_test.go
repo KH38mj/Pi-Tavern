@@ -29,11 +29,11 @@ func TestPresetChatSquashMergesHistoryAndAppliesPostScript(t *testing.T) {
 		"extensions": map[string]any{
 			"SPreset": map[string]any{
 				"ChatSquash": map[string]any{
-					"enabled": true, "role": "follow",
+					"enabled": true, "role": "follow", "separate_chat_history": true,
 					"user_prefix": "U:", "user_suffix": "",
 					"char_prefix": "C:", "char_suffix": "",
-					"enable_squashed_separator":   true,
-					"squashed_separator_string":   "||",
+					"enable_squashed_separator":   false,
+					"squashed_separator_string":   "",
 					"squashed_post_script_enable": true,
 					"squashed_post_script":        `content => content + "|POST"`,
 					"enable_stop_string":          true, "stop_string": `["<end>", "<stop2>"]`,
@@ -97,7 +97,7 @@ func TestPresetChatSquashMergesHistoryAndAppliesPostScript(t *testing.T) {
 			t.Fatalf("follow role should follow last user history, got %v", m["role"])
 		}
 	}
-	if nonSystem != 1 || squashed != "U:甲||C:乙||U:丙|POST" {
+	if nonSystem != 1 || squashed != "U:甲C:乙U:丙|POST" {
 		t.Fatalf("squashed history wrong: count=%d content=%q", nonSystem, squashed)
 	}
 	stop, _ := json.Marshal(body["stop"])

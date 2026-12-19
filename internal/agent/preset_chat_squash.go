@@ -2,6 +2,7 @@ package agent
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/dop251/goja"
@@ -17,7 +18,7 @@ func applyPresetChatSquash(msgs []chatMsg, cs *card.PresetChatSquash, macroEnv *
 	prefixMsgs := make([]chatMsg, 0, 1)
 	history := make([]chatMsg, 0, len(msgs))
 	for _, m := range msgs {
-		if m.Role == "system" {
+		if cs.SeparateChatHistory && m.Role == "system" {
 			prefixMsgs = append(prefixMsgs, m)
 			continue
 		}
@@ -39,51 +40,114 @@ func applyPresetChatSquash(msgs []chatMsg, cs *card.PresetChatSquash, macroEnv *
 	}
 	userPrefix, userSuffix := sub(cs.UserPrefix), sub(cs.UserSuffix)
 	charPrefix, charSuffix := sub(cs.CharPrefix), sub(cs.CharSuffix)
-	parts := make([]string, 0, len(history))
-	for _, m := range history {
+	sysPrefix, sysSuffix := sub(cs.PrefixSystem), sub(cs.SuffixSystem)
+	sepLiteral := sub(cs.SquashedSeparatorString)
+	var sepRegex *regexp.Regexp
+	if cs.EnableSquashedSeparator && cs.SquashedSeparatorRegex && sepLiteral != "" {
+		if compiled, err := regexp.Compile(sepLiteral); err == nil {
+			sepRegex = compiled
+		}
+	}
+	cleanMarker := func(content string) (string, bool) {
+		separate := false
+		if cs.EnableSquashedSeparator && sepLiteral != "" {
+			if sepRegex != nil {
+				if loc := sepRegex.FindStringIndex(content); loc != nil {
+					content = content[:loc[0]] + content[loc[1]:]
+					separate = true
+				}
+			} else if strings.Contains(content, sepLiteral) {
+				content = strings.ReplaceAll(content, sepLiteral, "")
+				separate = true
+			}
+		}
+		if !separate && cs.ParseClewd && strings.Contains(content, "<|no-trans|>") {
+			content = strings.ReplaceAll(content, "<|no-trans|>", "")
+			separate = true
+		}
+		return content, separate
+	}
+	formatPart := func(m chatMsg, content string) string {
 		var b strings.Builder
-		if m.Role == "assistant" {
+		switch m.Role {
+		case "assistant":
 			b.WriteString(charPrefix)
-			b.WriteString(m.Content)
+			b.WriteString(content)
 			b.WriteString(charSuffix)
-		} else {
+		case "system":
+			b.WriteString(sysPrefix)
+			b.WriteString(content)
+			b.WriteString(sysSuffix)
+		default:
 			b.WriteString(userPrefix)
-			b.WriteString(m.Content)
+			b.WriteString(content)
 			b.WriteString(userSuffix)
 		}
-		parts = append(parts, b.String())
+		return b.String()
 	}
-	sep := ""
-	if cs.EnableSquashedSeparator {
-		sep = sub(cs.SquashedSeparatorString)
-	}
-	joined := strings.Join(parts, sep)
-	if p := sub(cs.PrefixSystem); p != "" {
-		joined = p + joined
-	}
-	if s := sub(cs.SuffixSystem); s != "" {
-		joined = joined + s
-	}
-	if cs.SquashedPostScriptEnable && strings.TrimSpace(cs.SquashedPostScript) != "" {
-		out, err := runPresetTransformScript(cs.SquashedPostScript, joined)
-		if err != nil {
-			return msgs, 0, false, err
+	roleFor := func(defaultRole string) string {
+		role := strings.ToLower(strings.TrimSpace(cs.Role))
+		if role == "" || role == "follow" {
+			role = defaultRole
 		}
-		joined = out
+		if role != "user" && role != "assistant" && role != "system" {
+			role = "user"
+		}
+		return role
 	}
-	role := strings.ToLower(strings.TrimSpace(cs.Role))
-	if role == "" || role == "follow" {
-		role = history[len(history)-1].Role
+	applyPost := func(joined string) (string, error) {
+		if cs.SquashedPostScriptEnable && strings.TrimSpace(cs.SquashedPostScript) != "" {
+			return runPresetTransformScript(cs.SquashedPostScript, joined)
+		}
+		return joined, nil
 	}
-	if role != "user" && role != "assistant" && role != "system" {
-		role = "user"
-	}
-	out := make([]chatMsg, 0, len(prefixMsgs)+1)
-	out = append(out, prefixMsgs...)
-	out = append(out, chatMsg{Role: role, Content: joined})
-	return out, len(history), false, nil
-}
 
+	out := make([]chatMsg, 0, len(prefixMsgs)+len(history))
+	out = append(out, prefixMsgs...)
+	var merged []string
+	mergedLastRole := "user"
+	flush := func() error {
+		if len(merged) == 0 {
+			return nil
+		}
+		joined := strings.Join(merged, "")
+		processed, err := applyPost(joined)
+		if err != nil {
+			return err
+		}
+		out = append(out, chatMsg{Role: roleFor(mergedLastRole), Content: processed})
+		merged = merged[:0]
+		return nil
+	}
+	squashedCount := 0
+	for _, m := range history {
+		content, separate := cleanMarker(m.Content)
+		if separate {
+			formatted := formatPart(m, content)
+			if formatted != "" {
+				if len(merged) > 0 {
+					if err := flush(); err != nil {
+						return msgs, 0, false, err
+					}
+				}
+				processed, err := applyPost(formatted)
+				if err != nil {
+					return msgs, 0, false, err
+				}
+				out = append(out, chatMsg{Role: roleFor(m.Role), Content: processed})
+				squashedCount++
+			}
+			continue
+		}
+		merged = append(merged, formatPart(m, content))
+		mergedLastRole = m.Role
+		squashedCount++
+	}
+	if err := flush(); err != nil {
+		return msgs, 0, false, err
+	}
+	return out, squashedCount, false, nil
+}
 func runPresetTransformScript(script, content string) (string, error) {
 	script = strings.TrimSpace(script)
 	if script == "" {

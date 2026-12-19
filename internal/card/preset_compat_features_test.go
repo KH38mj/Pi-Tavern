@@ -55,13 +55,16 @@ func TestPresetCompatibilityOnlyWarnsForActiveFeaturesAndNonDefaultSampling(t *t
 	if strings.Contains(joined, "FinalRequestProcessing") || strings.Contains(joined, "OutputPreprocessing") {
 		t.Fatalf("disabled scripts must not be reported as active: %s", joined)
 	}
-	for _, want := range []string{"parse_clewd", "MessageInjections", "TavernHelper 预设脚本（1 个已启用）"} {
+	for _, want := range []string{"TavernHelper 预设脚本（1 个已启用）"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("compatibility report missing %q: %s", want, joined)
 		}
 	}
 	if strings.Contains(joined, "工具绑定") {
 		t.Fatalf("enabled ToolBindings are now merged into the host tool table and must not be reported as unmapped: %s", joined)
+	}
+	if len(parsed.Scripts.MessageInjections) != 1 || len(parsed.Scripts.MessageInjections[0].ToolCalls) != 1 {
+		t.Fatalf("enabled MessageInjections not extracted: %+v", parsed.Scripts.MessageInjections)
 	}
 	if parsed.Scripts.ChatSquash == nil || !parsed.Scripts.ChatSquash.Enabled || parsed.Scripts.ChatSquash.UserPrefix != "U:" {
 		t.Fatalf("enabled ChatSquash not extracted: %+v", parsed.Scripts.ChatSquash)

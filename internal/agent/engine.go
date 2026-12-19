@@ -548,6 +548,15 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 			emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
 		}
 	}
+	if activePreset != nil && len(activePreset.Scripts.MessageInjections) > 0 {
+		nextMsgs, injCalls, injResults := applyPresetMessageInjections(msgs, activePreset.Scripts.MessageInjections)
+		if injCalls > 0 {
+			msgs = nextMsgs
+			tr := TraceRecord{ToolName: "preset_message_injections", Title: fmt.Sprintf("预设消息注入 · 已注入 %d 个工具调用 / %d 个工具结果", injCalls, injResults)}
+			traces = append(traces, tr)
+			emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+		}
+	}
 	if strings.TrimSpace(dynamicContextBlock) != "" {
 		tailBlock := dynamicContextBlock
 		if cfg.EnableZhuyinCodec {
@@ -603,12 +612,47 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 		}
 	}
 
+	var callFormatter *presetToolCallFormatter
+	consumeCalls := false
+	if activePreset != nil && strings.TrimSpace(activePreset.Scripts.OutputToolCallFormatter) != "" {
+		if cf, cfErr := newPresetToolCallFormatter(activePreset.Scripts.OutputToolCallFormatter); cfErr != nil {
+			tr := TraceRecord{ToolName: "preset_tool_formatter", Title: "工具调用格式化脚本编译失败 · 已回退原工具调用", Detail: cfErr.Error()}
+			traces = append(traces, tr)
+			emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+		} else {
+			callFormatter = cf
+			consumeCalls = activePreset.Scripts.ConsumeToolCalls
+		}
+	}
 	if usePi {
 		err = e.runTurnViaPiRPC(ctx, cfg, model, sess, isScratch, parsedCard, promptTurns, coldCutIdx, sysPrompt, dynamicContextBlock, msgs, &currVarsJSON, &varsDirty, &traces, &finalBuilder, lastUserMsg, outputScript, presetToolRuntimes, emit)
 		if err != nil {
 			return err
 		}
 	} else {
+		if activePreset != nil && len(activePreset.Scripts.TavernHelperScripts) > 0 {
+			var currentStops []string
+			if cfg.Sampling != nil {
+				currentStops = cfg.Sampling.Stop
+			}
+			nextMsgs, nextStops, hooked, skipped, hookWarnings := runPresetTavernHelperHooks(activePreset.Scripts.TavernHelperScripts, model, msgs, currentStops)
+			if hooked > 0 {
+				msgs = nextMsgs
+				if cfg.Sampling == nil {
+					samplingCopy := card.PresetSampling{}
+					cfg.Sampling = &samplingCopy
+				}
+				cfg.Sampling.Stop = nextStops
+				tr := TraceRecord{ToolName: "preset_tavern_helper", Title: fmt.Sprintf("TavernHelper 请求事件钩子已执行 · %d 个脚本，%d 个跳过", hooked, skipped)}
+				traces = append(traces, tr)
+				emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+			}
+			if len(hookWarnings) > 0 {
+				tr := TraceRecord{ToolName: "preset_tavern_helper", Title: "TavernHelper 浏览器扩展脚本未在无 DOM 沙箱运行", Detail: strings.Join(hookWarnings, "；")}
+				traces = append(traces, tr)
+				emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+			}
+		}
 		for step := 0; step < 4; step++ {
 			var stepBuilder strings.Builder
 			var decoder *gateway.StreamDecoder
@@ -693,6 +737,27 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 					CachedToks: cachedTok,
 					CacheRatio: ratio,
 				})
+			}
+
+			if len(calls) > 0 && callFormatter != nil {
+				formatted, fErr := callFormatter.Format(calls, stepBuilder.String())
+				if fErr != nil {
+					tr := TraceRecord{ToolName: "preset_tool_formatter", Title: "工具调用格式化失败 · 已回退原工具调用", Detail: fErr.Error()}
+					traces = append(traces, tr)
+					emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+				} else {
+					if formatted != "" {
+						stepBuilder.WriteString(formatted)
+						finalBuilder.WriteString(formatted)
+						emit(StreamEvent{Type: "delta", Delta: formatted})
+					}
+					tr := TraceRecord{ToolName: "preset_tool_formatter", Title: fmt.Sprintf("预设工具调用格式化 · 已处理 %d 个工具调用", len(calls)), Detail: formatted}
+					traces = append(traces, tr)
+					emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+					if consumeCalls {
+						break
+					}
+				}
 			}
 
 			if len(calls) == 0 {
