@@ -27,10 +27,11 @@ func TestBridgeMemoryStoreRouteInvokesHandler(t *testing.T) {
 	defer c.Close()
 
 	var gotAction, gotQuery, gotCategory, gotContent string
+	var gotID int64
 	c.turnMu.Lock()
 	c.activeTools = ToolHandlers{
-		OnMemoryStore: func(action, query, category, content string) (string, error) {
-			gotAction, gotQuery, gotCategory, gotContent = action, query, category, content
+		OnMemoryStore: func(action, query, category, content string, id int64) (string, error) {
+			gotAction, gotQuery, gotCategory, gotContent, gotID = action, query, category, content, id
 			return "已记录长期记忆 #7", nil
 		},
 	}
@@ -41,6 +42,7 @@ func TestBridgeMemoryStoreRouteInvokesHandler(t *testing.T) {
 		"query":    "q",
 		"category": "promise",
 		"content":  "雨夜约定",
+		"id":       7,
 	})
 	req, _ := http.NewRequest(http.MethodPost, c.bridgeURL+"/tool/memory_store", bytes.NewReader(body))
 	req.Header.Set("Authorization", "Bearer test-token")
@@ -63,7 +65,7 @@ func TestBridgeMemoryStoreRouteInvokesHandler(t *testing.T) {
 	if out.IsError || out.Result != "已记录长期记忆 #7" {
 		t.Fatalf("unexpected response: %+v", out)
 	}
-	if gotAction != "save" || gotQuery != "q" || gotCategory != "promise" || gotContent != "雨夜约定" {
-		t.Fatalf("handler args mismatch: %q %q %q %q", gotAction, gotQuery, gotCategory, gotContent)
+	if gotAction != "save" || gotQuery != "q" || gotCategory != "promise" || gotContent != "雨夜约定" || gotID != 7 {
+		t.Fatalf("handler args mismatch: %q %q %q %q id=%d", gotAction, gotQuery, gotCategory, gotContent, gotID)
 	}
 }

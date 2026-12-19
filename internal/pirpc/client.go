@@ -118,7 +118,7 @@ type ToolHandlers struct {
 	OnCardLore      func(query string) (string, error)
 	OnUpdateVars    func(updates map[string]any) (string, error)
 	OnRecallHistory func(startFloor, endFloor int, query string) (string, error)
-	OnMemoryStore   func(action, query, category, content string) (string, error)
+	OnMemoryStore   func(action, query, category, content string, id int64) (string, error)
 }
 
 type ModelInfo struct {
@@ -383,6 +383,7 @@ func (c *Client) startBridgeHTTP() error {
 			Query    string `json:"query"`
 			Category string `json:"category"`
 			Content  string `json:"content"`
+			ID       int64  `json:"id"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		c.turnMu.RLock()
@@ -392,7 +393,7 @@ func (c *Client) startBridgeHTTP() error {
 			_ = json.NewEncoder(w).Encode(map[string]any{"result": "长期记忆工具未绑定"})
 			return
 		}
-		out, err := fn(body.Action, body.Query, body.Category, body.Content)
+		out, err := fn(body.Action, body.Query, body.Category, body.Content, body.ID)
 		if err != nil {
 			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: " + err.Error(), "isError": true})
 			return

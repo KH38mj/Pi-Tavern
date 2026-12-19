@@ -41,14 +41,15 @@ func canonicalToolSpecs() []toolSpec {
 		},
 		{
 			Name:        toolMemoryStore,
-			Description: "检索或保存跨回合的重要剧情记忆与事实约定。",
+			Description: "检索、保存或遗忘跨回合的重要剧情记忆与事实约定；相同事实不会重复堆积。",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"action":   map[string]any{"type": "string", "enum": []string{"search", "save"}},
+					"action":   map[string]any{"type": "string", "enum": []string{"search", "save", "forget"}},
 					"query":    map[string]any{"type": "string", "description": "search 时的查询词"},
 					"category": map[string]any{"type": "string", "description": "save 时的分类，如 promise / event / fact"},
 					"content":  map[string]any{"type": "string", "description": "save 时要记住的一句话事实"},
+					"id":       map[string]any{"type": "integer", "description": "forget 时要移除的长期记忆编号"},
 				},
 				"required": []string{"action"},
 			},

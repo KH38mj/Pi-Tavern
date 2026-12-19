@@ -49,19 +49,43 @@ func TestMemoryStoreToolSavesAndSearches(t *testing.T) {
 	saveArgs, _ := json.Marshal(map[string]any{
 		"action": "save", "category": "promise", "content": "午夜在钟楼归还怀表",
 	})
-	out, tr, _ := eng.executeTool(ctx, "sess_tool", "card_tool", nil, nil, 0, `{}`, "", "测试员", toolCall{
+	saveOut, tr, _ := eng.executeTool(ctx, "sess_tool", "card_tool", nil, nil, 0, `{}`, "", "测试员", toolCall{
 		ID: "t1", Type: "function", Function: toolFunction{Name: "memory_store", Arguments: string(saveArgs)},
 	})
-	if !strings.Contains(out, "已记录长期记忆") || tr.ToolName != "memory_store" {
-		t.Fatalf("save memory_store failed: out=%q trace=%+v", out, tr)
+	if !strings.Contains(saveOut, "已记录长期记忆") || tr.ToolName != "memory_store" {
+		t.Fatalf("save memory_store failed: out=%q trace=%+v", saveOut, tr)
 	}
 
 	searchArgs, _ := json.Marshal(map[string]any{"action": "search", "query": "钟楼"})
-	out, _, _ = eng.executeTool(ctx, "sess_tool", "card_tool", nil, nil, 0, `{}`, "", "测试员", toolCall{
+	out, _, _ := eng.executeTool(ctx, "sess_tool", "card_tool", nil, nil, 0, `{}`, "", "测试员", toolCall{
 		ID: "t2", Type: "function", Function: toolFunction{Name: "memory_store", Arguments: string(searchArgs)},
 	})
 	if !strings.Contains(out, "午夜在钟楼归还怀表") {
 		t.Fatalf("search memory_store missed saved fact: %q", out)
+	}
+
+	// Saving the same fact twice must not duplicate rows, and provenance survives.
+	out2, _, _ := eng.executeTool(ctx, "sess_tool", "card_tool", nil, nil, 0, `{}`, "", "测试员", toolCall{
+		ID: "t2b", Type: "function", Function: toolFunction{Name: "memory_store", Arguments: string(saveArgs)},
+	})
+	if out2 != saveOut {
+		t.Fatalf("duplicate save should return existing memory id: first=%q second=%q", saveOut, out2)
+	}
+	items, err := st.SearchMemories(ctx, "card_tool", "钟楼", 10)
+	if err != nil || len(items) != 1 || items[0].SourceSessionID != "sess_tool" {
+		t.Fatalf("expected one deduplicated memory with provenance, got %+v err=%v", items, err)
+	}
+
+	forgetArgs, _ := json.Marshal(map[string]any{"action": "forget", "id": items[0].ID})
+	out, _, _ = eng.executeTool(ctx, "sess_tool", "card_tool", nil, nil, 0, `{}`, "", "测试员", toolCall{
+		ID: "t2c", Type: "function", Function: toolFunction{Name: "memory_store", Arguments: string(forgetArgs)},
+	})
+	if !strings.Contains(out, "已遗忘长期记忆") {
+		t.Fatalf("forget memory_store failed: %q", out)
+	}
+	items, _ = st.SearchMemories(ctx, "card_tool", "钟楼", 10)
+	if len(items) != 0 {
+		t.Fatalf("memory still present after forget: %+v", items)
 	}
 }
 

@@ -179,9 +179,9 @@ func (e *Engine) runTurnViaPiRPC(
 				}
 				return out, nil
 			},
-			OnMemoryStore: func(action, query, category, content string) (string, error) {
+			OnMemoryStore: func(action, query, category, content string, id int64) (string, error) {
 				rawArgs, _ := json.Marshal(map[string]any{
-					"action": action, "query": query, "category": category, "content": content,
+					"action": action, "query": query, "category": category, "content": content, "id": id,
 				})
 				stateMu.Lock()
 				varsSnap := *currVarsJSON

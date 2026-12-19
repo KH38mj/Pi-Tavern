@@ -1393,6 +1393,7 @@ func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *
 			Query    string `json:"query"`
 			Category string `json:"category"`
 			Content  string `json:"content"`
+			ID       int64  `json:"id"`
 		}
 		_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
 		if strings.EqualFold(args.Action, "save") && strings.TrimSpace(args.Content) != "" {
@@ -1403,7 +1404,7 @@ func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *
 					Detail:   strings.TrimSpace(args.Content),
 				}, ""
 			}
-			item, err := e.store.AddMemory(ctx, cardID, args.Category, strings.TrimSpace(args.Content))
+			item, err := e.store.AddMemoryWithSource(ctx, cardID, args.Category, strings.TrimSpace(args.Content), sessionID, 0)
 			if err != nil {
 				return "保存记忆失败: " + err.Error(), TraceRecord{ToolName: "memory_store", Title: "保存记忆失败", Detail: err.Error()}, ""
 			}
@@ -1411,6 +1412,32 @@ func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *
 				ToolName: "memory_store",
 				Title:    fmt.Sprintf("写入长期记忆 #%d", item.ID),
 				Detail:   item.Content,
+			}, ""
+		}
+		if strings.EqualFold(args.Action, "forget") {
+			if store.IsEphemeralSession(sessionID) || cardID == store.ScratchCardID {
+				return "当前为临时无痕会话，已跳过修改正式长期记忆库。", TraceRecord{
+					ToolName: "memory_store",
+					Title:    "无痕试玩 · 已隔离长期记忆删除",
+					Detail:   fmt.Sprintf("#%d", args.ID),
+				}, ""
+			}
+			if args.ID <= 0 {
+				return "forget 需要提供有效的记忆编号 id。", TraceRecord{ToolName: "memory_store", Title: "遗忘长期记忆失败", Detail: "缺少有效 id"}, ""
+			}
+			ok, err := e.store.DeleteMemory(ctx, cardID, args.ID)
+			if err != nil {
+				return "删除记忆失败: " + err.Error(), TraceRecord{ToolName: "memory_store", Title: "删除记忆失败", Detail: err.Error()}, ""
+			}
+			if !ok {
+				return fmt.Sprintf("未找到属于当前角色卡的长期记忆 #%d。", args.ID), TraceRecord{
+					ToolName: "memory_store",
+					Title:    fmt.Sprintf("遗忘长期记忆 #%d（未找到）", args.ID),
+				}, ""
+			}
+			return fmt.Sprintf("已遗忘长期记忆 #%d", args.ID), TraceRecord{
+				ToolName: "memory_store",
+				Title:    fmt.Sprintf("遗忘长期记忆 #%d", args.ID),
 			}, ""
 		}
 		items, _ := e.store.SearchMemories(ctx, cardID, args.Query, 8)

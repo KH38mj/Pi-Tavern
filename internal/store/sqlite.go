@@ -117,7 +117,10 @@ func (s *Store) migrate() error {
 		card_id TEXT NOT NULL,
 		category TEXT NOT NULL,
 		content TEXT NOT NULL,
-		created_at INTEGER NOT NULL
+		source_session_id TEXT NOT NULL DEFAULT '',
+		source_turn_id INTEGER NOT NULL DEFAULT 0,
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL DEFAULT 0
 	);
 	CREATE INDEX IF NOT EXISTS idx_memories_card ON memories(card_id);
 
@@ -205,6 +208,9 @@ func (s *Store) migrate() error {
 	_, _ = s.db.Exec(`ALTER TABLE presets ADD COLUMN regex_json TEXT NOT NULL DEFAULT '[]'`)
 	_, _ = s.db.Exec(`ALTER TABLE presets ADD COLUMN has_script INTEGER NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE presets ADD COLUMN script_hint TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN source_session_id TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN source_turn_id INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0`)
 	return nil
 }
 
@@ -638,26 +644,57 @@ func (s *Store) SaveSettings(ctx context.Context, next AppSettings) (AppSettings
 }
 
 type MemoryItem struct {
-	ID        int64  `json:"id"`
-	CardID    string `json:"cardId"`
-	Category  string `json:"category"`
-	Content   string `json:"content"`
-	CreatedAt int64  `json:"createdAt"`
+	ID              int64  `json:"id"`
+	CardID          string `json:"cardId"`
+	Category        string `json:"category"`
+	Content         string `json:"content"`
+	SourceSessionID string `json:"sourceSessionId,omitempty"`
+	SourceTurnID    int64  `json:"sourceTurnId,omitempty"`
+	CreatedAt       int64  `json:"createdAt"`
+	UpdatedAt       int64  `json:"updatedAt,omitempty"`
 }
 
+// AddMemory preserves the original card-scoped API while routing through the
+// provenance-aware, de-duplicating memory writer.
 func (s *Store) AddMemory(ctx context.Context, cardID, category, content string) (*MemoryItem, error) {
+	return s.AddMemoryWithSource(ctx, cardID, category, content, "", 0)
+}
+
+// AddMemoryWithSource saves one long-term memory. Saving an identical fact for
+// the same card updates its category/provenance instead of creating duplicates.
+func (s *Store) AddMemoryWithSource(ctx context.Context, cardID, category, content, sourceSessionID string, sourceTurnID int64) (*MemoryItem, error) {
+	content = strings.TrimSpace(content)
 	if category == "" {
 		category = "story"
 	}
 	now := time.Now().UnixMilli()
+	var existing MemoryItem
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, card_id, category, content, source_session_id, source_turn_id, created_at, updated_at
+		FROM memories WHERE card_id = ? AND content = ? ORDER BY id ASC LIMIT 1
+	`, cardID, content).Scan(&existing.ID, &existing.CardID, &existing.Category, &existing.Content, &existing.SourceSessionID, &existing.SourceTurnID, &existing.CreatedAt, &existing.UpdatedAt)
+	if err == nil {
+		_, _ = s.db.ExecContext(ctx, `
+			UPDATE memories SET category = ?, source_session_id = ?, source_turn_id = ?, updated_at = ? WHERE id = ?
+		`, category, sourceSessionID, sourceTurnID, now, existing.ID)
+		existing.Category = category
+		existing.SourceSessionID = sourceSessionID
+		existing.SourceTurnID = sourceTurnID
+		existing.UpdatedAt = now
+		return &existing, nil
+	}
 	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO memories (card_id, category, content, created_at) VALUES (?, ?, ?, ?)
-	`, cardID, category, content, now)
+		INSERT INTO memories (card_id, category, content, source_session_id, source_turn_id, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+	`, cardID, category, content, sourceSessionID, sourceTurnID, now, now)
 	if err != nil {
 		return nil, err
 	}
 	id, _ := res.LastInsertId()
-	return &MemoryItem{ID: id, CardID: cardID, Category: category, Content: content, CreatedAt: now}, nil
+	return &MemoryItem{
+		ID: id, CardID: cardID, Category: category, Content: content,
+		SourceSessionID: sourceSessionID, SourceTurnID: sourceTurnID, CreatedAt: now, UpdatedAt: now,
+	}, nil
 }
 
 func (s *Store) SearchMemories(ctx context.Context, cardID, query string, limit int) ([]MemoryItem, error) {
@@ -666,7 +703,7 @@ func (s *Store) SearchMemories(ctx context.Context, cardID, query string, limit 
 	}
 	q := "%" + strings.TrimSpace(query) + "%"
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, card_id, category, content, created_at
+		SELECT id, card_id, category, content, source_session_id, source_turn_id, created_at, updated_at
 		FROM memories
 		WHERE card_id = ? AND (? = '%%' OR content LIKE ? OR category LIKE ?)
 		ORDER BY id DESC LIMIT ?
@@ -678,12 +715,23 @@ func (s *Store) SearchMemories(ctx context.Context, cardID, query string, limit 
 	out := make([]MemoryItem, 0)
 	for rows.Next() {
 		var m MemoryItem
-		if err := rows.Scan(&m.ID, &m.CardID, &m.Category, &m.Content, &m.CreatedAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.CardID, &m.Category, &m.Content, &m.SourceSessionID, &m.SourceTurnID, &m.CreatedAt, &m.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, m)
 	}
 	return out, rows.Err()
+}
+
+// DeleteMemory removes one memory only when it belongs to the given card, so
+// one card's script/tool can never delete another card's long-term memory.
+func (s *Store) DeleteMemory(ctx context.Context, cardID string, id int64) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM memories WHERE id = ? AND card_id = ?`, id, cardID)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 func (s *Store) DeleteLastAssistantTurn(ctx context.Context, sessionID string) error {
