@@ -940,18 +940,62 @@ func (s *Store) DeleteTurn(ctx context.Context, turnID int64, truncateAfter bool
 	if err != nil {
 		return err
 	}
-	if truncateAfter {
-		_, err = s.db.ExecContext(ctx, `DELETE FROM turns WHERE session_id = ? AND id >= ?`, t.SessionID, turnID)
-		if err == nil {
-			_ = s.SyncChaptersWithTurns(ctx, t.SessionID)
+	turns, _ := s.ListTurns(ctx, t.SessionID)
+	var remaining, removed []Turn
+	for _, turn := range turns {
+		isRemoved := turn.ID == turnID || (truncateAfter && turn.ID >= turnID)
+		if isRemoved {
+			removed = append(removed, turn)
+		} else {
+			remaining = append(remaining, turn)
 		}
+	}
+	var currentVars, currentWI, nextVars, nextWI string
+	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(vars_json, '{}'), COALESCE(wi_state_json, '{}') FROM sessions WHERE id = ?`, t.SessionID).Scan(&currentVars, &currentWI)
+	nextVars, nextWI, varsSet, wiSet := rollbackSnapshotTarget(remaining, removed, currentVars, currentWI)
+	if varsSet && strings.TrimSpace(nextVars) == "" {
+		nextVars = "{}"
+	}
+	if wiSet && strings.TrimSpace(nextWI) == "" {
+		nextWI = "{}"
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `DELETE FROM turns WHERE id = ?`, turnID)
-	if err == nil {
-		_ = s.SyncChaptersWithTurns(ctx, t.SessionID)
+	defer func() { _ = tx.Rollback() }()
+	if truncateAfter {
+		_, err = tx.ExecContext(ctx, `DELETE FROM turns WHERE session_id = ? AND id >= ?`, t.SessionID, turnID)
+	} else {
+		_, err = tx.ExecContext(ctx, `DELETE FROM turns WHERE id = ?`, turnID)
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	now := time.Now().UnixMilli()
+	if varsSet || wiSet {
+		_, err = tx.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, wi_state_json = ?, updated_at = ? WHERE id = ?`, nextVars, nextWI, now, t.SessionID)
+		if err != nil {
+			return err
+		}
+	}
+	varsChanged := varsSet && nextVars != currentVars
+	if varsChanged {
+		patch := BuildVariablePatch(currentVars, nextVars)
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO session_var_events (session_id, turn_id, source, reason, patch_json, before_json, after_json, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		`, t.SessionID, 0, "turn_delete", deleteReason(turnID), patch, currentVars, nextVars, now)
+		if err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	_ = s.SyncChaptersWithTurns(ctx, t.SessionID)
+	return nil
 }
 
 // CommitAssistantTurnState atomically appends an assistant turn and persists session vars + WI timed state in one transaction.

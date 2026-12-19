@@ -522,6 +522,16 @@ func buildPresetCompatibility(obj map[string]any, exts map[string]json.RawMessag
 			if objectEnabled(sp["ChatSquash"]) {
 				report.ScriptWarnings = append(report.ScriptWarnings, "SPreset ChatSquash 对话压缩（已启用）：尚未执行")
 			}
+			var op struct {
+				Enabled           bool `json:"enabled"`
+				ToolCallFormatter struct {
+					Enabled bool   `json:"enabled"`
+					Script  string `json:"script"`
+				} `json:"toolCallFormatter"`
+			}
+			if json.Unmarshal(sp["OutputPreprocessing"], &op) == nil && op.Enabled && op.ToolCallFormatter.Enabled && strings.TrimSpace(op.ToolCallFormatter.Script) != "" {
+				report.ScriptWarnings = append(report.ScriptWarnings, "SPreset OutputPreprocessing.toolCallFormatter 工具调用格式化（已启用）：尚未执行")
+			}
 			if n := activeToolBindingCount(sp["ToolBindings"]); n > 0 {
 				report.ScriptWarnings = append(report.ScriptWarnings, fmt.Sprintf("SPreset ToolBindings 工具绑定（%d 个已启用）：尚未并入宿主工具表", n))
 			}

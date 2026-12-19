@@ -324,14 +324,40 @@ func (s *Store) deleteEphemeralTurn(turnID int64, truncateAfter bool) error {
 	if idx < 0 {
 		return sql.ErrNoRows
 	}
+	var removed, remaining []Turn
 	if truncateAfter {
+		removed = append(removed, entry.turns[idx:]...)
+		remaining = append(remaining, entry.turns[:idx]...)
 		for _, t := range entry.turns[idx:] {
 			delete(s.ephTurnToSess, t.ID)
 		}
 		entry.turns = entry.turns[:idx]
 	} else {
+		removed = append(removed, entry.turns[idx])
+		remaining = append(remaining, entry.turns[:idx]...)
+		remaining = append(remaining, entry.turns[idx+1:]...)
 		delete(s.ephTurnToSess, entry.turns[idx].ID)
-		entry.turns = append(entry.turns[:idx], entry.turns[idx+1:]...)
+		entry.turns = remaining
+	}
+	beforeVars, beforeWI := entry.session.VarsJSON, entry.wiStateJSON
+	nextVars, nextWI, varsSet, wiSet := rollbackSnapshotTarget(remaining, removed, beforeVars, beforeWI)
+	if varsSet && strings.TrimSpace(nextVars) == "" {
+		nextVars = "{}"
+	}
+	if wiSet && strings.TrimSpace(nextWI) == "" {
+		nextWI = "{}"
+	}
+	if varsSet {
+		entry.session.VarsJSON = nextVars
+	}
+	if wiSet {
+		entry.wiStateJSON = nextWI
+	}
+	if varsSet && nextVars != beforeVars {
+		appendEphemeralVariableEventLocked(entry, sid, 0, "turn_delete", deleteReason(turnID), beforeVars, nextVars)
+	}
+	if varsSet || wiSet {
+		entry.session.UpdatedAt = time.Now().UnixMilli()
 	}
 	pruneEphemeralChaptersLocked(entry)
 	return nil
