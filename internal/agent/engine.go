@@ -604,7 +604,7 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 	}
 
 	if usePi {
-		err = e.runTurnViaPiRPC(ctx, cfg, model, sess, isScratch, parsedCard, promptTurns, coldCutIdx, sysPrompt, dynamicContextBlock, msgs, &currVarsJSON, &varsDirty, &traces, &finalBuilder, lastUserMsg, outputScript, emit)
+		err = e.runTurnViaPiRPC(ctx, cfg, model, sess, isScratch, parsedCard, promptTurns, coldCutIdx, sysPrompt, dynamicContextBlock, msgs, &currVarsJSON, &varsDirty, &traces, &finalBuilder, lastUserMsg, outputScript, presetToolRuntimes, emit)
 		if err != nil {
 			return err
 		}

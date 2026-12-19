@@ -119,6 +119,7 @@ type ToolHandlers struct {
 	OnUpdateVars    func(updates map[string]any) (string, error)
 	OnRecallHistory func(startFloor, endFloor int, query string) (string, error)
 	OnMemoryStore   func(action, query, category, content string, id int64) (string, error)
+	OnPresetTool    func(name string, args map[string]any) (string, error)
 }
 
 type ModelInfo struct {
@@ -348,6 +349,27 @@ func (c *Client) startBridgeHTTP() error {
 			return
 		}
 		out, err := fn(body.Updates)
+		if err != nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: " + err.Error(), "isError": true})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": out})
+	}))
+
+	mux.HandleFunc("/tool/preset_tool", authWrap(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Name      string         `json:"name"`
+			Arguments map[string]any `json:"arguments"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		c.turnMu.RLock()
+		fn := c.activeTools.OnPresetTool
+		c.turnMu.RUnlock()
+		if fn == nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "预设自定义工具未绑定", "isError": true})
+			return
+		}
+		out, err := fn(body.Name, body.Arguments)
 		if err != nil {
 			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: " + err.Error(), "isError": true})
 			return

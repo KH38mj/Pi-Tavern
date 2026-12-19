@@ -9,7 +9,7 @@ import (
 )
 
 func TestBridgeExtensionDeclaresTavernTools(t *testing.T) {
-	for _, name := range []string{"card_lore", "update_vars", "recall_history", "memory_store"} {
+	for _, name := range []string{"card_lore", "update_vars", "recall_history", "memory_store", "preset_tool"} {
 		if !strings.Contains(BridgeExtensionTS, `name: "`+name+`"`) {
 			t.Fatalf("bridge extension missing tool declaration %q", name)
 		}
@@ -67,5 +67,43 @@ func TestBridgeMemoryStoreRouteInvokesHandler(t *testing.T) {
 	}
 	if gotAction != "save" || gotQuery != "q" || gotCategory != "promise" || gotContent != "雨夜约定" || gotID != 7 {
 		t.Fatalf("handler args mismatch: %q %q %q %q id=%d", gotAction, gotQuery, gotCategory, gotContent, gotID)
+	}
+}
+
+func TestBridgePresetToolRouteInvokesHandler(t *testing.T) {
+	c := &Client{bridgeToken: "test-token"}
+	if err := c.startBridgeHTTP(); err != nil {
+		t.Fatalf("startBridgeHTTP: %v", err)
+	}
+	defer c.Close()
+	var gotName string
+	var gotX any
+	c.turnMu.Lock()
+	c.activeTools = ToolHandlers{
+		OnPresetTool: func(name string, args map[string]any) (string, error) {
+			gotName = name
+			gotX = args["x"]
+			return `{"ok":true}`, nil
+		},
+	}
+	c.turnMu.Unlock()
+	body, _ := json.Marshal(map[string]any{"name": "ping_tool", "arguments": map[string]any{"x": "hi"}})
+	req, _ := http.NewRequest(http.MethodPost, c.bridgeURL+"/tool/preset_tool", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer test-token")
+	req.Header.Set("Content-Type", "application/json")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /tool/preset_tool: %v", err)
+	}
+	defer res.Body.Close()
+	var out struct {
+		Result  string `json:"result"`
+		IsError bool   `json:"isError"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&out); err != nil || out.IsError || out.Result != `{"ok":true}` {
+		t.Fatalf("unexpected response: %+v err=%v", out, err)
+	}
+	if gotName != "ping_tool" || gotX != "hi" {
+		t.Fatalf("handler args mismatch: name=%q x=%v", gotName, gotX)
 	}
 }

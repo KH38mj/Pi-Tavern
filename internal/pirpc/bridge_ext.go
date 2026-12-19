@@ -134,6 +134,23 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 	});
 
 	pi.registerTool({
+		name: "preset_tool",
+		label: "Preset Tool",
+		description: "Invoke a preset-defined custom tool by name. Only use names listed under <available_preset_tools> in the system prompt, and pass their arguments object as the arguments field.",
+		parameters: Type.Object({
+			name: Type.String({ description: "Preset tool name from <available_preset_tools>" }),
+			arguments: Type.Optional(Type.Record(Type.String(), Type.Any(), { description: "Arguments object matching the preset tool parameters" })),
+		}),
+		async execute(_id, params) {
+			const out = await callBridge<{ result: string; isError?: boolean }>("/tool/preset_tool", params);
+			return {
+				content: [{ type: "text", text: String(out.result ?? "") }],
+				details: { tool: "preset_tool", name: params.name },
+			};
+		},
+	});
+
+	pi.registerTool({
 		name: "recall_history",
 		label: "Recall History",
 		description: "Retrieve verbatim archived floor transcripts by floor range or keyword search when referencing events from earlier chapters.",

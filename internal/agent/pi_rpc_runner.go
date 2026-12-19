@@ -53,6 +53,7 @@ func (e *Engine) runTurnViaPiRPC(
 	finalBuilder *strings.Builder,
 	lastUserMsg string,
 	outputScript string,
+	presetToolRuntimes []*presetToolRuntime,
 	emit func(StreamEvent),
 ) error {
 	if e.piClient == nil {
@@ -60,6 +61,19 @@ func (e *Engine) runTurnViaPiRPC(
 	}
 
 	sysForPi := sysPrompt
+	if len(presetToolRuntimes) > 0 {
+		var pb strings.Builder
+		pb.WriteString("\n\n<available_preset_tools>\n预设还提供以下自定义工具。需要时请调用通用工具 preset_tool：name 填下列工具名，arguments 填符合其 parameters 的对象。\n")
+		for _, rt := range presetToolRuntimes {
+			if rt == nil {
+				continue
+			}
+			paramsJSON, _ := json.Marshal(rt.params)
+			fmt.Fprintf(&pb, "- name: %s\n  description: %s\n  parameters: %s\n", rt.name, rt.desc, string(paramsJSON))
+		}
+		pb.WriteString("</available_preset_tools>")
+		sysForPi += pb.String()
+	}
 	if cfg.EnableZhuyinCodec {
 		sysForPi = gateway.EncodeNaturalText(sysForPi)
 	}
@@ -212,6 +226,30 @@ func (e *Engine) runTurnViaPiRPC(
 					out = gateway.EncodeNaturalText(out)
 				}
 				return out, nil
+			},
+			OnPresetTool: func(name string, args map[string]any) (string, error) {
+				var rt *presetToolRuntime
+				for _, candidate := range presetToolRuntimes {
+					if candidate != nil && candidate.name == name {
+						rt = candidate
+						break
+					}
+				}
+				if rt == nil {
+					return "", fmt.Errorf("未知的预设工具: %s", name)
+				}
+				rawArgs, _ := json.Marshal(args)
+				out, err := rt.invoke(string(rawArgs))
+				tr := TraceRecord{ToolName: "preset_tool_" + name, Title: "调用预设工具（Pi RPC）· " + name, Detail: string(rawArgs)}
+				if err != nil {
+					tr.Title = "调用预设工具失败（Pi RPC）· " + name
+					tr.Detail = err.Error()
+				}
+				stateMu.Lock()
+				*traces = append(*traces, tr)
+				stateMu.Unlock()
+				emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+				return out, err
 			},
 			OnRecallHistory: func(startFloor, endFloor int, query string) (string, error) {
 				out, tr := executeRecallHistoryTool(promptTurns, coldCutIdx, startFloor, endFloor, query)
