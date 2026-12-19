@@ -114,6 +114,25 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 	});
 
 	pi.registerTool({
+		name: "memory_store",
+		label: "Memory Store",
+		description: "Search or save long-term story memories and important facts across turns and chapters.",
+		parameters: Type.Object({
+			action: Type.Union([Type.Literal("search"), Type.Literal("save")], { description: "search or save" }),
+			query: Type.Optional(Type.String({ description: "Search keywords when action is search" })),
+			category: Type.Optional(Type.String({ description: "Memory category when action is save, e.g. promise / event / fact" })),
+			content: Type.Optional(Type.String({ description: "One-sentence fact to remember when action is save" })),
+		}),
+		async execute(_id, params) {
+			const out = await callBridge<{ result: string; isError?: boolean }>("/tool/memory_store", params);
+			return {
+				content: [{ type: "text", text: String(out.result ?? "") }],
+				details: { tool: "memory_store" },
+			};
+		},
+	});
+
+	pi.registerTool({
 		name: "recall_history",
 		label: "Recall History",
 		description: "Retrieve verbatim archived floor transcripts by floor range or keyword search when referencing events from earlier chapters.",

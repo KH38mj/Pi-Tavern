@@ -485,105 +485,105 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 		}
 	} else {
 		for step := 0; step < 4; step++ {
-		var stepBuilder strings.Builder
-		var decoder *gateway.StreamDecoder
-		if cfg.EnableZhuyinCodec {
-			decoder = gateway.NewStreamDecoder()
-		}
-
-		onTextDelta := func(rawDelta string) {
-			chunk := rawDelta
-			if decoder != nil {
-				chunk = decoder.Push(rawDelta)
-			}
-			if chunk != "" {
-				stepBuilder.WriteString(chunk)
-				finalBuilder.WriteString(chunk)
-				emit(StreamEvent{Type: "delta", Delta: chunk})
-			}
-		}
-
-		var (
-			calls     []toolCall
-			promptTok int
-			cachedTok int
-			callErr   error
-		)
-
-		if strings.EqualFold(cfg.ProviderType, "gemini") {
-			calls, promptTok, cachedTok, callErr = e.streamGeminiOnce(ctx, cfg, model, msgs, useTools, onTextDelta)
-		} else {
-			calls, promptTok, cachedTok, callErr = e.streamOpenAIOnce(ctx, cfg, model, msgs, useTools, onTextDelta)
-			// If an OpenAI Responses-only model (e.g. gpt-6.2-astra) requires /v1/responses for function tools, switch to /responses automatically!
-			if callErr != nil && useTools && stepBuilder.Len() == 0 && strings.Contains(strings.ToLower(callErr.Error()), "/v1/responses") {
-				calls, promptTok, cachedTok, callErr = e.streamOpenAIResponsesOnce(ctx, cfg, model, msgs, true, onTextDelta)
-			}
-			// Graceful fallback if an upstream OpenAI-compatible channel does not support tools at all
-			if callErr != nil && useTools && step == 0 && stepBuilder.Len() == 0 && isToolUnsupportedErr(callErr) {
-				useTools = false
-				calls, promptTok, cachedTok, callErr = e.streamOpenAIOnce(ctx, cfg, model, msgs, false, onTextDelta)
-			}
-		}
-
-		if decoder != nil {
-			if tail := decoder.Flush(); tail != "" {
-				stepBuilder.WriteString(tail)
-				finalBuilder.WriteString(tail)
-				emit(StreamEvent{Type: "delta", Delta: tail})
-			}
-		}
-
-		if callErr != nil {
-			return callErr
-		}
-
-		if promptTok > 0 {
-			ratio := 0.0
-			if cachedTok > 0 && cachedTok <= promptTok {
-				ratio = float64(cachedTok) * 100.0 / float64(promptTok)
-			}
-			emit(StreamEvent{
-				Type:       "usage",
-				PromptToks: promptTok,
-				CachedToks: cachedTok,
-				CacheRatio: ratio,
-			})
-		}
-
-		if len(calls) == 0 {
-			break
-		}
-
-		// Append assistant tool_calls turn carrying ONLY this step's text
-		msgs = append(msgs, chatMsg{
-			Role:      "assistant",
-			Content:   stepBuilder.String(),
-			ToolCalls: calls,
-		})
-		for _, tc := range calls {
-			resText, trace, nextVars := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, currVarsJSON, lastUserMsg, cfg.UserName, tc)
-			if nextVars != "" && nextVars != currVarsJSON {
-				currVarsJSON = nextVars
-				varsDirty = true
-			}
-			traces = append(traces, trace)
-			emit(StreamEvent{
-				Type:       "tool_trace",
-				ToolName:   trace.ToolName,
-				ToolTitle:  trace.Title,
-				ToolDetail: trace.Detail,
-			})
-			outForModel := resText
+			var stepBuilder strings.Builder
+			var decoder *gateway.StreamDecoder
 			if cfg.EnableZhuyinCodec {
-				outForModel = gateway.EncodeNaturalText(outForModel)
+				decoder = gateway.NewStreamDecoder()
 			}
+
+			onTextDelta := func(rawDelta string) {
+				chunk := rawDelta
+				if decoder != nil {
+					chunk = decoder.Push(rawDelta)
+				}
+				if chunk != "" {
+					stepBuilder.WriteString(chunk)
+					finalBuilder.WriteString(chunk)
+					emit(StreamEvent{Type: "delta", Delta: chunk})
+				}
+			}
+
+			var (
+				calls     []toolCall
+				promptTok int
+				cachedTok int
+				callErr   error
+			)
+
+			if strings.EqualFold(cfg.ProviderType, "gemini") {
+				calls, promptTok, cachedTok, callErr = e.streamGeminiOnce(ctx, cfg, model, msgs, useTools, onTextDelta)
+			} else {
+				calls, promptTok, cachedTok, callErr = e.streamOpenAIOnce(ctx, cfg, model, msgs, useTools, onTextDelta)
+				// If an OpenAI Responses-only model (e.g. gpt-6.2-astra) requires /v1/responses for function tools, switch to /responses automatically!
+				if callErr != nil && useTools && stepBuilder.Len() == 0 && strings.Contains(strings.ToLower(callErr.Error()), "/v1/responses") {
+					calls, promptTok, cachedTok, callErr = e.streamOpenAIResponsesOnce(ctx, cfg, model, msgs, true, onTextDelta)
+				}
+				// Graceful fallback if an upstream OpenAI-compatible channel does not support tools at all
+				if callErr != nil && useTools && step == 0 && stepBuilder.Len() == 0 && isToolUnsupportedErr(callErr) {
+					useTools = false
+					calls, promptTok, cachedTok, callErr = e.streamOpenAIOnce(ctx, cfg, model, msgs, false, onTextDelta)
+				}
+			}
+
+			if decoder != nil {
+				if tail := decoder.Flush(); tail != "" {
+					stepBuilder.WriteString(tail)
+					finalBuilder.WriteString(tail)
+					emit(StreamEvent{Type: "delta", Delta: tail})
+				}
+			}
+
+			if callErr != nil {
+				return callErr
+			}
+
+			if promptTok > 0 {
+				ratio := 0.0
+				if cachedTok > 0 && cachedTok <= promptTok {
+					ratio = float64(cachedTok) * 100.0 / float64(promptTok)
+				}
+				emit(StreamEvent{
+					Type:       "usage",
+					PromptToks: promptTok,
+					CachedToks: cachedTok,
+					CacheRatio: ratio,
+				})
+			}
+
+			if len(calls) == 0 {
+				break
+			}
+
+			// Append assistant tool_calls turn carrying ONLY this step's text
 			msgs = append(msgs, chatMsg{
-				Role:       "tool",
-				ToolCallID: tc.ID,
-				Name:       tc.Function.Name,
-				Content:    outForModel,
+				Role:      "assistant",
+				Content:   stepBuilder.String(),
+				ToolCalls: calls,
 			})
-		}
+			for _, tc := range calls {
+				resText, trace, nextVars := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, currVarsJSON, lastUserMsg, cfg.UserName, tc)
+				if nextVars != "" && nextVars != currVarsJSON {
+					currVarsJSON = nextVars
+					varsDirty = true
+				}
+				traces = append(traces, trace)
+				emit(StreamEvent{
+					Type:       "tool_trace",
+					ToolName:   trace.ToolName,
+					ToolTitle:  trace.Title,
+					ToolDetail: trace.Detail,
+				})
+				outForModel := resText
+				if cfg.EnableZhuyinCodec {
+					outForModel = gateway.EncodeNaturalText(outForModel)
+				}
+				msgs = append(msgs, chatMsg{
+					Role:       "tool",
+					ToolCallID: tc.ID,
+					Name:       tc.Function.Name,
+					Content:    outForModel,
+				})
+			}
 		}
 	}
 
@@ -1421,71 +1421,6 @@ func deepMerge(dst, src map[string]any) {
 	}
 }
 
-func openAIToolDefs() []map[string]any {
-	return []map[string]any{
-		{
-			"type": "function",
-			"function": map[string]any{
-				"name":        "card_lore",
-				"description": "按关键词检索当前角色卡的世界书（设定、地点、人物、技能、势力、规则）。",
-				"parameters": map[string]any{
-					"type": "object",
-					"properties": map[string]any{
-						"query": map[string]any{"type": "string", "description": "检索关键词，多个词可用空格分隔"},
-					},
-					"required": []string{"query"},
-				},
-			},
-		},
-		{
-			"type": "function",
-			"function": map[string]any{
-				"name":        "update_vars",
-				"description": "结构化增量更新当前会话的状态栏变量（如好感度、金钱、生命值、位置、物品清单），无需在正文手写变量代码。",
-				"parameters": map[string]any{
-					"type": "object",
-					"properties": map[string]any{
-						"patch": map[string]any{"type": "object", "description": "要合并更新的键值对象（设为 null 表示删除该键）"},
-					},
-					"required": []string{"patch"},
-				},
-			},
-		},
-		{
-			"type": "function",
-			"function": map[string]any{
-				"name":        "memory_store",
-				"description": "检索或保存跨回合的重要剧情记忆与事实约定。",
-				"parameters": map[string]any{
-					"type": "object",
-					"properties": map[string]any{
-						"action":   map[string]any{"type": "string", "enum": []string{"search", "save"}},
-						"query":    map[string]any{"type": "string", "description": "search 时的查询词"},
-						"category": map[string]any{"type": "string", "description": "save 时的分类，如 promise / event / fact"},
-						"content":  map[string]any{"type": "string", "description": "save 时要记住的一句话事实"},
-					},
-					"required": []string{"action"},
-				},
-			},
-		},
-		{
-			"type": "function",
-			"function": map[string]any{
-				"name":        "recall_history",
-				"description": "当早先对话已折叠进章节归档时，按楼层区间或关键词翻阅原始逐字对话记录（如核对百楼前的约定台词或细节）。",
-				"parameters": map[string]any{
-					"type": "object",
-					"properties": map[string]any{
-						"start_floor": map[string]any{"type": "integer", "description": "起始楼层号（从 1 开始）"},
-						"end_floor":   map[string]any{"type": "integer", "description": "结束楼层号（单次最多查阅 12 楼）"},
-						"query":       map[string]any{"type": "string", "description": "可选：按关键词检索已归档旧楼层中的原话"},
-					},
-				},
-			},
-		},
-	}
-}
-
 func (e *Engine) streamOpenAIOnce(
 	ctx context.Context,
 	cfg store.AppSettings,
@@ -2175,4 +2110,3 @@ func applyGeminiThinkingConfig(genCfg map[string]any, model, level string) {
 		}
 	}
 }
-

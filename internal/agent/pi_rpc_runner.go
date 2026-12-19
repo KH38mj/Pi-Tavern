@@ -179,6 +179,27 @@ func (e *Engine) runTurnViaPiRPC(
 				}
 				return out, nil
 			},
+			OnMemoryStore: func(action, query, category, content string) (string, error) {
+				rawArgs, _ := json.Marshal(map[string]any{
+					"action": action, "query": query, "category": category, "content": content,
+				})
+				stateMu.Lock()
+				varsSnap := *currVarsJSON
+				stateMu.Unlock()
+				out, tr, _ := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, varsSnap, lastUserMsg, cfg.UserName, toolCall{
+					ID:       "pi_memory",
+					Type:     "function",
+					Function: toolFunction{Name: "memory_store", Arguments: string(rawArgs)},
+				})
+				stateMu.Lock()
+				*traces = append(*traces, tr)
+				stateMu.Unlock()
+				emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+				if cfg.EnableZhuyinCodec {
+					out = gateway.EncodeNaturalText(out)
+				}
+				return out, nil
+			},
 			OnRecallHistory: func(startFloor, endFloor int, query string) (string, error) {
 				out, tr := executeRecallHistoryTool(promptTurns, coldCutIdx, startFloor, endFloor, query)
 				stateMu.Lock()
@@ -208,7 +229,7 @@ func (e *Engine) runTurnViaPiRPC(
 			},
 			OnToolStart: func(callID, name string, args map[string]any) {
 				// Tavern bridge tools already emit rich traces inside their Handlers above
-				if name == "card_lore" || name == "update_vars" || name == "recall_history" {
+				if isHostToolName(name) {
 					return
 				}
 				stateMu.Lock()
@@ -216,7 +237,7 @@ func (e *Engine) runTurnViaPiRPC(
 				stateMu.Unlock()
 			},
 			OnToolEnd: func(callID, name, resultText string, isErr bool) {
-				if name == "card_lore" || name == "update_vars" || name == "recall_history" {
+				if isHostToolName(name) {
 					return
 				}
 				stateMu.Lock()

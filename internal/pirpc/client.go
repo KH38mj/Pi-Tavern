@@ -38,9 +38,9 @@ type HistoryMsg struct {
 
 // ImageContent matches `@earendil-works/pi-ai` ImageContent wire format for multimodal prompts & history.
 type ImageContent struct {
-	Type     string `json:"type"`               // always "image"
-	Data     string `json:"data"`               // raw base64 payload (no data:...;base64, prefix)
-	MimeType string `json:"mimeType"`           // e.g. "image/png", "image/jpeg", "image/webp"
+	Type     string `json:"type"`     // always "image"
+	Data     string `json:"data"`     // raw base64 payload (no data:...;base64, prefix)
+	MimeType string `json:"mimeType"` // e.g. "image/png", "image/jpeg", "image/webp"
 }
 
 func NewUserHistoryMsg(text string, tsMillis int64) HistoryMsg {
@@ -118,6 +118,7 @@ type ToolHandlers struct {
 	OnCardLore      func(query string) (string, error)
 	OnUpdateVars    func(updates map[string]any) (string, error)
 	OnRecallHistory func(startFloor, endFloor int, query string) (string, error)
+	OnMemoryStore   func(action, query, category, content string) (string, error)
 }
 
 type ModelInfo struct {
@@ -369,6 +370,29 @@ func (c *Client) startBridgeHTTP() error {
 			return
 		}
 		out, err := fn(body.StartFloor, body.EndFloor, body.Query)
+		if err != nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: " + err.Error(), "isError": true})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": out})
+	}))
+
+	mux.HandleFunc("/tool/memory_store", authWrap(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Action   string `json:"action"`
+			Query    string `json:"query"`
+			Category string `json:"category"`
+			Content  string `json:"content"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		c.turnMu.RLock()
+		fn := c.activeTools.OnMemoryStore
+		c.turnMu.RUnlock()
+		if fn == nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "长期记忆工具未绑定"})
+			return
+		}
+		out, err := fn(body.Action, body.Query, body.Category, body.Content)
 		if err != nil {
 			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: " + err.Error(), "isError": true})
 			return
@@ -824,8 +848,8 @@ func (c *Client) ListModels(ctx context.Context) ([]ModelInfo, string, error) {
 			var store struct {
 				Active   string `json:"active"`
 				Profiles map[string]struct {
-					ContextWindow int  `json:"contextWindow"`
-					Reasoning     bool `json:"reasoning"`
+					ContextWindow int    `json:"contextWindow"`
+					Reasoning     bool   `json:"reasoning"`
 					DefaultModel  string `json:"defaultModel"`
 					Models        []struct {
 						ID            string   `json:"id"`
