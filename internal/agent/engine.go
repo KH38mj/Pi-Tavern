@@ -442,6 +442,36 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 			emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
 		}
 	}
+	// Auto-recall long-term memories relevant to the current user message into the dynamic tail.
+	// This never touches the byte-stable system prefix and is audited as a tool trace.
+	if !isScratch && !store.IsEphemeralSession(sessionID) {
+		recallQuery := strings.TrimSpace(lastUserMsg)
+		if recallQuery != "" {
+			if mems, mErr := e.store.SearchMemories(ctx, parsedCard.Summary.ID, recallQuery, 5); mErr == nil && len(mems) > 0 {
+				var mb strings.Builder
+				mb.WriteString("<long_term_memories>\n以下为与当前话题相关的长期记忆条目（编号可用于 memory_store forget）：\n")
+				ids := make([]string, 0, len(mems))
+				for _, m := range mems {
+					fmt.Fprintf(&mb, "- [#%d %s] %s\n", m.ID, m.Category, m.Content)
+					ids = append(ids, fmt.Sprintf("#%d", m.ID))
+				}
+				mb.WriteString("</long_term_memories>")
+				block := mb.String()
+				if strings.TrimSpace(dynamicContextBlock) != "" {
+					dynamicContextBlock += "\n\n" + block
+				} else {
+					dynamicContextBlock = block
+				}
+				tr := TraceRecord{
+					ToolName: "long_term_recall",
+					Title:    fmt.Sprintf("长期记忆自动召回 · 命中 %d 条（%s）", len(mems), strings.Join(ids, "、")),
+					Detail:   block,
+				}
+				traces = append(traces, tr)
+				emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+			}
+		}
+	}
 	if evalCtx.VarsChanged || macroEnv.VarsChanged {
 		if nb, err := json.Marshal(varsMap); err == nil {
 			currVarsJSON = string(nb)
@@ -1109,14 +1139,13 @@ func buildStableSystemPrompt(pc *card.ParsedCard, cfg store.AppSettings, wiRes w
 		b.WriteString("\n</worldbook_constant>\n\n")
 	}
 	totalPinned := len(pinnedBefore) + len(pinnedAfter)
-	if len(deferredTitles) > 0 || len(pc.LoreEntries) > totalPinned {
-		fmt.Fprintf(&b, "<agent_tools_guide>\n当前角色卡包含 %d 条世界书词条", len(pc.LoreEntries))
-		if len(deferredTitles) > 0 {
-			fmt.Fprintf(&b, "（大型设定如：%s 已转入按需检索库）", strings.Join(deferredTitles[:min(10, len(deferredTitles))], "、"))
-		}
-		b.WriteString("。遇到地名、人物、势力、规则或历史回忆时，可调用 `card_lore` 进一步查阅设定；当剧情导致角色好感、物品、金钱、状态数值变化时，调用 `update_vars` 结构化更新变量；重要事件用 `memory_store` 记录。\n</agent_tools_guide>\n\n")
+	fmt.Fprintf(&b, "<agent_tools_guide>\n当前角色卡包含 %d 条世界书词条", len(pc.LoreEntries))
+	if len(deferredTitles) > 0 {
+		fmt.Fprintf(&b, "（大型设定如：%s 已转入按需检索库）", strings.Join(deferredTitles[:min(10, len(deferredTitles))], "、"))
+	} else if len(pc.LoreEntries) > totalPinned {
+		fmt.Fprintf(&b, "（其余 %d 条可按需检索）", len(pc.LoreEntries)-totalPinned)
 	}
-
+	b.WriteString("。遇到地名、人物、势力、规则或历史回忆时，可调用 `card_lore` 进一步查阅设定；当剧情导致角色好感、物品、金钱、状态数值变化时，调用 `update_vars` 结构化更新变量；重要事件用 `memory_store` 记录，续写前若涉及跨楼约定或人物关系可用 `memory_store` 的 search 动作检索长期记忆（系统也会按当前话题自动召回相关条目）。\n</agent_tools_guide>\n\n")
 	if phi := rep(pc.PostHistoryInstr); phi != "" {
 		fmt.Fprintf(&b, "<author_note>\n%s\n</author_note>\n", phi)
 	}
