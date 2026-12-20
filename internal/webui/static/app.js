@@ -2415,10 +2415,12 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         }
       }
     }
-    async function syncPiModelsNow(silent = false, target = 'both') {
+    async function syncPiModelsNow(silent = false, target = 'both', inheritedSeq = null) {
+      const reqSeq = inheritedSeq !== null ? inheritedSeq : ++settingsFetchSeq;
       if (!silent && $('settingsStatusText')) $('settingsStatusText').textContent = '正在唤醒本机 Pi 并同步分组模型…';
       try {
         const res = await api('pi/models');
+        if (reqSeq !== settingsFetchSeq) return;
         piModels = Array.isArray(res.piModels) ? res.piModels : [];
         if (res.pi) piStatus = res.pi;
         if (res.piModelsConfig) piModelsConfig = res.piModelsConfig;
@@ -2430,6 +2432,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
           $('settingsStatusText').textContent = `已从本机 Pi 同步 ${piModels.length} 个分组模型`;
         }
       } catch (err) {
+        if (reqSeq !== settingsFetchSeq) return;
         if (!silent && $('settingsStatusText')) {
           $('settingsStatusText').textContent = `同步本机 Pi 模型失败：${err.message || err}`;
         }
@@ -2591,12 +2594,14 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       }));
     }
     async function loadSettings() {
+      const reqSeq = ++settingsFetchSeq;
       const [res, pres, pRes, wbRes] = await Promise.all([
         api('settings'),
         api('presets').catch(() => ({ presets: [] })),
         api('personas').catch(() => ({ personas: [] })),
         api('worldbooks').catch(() => ({ worldbooks: [] }))
       ]);
+      if (reqSeq !== settingsFetchSeq) return;
       settings = res.settings || {};
       personas = pRes.personas || [];
       worldbooks = wbRes.worldbooks || [];
@@ -2618,7 +2623,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       populateModelSelects(settings.models, settings.defaultModel);
       syncPiRuntimeUI();
       if (effectiveRuntimeMode === 'pi_rpc' && !piModels.length) {
-        syncPiModelsNow(true);
+        syncPiModelsNow(true, 'both', reqSeq);
       }
       renderPresetSelect(settings.activePresetName || '');
       if ($('cfgRuntimeSource')) $('cfgRuntimeSource').value = settings.runtimeSource || (settings.runtimePolicyVersion ? 'auto' : 'external');
@@ -2655,6 +2660,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       chatSelectSnapshot = null;
     }
     function openSettings() {
+      settingsFetchSeq++;
       snapshotChatModelSelect();
       settingsModal.hidden = false;
       $('settingsStatusText').textContent = '';
@@ -2699,7 +2705,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       $('settingsStatusText').textContent = `已拉取 ${models.length} 个模型`;
     }
     async function saveSettingsForm() {
-      settingsFetchSeq++;
+      const saveSeq = ++settingsFetchSeq;
       const currentModels = [...$('cfgDefaultModel').options].map(o => o.value);
       const payload = {
         runtimeMode: selectedRuntimeMode || effectiveRuntimeMode || 'direct',
@@ -2725,6 +2731,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         summaryModel: settings?.summaryModel || ''
       };
       const res = await api('settings', payload);
+      if (saveSeq !== settingsFetchSeq) return;
       settings = res.settings;
       effectiveRuntimeMode = res.effectiveRuntimeMode || payload.runtimeMode;
       selectedRuntimeMode = effectiveRuntimeMode;
@@ -2733,7 +2740,8 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       if (res.pi) piStatus = res.pi;
       if (res.piModelsConfig) piModelsConfig = res.piModelsConfig;
       if (effectiveRuntimeMode === 'pi_rpc') {
-        await syncPiModelsNow(true);
+        await syncPiModelsNow(true, 'both', saveSeq);
+        if (saveSeq !== settingsFetchSeq) return;
         if (res.piModelsConfig) piModelsConfig = res.piModelsConfig;
       }
       populateModelSelects(settings.models, settings.defaultModel);
@@ -3505,12 +3513,14 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
     on('btnOpenSettings', 'click', openSettings);
     on('piRuntimeBadge', 'click', openSettings);
     on('btnModePiRpc', 'click', () => {
+      settingsFetchSeq++;
       selectedRuntimeMode = 'pi_rpc';
       syncPiRuntimeUI();
       if (!piModels.length) run(() => syncPiModelsNow(false, 'draft'));
       else populateModelSelects(settings?.models, settings?.defaultModel, piModels, false, 'draft');
     });
     on('btnModeDirect', 'click', () => {
+      settingsFetchSeq++;
       selectedRuntimeMode = 'direct';
       syncPiRuntimeUI();
       populateModelSelects(settings?.models, settings?.defaultModel, null, false, 'draft');
@@ -3518,6 +3528,8 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
     on('btnSyncPiModels', 'click', () => syncPiModelsNow(false, 'draft'));
     on('settingsCloseBtn', 'click', closeSettings);
     settingsModal.addEventListener('click', e => { if (e.target === settingsModal) closeSettings(); });
+    settingsModal.addEventListener('input', () => { settingsFetchSeq++; });
+    settingsModal.addEventListener('change', () => { settingsFetchSeq++; });
     function markCredentialScopeChanged() {
       const keyEl = $('cfgApiKey');
       if (keyEl) keyEl.value = '';

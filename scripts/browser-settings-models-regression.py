@@ -204,6 +204,48 @@ def send_message(browser, text, expected):
     browser.until(f"document.querySelector('#messageList').textContent.includes({json.dumps(expected)})", f'reply {expected}', 45)
 
 
+DELIVERY_GATE_SCRIPT = r"""
+(() => {
+  const nativeFetch = window.fetch.bind(window);
+  const gate = {
+    target: __TARGET__,
+    entries: [],
+    hold(fragment) { this.target = fragment; },
+    release() {
+      this.target = null;
+      const released = this.entries.splice(0);
+      released.forEach(entry => entry.resolve());
+      return released.map(entry => entry.url);
+    },
+    pending(fragment) {
+      return this.entries.filter(entry => entry.url.includes(fragment)).length;
+    }
+  };
+  window.__deliveryGate = gate;
+  window.fetch = async (...args) => {
+    const input = args[0];
+    const url = typeof input === 'string' ? input : (input && input.url) || '';
+    const response = await nativeFetch(...args);
+    if (gate.target && url.includes(gate.target)) {
+      await new Promise(resolve => gate.entries.push({url, resolve}));
+    }
+    return response;
+  };
+})();
+"""
+
+
+def install_delivery_gate(browser, initial_target=None):
+    source = DELIVERY_GATE_SCRIPT.replace('__TARGET__', json.dumps(initial_target))
+    result = browser.call('Page.addScriptToEvaluateOnNewDocument', source=source)
+    return result.get('identifier')
+
+
+def remove_delivery_gate(browser, identifier):
+    if identifier:
+        browser.call('Page.removeScriptToEvaluateOnNewDocument', identifier=identifier)
+
+
 def launch_browser(edge, profile):
     cdp = free_port()
     proc = subprocess.Popen([str(edge), '--headless=new', '--disable-gpu', '--no-first-run',
@@ -220,9 +262,12 @@ def launch_browser(edge, profile):
 
 def run_direct(app, browser, upstream_url):
     app.api('sessions', {'cardId': '__scratch__', 'title': 'Credential Scope', 'ephemeral': False})
+    gate_id = install_delivery_gate(browser, '/api/pi/models')
     browser.call('Page.navigate', url=app.base)
     browser.until("document.querySelector('#messageList') && document.querySelector('#composerInput')", 'direct UI ready')
+    browser.until("window.__deliveryGate && __deliveryGate.pending('/api/pi/models') >= 1", 'startup Pi models request held at delivery')
     open_settings(browser)
+    browser.until("__deliveryGate.pending('/api/pi/models') >= 2", 'open-settings Pi models request held at delivery')
     browser.js("document.querySelector('#btnModeDirect').click()")
     set_value(browser, '#cfgProviderType', 'openai', 'change')
     set_value(browser, '#cfgBaseUrl', upstream_url + '/a/v1')
@@ -231,6 +276,13 @@ def run_direct(app, browser, upstream_url):
     browser.until("document.querySelector('#settingsStatusText').textContent.includes('已拉取 2 个模型')", 'A fetched')
     assert options(browser, '#cfgDefaultModel') == ['team-qa/model-a', 'z-other/ns/model-b'], options(browser, '#cfgDefaultModel')
     assert Upstream.records['a_models'][-1] == 'Bearer SYNTH-A', Upstream.records
+    released = browser.js("__deliveryGate.release()")
+    assert len(released) >= 2 and all('/api/pi/models' in url for url in released), released
+    time.sleep(.2)
+    assert browser.js("document.querySelector('#cfgBaseUrl').value") == upstream_url + '/a/v1', 'late Pi sync reset draft endpoint'
+    assert browser.js("document.querySelector('#cfgApiKey').value") == 'SYNTH-A', 'late Pi sync reset draft key'
+    assert options(browser, '#cfgDefaultModel') == ['team-qa/model-a', 'z-other/ns/model-b'], f'late Pi sync overwrote draft models: {options(browser, "#cfgDefaultModel")}'
+    assert browser.js("document.querySelector('#modelSelect').value") == 'gemini-4-carbon', 'late Pi sync polluted active chat model'
     save_settings(browser)
     send_message(browser, 'direct A', 'A_REPLY_OK')
     assert Upstream.records['a_chat'][-1] == 'Bearer SYNTH-A'
@@ -259,6 +311,34 @@ def run_direct(app, browser, upstream_url):
         assert saved['baseUrl'].endswith('/b/v1') and saved['models'] == ['model-b'] and saved['defaultModel'] == 'model-b', saved
     finally:
         restarted.close()
+        remove_delivery_gate(browser, gate_id)
+
+
+def run_late_load_settings(app, browser, upstream_url):
+    app.api('sessions', {'cardId': '__scratch__', 'title': 'Late Load Draft', 'ephemeral': False})
+    gate_id = install_delivery_gate(browser, None)
+    try:
+        browser.call('Page.navigate', url=app.base)
+        browser.until("document.querySelector('#messageList') && document.querySelector('#composerInput')", 'late-load UI ready')
+        browser.js("__deliveryGate.hold('/api/settings')")
+        browser.js("document.querySelector('#btnOpenSettings').click()")
+        browser.until("!document.querySelector('#settingsModal').hidden && document.querySelector('#cfgBaseUrl')", 'late-load settings open')
+        browser.until("__deliveryGate.pending('/api/settings') >= 1", 'settings response held at delivery')
+        browser.js("document.querySelector('#btnModeDirect').click()")
+        set_value(browser, '#cfgBaseUrl', upstream_url + '/late/v1')
+        set_value(browser, '#cfgApiKey', 'SYNTH-LATE')
+        set_value(browser, '#cfgUserName', 'LateUser')
+        released = browser.js("__deliveryGate.release()")
+        assert released and any('/api/settings' in url for url in released), released
+        time.sleep(.25)
+        assert browser.js("document.querySelector('#cfgBaseUrl').value") == upstream_url + '/late/v1', 'late loadSettings reset draft endpoint'
+        assert browser.js("document.querySelector('#cfgApiKey').value") == 'SYNTH-LATE', 'late loadSettings reset draft key'
+        assert browser.js("document.querySelector('#cfgUserName').value") == 'LateUser', 'late loadSettings reset draft user name'
+        assert browser.js("document.querySelector('#btnModeDirect').classList.contains('is-active')"), 'late loadSettings reset draft mode'
+        browser.js("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))")
+        browser.until("document.querySelector('#settingsModal').hidden", 'late-load settings closed')
+    finally:
+        remove_delivery_gate(browser, gate_id)
 
 
 def run_pi(app, browser, upstream_url):
@@ -364,6 +444,12 @@ def main():
         finally:
             direct.close()
         print('PASS direct endpoint credential/model scope + restart send')
+        late_load = App(args.binary, root / 'late-load')
+        try:
+            run_late_load_settings(late_load, browser, upstream_url)
+        finally:
+            late_load.close()
+        print('PASS late settings load cannot overwrite newer draft')
         if args.runtime:
             env = {'PI_TAVERN_PI_RUNTIME': str(args.runtime.resolve())}
             pi_app = App(args.binary, root / 'pi', env=env)
