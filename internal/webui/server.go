@@ -1750,7 +1750,15 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 	})
 
 	subFS, _ := fs.Sub(embeddedStatic, "static")
-	mux.Handle("/", http.FileServer(http.FS(subFS)))
+	staticServer := http.FileServer(http.FS(subFS))
+	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Sandboxed card frames have an opaque ("null") origin. ES module imports
+		// (including rewritten local MVU shims) require CORS on the module response.
+		if strings.HasPrefix(r.URL.Path, "/vendor/") {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+		}
+		staticServer.ServeHTTP(w, r)
+	}))
 	return protectBrowserAPI(mux)
 }
 

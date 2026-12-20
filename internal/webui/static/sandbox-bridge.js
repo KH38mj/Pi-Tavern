@@ -42,7 +42,7 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         const reqId='pt_'+(++reqSeq)+'_'+Date.now();
         const timer=setTimeout(()=>{pending.delete(reqId);resolve(null)},timeoutMs);
         pending.set(reqId,(res)=>{clearTimeout(timer);resolve(res)});
-        __ptNativeParent.postMessage({...payload,reqId,role:cfg.roleName,scriptId:cfg.scriptId,blockIdx:cfg.blockIdx},'*');
+        try{__ptNativeParent.postMessage({...payload,reqId,role:cfg.roleName,scriptId:cfg.scriptId,blockIdx:cfg.blockIdx},'*')}catch(e){clearTimeout(timer);pending.delete(reqId);resolve(null)}
       });
       const listeners=new Map();
       const globalResolvers=new Map();
@@ -108,7 +108,15 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
       window.insertVariables=patch=>{const target=window.__ptVars.stat_data||(window.__ptVars.stat_data={});for(const[k,v]of Object.entries(patch||{})){if(!(k in target))target[k]=v}askParent({type:'pi-tavern-vars',vars:window.__ptVars});return window.__ptVars};
       window.deleteVariable=key=>{const target=window.__ptVars.stat_data||window.__ptVars;if(target&&typeof key==='string'){const parts=key.replace(/^stat_data\\./,'').split('.').filter(Boolean);let c=target;for(let i=0;i<parts.length-1;i++){if(c==null||typeof c!=='object')return window.__ptVars;c=c[parts[i]]}if(c&&parts.length)delete c[parts[parts.length-1]];askParent({type:'pi-tavern-vars',vars:window.__ptVars})}return window.__ptVars};
       window.registerVariableSchema=()=>true;
-      window.updateVariablesWith=fn=>{const next=fn(structuredClone(window.__ptVars||{}));if(next&&typeof next==='object'){window.__ptVars=next;askParent({type:'pi-tavern-vars',vars:window.__ptVars})}return window.__ptVars};
+      window.updateVariablesWith=fn=>{
+        let next;
+        try{next=fn(structuredClone(window.__ptVars||{}))}catch(e){return Promise.reject(e)}
+        if(next&&typeof next.then==='function'){
+          return next.then(v=>{if(v&&typeof v==='object'){window.__ptVars=v;return askParent({type:'pi-tavern-vars',vars:v}).then(()=>window.__ptVars)}return window.__ptVars});
+        }
+        if(next&&typeof next==='object'){window.__ptVars=next;askParent({type:'pi-tavern-vars',vars:next})}
+        return window.__ptVars;
+      };
       window.createChatMessages=(msgs,opts)=>{
         const arr=Array.isArray(msgs)?msgs:[msgs];
         window.__ptMsgCount+=arr.length;
@@ -385,7 +393,11 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         updateWorldInfo:window.updateWorldInfo,
         injectPrompts:window.injectPrompts,
         uninjectPrompts:window.uninjectPrompts,
-        getPreset:()=>({})
+        getPreset:()=>({}),
+        getLoadedPresetName:()=>window.__ptMeta.presetName||'',
+        getPresetNames:()=>[window.__ptMeta.presetName||''],
+        getLoadedWorldName:()=>window.__ptMeta.worldName||window.__ptMeta.char||'',
+        getCharLorebooks:()=>({primary:window.__ptMeta.worldName||window.__ptMeta.char||''})
       };
       for(const[k,v]of Object.entries(window.TavernHelper)){
         if(k!=='builtin'&&!(k in window))window[k]=v;

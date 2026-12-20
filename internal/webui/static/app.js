@@ -779,7 +779,9 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       text = text.replace(fencedBlockPattern, (whole, prefix, _indent, _fence, info, body) => {
         const lang = String(info ?? '').trim().toLowerCase();
         const explicitHtml = /^(?:html|xhtml)\b/.test(lang);
-        const htmlDocument = /<!doctype\s+html\b/i.test(body) || /^\s*<html(?:\s|>)/i.test(body);
+        const htmlDocument = /<!doctype\s+html\b/i.test(body)
+          || /^\s*<(?:html|head|body)(?:\s|>)/i.test(body)
+          || (/<\/?(?:html|head|body)\b/i.test(body) && /<(?:script|style|link|div)\b/i.test(body));
         if (!explicitHtml && !htmlDocument) return whole;
         return `${prefix}${pushBlock(body)}`;
       });
@@ -867,7 +869,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       };
       const origin = window.location.origin;
       const isDark = shell?.dataset?.theme !== 'light';
-      const vendorHead = `<base href="${origin}/"><meta name="color-scheme" content="${isDark ? 'dark' : 'light'}"><style>*,*::before,*::after{box-sizing:border-box;}html{--TH-viewport-height:${window.innerHeight || 800}px;color-scheme:${isDark ? 'dark' : 'light'};}html,body{margin:0;max-width:100%;background:transparent;}</style><script src="${origin}/vendor/lodash.min.js"><\/script><script src="${origin}/vendor/jquery-3.5.1.min.js"><\/script><script src="${origin}/vendor/showdown.min.js"><\/script><script src="${origin}/vendor/vue.global.prod.min.js"><\/script><script src="${origin}/vendor/zod-yaml.min.js"><\/script>`;
+      const vendorHead = `<base href="${origin}/"><meta name="color-scheme" content="${isDark ? 'dark' : 'light'}"><style>*,*::before,*::after{box-sizing:border-box;}html{--TH-viewport-height:${window.innerHeight || 800}px;color-scheme:${isDark ? 'dark' : 'light'};}html,body{margin:0;max-width:100%;background:transparent;}</style><script src="${origin}/vendor/lodash.min.js"><\/script><script src="${origin}/vendor/jquery-3.5.1.min.js"><\/script><script src="${origin}/vendor/showdown.min.js"><\/script><script src="${origin}/vendor/vue.global.prod.min.js"><\/script><script src="${origin}/vendor/vue-router.global.prod.min.js"><\/script><script src="${origin}/vendor/zod-yaml.min.js"><\/script>`;
       const b = vendorHead + makeBridge(currVars, storeSeed, turns.length, meta, {
         turns,
         worldbookEntries: cardMeta.normalizedLore,
