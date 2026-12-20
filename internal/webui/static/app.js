@@ -36,7 +36,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
     let sessionChapters = [], expandedChapterIds = new Set(), rollupBusy = false;
     let longTermMemories = [], varsLedger = [], ledgerRefreshSeq = 0;
     let piModels = [], piStatus = null, piModelsConfig = 'missing', effectiveRuntimeMode = 'direct', selectedRuntimeMode = '';
-    let settingsDraftModelsSource = '';
+    let settingsDraftModelsSource = '', settingsFetchSeq = 0, chatSelectSnapshot = null;
     let personas = [], editingPersonaId = '', editingPersonaAvatar = '', effectivePersona = null;
     let worldbooks = [], externalEntries = [], pendingImages = [];
 
@@ -2287,10 +2287,13 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       const s = recent().find(s => !s.ephemeral && s.cardId === active.cardId && (greetingIndices.get(s.id) ?? s.greetingIndex) === i);
       return s ? select(s.id, null, i) : create(active.cardId, i);
     }
-    function populateModelSelects(models, preferred, groupedOverride = null, exact = false) {
+    function populateModelSelects(models, preferred, groupedOverride = null, exact = false, target = 'both') {
+      const selectTargets = target === 'draft'
+        ? [$('cfgDefaultModel')]
+        : target === 'chat' ? [$('modelSelect')] : [$('modelSelect'), $('cfgDefaultModel')];
       if (exact) {
         const list = [...new Set((models || []).filter(Boolean))];
-        for (const sel of [$('modelSelect'), $('cfgDefaultModel')]) {
+        for (const sel of selectTargets) {
           if (!sel) continue;
           sel.replaceChildren(...list.map(m => {
             const opt = node('option', '', m);
@@ -2321,7 +2324,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
           groups.get(p).push({ ...m, _key: optionKey, _short: m.modelId || m.id });
         }
         const fallback = piStatus?.activeModel && allIds.includes(piStatus.activeModel) ? piStatus.activeModel : allIds[0];
-        for (const sel of [$('modelSelect'), $('cfgDefaultModel')]) {
+        for (const sel of selectTargets) {
           if (!sel) continue;
           const prevVal = sel.value;
           const target = [preferred, prevVal, fallback].find(v => v && allIds.includes(v)) || fallback || '';
@@ -2344,7 +2347,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       }
       const list = [...new Set([...(models || []), preferred].filter(Boolean))];
       if (!list.length) list.push('gemini-4-carbon');
-      for (const sel of [$('modelSelect'), $('cfgDefaultModel')]) {
+      for (const sel of selectTargets) {
         if (!sel) continue;
         const cur = preferred || sel.value || list[0];
         sel.replaceChildren(...list.map(m => {
@@ -2412,7 +2415,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         }
       }
     }
-    async function syncPiModelsNow(silent = false) {
+    async function syncPiModelsNow(silent = false, target = 'both') {
       if (!silent && $('settingsStatusText')) $('settingsStatusText').textContent = '正在唤醒本机 Pi 并同步分组模型…';
       try {
         const res = await api('pi/models');
@@ -2421,7 +2424,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         if (res.piModelsConfig) piModelsConfig = res.piModelsConfig;
         const savedModel = settings?.defaultModel || '';
         const pref = savedModel || res.activeModel || '';
-        populateModelSelects(res.models, pref, piModels);
+        populateModelSelects(res.models, pref, piModels, false, target);
         syncPiRuntimeUI();
         if (!silent && $('settingsStatusText')) {
           $('settingsStatusText').textContent = `已从本机 Pi 同步 ${piModels.length} 个分组模型`;
@@ -2633,13 +2636,34 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       rules = compile(mergedDisplayRegexScripts());
       renderMemoryPanel();
     }
+    function snapshotChatModelSelect() {
+      const sel = $('modelSelect');
+      if (!sel) return;
+      chatSelectSnapshot = {
+        value: sel.value,
+        options: [...sel.children].map(child => child.cloneNode(true))
+      };
+    }
+    function restoreChatEffectiveUI() {
+      selectedRuntimeMode = effectiveRuntimeMode || '';
+      syncPiRuntimeUI();
+      const sel = $('modelSelect');
+      if (sel && chatSelectSnapshot) {
+        sel.replaceChildren(...chatSelectSnapshot.options.map(child => child.cloneNode(true)));
+        if ([...sel.options].some(o => o.value === chatSelectSnapshot.value)) sel.value = chatSelectSnapshot.value;
+      }
+      chatSelectSnapshot = null;
+    }
     function openSettings() {
+      snapshotChatModelSelect();
       settingsModal.hidden = false;
       $('settingsStatusText').textContent = '';
       run(loadSettings);
     }
     function closeSettings() {
+      settingsFetchSeq++;
       settingsModal.hidden = true;
+      restoreChatEffectiveUI();
     }
     async function fetchUpstreamModels() {
       const payload = {
@@ -2651,28 +2675,31 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         $('settingsStatusText').textContent = '拉取模型列表失败：请先填写接口地址';
         return;
       }
+      const reqSeq = ++settingsFetchSeq;
       $('settingsStatusText').textContent = '正在拉取模型列表…';
       let res = null;
       try {
         res = await api('settings/models', payload);
       } catch (err) {
+        if (reqSeq !== settingsFetchSeq) return;
         // Keep the failure explicit and never fall back to cached Pi lists or saved models.
         $('settingsStatusText').textContent = `拉取模型列表失败：${err.message || err}`;
         return;
       }
+      if (reqSeq !== settingsFetchSeq) return;
       const models = Array.isArray(res?.models) ? res.models.filter(Boolean) : [];
       if (!models.length) {
         $('settingsStatusText').textContent = '拉取模型列表失败：当前上游未返回可用模型';
         return;
       }
-      // The live probe list is authoritative; do not merge stale defaults or Pi groups.
-      piModels = [];
+      // The live probe list is authoritative for the unsaved settings draft only:
+      // never mutate the active chat model select, Pi groups or saved models.
       settingsDraftModelsSource = 'upstream';
-      populateModelSelects(models, null, null, true);
-      syncPiRuntimeUI();
+      populateModelSelects(models, null, null, true, 'draft');
       $('settingsStatusText').textContent = `已拉取 ${models.length} 个模型`;
     }
     async function saveSettingsForm() {
+      settingsFetchSeq++;
       const currentModels = [...$('cfgDefaultModel').options].map(o => o.value);
       const payload = {
         runtimeMode: selectedRuntimeMode || effectiveRuntimeMode || 'direct',
@@ -2702,6 +2729,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       effectiveRuntimeMode = res.effectiveRuntimeMode || payload.runtimeMode;
       selectedRuntimeMode = effectiveRuntimeMode;
       settingsDraftModelsSource = settings.modelsSource || '';
+      chatSelectSnapshot = null;
       if (res.pi) piStatus = res.pi;
       if (res.piModelsConfig) piModelsConfig = res.piModelsConfig;
       if (effectiveRuntimeMode === 'pi_rpc') {
@@ -3469,21 +3497,22 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
     on('btnModePiRpc', 'click', () => {
       selectedRuntimeMode = 'pi_rpc';
       syncPiRuntimeUI();
-      if (!piModels.length) run(() => syncPiModelsNow(false));
-      else populateModelSelects(settings?.models, settings?.defaultModel, piModels);
+      if (!piModels.length) run(() => syncPiModelsNow(false, 'draft'));
+      else populateModelSelects(settings?.models, settings?.defaultModel, piModels, false, 'draft');
     });
     on('btnModeDirect', 'click', () => {
       selectedRuntimeMode = 'direct';
       syncPiRuntimeUI();
-      populateModelSelects(settings?.models, settings?.defaultModel, null);
+      populateModelSelects(settings?.models, settings?.defaultModel, null, false, 'draft');
     });
-    on('btnSyncPiModels', 'click', () => syncPiModelsNow(false));
+    on('btnSyncPiModels', 'click', () => syncPiModelsNow(false, 'draft'));
     on('settingsCloseBtn', 'click', closeSettings);
     settingsModal.addEventListener('click', e => { if (e.target === settingsModal) closeSettings(); });
     function markCredentialScopeChanged() {
       const keyEl = $('cfgApiKey');
       if (keyEl) keyEl.value = '';
       if ($('cfgKeyHint')) $('cfgKeyHint').textContent = '（地址或协议已变更，请重新输入密钥）';
+      settingsFetchSeq++;
       settingsDraftModelsSource = '';
       piModels = [];
     }

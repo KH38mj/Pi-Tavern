@@ -290,6 +290,33 @@ def run_pi(app, browser, upstream_url):
     assert Upstream.records['a_chat_models'][-1] == 'team-qa/model-a', Upstream.records['a_chat_models']
     managed_resave = (app.root / 'data' / 'pi' / 'models.json').read_text(encoding='utf-8')
     assert 'tavern/team-qa' not in managed_resave and 'tavern/z-other/ns' not in managed_resave, managed_resave
+    # Fetching B models is an unsaved draft: Escape/overlay close must not alter chat model/mode.
+    open_settings(browser)
+    time.sleep(.3)
+    set_value(browser, '#cfgBaseUrl', upstream_url + '/b/v1')
+    assert browser.js("document.querySelector('#cfgApiKey').value") == ''
+    browser.js("document.querySelector('#btnFetchModels').click()")
+    browser.until("document.querySelector('#settingsStatusText').textContent.includes('已拉取 1 个模型')", 'pi B draft fetched')
+    assert options(browser, '#cfgDefaultModel') == ['model-b'], options(browser, '#cfgDefaultModel')
+    assert browser.js("document.querySelector('#modelSelect').value") == 'team-qa/model-a', 'draft fetch polluted chat model'
+    browser.js("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))")
+    browser.until("document.querySelector('#settingsModal').hidden", 'escape closes settings')
+    assert browser.js("document.querySelector('#modelSelect').value") == 'team-qa/model-a', 'escape close polluted chat model'
+    assert browser.js("document.querySelector('#btnModePiRpc').classList.contains('is-active')"), 'escape close polluted draft mode'
+    send_message(browser, 'pi A after draft close', 'A_REPLY_OK')
+    assert Upstream.records['a_chat'][-1] == 'Bearer SYNTH-A'
+    assert Upstream.records['a_chat_models'][-1] == 'team-qa/model-a', Upstream.records['a_chat_models']
+    assert 'SYNTH-B' not in (app.root / 'data' / 'pi' / 'models.json').read_text(encoding='utf-8')
+    # Overlay close also discards the draft model list.
+    open_settings(browser)
+    time.sleep(.3)
+    set_value(browser, '#cfgBaseUrl', upstream_url + '/b/v1')
+    browser.js("document.querySelector('#btnFetchModels').click()")
+    browser.until("document.querySelector('#settingsStatusText').textContent.includes('已拉取 1 个模型')", 'pi B overlay draft fetched')
+    browser.js("document.querySelector('#settingsModal').click()")
+    browser.until("document.querySelector('#settingsModal').hidden", 'overlay closes settings')
+    assert browser.js("document.querySelector('#modelSelect').value") == 'team-qa/model-a', 'overlay close polluted chat model'
+    # Now actually configure B (blank key fetch must not receive A credentials).
     open_settings(browser)
     time.sleep(.3)
     assert browser.js("document.querySelector('#cfgBaseUrl').value").endswith('/a/v1')
