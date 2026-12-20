@@ -29,6 +29,8 @@
 
 **B1 门禁记录（2026-12-20）**：实现提交 `23df770`；G0 全量 Go 测试通过，G1 打包后酒馆入口在本机（系统已装个人 Pi 的隔离对照）与 Windows Sandbox 干净/断网/只读运行时 + 独立可写数据目录通过，G2 启动隔离部分通过（未加载合成个人扩展、未继承哨兵/密钥/Node 注入变量，随包 Node/Pi 可用）。证据见 [B1 运行时桥接与隔离验证记录](qa/B1_RUNTIME_BRIDGE.md)。G2 工具权限/回合授权留在 B3/B4；随包默认入口与配置迁移留在 B5。
 
+**B3 进展记录（2026-12-20，部分通过）**：实现提交 `c1895b0`、`f3629cd`。回合事务核心已落地：`turn_transactions / turn_tool_calls / turn_transaction_ops / turn_audit`，正式局与无痕局统一的 `BeginTurnTransaction → AuthorizeTurnToolCall → StageTurnOperation → CommitTurnTransaction / RevokeTurnTransaction`；工具白名单校验、同 `runId+callId` 幂等重放、不同参数冲突拒绝、版本冲突拒绝并保留旧/新外部事实、失败/取消/撤权不泄漏内存快照；长期记忆新增/遗忘改为随回合提交，暂存记忆支持回合内检索；`/api/turn/transactions` 与 `/api/turn/audit` 可查询；`gofmt`、`CGO_ENABLED=0 go test -count=1 ./...` 全通过，`browser-regression.py` 9 项全 PASS。已覆盖临时局不写正式库表、提交失败注入全回滚（正式内存表 trigger）、正式 `Engine.RunTurn` 的上游失败/取消/版本冲突。**尚未通过 G3 全部**：`/api/chat/stream` 正式 HTTP 入口与 Pi RPC 入口的失败注入尚未补自动化；G3 历史矩阵（Swipe A→B→A、分支各改一值、删楼/截断、回滚再回滚、旧楼编辑、转正及负对照）与真实进程取消超时端到端仍未系统验收。
+
 **B2 门禁记录（2026-12-20）**：实现提交 `1269e72`；提取 `pirpc.Runtime` 最小适配契约和 `FakeRuntime` 测试替身，Agent 回合执行统一经接口；协议测试覆盖 LF/CRLF/Unicode 分隔符与超大帧、按 id 乱序匹配响应、`handled` 不伪造回复、`agent_end` 后自动重试重置、重复 `agent_settled`、子进程异常退出、取消后迟到事件静默与排空/超时销毁；`CGO_ENABLED=0 go test -count=1 ./...`、内置运行时隔离模型枚举测试和 `browser-regression.py` 9 项均通过。G3 的暂存/提交事务、正式入口失败注入与存档历史矩阵留在 B3；未切 SDK，未改 SSE/存档格式。
 
 ## 分工和止损
