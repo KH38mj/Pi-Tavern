@@ -207,3 +207,75 @@ func TestTurnHistoryMatrixSwipeBranchRollbackDeleteEditAndPromote(t *testing.T) 
 		t.Fatalf("old ephemeral session still accessible after promote")
 	}
 }
+
+func TestEphemeralHistoryMatrixSwipeRollbackTruncateKeepsDiskClean(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "eph_matrix.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	eph, err := st.CreateEphemeralSession(ctx, "tmp_eph_matrix", ScratchCardID, ScratchActiveName, "无痕矩阵", "", `{"v":0}`, "")
+	if err != nil {
+		t.Fatalf("CreateEphemeralSession: %v", err)
+	}
+	_, _ = st.AppendTurn(ctx, eph.ID, "user", "无痕出招", "")
+	a, err := st.CommitAssistantTurnState(ctx, eph.ID, "无痕 A", matrixState(`{"v":0}`, `{"w":0}`, `{"v":1}`, `{"w":1}`), `{"v":1}`, `{"w":1}`)
+	if err != nil {
+		t.Fatalf("Commit ephemeral A: %v", err)
+	}
+	if _, err := st.AppendTurnSwipeWithState(ctx, eph.ID, "无痕 B", nil, `{"v":0}`, `{"w":0}`, `{"v":2}`, `{"w":2}`); err != nil {
+		t.Fatalf("ephemeral swipe B: %v", err)
+	}
+	got, _ := st.GetSession(ctx, eph.ID)
+	if got.VarsJSON != `{"v":2}` || st.GetSessionWIState(ctx, eph.ID) != `{"w":2}` {
+		t.Fatalf("ephemeral swipe B state mismatch: %s/%s", got.VarsJSON, st.GetSessionWIState(ctx, eph.ID))
+	}
+	for _, target := range []int{0, 1, 0} {
+		_, updated, err := st.SwitchTurnSwipeWithSession(ctx, a.ID, target)
+		if err != nil {
+			t.Fatalf("ephemeral switch %d: %v", target, err)
+		}
+		wantV, wantW := `{"v":1}`, `{"w":1}`
+		if target == 1 {
+			wantV, wantW = `{"v":2}`, `{"w":2}`
+		}
+		if updated.VarsJSON != wantV || st.GetSessionWIState(ctx, eph.ID) != wantW {
+			t.Fatalf("ephemeral swipe %d mismatch: %s/%s", target, updated.VarsJSON, st.GetSessionWIState(ctx, eph.ID))
+		}
+	}
+	ev, _ := st.RecordVariableEvent(ctx, VariableEvent{
+		SessionID: eph.ID, Source: "agent_tool", Reason: "eph spend",
+		BeforeJSON: `{"v":1}`, AfterJSON: `{"v":9}`,
+	})
+	_ = st.UpdateSessionVars(ctx, eph.ID, `{"v":9}`)
+	undo, restored, err := st.RollbackVariableEvent(ctx, eph.ID, ev.ID, false)
+	if err != nil || undo == nil || restored != `{"v":1}` {
+		t.Fatalf("ephemeral rollback failed: ev=%+v vars=%s err=%v", undo, restored, err)
+	}
+	if _, restored2, err := st.RollbackVariableEvent(ctx, eph.ID, undo.ID, false); err != nil || restored2 != `{"v":9}` {
+		t.Fatalf("ephemeral rollback of rollback failed: vars=%s err=%v", restored2, err)
+	}
+	if err := st.DeleteTurn(ctx, a.ID, true); err != nil {
+		t.Fatalf("ephemeral truncate: %v", err)
+	}
+	got, _ = st.GetSession(ctx, eph.ID)
+	if got.VarsJSON != `{"v":0}` || st.GetSessionWIState(ctx, eph.ID) != `{"w":0}` {
+		t.Fatalf("ephemeral truncate did not restore pre-state: %s/%s", got.VarsJSON, st.GetSessionWIState(ctx, eph.ID))
+	}
+	turns, _ := st.ListTurns(ctx, eph.ID)
+	if len(turns) != 1 || turns[0].Role != "user" {
+		t.Fatalf("ephemeral truncate should keep only the preceding user turn: %+v", turns)
+	}
+	events, _ := st.ListVariableEvents(ctx, eph.ID, 30)
+	if len(events) < 5 {
+		t.Fatalf("ephemeral ledger missing swipe/rollback/delete events: %+v", events)
+	}
+	var turnRows, eventRows, memRows int
+	_ = st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM turns WHERE session_id = ?`, eph.ID).Scan(&turnRows)
+	_ = st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM session_var_events WHERE session_id = ?`, eph.ID).Scan(&eventRows)
+	_ = st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM memories WHERE source_session_id = ?`, eph.ID).Scan(&memRows)
+	if turnRows != 0 || eventRows != 0 || memRows != 0 {
+		t.Fatalf("ephemeral history leaked to disk: turns=%d events=%d mems=%d", turnRows, eventRows, memRows)
+	}
+}
