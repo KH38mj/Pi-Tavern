@@ -130,6 +130,7 @@ type ModelInfo struct {
 	ContextWindow int      `json:"contextWindow"` // declared context window
 	Reasoning     bool     `json:"reasoning"`
 	Input         []string `json:"input,omitempty"`
+	Source        string   `json:"source,omitempty"` // "profile" (provider-profiles.json group) or "pi" (live Pi registry)
 }
 
 type Status struct {
@@ -907,6 +908,7 @@ func (c *Client) ListModels(ctx context.Context) ([]ModelInfo, string, error) {
 							ContextWindow: cw,
 							Reasoning:     rsn,
 							Input:         pm.Input,
+							Source:        "profile",
 						})
 					}
 					if pName == store.Active && len(prof.Models) > 0 {
@@ -950,6 +952,7 @@ func (c *Client) ListModels(ctx context.Context) ([]ModelInfo, string, error) {
 					ContextWindow: rm.ContextWindow,
 					Reasoning:     rm.Reasoning,
 					Input:         rm.Input,
+					Source:        "pi",
 				})
 			}
 		}
@@ -962,7 +965,13 @@ func (c *Client) ListModels(ctx context.Context) ([]ModelInfo, string, error) {
 			} `json:"model"`
 		}
 		if json.Unmarshal(stResp.Data, &stateData) == nil && stateData.Model != nil && stateData.Model.ID != "" {
-			activeModel = stateData.Model.Provider + "/" + stateData.Model.ID
+			// The headless RPC process starts with Pi's global default model, which may
+			// be a stale built-in provider unrelated to the user's active provider
+			// profile group. The active group in provider-profiles.json is the user's
+			// real selection, so only fall back to Pi's state when no profile is active.
+			if activeFromFile == "" {
+				activeModel = stateData.Model.Provider + "/" + stateData.Model.ID
+			}
 		}
 	}
 	return out, activeModel, nil

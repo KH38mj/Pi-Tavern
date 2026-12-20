@@ -2369,7 +2369,10 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         const res = await api('pi/models');
         piModels = Array.isArray(res.piModels) ? res.piModels : [];
         if (res.pi) piStatus = res.pi;
-        const pref = settings?.defaultModel && settings.defaultModel.includes('/') ? settings.defaultModel : (res.activeModel || settings?.defaultModel);
+        const profileIds = new Set(piModels.filter(m => m.source === 'profile').map(m => m.id));
+        const savedModel = settings?.defaultModel || '';
+        const savedIsProfile = !profileIds.size || profileIds.has(savedModel);
+        const pref = savedModel && savedIsProfile ? savedModel : (res.activeModel || (savedModel.includes('/') ? savedModel : res.activeModel));
         populateModelSelects(res.models, pref, piModels);
         syncPiRuntimeUI();
         if (!silent && $('settingsStatusText')) {
