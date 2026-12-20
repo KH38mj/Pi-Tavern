@@ -150,10 +150,56 @@ type StreamCallbacks struct {
 	OnToolStart     func(callID, name string, args map[string]any)
 	OnToolEnd       func(callID, name, resultText string, isErr bool)
 	OnUsage         func(promptTokens, cachedTokens, completionTokens int)
+	// OnExtensionUIRequest receives extension UI requests. For dialog methods
+	// (select/confirm/input/editor) the returned response is sent exactly once;
+	// ok=false or a nil callback cancels the dialog. Fire-and-forget notifications
+	// ignore the response. It is invoked off the protocol read loop, so it may
+	// block waiting for a user answer or context cancellation.
+	OnExtensionUIRequest func(req ExtensionUIRequest) (resp ExtensionUIResponse, ok bool)
 	// OnReset tells the host that Pi started an automatic retry and any
 	// uncommitted preview accumulated from the previous attempt should be
 	// discarded before the retry's events arrive.
 	OnReset func()
+}
+
+const (
+	ExtensionUIMethodSelect  = "select"
+	ExtensionUIMethodConfirm = "confirm"
+	ExtensionUIMethodInput   = "input"
+	ExtensionUIMethodEditor  = "editor"
+)
+
+type ExtensionUIRequest struct {
+	ID              string   `json:"id"`
+	Method          string   `json:"method"`
+	Title           string   `json:"title,omitempty"`
+	Message         string   `json:"message,omitempty"`
+	Options         []string `json:"options,omitempty"`
+	Placeholder     string   `json:"placeholder,omitempty"`
+	Prefill         string   `json:"prefill,omitempty"`
+	Timeout         int      `json:"timeout,omitempty"`
+	NotifyType      string   `json:"notifyType,omitempty"`
+	StatusKey       string   `json:"statusKey,omitempty"`
+	StatusText      string   `json:"statusText,omitempty"`
+	WidgetKey       string   `json:"widgetKey,omitempty"`
+	WidgetLines     []string `json:"widgetLines,omitempty"`
+	WidgetPlacement string   `json:"widgetPlacement,omitempty"`
+}
+
+func (r ExtensionUIRequest) IsDialog() bool {
+	switch r.Method {
+	case ExtensionUIMethodSelect, ExtensionUIMethodConfirm, ExtensionUIMethodInput, ExtensionUIMethodEditor:
+		return true
+	default:
+		return false
+	}
+}
+
+type ExtensionUIResponse struct {
+	// Confirmed is used by confirm dialogs; Value by select/input/editor; Cancelled rejects any dialog.
+	Confirmed *bool   `json:"confirmed,omitempty"`
+	Value     *string `json:"value,omitempty"`
+	Cancelled bool    `json:"cancelled,omitempty"`
 }
 
 type TurnRequest struct {
@@ -200,6 +246,8 @@ type Client struct {
 	streamCB     StreamCallbacks
 	streamState  *runStreamState
 	settledCh    chan struct{}
+	turnGen      uint64
+	uiPending    map[string]uint64
 
 	procMu      sync.Mutex
 	runMu       sync.Mutex // serializes full turns on the shared RPC process
@@ -517,7 +565,12 @@ func (c *Client) ensureProcessLocked() error {
 		c.lastErr = err.Error()
 		return err
 	}
-	args := buildRPCArgs(src, c.extPath)
+	resources, err := loadRuntimeResources(c.agentDir)
+	if err != nil {
+		c.lastErr = err.Error()
+		return err
+	}
+	args := buildRPCArgsWithResources(src, c.extPath, resources)
 	cmdEnv, err := prepareChildEnv(c.dataDir, src, c.agentDir, c.bridgeURL, c.bridgeToken)
 	if err != nil {
 		c.lastErr = err.Error()
@@ -597,6 +650,11 @@ func (c *Client) readLoop(stdout io.Reader, cmd *exec.Cmd, stderrBuf *boundedBuf
 		if errText != "" {
 			c.lastErr = errText
 		}
+		c.turnMu.Lock()
+		for id := range c.uiPending {
+			delete(c.uiPending, id)
+		}
+		c.turnMu.Unlock()
 	}
 	c.procMu.Unlock()
 
@@ -695,6 +753,116 @@ func (c *Client) forceSettleStream(settledCh chan struct{}) {
 	c.turnMu.Unlock()
 }
 
+func (c *Client) handleExtensionUIRequest(req ExtensionUIRequest) {
+	c.turnMu.RLock()
+	cb := c.streamCB.OnExtensionUIRequest
+	active := c.streamActive
+	gen := c.turnGen
+	c.turnMu.RUnlock()
+
+	if !req.IsDialog() {
+		// notify/setStatus/setWidget/setTitle/set_editor_text are fire-and-forget.
+		if active && cb != nil {
+			go func() { _, _ = cb(req) }()
+		}
+		return
+	}
+	if req.ID == "" {
+		return
+	}
+	if !active || cb == nil {
+		// Never let an unsupported dialog deadlock the RPC stream. Explicitly
+		// reject it; never default to consent.
+		c.cancelExtensionUIDialogs([]string{req.ID})
+		return
+	}
+
+	c.turnMu.Lock()
+	if !c.streamActive || c.turnGen != gen {
+		c.turnMu.Unlock()
+		c.cancelExtensionUIDialogs([]string{req.ID})
+		return
+	}
+	c.uiPending[req.ID] = gen
+	c.turnMu.Unlock()
+
+	// Pi auto-resolves dialog requests that carry a timeout. Mirror that deadline
+	// locally so a late UI answer cannot be sent as an orphan response.
+	if req.Timeout > 0 {
+		time.AfterFunc(time.Duration(req.Timeout)*time.Millisecond, func() {
+			c.turnMu.Lock()
+			if pendingGen, ok := c.uiPending[req.ID]; ok && pendingGen == gen {
+				delete(c.uiPending, req.ID)
+			}
+			c.turnMu.Unlock()
+		})
+	}
+
+	go func() {
+		resp, ok := cb(req)
+		if !ok {
+			resp = ExtensionUIResponse{Cancelled: true}
+		}
+		c.completeExtensionUIResponse(req.ID, gen, resp)
+	}()
+}
+
+// completeExtensionUIResponse settles a dialog if and only if the request still
+// belongs to the active turn generation. Late answers after turn cleanup,
+// cancellation, session switch or process death are rejected without writing.
+func (c *Client) completeExtensionUIResponse(id string, gen uint64, resp ExtensionUIResponse) {
+	c.turnMu.Lock()
+	pendingGen, ok := c.uiPending[id]
+	if ok && pendingGen == gen {
+		delete(c.uiPending, id)
+	} else {
+		ok = false
+	}
+	c.turnMu.Unlock()
+	if !ok {
+		return
+	}
+	payload := map[string]any{"type": "extension_ui_response", "id": id}
+	if resp.Cancelled || (resp.Confirmed == nil && resp.Value == nil) {
+		payload["cancelled"] = true
+	} else {
+		if resp.Confirmed != nil {
+			payload["confirmed"] = *resp.Confirmed
+		}
+		if resp.Value != nil {
+			payload["value"] = *resp.Value
+		}
+	}
+	c.writeUIPayload(payload)
+}
+
+func (c *Client) cancelExtensionUIDialogs(ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	c.procMu.Lock()
+	defer c.procMu.Unlock()
+	if c.stdin == nil {
+		return
+	}
+	for _, id := range ids {
+		b, _ := json.Marshal(map[string]any{"type": "extension_ui_response", "id": id, "cancelled": true})
+		_, _ = c.stdin.Write(append(b, '\n'))
+	}
+}
+
+func (c *Client) writeUIPayload(payload map[string]any) {
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	c.procMu.Lock()
+	if c.stdin != nil {
+		_, _ = c.stdin.Write(append(b, '\n'))
+	}
+	c.procMu.Unlock()
+}
+
 func (c *Client) dispatchLine(raw []byte) {
 	var head struct {
 		ID   string `json:"id"`
@@ -704,22 +872,12 @@ func (c *Client) dispatchLine(raw []byte) {
 		return
 	}
 
-	// Auto-cancel any unexpected interactive UI dialog requests from extensions so RPC never deadlocks
-	if head.Type == "extension_ui_request" && head.ID != "" {
-		var uiReq struct {
-			Method string `json:"method"`
+	if head.Type == "extension_ui_request" {
+		var req ExtensionUIRequest
+		if json.Unmarshal(raw, &req) != nil || (req.ID == "" && req.Method == "") {
+			return
 		}
-		_ = json.Unmarshal(raw, &uiReq)
-		// Fire-and-forget notify/setStatus need no reply; interactive select/confirm/input get cancelled cleanly
-		switch uiReq.Method {
-		case "select", "confirm", "input", "editor":
-			c.procMu.Lock()
-			if c.stdin != nil {
-				b, _ := json.Marshal(map[string]any{"type": "extension_ui_response", "id": head.ID, "cancelled": true})
-				_, _ = c.stdin.Write(append(b, '\n'))
-			}
-			c.procMu.Unlock()
-		}
+		c.handleExtensionUIRequest(req)
 		return
 	}
 
@@ -1209,6 +1367,15 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 	st := &runStreamState{}
 
 	c.turnMu.Lock()
+	c.turnGen++
+	turnGen := c.turnGen
+	if c.uiPending == nil {
+		c.uiPending = map[string]uint64{}
+	} else {
+		for id := range c.uiPending {
+			delete(c.uiPending, id)
+		}
+	}
 	c.activeTurn = TurnContext{
 		Active:          true,
 		SystemPrompt:    req.SystemPrompt,
@@ -1228,12 +1395,20 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 
 	defer func() {
 		c.turnMu.Lock()
+		cancelIDs := make([]string, 0, len(c.uiPending))
+		for id, gen := range c.uiPending {
+			if gen == turnGen {
+				cancelIDs = append(cancelIDs, id)
+				delete(c.uiPending, id)
+			}
+		}
 		c.activeTurn = TurnContext{}
 		c.activeTools = ToolHandlers{}
 		c.streamCB = StreamCallbacks{}
 		c.streamActive = false
 		c.settledCh = nil
 		c.turnMu.Unlock()
+		c.cancelExtensionUIDialogs(cancelIDs)
 	}()
 
 	// 4. Kick off prompt inside `pi --mode rpc` (with optional multimodal ImageContent[])

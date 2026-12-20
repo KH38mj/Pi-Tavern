@@ -15,6 +15,10 @@ const excludedBuiltinTools = "bash,read,edit,write,grep,find,ls,ask_question,ask
 // 1.3.0 --sysprompt flag. Bundled runs also disable all auto-discovered
 // extensions/skills/prompts/MCP; only the host bridge extension is loaded.
 func buildRPCArgs(src PiSource, extPath string) []string {
+	return buildRPCArgsWithResources(src, extPath, RuntimeResources{})
+}
+
+func buildRPCArgsWithResources(src PiSource, extPath string, res RuntimeResources) []string {
 	args := append([]string{}, src.BaseArgs...)
 	args = append(args,
 		"--mode", "rpc",
@@ -24,11 +28,30 @@ func buildRPCArgs(src PiSource, extPath string) []string {
 		"--no-session",
 	)
 	if src.Kind == "bundled" {
-		args = append(args, "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-mcp")
+		// Keep implicit discovery disabled; only host-approved explicit paths load.
+		args = append(args, "--no-extensions", "--no-skills", "--no-prompt-templates")
+		if res.MCPConfig == "" {
+			args = append(args, "--no-mcp")
+		} else {
+			// MCP support is a built-in extension; --no-extensions disabled it,
+			// so opt it back in explicitly; it reads <agent-dir>/mcp.json.
+			args = append(args, "-e", "builtin:mcp")
+		}
 	} else {
 		args = append(args, "--no-skills", "--no-prompt-templates", "--no-mcp")
 	}
 	args = append(args, "-e", extPath)
+	if src.Kind == "bundled" {
+		for _, p := range res.Extensions {
+			args = append(args, "-e", p)
+		}
+		for _, p := range res.Skills {
+			args = append(args, "--skill", p)
+		}
+		for _, p := range res.PromptTemplates {
+			args = append(args, "--prompt-template", p)
+		}
+	}
 	return args
 }
 

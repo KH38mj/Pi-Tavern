@@ -7,6 +7,7 @@ import (
 )
 
 const bridgeExtensionTemplate = `import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import fs from "node:fs";
 
 interface BridgeTurnContext {
 	active: boolean;
@@ -45,11 +46,70 @@ async function callBridge<T = any>(path: string, body?: unknown): Promise<T> {
 
 export default function tavernRpcBridge(pi: ExtensionAPI) {
 	let cachedTurnCtx: BridgeTurnContext | null = null;
+	const approvedSkillFiles = new Map<string, string>();
 
-	// 1. Override system prompt cleanly for the active character card / scratchpad
-	pi.on("before_agent_start", async () => {
+	function escapeSkillXml(value: string): string {
+		return String(value ?? "")
+			.replace(/&/g, "&amp;")
+			.replace(/</g, "&lt;")
+			.replace(/>/g, "&gt;")
+			.replace(/"/g, "&quot;")
+			.replace(/'/g, "&apos;");
+	}
+
+	function formatSkillCatalog(skills: any[]): string {
+		if (!Array.isArray(skills) || skills.length === 0) return "";
+		const lines = [
+			"The following skills provide specialized instructions for specific tasks.",
+			"Use the skill_read tool with the skill name to load a skill's full file when the task matches its description.",
+			"",
+			"<available_skills>",
+		];
+		for (const skill of skills) {
+			lines.push("  <skill>");
+			lines.push("    <name>" + escapeSkillXml(skill.name) + "</name>");
+			lines.push("    <description>" + escapeSkillXml(skill.description) + "</description>");
+			lines.push("    <location>" + escapeSkillXml(skill.filePath) + "</location>");
+			lines.push("  </skill>");
+		}
+		lines.push("</available_skills>");
+		return lines.join("\n");
+	}
+
+	// Host-trusted on-demand reader for skills explicitly loaded by Pi. The model
+	// only selects a name; arbitrary filesystem paths are never accepted here.
+	pi.registerTool({
+		name: "skill_read",
+		label: "Read Skill",
+		description: "Load the full instructions of an approved skill by name when its catalog description matches the current task.",
+		parameters: { type: "object", properties: { name: { type: "string", description: "Exact skill name from the available skills list." } }, required: ["name"] },
+		async execute(_id: string, params: any) {
+			const name = String(params?.name ?? "");
+			const file = approvedSkillFiles.get(name);
+			if (!file) {
+				return { content: [{ type: "text", text: "Unknown approved skill: " + name }], details: { error: true }, isError: true };
+			}
+			try {
+				const text = fs.readFileSync(file, "utf8");
+				return { content: [{ type: "text", text }], details: { skill: name } };
+			} catch (err: any) {
+				return { content: [{ type: "text", text: "Failed to read skill " + name + ": " + String(err?.message ?? err) }], details: { error: true }, isError: true };
+			}
+		},
+	});
+
+	// 1. Override system prompt cleanly for the active character card / scratchpad,
+	// while preserving Pi's auto-loaded Skill catalog without preloading bodies.
+	pi.on("before_agent_start", async (event: any) => {
 		try {
 			cachedTurnCtx = await callBridge<BridgeTurnContext>("/turn-context");
+			const skills = Array.isArray(event?.systemPromptOptions?.skills)
+				? event.systemPromptOptions.skills.filter((s: any) => s && !s.disableModelInvocation)
+				: [];
+			approvedSkillFiles.clear();
+			for (const skill of skills) {
+				if (skill?.name && skill?.filePath) approvedSkillFiles.set(String(skill.name), String(skill.filePath));
+			}
 			if (cachedTurnCtx) {
 				const active = new Set<string>(pi.getActiveTools());
 				const hadPresetTool = active.has("preset_tool");
@@ -58,12 +118,18 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 				} else {
 					active.delete("preset_tool");
 				}
-				if (active.has("preset_tool") !== hadPresetTool) {
+				if (skills.length > 0) {
+					active.add("skill_read");
+				} else {
+					active.delete("skill_read");
+				}
+				if (skills.length > 0 || active.has("preset_tool") !== hadPresetTool || active.has("skill_read") !== (skills.length > 0)) {
 					pi.setActiveTools(Array.from(active));
 				}
 			}
 			if (cachedTurnCtx && cachedTurnCtx.active && typeof cachedTurnCtx.systemPrompt === "string") {
-				return { systemPrompt: cachedTurnCtx.systemPrompt };
+				const catalog = formatSkillCatalog(skills);
+				return { systemPrompt: catalog ? cachedTurnCtx.systemPrompt + "\n\n" + catalog : cachedTurnCtx.systemPrompt };
 			}
 		} catch (_err) {
 			cachedTurnCtx = null;
