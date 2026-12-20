@@ -28,3 +28,9 @@
 - 干净 Windows Sandbox（`WDAGUtilityAccount`、无全局 Node/Pi、PATH 仅系统目录、断网、无 `PI_TAVERN_PI_RUNTIME`/`PI_TAVERN_PI_BIN`/`PI_CODING_AGENT_DIR` 环境变量）：把 `pi-tavern-dev.exe` 与 `runtime/windows-x64/pi-1.3.0-node-22.21.0` 放到映射输入目录解压后的 `C:\ptb5`，独立数据目录 `C:\ptb5data` 启动 Web 入口。`/api/pi/status` 返回 `available:true, source:"bundled", version:"1.3.0", nodeVersion:"22.21.0", effectiveRuntimeMode:"pi_rpc"`；`/api/settings` 返回 `runtimeSource:"auto", runtimePolicyVersion:1`；`nodeOnPath:false, piOnPath:false, envRuntimePresent:false, envBinPresent:false`。能力计数为 0 扩展/0 Skills/0 模板/未配置 MCP，宿主工具列表为 `card_lore/update_vars/recall_history/memory_store/preset_tool`。
 - 升级/回退/损坏演练（`python scripts/runtime/rollback_drill.py`，真实构建 exe + 两份硬链接运行时 v1/v2，无环境变量覆盖）：`active.txt` 指向 v1、v2 均 `source:"bundled"`；删除 v2 的 `node/node.exe` 后重启解析 fail-closed（`available:false`，错误为 Node 校验失败，不回退个人 Pi）；指针切回 v1 后恢复 `available:true, source:"bundled"`，输出 `ROLLBACK_DRILL_PASS`。
 - 发布矩阵与构建入口草稿见 [发布矩阵](../RELEASE_MATRIX.md)；仍未签真实模型/多卡重启/2 小时 soak/真机高刷与独立复核。
+
+## G5 真实模型样本（补充，2026-12-20）
+
+- 用最新 `dist/pi-tavern-dev.exe` 在隔离目录启动，不设运行时环境变量；`data/pi/models.json` 只写入授权的 `one` 提供方与 `deepseek-flash【神秘】`（密钥仅在临时隔离目录，验证后删除）。设置 `runtimeMode:pi_rpc`、`runtimeSource:auto`、`runtimePolicyVersion:1`，`/api/settings` 回报 `effectiveRuntimeMode:pi_rpc`、`pi.source:bundled`。
+- 真实 `POST /api/chat/stream` 发送「只回复四个字：真实正常」：2.57 秒返回 2 个 delta，正文「真实正常」，会话落库 2 楼，最后一楼正文「真实正常」。说明打包 exe + 随包 Pi 的真实模型生成链路可用。
+- 该样本只覆盖真实模型短回复与落库；多张真实重卡重启复核、桌面 WebView 手工走查、2 小时桌面 soak 与真机高刷复测仍未完成，仍不签 G5 全过。无独立复核。
