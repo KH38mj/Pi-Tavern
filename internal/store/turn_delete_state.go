@@ -100,6 +100,10 @@ func deleteMemoriesForTurnTx(ctx context.Context, tx *sql.Tx, sessionID string, 
 		if _, err := tx.ExecContext(ctx, q, args...); err != nil {
 			return err
 		}
+		fq := "DELETE FROM memory_forgets WHERE card_id = (SELECT card_id FROM sessions WHERE id = ?) AND source_session_id = ? AND source_turn_id IN (" + strings.Join(placeholders, ",") + ")"
+		if _, err := tx.ExecContext(ctx, fq, args...); err != nil {
+			return err
+		}
 	}
 	return nil
 }

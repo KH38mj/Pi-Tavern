@@ -593,23 +593,17 @@ func (s *Store) forkEphemeralSession(newID, srcSessionID string, upToTurnID int6
 		return nil, sql.ErrNoRows
 	}
 	forkVars, forkWI := src.session.VarsJSON, src.wiStateJSON
-	hasSnapshot := false
-	for i := len(src.turns) - 1; i >= 0; i-- {
-		if upToTurnID > 0 && src.turns[i].ID > upToTurnID {
-			continue
-		}
-		if v, w, hasV, hasW := turnSnapshotFromState(src.turns[i].StateJSON, false); hasV || hasW {
-			if hasV {
-				forkVars = v
-			}
-			if hasW {
-				forkWI = w
-			}
-			hasSnapshot = true
-			break
+	var forkRemaining, forkRemoved []Turn
+	for _, turn := range src.turns {
+		if upToTurnID > 0 && turn.ID > upToTurnID {
+			forkRemoved = append(forkRemoved, turn)
+		} else {
+			forkRemaining = append(forkRemaining, turn)
 		}
 	}
-	if !hasSnapshot {
+	var forkVarsSet bool
+	forkVars, forkWI, forkVarsSet, _ = rollbackSnapshotTarget(forkRemaining, forkRemoved, forkVars, forkWI)
+	if !forkVarsSet {
 		for _, ev := range src.varEvents {
 			if upToTurnID > 0 && ev.TurnID > upToTurnID {
 				continue

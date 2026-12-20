@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -127,6 +128,19 @@ func (s *Store) migrate() error {
 		updated_at INTEGER NOT NULL DEFAULT 0
 	);
 	CREATE INDEX IF NOT EXISTS idx_memories_card ON memories(card_id);
+
+	CREATE TABLE IF NOT EXISTS memory_forgets (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		card_id TEXT NOT NULL,
+		memory_id INTEGER NOT NULL,
+		source_session_id TEXT NOT NULL DEFAULT '',
+		source_turn_id INTEGER NOT NULL DEFAULT 0,
+		source_swipe_index INTEGER NOT NULL DEFAULT 0,
+		active INTEGER NOT NULL DEFAULT 1,
+		created_at INTEGER NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_memory_forgets_card ON memory_forgets(card_id, memory_id);
+	CREATE INDEX IF NOT EXISTS idx_memory_forgets_turn ON memory_forgets(source_session_id, source_turn_id);
 
 	CREATE TABLE IF NOT EXISTS watched_dirs (
 		dir_path TEXT PRIMARY KEY,
@@ -593,6 +607,9 @@ func (s *Store) DeleteSession(ctx context.Context, sessionID string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM memories WHERE source_session_id = ?`, sessionID); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM memory_forgets WHERE source_session_id = ?`, sessionID); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, sessionID); err != nil {
 		return err
 	}
@@ -737,7 +754,14 @@ func (s *Store) GetSettings(ctx context.Context, includeSecret bool) (AppSetting
 func (s *Store) SaveSettings(ctx context.Context, next AppSettings) (AppSettings, error) {
 	curr, _ := s.GetSettings(ctx, true)
 	if strings.TrimSpace(next.APIKey) == "" {
-		next.APIKey = curr.APIKey
+		oldEndpoint := strings.TrimRight(strings.TrimSpace(curr.BaseURL), "/")
+		newEndpoint := strings.TrimRight(strings.TrimSpace(next.BaseURL), "/")
+		// Never carry an existing credential over to a different endpoint.
+		if oldEndpoint != newEndpoint {
+			next.APIKey = ""
+		} else {
+			next.APIKey = curr.APIKey
+		}
 	} else if next.APIKey == "__CLEAR__" {
 		next.APIKey = ""
 	}
@@ -888,15 +912,54 @@ func (s *Store) addMemory(ctx context.Context, cardID, category, content, source
 }
 
 func (s *Store) SearchMemories(ctx context.Context, cardID, query string, limit int) ([]MemoryItem, error) {
+	return s.searchMemories(ctx, cardID, "", 0, false, query, limit)
+}
+
+// SearchMemoriesVisible returns only memories visible in the given session:
+// explicit card-level facts plus facts owned by this session, minus forgets
+// active for this session. Another session's candidate memories never leak in.
+func (s *Store) SearchMemoriesVisible(ctx context.Context, cardID, sessionID, query string, limit int) ([]MemoryItem, error) {
+	return s.searchMemories(ctx, cardID, sessionID, 0, true, query, limit)
+}
+
+// SearchMemoriesVisibleExcludingTurn also hides memories and forgets produced by
+// the turn being regenerated, so the old candidate cannot steer its replacement.
+func (s *Store) SearchMemoriesVisibleExcludingTurn(ctx context.Context, cardID, sessionID string, excludeTurnID int64, query string, limit int) ([]MemoryItem, error) {
+	return s.searchMemories(ctx, cardID, sessionID, excludeTurnID, true, query, limit)
+}
+
+func (s *Store) searchMemories(ctx context.Context, cardID, sessionID string, excludeTurnID int64, scoped bool, query string, limit int) ([]MemoryItem, error) {
 	if limit <= 0 {
 		limit = 10
 	}
 	query = strings.TrimSpace(query)
+	where := `m.card_id = ? AND m.active = 1`
+	args := []any{cardID}
+	if scoped {
+		// source_turn_id = 0 memories are explicit card-level facts (legacy data
+		// included) and stay shared; floor-owned memories are session-scoped.
+		where += ` AND (m.source_session_id = '' OR m.source_turn_id = 0 OR m.source_session_id = ?)`
+		args = append(args, sessionID)
+	}
+	forgetWhere := `f.card_id = m.card_id AND f.memory_id = m.id AND f.active = 1`
+	forgetArgs := []any{}
+	if scoped {
+		forgetWhere += ` AND (f.source_session_id = '' OR f.source_session_id = ?)`
+		forgetArgs = append(forgetArgs, sessionID)
+	}
+	if scoped && excludeTurnID > 0 {
+		where += ` AND NOT (m.source_session_id = ? AND m.source_turn_id = ?)`
+		args = append(args, sessionID, excludeTurnID)
+		forgetWhere += ` AND NOT (f.source_session_id = ? AND f.source_turn_id = ?)`
+		forgetArgs = append(forgetArgs, sessionID, excludeTurnID)
+	}
+	where += ` AND NOT EXISTS (SELECT 1 FROM memory_forgets f WHERE ` + forgetWhere + `)`
+	args = append(args, forgetArgs...)
 	if query == "" {
 		rows, err := s.db.QueryContext(ctx, `
-			SELECT id, card_id, category, content, source_session_id, source_turn_id, importance, confidence, created_at, updated_at
-			FROM memories WHERE card_id = ? AND active = 1 ORDER BY id DESC LIMIT ?
-		`, cardID, limit)
+			SELECT m.id, m.card_id, m.category, m.content, m.source_session_id, m.source_turn_id, COALESCE(m.source_swipe_index,0), m.importance, m.confidence, m.created_at, m.updated_at
+			FROM memories m WHERE `+where+` ORDER BY m.id DESC LIMIT ?
+		`, append(args, limit)...)
 		if err != nil {
 			return nil, err
 		}
@@ -904,7 +967,7 @@ func (s *Store) SearchMemories(ctx context.Context, cardID, query string, limit 
 		out := make([]MemoryItem, 0, limit)
 		for rows.Next() {
 			var m MemoryItem
-			if err := rows.Scan(&m.ID, &m.CardID, &m.Category, &m.Content, &m.SourceSessionID, &m.SourceTurnID, &m.Importance, &m.Confidence, &m.CreatedAt, &m.UpdatedAt); err != nil {
+			if err := rows.Scan(&m.ID, &m.CardID, &m.Category, &m.Content, &m.SourceSessionID, &m.SourceTurnID, &m.SourceSwipeIdx, &m.Importance, &m.Confidence, &m.CreatedAt, &m.UpdatedAt); err != nil {
 				return nil, err
 			}
 			out = append(out, m)
@@ -914,9 +977,9 @@ func (s *Store) SearchMemories(ctx context.Context, cardID, query string, limit 
 	// Relevance-scored retrieval in Go: exact phrase > term hits > CJK bigram overlap.
 	// This keeps Chinese multi-keyword recall working without requiring an FTS tokenizer.
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, card_id, category, content, source_session_id, source_turn_id, importance, confidence, created_at, updated_at
-		FROM memories WHERE card_id = ? AND active = 1 ORDER BY id DESC
-	`, cardID)
+		SELECT m.id, m.card_id, m.category, m.content, m.source_session_id, m.source_turn_id, COALESCE(m.source_swipe_index,0), m.importance, m.confidence, m.created_at, m.updated_at
+		FROM memories m WHERE `+where+` ORDER BY m.id DESC
+	`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -924,7 +987,7 @@ func (s *Store) SearchMemories(ctx context.Context, cardID, query string, limit 
 	var all []MemoryItem
 	for rows.Next() {
 		var m MemoryItem
-		if err := rows.Scan(&m.ID, &m.CardID, &m.Category, &m.Content, &m.SourceSessionID, &m.SourceTurnID, &m.Importance, &m.Confidence, &m.CreatedAt, &m.UpdatedAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.CardID, &m.Category, &m.Content, &m.SourceSessionID, &m.SourceTurnID, &m.SourceSwipeIdx, &m.Importance, &m.Confidence, &m.CreatedAt, &m.UpdatedAt); err != nil {
 			return nil, err
 		}
 		all = append(all, m)
@@ -1033,27 +1096,116 @@ func memoryCJKBigrams(q string) []string {
 // DeleteMemory removes one memory only when it belongs to the given card, so
 // one card's script/tool can never delete another card's long-term memory.
 func (s *Store) DeleteMemory(ctx context.Context, cardID string, id int64) (bool, error) {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM memories WHERE id = ? AND card_id = ?`, id, cardID)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM memory_forgets WHERE memory_id = ? AND card_id = ?`, id, cardID); err != nil {
+		return false, err
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM memories WHERE id = ? AND card_id = ?`, id, cardID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
 	return n > 0, nil
+}
+
+// MemoryVisibleToSession reports whether a memory belongs to the card and is
+// either an explicit shared card fact or owned by the given session.
+func (s *Store) MemoryVisibleToSession(ctx context.Context, cardID, sessionID string, id int64) (bool, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(1) FROM memories
+		WHERE id = ? AND card_id = ? AND active = 1
+		  AND (source_session_id = '' OR source_turn_id = 0 OR source_session_id = ?)
+	`, id, cardID, sessionID).Scan(&count)
+	if err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+// DeleteMemoryForSession physically deletes a memory only when it is visible in
+// the given session, so another session cannot delete floor-owned memories.
+func (s *Store) DeleteMemoryForSession(ctx context.Context, cardID, sessionID string, id int64) (bool, error) {
+	visible, err := s.MemoryVisibleToSession(ctx, cardID, sessionID, id)
+	if err != nil || !visible {
+		return false, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM memory_forgets WHERE memory_id = ? AND card_id = ?`, id, cardID); err != nil {
+		return false, err
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM memories WHERE id = ? AND card_id = ?`, id, cardID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// LatestAssistantTurnID returns the newest assistant floor id in a formal session.
+func (s *Store) LatestAssistantTurnID(ctx context.Context, sessionID string) (int64, error) {
+	var id int64
+	err := s.db.QueryRowContext(ctx, `SELECT id FROM turns WHERE session_id = ? AND role = 'assistant' ORDER BY id DESC LIMIT 1`, sessionID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return id, nil
 }
 
 func (s *Store) DeleteLastAssistantTurn(ctx context.Context, sessionID string) error {
 	if IsEphemeralSession(sessionID) {
 		return s.deleteLastEphemeralAssistantTurn(sessionID)
 	}
-	_, err := s.db.ExecContext(ctx, `
-		DELETE FROM turns WHERE id = (
-			SELECT id FROM turns WHERE session_id = ? AND role = 'assistant' ORDER BY id DESC LIMIT 1
-		)
-	`, sessionID)
-	if err == nil {
-		_ = s.SyncChaptersWithTurns(ctx, sessionID)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
 	}
-	return err
+	defer func() { _ = tx.Rollback() }()
+	var turnID int64
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM turns WHERE session_id = ? AND role = 'assistant' ORDER BY id DESC LIMIT 1`, sessionID).Scan(&turnID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM turns WHERE id = ?`, turnID); err != nil {
+		return err
+	}
+	if err := deleteMemoriesForTurnTx(ctx, tx, sessionID, []int64{turnID}); err != nil {
+		return err
+	}
+	now := time.Now().UnixMilli()
+	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, now, sessionID); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	_ = s.SyncChaptersWithTurns(ctx, sessionID)
+	return nil
 }
 
 // SwipeCandidate stores one generated alternative inside Turn.StateJSON.
@@ -1171,9 +1323,13 @@ func (s *Store) DeleteTurn(ctx context.Context, turnID int64, truncateAfter bool
 	now := time.Now().UnixMilli()
 	if varsSet || wiSet {
 		_, err = tx.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, wi_state_json = ?, updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, nextVars, nextWI, now, t.SessionID)
-		if err != nil {
-			return err
-		}
+	} else {
+		// Deleting a floor is an explicit state mutation even when no snapshot
+		// exists: always advance the revision so in-flight transactions fail.
+		_, err = tx.ExecContext(ctx, `UPDATE sessions SET updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, now, t.SessionID)
+	}
+	if err != nil {
+		return err
 	}
 	varsChanged := varsSet && nextVars != currentVars
 	if varsChanged {
@@ -1350,6 +1506,14 @@ func syncMemoriesActiveForTurnTx(ctx context.Context, tx *sql.Tx, sessionID stri
 	return err
 }
 
+func syncMemoryForgetsActiveForTurnTx(ctx context.Context, tx *sql.Tx, sessionID string, turnID int64, swipeIndex int) error {
+	if sessionID == "" || turnID <= 0 {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE memory_forgets SET active = CASE WHEN COALESCE(source_swipe_index,0) = ? THEN 1 ELSE 0 END WHERE source_session_id = ? AND source_turn_id = ?`, swipeIndex, sessionID, turnID)
+	return err
+}
+
 // SwitchTurnSwipeWithSession switches active swipe candidate and restores its post-turn vars/WI state in one transaction.
 func (s *Store) SwitchTurnSwipeWithSession(ctx context.Context, turnID int64, targetIdx int) (*Turn, *Session, error) {
 	if IsEphemeralTurn(turnID) {
@@ -1406,6 +1570,9 @@ func (s *Store) SwitchTurnSwipeWithSession(ctx context.Context, turnID int64, ta
 		return nil, nil, err
 	}
 	if err := syncMemoriesActiveForTurnTx(ctx, tx, t.SessionID, t.ID, idx); err != nil {
+		return nil, nil, err
+	}
+	if err := syncMemoryForgetsActiveForTurnTx(ctx, tx, t.SessionID, t.ID, idx); err != nil {
 		return nil, nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1492,7 +1659,18 @@ func (s *Store) ReplaceTurnSwipes(ctx context.Context, turnID int64, swipes []st
 	if err != nil {
 		return nil, nil, err
 	}
+	// Removing/truncating candidates must also drop their memories/forgets so a
+	// later candidate added at the same index cannot resurrect stale facts.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM memories WHERE source_session_id = ? AND source_turn_id = ? AND COALESCE(source_swipe_index,0) >= ?`, t.SessionID, t.ID, n); err != nil {
+		return nil, nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM memory_forgets WHERE source_session_id = ? AND source_turn_id = ? AND COALESCE(source_swipe_index,0) >= ?`, t.SessionID, t.ID, n); err != nil {
+		return nil, nil, err
+	}
 	if err := syncMemoriesActiveForTurnTx(ctx, tx, t.SessionID, t.ID, idx); err != nil {
+		return nil, nil, err
+	}
+	if err := syncMemoryForgetsActiveForTurnTx(ctx, tx, t.SessionID, t.ID, idx); err != nil {
 		return nil, nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1530,30 +1708,25 @@ func (s *Store) ForkSession(ctx context.Context, newID, srcSessionID string, upT
 	}
 	srcChapters, _ := s.ListSessionChapters(ctx, srcSessionID)
 	// A fork inherits the facts visible at the branch point, not the current
-	// (possibly future) state of the source session.
+	// (possibly future) state of the source session. When the branch point is a
+	// user floor with no snapshot, read the pre snapshot of the first pruned floor.
 	forkVars := src.VarsJSON
 	forkWI := "{}"
 	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(wi_state_json,'{}') FROM sessions WHERE id=?`, srcSessionID).Scan(&forkWI)
 	if strings.TrimSpace(forkWI) == "" {
 		forkWI = "{}"
 	}
-	hasSnapshot := false
-	for i := len(turns) - 1; i >= 0; i-- {
-		if upToTurnID > 0 && turns[i].ID > upToTurnID {
-			continue
-		}
-		if v, w, hasV, hasW := turnSnapshotFromState(turns[i].StateJSON, false); hasV || hasW {
-			if hasV {
-				forkVars = v
-			}
-			if hasW {
-				forkWI = w
-			}
-			hasSnapshot = true
-			break
+	var forkRemaining, forkRemoved []Turn
+	for _, turn := range turns {
+		if upToTurnID > 0 && turn.ID > upToTurnID {
+			forkRemoved = append(forkRemoved, turn)
+		} else {
+			forkRemaining = append(forkRemaining, turn)
 		}
 	}
-	if !hasSnapshot {
+	var forkVarsSet bool
+	forkVars, forkWI, forkVarsSet, _ = rollbackSnapshotTarget(forkRemaining, forkRemoved, forkVars, forkWI)
+	if !forkVarsSet {
 		var afterVars string
 		q := `SELECT after_json FROM session_var_events WHERE session_id = ?`
 		args := []any{srcSessionID}
@@ -1626,29 +1799,143 @@ func (s *Store) ForkSession(ctx context.Context, newID, srcSessionID string, upT
 			return nil, err
 		}
 	}
+	// Copy session-owned memories up to the fork point and remap their provenance
+	// to the new session/turns. Explicit card-level facts (source_session_id = '')
+	// stay shared and are not duplicated.
+	memRows, err := tx.QueryContext(ctx, `SELECT id, category, content, source_turn_id, importance, confidence, COALESCE(source_swipe_index,0), active, created_at, updated_at FROM memories WHERE card_id = ? AND source_session_id = ? ORDER BY id ASC`, src.CardID, srcSessionID)
+	if err != nil {
+		return nil, err
+	}
+	type rawMemory struct {
+		id, sourceTurnID              int64
+		category, content             string
+		importance, confidence        float64
+		swipeIndex, active, createdAt int64
+		updatedAt                     int64
+	}
+	var memories []rawMemory
+	for memRows.Next() {
+		var m rawMemory
+		if err := memRows.Scan(&m.id, &m.category, &m.content, &m.sourceTurnID, &m.importance, &m.confidence, &m.swipeIndex, &m.active, &m.createdAt, &m.updatedAt); err != nil {
+			_ = memRows.Close()
+			return nil, err
+		}
+		memories = append(memories, m)
+	}
+	if err := memRows.Err(); err != nil {
+		_ = memRows.Close()
+		return nil, err
+	}
+	_ = memRows.Close()
+	memoryIDMap := make(map[int64]int64, len(memories))
+	for _, m := range memories {
+		if m.sourceTurnID <= 0 {
+			continue // card-level legacy fact, shared across branches
+		}
+		mappedTID, keep := turnIDMap[m.sourceTurnID]
+		if !keep {
+			continue // memory produced after the branch point
+		}
+		res, err := tx.ExecContext(ctx, `
+			INSERT INTO memories (card_id, category, content, source_session_id, source_turn_id, source_swipe_index, importance, confidence, active, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, src.CardID, m.category, m.content, newID, mappedTID, m.swipeIndex, m.importance, m.confidence, m.active, m.createdAt, m.updatedAt)
+		if err != nil {
+			return nil, err
+		}
+		newMemoryID, err := res.LastInsertId()
+		if err != nil {
+			return nil, err
+		}
+		memoryIDMap[m.id] = newMemoryID
+	}
+	// Copy forget tombstones for both remapped floor memories and shared
+	// card-level memories targeted by this session; out-of-scope targets are
+	// ignored so a legacy cross-session tombstone never becomes deletable here.
+	fRows, err := tx.QueryContext(ctx, `SELECT memory_id, source_turn_id, COALESCE(source_swipe_index,0), active, created_at FROM memory_forgets WHERE card_id = ? AND source_session_id = ? ORDER BY id ASC`, src.CardID, srcSessionID)
+	if err != nil {
+		return nil, err
+	}
+	type rawForget struct {
+		memoryID                    int64
+		sourceTurnID                int64
+		swipeIndex, active, created int64
+	}
+	var forgets []rawForget
+	for fRows.Next() {
+		var f rawForget
+		if err := fRows.Scan(&f.memoryID, &f.sourceTurnID, &f.swipeIndex, &f.active, &f.created); err != nil {
+			_ = fRows.Close()
+			return nil, err
+		}
+		forgets = append(forgets, f)
+	}
+	if err := fRows.Err(); err != nil {
+		_ = fRows.Close()
+		return nil, err
+	}
+	_ = fRows.Close()
+	for _, f := range forgets {
+		targetMemoryID, copied := memoryIDMap[f.memoryID]
+		if !copied {
+			var memSession string
+			var memTurn int64
+			err := tx.QueryRowContext(ctx, `SELECT source_session_id, source_turn_id FROM memories WHERE id = ? AND card_id = ?`, f.memoryID, src.CardID).Scan(&memSession, &memTurn)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			if !(strings.TrimSpace(memSession) == "" || memTurn == 0) {
+				continue
+			}
+			targetMemoryID = f.memoryID
+		}
+		forgetTurnID := int64(0)
+		if f.sourceTurnID > 0 {
+			var keep bool
+			forgetTurnID, keep = turnIDMap[f.sourceTurnID]
+			if !keep {
+				continue
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO memory_forgets (card_id, memory_id, source_session_id, source_turn_id, source_swipe_index, active, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`, src.CardID, targetMemoryID, newID, forgetTurnID, f.swipeIndex, f.active, f.created); err != nil {
+			return nil, err
+		}
+	}
 	// Copy the source session's variable ledger so the fork remains auditable.
-	evRows, evErr := tx.QueryContext(ctx, `SELECT session_id, turn_id, source, reason, patch_json, before_json, after_json, created_at FROM session_var_events WHERE session_id = ? ORDER BY id ASC`, srcSessionID)
-	if evErr == nil {
-		type rawVarEvent struct {
-			turnID                                       int64
-			source, reason, patch, beforeJSON, afterJSON string
-			createdAt                                    int64
+	evRows, err := tx.QueryContext(ctx, `SELECT session_id, turn_id, source, reason, patch_json, before_json, after_json, created_at FROM session_var_events WHERE session_id = ? ORDER BY id ASC`, srcSessionID)
+	if err != nil {
+		return nil, err
+	}
+	type rawVarEvent struct {
+		turnID                                       int64
+		source, reason, patch, beforeJSON, afterJSON string
+		createdAt                                    int64
+	}
+	var events []rawVarEvent
+	for evRows.Next() {
+		var re rawVarEvent
+		var ignoredSession string
+		if err := evRows.Scan(&ignoredSession, &re.turnID, &re.source, &re.reason, &re.patch, &re.beforeJSON, &re.afterJSON, &re.createdAt); err != nil {
+			_ = evRows.Close()
+			return nil, err
 		}
-		var events []rawVarEvent
-		for evRows.Next() {
-			var re rawVarEvent
-			var ignoredSession string
-			if err := evRows.Scan(&ignoredSession, &re.turnID, &re.source, &re.reason, &re.patch, &re.beforeJSON, &re.afterJSON, &re.createdAt); err == nil {
-				events = append(events, re)
-			}
-		}
+		events = append(events, re)
+	}
+	if err := evRows.Err(); err != nil {
 		_ = evRows.Close()
-		for _, re := range events {
-			mappedTID, keep := turnIDMap[re.turnID]
-			if re.turnID > 0 && !keep {
-				continue // event after the fork point (or from removed turns)
-			}
-			_, _ = tx.ExecContext(ctx, `INSERT INTO session_var_events (session_id, turn_id, source, reason, patch_json, before_json, after_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, newID, mappedTID, re.source, re.reason, re.patch, re.beforeJSON, re.afterJSON, re.createdAt)
+		return nil, err
+	}
+	_ = evRows.Close()
+	for _, re := range events {
+		mappedTID, keep := turnIDMap[re.turnID]
+		if re.turnID > 0 && !keep {
+			continue // event after the fork point (or from removed turns)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO session_var_events (session_id, turn_id, source, reason, patch_json, before_json, after_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, newID, mappedTID, re.source, re.reason, re.patch, re.beforeJSON, re.afterJSON, re.createdAt); err != nil {
+			return nil, err
 		}
 	}
 	if err := tx.Commit(); err != nil {

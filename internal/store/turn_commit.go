@@ -71,6 +71,9 @@ func (s *Store) CommitTurnTransaction(ctx context.Context, tx *TurnTransaction, 
 	if err := syncMemoriesActiveForTurnTx(ctx, sqlTx, tx.SessionID, saved.ID, swipeIndex); err != nil {
 		return nil, err
 	}
+	if err := syncMemoryForgetsActiveForTurnTx(ctx, sqlTx, tx.SessionID, saved.ID, swipeIndex); err != nil {
+		return nil, err
+	}
 	ops, err := loadTurnOpsTx(ctx, sqlTx, tx.RunID)
 	if err != nil {
 		return nil, err
@@ -113,8 +116,16 @@ func (s *Store) CommitTurnTransaction(ctx context.Context, tx *TurnTransaction, 
 				continue
 			}
 			if mp.MemoryID > 0 && cardID != "" {
-				if _, err := sqlTx.ExecContext(ctx, `DELETE FROM memories WHERE id=? AND card_id=?`, mp.MemoryID, cardID); err != nil {
+				var exists int
+				if err := sqlTx.QueryRowContext(ctx, `SELECT COUNT(1) FROM memories WHERE id=? AND card_id=? AND (source_session_id='' OR source_turn_id=0 OR source_session_id=?)`, mp.MemoryID, cardID, tx.SessionID).Scan(&exists); err != nil {
 					return nil, err
+				}
+				if exists > 0 {
+					// Forgetting is a reversible tombstone tied to this floor/candidate;
+					// switching swipes or regenerating can reactivate the memory.
+					if _, err := sqlTx.ExecContext(ctx, `INSERT INTO memory_forgets (card_id, memory_id, source_session_id, source_turn_id, source_swipe_index, active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)`, cardID, mp.MemoryID, tx.SessionID, saved.ID, swipeIndex, now); err != nil {
+						return nil, err
+					}
 				}
 			}
 		}
