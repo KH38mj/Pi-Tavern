@@ -25,10 +25,10 @@ func TestCanonicalToolContractCoversBothKernels(t *testing.T) {
 		if fn["name"] != spec.Name {
 			t.Fatalf("OpenAI spec %d name=%v want %s", i, fn["name"], spec.Name)
 		}
-		if !strings.Contains(pirpc.BridgeExtensionTS, `name: "`+spec.Name+`"`) {
+		if !strings.Contains(pirpc.BridgeExtensionTS, `"name":"`+spec.Name+`"`) {
 			t.Fatalf("Pi RPC bridge missing canonical tool %q", spec.Name)
 		}
-		if !strings.Contains(pirpc.BridgeExtensionTS, `"/tool/`+spec.Name+`"`) {
+		if !strings.Contains(pirpc.BridgeExtensionTS, `"/tool/" + spec.name`) {
 			t.Fatalf("Pi RPC bridge missing HTTP route for canonical tool %q", spec.Name)
 		}
 		if !isHostToolName(spec.Name) {

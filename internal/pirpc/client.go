@@ -110,6 +110,7 @@ type TurnContext struct {
 	HasCardLore     bool         `json:"hasCardLore"`
 	HasMVU          bool         `json:"hasMVU"`
 	HasRecall       bool         `json:"hasRecall"`
+	HasPresetTools  bool         `json:"hasPresetTools"`
 }
 
 type ToolHandlers struct {
@@ -166,6 +167,7 @@ type TurnRequest struct {
 	HasCardLore     bool
 	HasMVU          bool
 	HasRecall       bool
+	HasPresetTools  bool
 	Handlers        ToolHandlers
 	Callbacks       StreamCallbacks
 }
@@ -1215,6 +1217,7 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 		HasCardLore:     req.HasCardLore,
 		HasMVU:          req.HasMVU,
 		HasRecall:       req.HasRecall,
+		HasPresetTools:  req.HasPresetTools,
 	}
 	c.activeTools = req.Handlers
 	c.streamCB = req.Callbacks

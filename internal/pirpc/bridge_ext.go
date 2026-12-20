@@ -1,10 +1,12 @@
 package pirpc
 
-// BridgeExtensionTS is materialized to <dataDir>/tavern-rpc-bridge.ts and loaded
-// into the host's native `pi --mode rpc --no-builtin-tools --sysprompt none --no-session -e ...`
-// runtime. It never modifies any file inside ~/.pi/agent.
-const BridgeExtensionTS = `import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
+import (
+	"strings"
+
+	"github.com/pi-tavern/pi-tavern/internal/toolcontract"
+)
+
+const bridgeExtensionTemplate = `import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 interface BridgeTurnContext {
 	active: boolean;
@@ -14,7 +16,10 @@ interface BridgeTurnContext {
 	hasCardLore: boolean;
 	hasMVU: boolean;
 	hasRecall: boolean;
+	hasPresetTools: boolean;
 }
+
+const TAVERN_TOOL_SPECS: any[] = __TAVERN_TOOL_SPECS_JSON__;
 
 const BRIDGE_URL = process.env.PI_TAVERN_BRIDGE_URL || "";
 const BRIDGE_TOKEN = process.env.PI_TAVERN_BRIDGE_TOKEN || "";
@@ -45,6 +50,18 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 	pi.on("before_agent_start", async () => {
 		try {
 			cachedTurnCtx = await callBridge<BridgeTurnContext>("/turn-context");
+			if (cachedTurnCtx) {
+				const active = new Set<string>(pi.getActiveTools());
+				const hadPresetTool = active.has("preset_tool");
+				if (cachedTurnCtx.active && cachedTurnCtx.hasPresetTools) {
+					active.add("preset_tool");
+				} else {
+					active.delete("preset_tool");
+				}
+				if (active.has("preset_tool") !== hadPresetTool) {
+					pi.setActiveTools(Array.from(active));
+				}
+			}
 			if (cachedTurnCtx && cachedTurnCtx.active && typeof cachedTurnCtx.systemPrompt === "string") {
 				return { systemPrompt: cachedTurnCtx.systemPrompt };
 			}
@@ -54,8 +71,10 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 		return undefined;
 	});
 
-	// 2. Prepend authoritative Pi-Tavern turn/swipe history (including Greeting #0 and depth WorldInfo)
-	// and append dynamic tail context to the current user message while preserving multi-step tool calls.
+	// 2. Prepend authoritative Pi-Tavern turn/swipe history and append dynamic tail
+	// context to the current user message. Pi drops extra mid-conversation system
+	// messages during provider serialization, so the tail is carried on the latest
+	// user message (the direct kernel keeps it as a separate system message).
 	pi.on("context", async (event) => {
 		const ctx = cachedTurnCtx ?? (await callBridge<BridgeTurnContext>("/turn-context").catch(() => null));
 		if (!ctx || !ctx.active) {
@@ -78,94 +97,28 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 		return { messages: [...history, ...currentMsgs] };
 	});
 
-	// 3. Register Tavern-specialized tools alongside native Pi extensions (web_explore, fetch_content, etc.)
-	pi.registerTool({
-		name: "card_lore",
-		label: "Card Lore",
-		description: "Search the active character card's WorldInfo / lorebook entries by keyword when you need background lore details.",
-		parameters: Type.Object({
-			query: Type.String({ description: "Keyword or topic to search in the card's lorebook" }),
-		}),
-		async execute(_id, params) {
-			const out = await callBridge<{ result: string; isError?: boolean }>("/tool/card_lore", params);
-			return {
-				content: [{ type: "text", text: String(out.result ?? "") }],
-				details: { tool: "card_lore" },
-			};
-		},
-	});
-
-	pi.registerTool({
-		name: "update_vars",
-		label: "Update Variables",
-		description: "Read or update the active character card's session / MVU stat_data variables so the right-side status panel stays synchronized.",
-		parameters: Type.Object({
-			updates: Type.Record(Type.String(), Type.Any(), {
-				description: "Key-value variable map (supports dot paths such as stat_data.HP or top-level keys)",
-			}),
-		}),
-		async execute(_id, params) {
-			const out = await callBridge<{ result: string; isError?: boolean }>("/tool/update_vars", params);
-			return {
-				content: [{ type: "text", text: String(out.result ?? "") }],
-				details: { tool: "update_vars" },
-			};
-		},
-	});
-
-	pi.registerTool({
-		name: "memory_store",
-		label: "Memory Store",
-		description: "Search, save or forget long-term story memories and important facts across turns and chapters.",
-		parameters: Type.Object({
-			action: Type.Union([Type.Literal("search"), Type.Literal("save"), Type.Literal("forget")], { description: "search, save or forget" }),
-			query: Type.Optional(Type.String({ description: "Search keywords when action is search" })),
-			category: Type.Optional(Type.String({ description: "Memory category when action is save, e.g. promise / event / fact" })),
-			content: Type.Optional(Type.String({ description: "One-sentence fact to remember when action is save" })),
-			id: Type.Optional(Type.Number({ description: "Memory id to remove when action is forget" })),
-		}),
-		async execute(_id, params) {
-			const out = await callBridge<{ result: string; isError?: boolean }>("/tool/memory_store", params);
-			return {
-				content: [{ type: "text", text: String(out.result ?? "") }],
-				details: { tool: "memory_store" },
-			};
-		},
-	});
-
-	pi.registerTool({
-		name: "preset_tool",
-		label: "Preset Tool",
-		description: "Invoke a preset-defined custom tool by name. Only use names listed under <available_preset_tools> in the system prompt, and pass their arguments object as the arguments field.",
-		parameters: Type.Object({
-			name: Type.String({ description: "Preset tool name from <available_preset_tools>" }),
-			arguments: Type.Optional(Type.Record(Type.String(), Type.Any(), { description: "Arguments object matching the preset tool parameters" })),
-		}),
-		async execute(_id, params) {
-			const out = await callBridge<{ result: string; isError?: boolean }>("/tool/preset_tool", params);
-			return {
-				content: [{ type: "text", text: String(out.result ?? "") }],
-				details: { tool: "preset_tool", name: params.name },
-			};
-		},
-	});
-
-	pi.registerTool({
-		name: "recall_history",
-		label: "Recall History",
-		description: "Retrieve verbatim archived floor transcripts by floor range or keyword search when referencing events from earlier chapters.",
-		parameters: Type.Object({
-			start_floor: Type.Optional(Type.Number({ description: "1-based start floor number (optional)" })),
-			end_floor: Type.Optional(Type.Number({ description: "1-based end floor number (optional)" })),
-			query: Type.Optional(Type.String({ description: "Keyword query across archived floors (optional)" })),
-		}),
-		async execute(_id, params) {
-			const out = await callBridge<{ result: string; isError?: boolean }>("/tool/recall_history", params);
-			return {
-				content: [{ type: "text", text: String(out.result ?? "") }],
-				details: { tool: "recall_history" },
-			};
-		},
-	});
+	// 3. Register the exact Tavern host tool contract used by the direct kernel.
+	// The underlying schemas are embedded from internal/toolcontract so both
+	// kernels expose identical names, descriptions and JSON parameter schemas.
+	for (const spec of TAVERN_TOOL_SPECS) {
+		pi.registerTool({
+			name: spec.name,
+			label: spec.label,
+			description: spec.description,
+			parameters: spec.parameters,
+			async execute(_id: string, params: any) {
+				const out = await callBridge<{ result: string; isError?: boolean }>("/tool/" + spec.name, params);
+				return {
+					content: [{ type: "text", text: String(out.result ?? "") }],
+					details: { tool: spec.name },
+				};
+			},
+		});
+	}
 }
 `
+
+// BridgeExtensionTS is materialized to <dataDir>/tavern-rpc-bridge.ts and loaded
+// into the isolated Pi runtime. It never modifies any file inside ~/.pi/agent.
+// The model-facing tool specs are generated from internal/toolcontract.
+var BridgeExtensionTS = strings.Replace(bridgeExtensionTemplate, "__TAVERN_TOOL_SPECS_JSON__", toolcontract.BridgeSpecsJSON(), 1)

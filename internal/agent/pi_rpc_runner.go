@@ -167,6 +167,7 @@ func (e *Engine) runTurnViaPiRPC(
 		HasCardLore:     len(parsedCard.LoreEntries) > 0,
 		HasMVU:          !isScratch,
 		HasRecall:       coldCutIdx > 0,
+		HasPresetTools:  len(presetToolRuntimes) > 0,
 		Handlers: pirpc.ToolHandlers{
 			OnCardLore: func(query string) (string, error) {
 				if ctx.Err() != nil {

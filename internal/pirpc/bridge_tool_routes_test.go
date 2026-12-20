@@ -6,15 +6,20 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/pi-tavern/pi-tavern/internal/toolcontract"
 )
 
 func TestBridgeExtensionDeclaresTavernTools(t *testing.T) {
-	for _, name := range []string{"card_lore", "update_vars", "recall_history", "memory_store", "preset_tool"} {
-		if !strings.Contains(BridgeExtensionTS, `name: "`+name+`"`) {
-			t.Fatalf("bridge extension missing tool declaration %q", name)
+	if !strings.Contains(BridgeExtensionTS, `"/tool/" + spec.name`) {
+		t.Fatalf("bridge extension missing generic tool route")
+	}
+	for _, spec := range toolcontract.CanonicalSpecs() {
+		if !strings.Contains(BridgeExtensionTS, `"name":"`+spec.Name+`"`) {
+			t.Fatalf("bridge extension missing tool declaration %q", spec.Name)
 		}
-		if !strings.Contains(BridgeExtensionTS, `"/tool/`+name+`"`) {
-			t.Fatalf("bridge extension missing bridge call for %q", name)
+		if !strings.Contains(BridgeExtensionTS, `"name":"`+spec.Name+`","label"`) {
+			t.Fatalf("bridge extension spec is not the generated contract for %q", spec.Name)
 		}
 	}
 }
