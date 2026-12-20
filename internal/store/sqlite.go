@@ -552,6 +552,7 @@ type AppSettings struct {
 	ActivePresetName     string               `json:"activePresetName"`
 	ThinkingLevel        string               `json:"thinkingLevel,omitempty"` // "" | "off" | "minimal" | "low" | "medium" | "high"
 	EnableZhuyinCodec    bool                 `json:"enableZhuyinCodec"`
+	CardScriptPolicy     string               `json:"cardScriptPolicy,omitempty"` // "sandboxed" (default) | "trusted"
 	Temperature          float64              `json:"temperature"`
 	ConstantLoreMaxChars int                  `json:"constantLoreMaxChars"`
 	MagicContextEnabled  bool                 `json:"magicContextEnabled"`
@@ -571,6 +572,7 @@ func DefaultAppSettings() AppSettings {
 		UserName:             "Player",
 		UserPersona:          "",
 		EnableZhuyinCodec:    false,
+		CardScriptPolicy:     "sandboxed",
 		Temperature:          0.85,
 		ConstantLoreMaxChars: 24000,
 		MagicContextEnabled:  true,
@@ -595,6 +597,9 @@ func (s *Store) GetSettings(ctx context.Context, includeSecret bool) (AppSetting
 	}
 	if cfg.ConstantLoreMaxChars <= 0 {
 		cfg.ConstantLoreMaxChars = 24000
+	}
+	if cfg.CardScriptPolicy != "trusted" {
+		cfg.CardScriptPolicy = "sandboxed"
 	}
 	if cfg.HotWindowTurns <= 0 {
 		cfg.HotWindowTurns = 30
@@ -633,6 +638,9 @@ func (s *Store) SaveSettings(ctx context.Context, next AppSettings) (AppSettings
 	}
 	if next.ProviderType == "" {
 		next.ProviderType = "openai"
+	}
+	if next.CardScriptPolicy != "trusted" {
+		next.CardScriptPolicy = "sandboxed"
 	}
 	if next.ConstantLoreMaxChars <= 0 {
 		next.ConstantLoreMaxChars = 24000

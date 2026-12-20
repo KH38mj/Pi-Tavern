@@ -523,6 +523,13 @@
             <span>启用内置无损注音编解码（直连无网关上游时开启）</span>
           </label>
           <label class="field-item field-wide">
+            <span>卡片脚本权限（隔离沙箱边界）</span>
+            <select id="cfgCardScriptPolicy">
+              <option value="sandboxed">受限沙箱（默认）：脚本宿主可读写变量、会话消息和本会话世界书覆盖；消息内嵌控件只能读写变量，不能改世界书/发消息/触发模型</option>
+              <option value="trusted">完全信任（兼容老卡）：允许卡片脚本调用全部桥接能力</option>
+            </select>
+          </label>
+          <label class="field-item field-wide">
             <span>玩家人设 (Persona，注入固定缓存前缀)</span>
             <textarea id="cfgUserPersona" rows="2" placeholder="可选：简述你的外貌、身份或偏好设定"></textarea>
           </label>

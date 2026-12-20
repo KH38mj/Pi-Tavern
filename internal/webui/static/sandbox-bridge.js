@@ -17,10 +17,11 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
       };
       return `<script>(()=>{
       const cfg=${JSON.stringify(bridgeCfg).replace(/</g,'\\u003c')};
+      const __ptNativeParent=window.parent;
       const seed=cfg.seed||{};
       const mk=(sync)=>{
         const m=new Map(Object.entries(sync?seed:{}));
-        const push=()=>{if(sync)parent.postMessage({type:'pi-tavern-storage',entries:Object.fromEntries(m)},'*')};
+        const push=()=>{if(sync)__ptNativeParent.postMessage({type:'pi-tavern-storage',entries:Object.fromEntries(m)},'*')};
         return{getItem:k=>m.has(String(k))?m.get(String(k)):null,setItem:(k,v)=>{m.set(String(k),String(v));push()},removeItem:k=>{m.delete(String(k));push()},clear:()=>{m.clear();push()},key:i=>[...m.keys()][i]??null,get length(){return m.size}};
       };
       try{window.localStorage.getItem('_pt')}catch{try{Object.defineProperty(window,'localStorage',{value:mk(true)});Object.defineProperty(window,'sessionStorage',{value:mk(false)})}catch{}}
@@ -41,7 +42,7 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         const reqId='pt_'+(++reqSeq)+'_'+Date.now();
         const timer=setTimeout(()=>{pending.delete(reqId);resolve(null)},timeoutMs);
         pending.set(reqId,(res)=>{clearTimeout(timer);resolve(res)});
-        parent.postMessage({...payload,reqId,role:cfg.roleName,scriptId:cfg.scriptId,blockIdx:cfg.blockIdx},'*');
+        __ptNativeParent.postMessage({...payload,reqId,role:cfg.roleName,scriptId:cfg.scriptId,blockIdx:cfg.blockIdx},'*');
       });
       const listeners=new Map();
       const globalResolvers=new Map();
@@ -70,13 +71,13 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
       window.eventEmit=(ev,...args)=>{
         for(const fn of [...(listeners.get(ev)||[])]){try{fn(...args)}catch(e){console.error(e)}}
         if(!ev.startsWith('pt_local_')){
-          try{parent.postMessage({type:'pi-tavern-relay-event',eventName:ev,args:JSON.parse(JSON.stringify(args))},'*')}catch{}
+          try{__ptNativeParent.postMessage({type:'pi-tavern-relay-event',eventName:ev,args:JSON.parse(JSON.stringify(args))},'*')}catch{}
         }
       };
       window.eventEmitAndWait=async(ev,...args)=>{
         for(const fn of [...(listeners.get(ev)||[])]){try{await fn(...args)}catch(e){console.error(e)}}
         if(!ev.startsWith('pt_local_')){
-          try{parent.postMessage({type:'pi-tavern-relay-event',eventName:ev,args:JSON.parse(JSON.stringify(args))},'*')}catch{}
+          try{__ptNativeParent.postMessage({type:'pi-tavern-relay-event',eventName:ev,args:JSON.parse(JSON.stringify(args))},'*')}catch{}
         }
       };
       window.eventClearAll=()=>listeners.clear();
@@ -86,7 +87,7 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
       window.getScriptId=()=>cfg.scriptId||'';
       window.getScriptName=()=>cfg.scriptName||'';
       window.getScriptButtons=()=>structuredClone(window.__ptButtons||[]);
-      window.replaceScriptButtons=(buttons)=>{window.__ptButtons=Array.isArray(buttons)?buttons:[];parent.postMessage({type:'pi-tavern-script-buttons',scriptId:cfg.scriptId,buttons:window.__ptButtons},'*')};
+      window.replaceScriptButtons=(buttons)=>{window.__ptButtons=Array.isArray(buttons)?buttons:[];__ptNativeParent.postMessage({type:'pi-tavern-script-buttons',scriptId:cfg.scriptId,buttons:window.__ptButtons},'*')};
       window.updateScriptButtonsWith=(fn)=>{const next=fn(window.getScriptButtons());if(Array.isArray(next))window.replaceScriptButtons(next);return window.getScriptButtons()};
       window.appendInexistentScriptButtons=(btns)=>{const cur=window.getScriptButtons();const add=(Array.isArray(btns)?btns:[]).filter(b=>!cur.some(c=>c.name===b.name));if(add.length)window.replaceScriptButtons([...cur,...add])};
       window.initializeGlobal=(name,val)=>{globals.set(name,val);try{window[name]=val}catch{};const ws=globalResolvers.get(name)||[];globalResolvers.delete(name);ws.forEach(r=>r(val));window.eventEmit('pt_global_initialized_'+name,val)};
@@ -406,11 +407,16 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
           name1:window.__ptMeta.user,
           name2:window.__ptMeta.char,
           characterId:0,
+          powerUserSettings:{auto_fix_generated_markdown:false,trim_sentences:false,forbid_external_media:false,encode_tags:false},
+          saveSettingsDebounced:()=>{},
+          saveSettings:async()=>true,
+          saveChat:async()=>true,
+          reloadCurrentChat:async()=>true,
           this_chid:0,
           characters:[{name:window.__ptMeta.char,avatar:'char.png',data:charData}],
           chat:msgs,
           chatMetadata:{},
-          extensionSettings:{regex,world_info:{world_names:worldNames}},
+          extensionSettings:{regex,world_info:{world_names:worldNames},character_allowed_regex:[]},
           world_info:{world_names:worldNames},
           chatCompletionSettings:{},
           getCharacterCardFields:()=>cardFields,
@@ -448,7 +454,7 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         reloadCurrentChat:async()=>{}
       };
       window.addEventListener('message',e=>{
-        if(e.source!==parent)return;
+        if(e.source!==__ptNativeParent)return;
         if(e.data?.type==='TH_UPDATE_VIEWPORT_HEIGHT'&&Number.isFinite(e.data.height)){
           document.documentElement?.style?.setProperty('--TH-viewport-height',e.data.height+'px');
         }
@@ -477,7 +483,7 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
           h=Math.max(32,Math.min(h,1400));
           if(Math.abs(h-lastH)<=1)return;
           lastH=h;
-          parent.postMessage({type:'pi-tavern-inline-height',frameKey:cfg.frameKey,blockIdx:cfg.blockIdx,height:h},'*');
+          __ptNativeParent.postMessage({type:'pi-tavern-inline-height',frameKey:cfg.frameKey,blockIdx:cfg.blockIdx,height:h},'*');
         };
         window.addEventListener('load',reportH);
         if(typeof ResizeObserver!=='undefined'){
@@ -487,7 +493,7 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         }
       }
       window.addEventListener('message',e=>{
-        if(e.source!==parent)return;
+        if(e.source!==__ptNativeParent)return;
         const d=e.data;
         if(d?.type==='pi-tavern-ack'&&d.reqId&&pending.has(d.reqId)){const fn=pending.get(d.reqId);pending.delete(d.reqId);fn(d.result)}
         if(d?.type==='pi-tavern-sync-vars'){
@@ -504,9 +510,9 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
           for(const fn of [...(listeners.get(d.eventName)||[])]){try{fn(...(Array.isArray(d.args)?d.args:[]))}catch(err){console.error(err)}}
         }
       });
-      window.toastr=window.toastr||{info:m=>parent.postMessage({type:'pi-tavern-toast',level:'info',message:String(m??'')},'*'),success:m=>parent.postMessage({type:'pi-tavern-toast',level:'success',message:String(m??'')},'*'),warning:m=>parent.postMessage({type:'pi-tavern-toast',level:'warning',message:String(m??'')},'*'),error:m=>parent.postMessage({type:'pi-tavern-toast',level:'error',message:String(m??'')},'*')};
-      if(window.parent&&window.parent!==window){
-        document.addEventListener('pointermove',e=>{parent.postMessage({type:'pi-tavern-pointermove',x:e.clientX,y:e.clientY},'*')},{passive:true,capture:true});
+      window.toastr=window.toastr||{info:m=>__ptNativeParent.postMessage({type:'pi-tavern-toast',level:'info',message:String(m??'')},'*'),success:m=>__ptNativeParent.postMessage({type:'pi-tavern-toast',level:'success',message:String(m??'')},'*'),warning:m=>__ptNativeParent.postMessage({type:'pi-tavern-toast',level:'warning',message:String(m??'')},'*'),error:m=>__ptNativeParent.postMessage({type:'pi-tavern-toast',level:'error',message:String(m??'')},'*')};
+      if(__ptNativeParent&&__ptNativeParent!==window){
+        document.addEventListener('pointermove',e=>{__ptNativeParent.postMessage({type:'pi-tavern-pointermove',x:e.clientX,y:e.clientY},'*')},{passive:true,capture:true});
       }
       if(cfg.roleName==='script-host'){
         const probe=(x,y)=>{
@@ -532,10 +538,10 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
           return false;
         };
         let hostActive=false,lastX=-1,lastY=-1;
-        const postActive=a=>{if(a===hostActive)return;hostActive=a;parent.postMessage({type:'pi-tavern-host-active',active:a},'*')};
+        const postActive=a=>{if(a===hostActive)return;hostActive=a;__ptNativeParent.postMessage({type:'pi-tavern-host-active',active:a},'*')};
         const recheck=()=>{if(lastX>=0)postActive(probe(lastX,lastY));else if(hostActive)postActive(false)};
         window.addEventListener('message',e=>{
-          if(e.source!==parent)return;
+          if(e.source!==__ptNativeParent)return;
           const d=e.data;
           if(d?.type==='pi-tavern-host-probe'){lastX=Number(d.x);lastY=Number(d.y);postActive(probe(lastX,lastY))}
           else if(d?.type==='pi-tavern-host-forward-click'){
@@ -551,5 +557,33 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         window.__ptHostProbe=probe;
         window.__ptHostPostActive=postActive;
       }
+      try{
+        const parentBag=Object.create(null);
+        const nativePost=__ptNativeParent.postMessage.bind(__ptNativeParent);
+        const parentLocation={search:'',hash:'',pathname:'/',href:'about:srcdoc',origin:'null',host:'',hostname:'',protocol:'about:',reload(){},assign(){},replace(){},toString(){return this.href}};
+        const facade=new Proxy({},{
+          get(_t,prop){
+            if(prop==='document')return document;
+            if(prop==='location')return parentLocation;
+            if(prop==='window'||prop==='self'||prop==='top'||prop==='parent')return facade;
+            if(prop==='postMessage')return nativePost;
+            if(prop==='frameElement')return null;
+            if(prop==='closed')return false;
+            if(prop==='localStorage'||prop==='sessionStorage')return window[prop];
+            if(prop in window){
+              const v=window[prop];
+              if(typeof v==='function'){try{return v.bind(window)}catch{return v}}
+              return v;
+            }
+            return parentBag[prop];
+          },
+          set(_t,prop,value){parentBag[prop]=value;return true},
+          deleteProperty(_t,prop){delete parentBag[prop];return true},
+          has(_t,prop){return prop==='document'||prop in window||prop in parentBag},
+          ownKeys(){return Object.keys(parentBag)}
+        });
+        Object.defineProperty(window,'parent',{value:facade,configurable:true});
+        window.__ptParentFacade=facade;
+      }catch(e){try{console.warn('[pi-tavern] parent shim unavailable',e)}catch{}}
     })();<\/script>`;
     };

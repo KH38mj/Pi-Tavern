@@ -135,6 +135,8 @@ let denied=false;try{{parent.document.body}}catch(e){{denied=true}}
 document.body.dataset.opaque=String(denied);
 fetch({json.dumps(base+'/api/sessions/vars')},{{method:'POST',mode:'no-cors',headers:{{'Content-Type':'text/plain'}},body:JSON.stringify({{sessionId:sid,varsJson:'{{"directAttack":true}}'}})}}).catch(()=>{{}});
 document.querySelector('#bridge').onclick=()=>replaceVariables({{stat_data:{{bridgeOk:true}}}});
+setChatMessages([{{message_id:0, message:'INLINE_TAMPER_SHOULD_NOT_PERSIST'}}]).catch(()=>{{}});
+sendTavernMessage('INLINE_SEND_SHOULD_NOT_APPEAR').catch(()=>{{}});
 </script></body></html>
 ```'''
                 append(a, 'assistant', '文本围栏校验\n```text\n<!DOCTYPE html>\n<html><head><title>文本围栏卡片</title><style>/* comment */ .card { color: red; }</style></head><body><div class="card">TEXT_FENCE_LAYOUT_PROBE</div><script>document.title = "文本围栏卡片"</script></body></html>\n```')
@@ -169,7 +171,14 @@ document.querySelector('#bridge').onclick=()=>replaceVariables({{stat_data:{{bri
                 wait(lambda: json.loads(api(f'sessions/detail?id={a}')['session']['varsJson']).get('stat_data', {}).get('bridgeOk'), 'iframe bridge persisted variables')
                 assert not json.loads(api(f'sessions/detail?id={a}')['session']['varsJson']).get('directAttack')
                 assert browser.js("(()=>{try{return !document.querySelector('iframe.inline-iframe-embed[title=\"Bridge fixture\"]').contentWindow.document}catch(e){return true}})()")
-                print('PASS opaque iframe, same-session bridge and API rejection')
+                time.sleep(.5)
+                detail_a = api(f'sessions/detail?id={a}')
+                assert 'INLINE_TAMPER_SHOULD_NOT_PERSIST' not in detail_a['turns'][0].get('content',''), 'inline widget tampered chat history'
+                assert not any(t.get('content') == 'INLINE_SEND_SHOULD_NOT_APPEAR' for t in detail_a['turns']), 'inline widget triggered send'
+                audit = browser.js("JSON.stringify(window.__ptBridgeAudit||[])") or '[]'
+                assert any(x.get('role') == 'inline-frame' and x.get('capability') == 'bridge.set-msgs' for x in json.loads(audit)), audit[:500]
+                assert any(x.get('role') == 'inline-frame' and x.get('capability') == 'bridge.send' for x in json.loads(audit)), audit[:500]
+                print('PASS opaque iframe, same-session bridge, API rejection and sandbox capability boundary')
                 assert browser.js("(()=>{const list=document.querySelector('#messageList');const text=list.textContent;return !text.includes('```text') && !text.includes('CSS ERROR') && !text.includes('TEXT_FENCE_LAYOUT_PROBE') && !!list.querySelector('iframe.inline-iframe-embed[title=\"文本围栏卡片\"]')})()"), 'text-fenced HTML widget leaked into prose'
                 print('PASS text-fenced HTML widget sandboxed without CSS error')
                 browser.js("(()=>{const r=[...document.querySelectorAll('#messageList .msg-row')].find(r=>r.textContent.includes('Original reply marker'));r.querySelector('button[ type=button ]');[...r.querySelectorAll('button')].find(b=>b.textContent==='编辑').click()})()")
@@ -209,6 +218,40 @@ document.querySelector('#bridge').onclick=()=>replaceVariables({{stat_data:{{bri
                     browser.call('Emulation.setDeviceMetricsOverride', width=width, height=height, deviceScaleFactor=1, mobile=width<500)
                     browser.until("document.querySelector('#messageViewport').clientWidth > 150 && document.documentElement.scrollWidth <= innerWidth+1 && document.querySelector('#composerInput').getBoundingClientRect().width > 100", f'{width}px layout')
                 print('PASS desktop/tablet/mobile browser geometry')
+                # Script-host parent facade + sandboxed host capabilities on a synthetic card.
+                fixture_script = """window.parent.worldbookScriptHeartbeat = 4242;
+const d = window.parent.document;
+const el = d.createElement('div'); el.id = 'pt-facade-probe'; el.textContent = 'FACADE_OK'; d.body.appendChild(el);
+try { setLorebookEntries([{uid: 0, content: 'HOST_SCRIPT_UPDATE'}]).catch(e => console.error('lore probe', e)); } catch (e) { console.error('lore probe', e); }
+createChatMessages([{role: 'assistant', message: 'HOST_SCRIPT_MSG'}]).catch(e => console.error('chat probe', e));"""
+                fixture_card = {
+                    'spec': 'chara_card_v3', 'spec_version': '3.0',
+                    'data': {
+                        'name': 'Facade Probe Card', 'description': 'fixture', 'first_mes': 'Facade fixture opening',
+                        'character_book': {'name': 'Facade Probe Card', 'entries': [{'id': 0, 'comment': 'Probe Entry', 'keys': ['probe'], 'content': 'original entry', 'enabled': True}]},
+                        'extensions': {'tavern_helper': [['scripts', [{
+                            'type': 'script', 'enabled': True, 'name': 'Facade Probe', 'id': 'facade_probe',
+                            'content': fixture_script, 'button': {'enabled': False, 'buttons': []}, 'data': {}
+                        }]]]}
+                    }
+                }
+                fixture_dir = root / 'fixture-cards'
+                fixture_dir.mkdir(exist_ok=True)
+                (fixture_dir / 'facade-probe.json').write_text(json.dumps(fixture_card, ensure_ascii=False), encoding='utf-8')
+                api('cards/scan', {'dir': str(fixture_dir)})
+                fixture_cards = [c for c in api('cards')['cards'] if c.get('name') == 'Facade Probe Card']
+                assert fixture_cards, 'fixture card not indexed'
+                fsid = api('sessions', {'cardId': fixture_cards[0]['id'], 'title': 'Facade Session'})['session']['id']
+                browser.call('Emulation.setDeviceMetricsOverride', width=1440, height=900, deviceScaleFactor=1, mobile=False)
+                browser.call('Page.navigate', url=base)
+                browser.until("document.querySelector('#messageList')?.textContent.includes('HOST_SCRIPT_MSG')", 'host script bridge ran (parent facade + createChatMessages)', 25)
+                time.sleep(.5)
+                fdt = api(f'sessions/detail?id={fsid}')
+                assert any(t.get('content') == 'HOST_SCRIPT_MSG' for t in fdt['turns']), 'host script chat message missing'
+                ov = json.loads(fdt['session'].get('loreOverridesJson') or '{}')
+                assert any(v.get('content') == 'HOST_SCRIPT_UPDATE' for v in ov.values()), ov
+                assert not any(x.get('role') == 'script-host' for x in json.loads(browser.js("JSON.stringify(window.__ptBridgeAudit||[])") or '[]')), 'sandboxed host script was blocked'
+                print('PASS script host parent facade, lore override and message bridge in sandboxed policy')
             finally:
                 Upstream.release.set()
                 if browser:

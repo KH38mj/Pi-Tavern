@@ -803,11 +803,18 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
     }
     const LOCAL_CDN_IMPORT_REWRITES = [
       [/https?:\/\/[^'"\s)]*MagVarUpdate[^'"\s)]*bundle(?:\.min)?\.js/gi, '/vendor/mvu-bundle-shim.js'],
-      [/https?:\/\/[^'"\s)]*mvu_zod(?:\.min)?\.js/gi, '/vendor/mvu_zod.js']
+      [/https?:\/\/[^'"\s)]*mvu_zod(?:\.min)?\.js/gi, '/vendor/mvu_zod.js'],
+      [/https?:\/\/[^'"\s)]*(?:自动关闭前端卡不兼容选项|%E8%87%AA%E5%8A%A8%E5%85%B3%E9%97%AD%E5%89%8D%E7%AB%AF%E5%8D%A1%E4%B8%8D%E5%85%BC%E5%AE%B9%E9%80%89%E9%A1%B9)[^'"\s)]*/g, '/vendor/tavhelper-auto-frontend-options.js'],
+      [/https?:\/\/[^'"\s)]*(?:自动开启角色卡局部正则|%E8%87%AA%E5%8A%A8%E5%BC%80%E5%90%AF%E8%A7%92%E8%89%B2%E5%8D%A1%E5%B1%80%E9%83%A8%E6%AD%A3%E5%88%99)[^'"\s)]*/g, '/vendor/tavhelper-auto-char-regex.js']
     ];
     function rewriteCardCDNImports(text) {
       let out = String(text ?? '');
       for (const [re, target] of LOCAL_CDN_IMPORT_REWRITES) out = out.replace(re, target);
+      // Keep card scripts alive when an external CDN module is unreachable or lacks CORS:
+      // side-effect imports become guarded dynamic imports instead of aborting the module.
+      const remoteSideEffect = /(^|[;\n\r])([ \t]*)import\s*(['"])(https?:\/\/[^'"]+)\3\s*;?/g;
+      out = out.replace(remoteSideEffect,
+        (m, pre, ws, q, url) => pre + ws + 'import(' + q + url + q + ').catch(e=>console.warn("[pi-tavern] remote card module unavailable:", ' + q + url + q + ', e));');
       return out;
     }
     function bridgeCardMeta() {
@@ -2578,6 +2585,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       $('cfgUserPersona').value = settings.userPersona || '';
       $('cfgStylePrompt').value = settings.stylePrompt || '';
       $('cfgZhuyinCodec').checked = !!settings.enableZhuyinCodec;
+      if ($('cfgCardScriptPolicy')) $('cfgCardScriptPolicy').value = settings.cardScriptPolicy === 'trusted' ? 'trusted' : 'sandboxed';
       rules = compile(mergedDisplayRegexScripts());
       renderMemoryPanel();
     }
@@ -2618,6 +2626,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         activePresetName: $('cfgPresetSelect').value,
         stylePrompt: $('cfgStylePrompt').value,
         enableZhuyinCodec: $('cfgZhuyinCodec').checked,
+        cardScriptPolicy: $('cfgCardScriptPolicy')?.value === 'trusted' ? 'trusted' : 'sandboxed',
         magicContextEnabled: settings?.magicContextEnabled ?? true,
         hotWindowTurns: settings?.hotWindowTurns || 30,
         rollupChunkTurns: settings?.rollupChunkTurns || 20,
@@ -2906,6 +2915,21 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       }
     }
     let autoTriggerTimer = 0;
+    const BRIDGE_UNTRUSTED_ALLOWED = new Set([
+      'pi-tavern-vars', 'pi-tavern-stop', 'pi-tavern-toast', 'pi-tavern-storage',
+      'pi-tavern-relay-event', 'pi-tavern-inline-height', 'pi-tavern-pointermove'
+    ]);
+    const bridgeDenyNotice = new Set();
+    const bridgeRateState = new Map();
+    window.__ptBridgeAudit = window.__ptBridgeAudit || [];
+    function bridgeRateAllow(bucket, limit = 8, windowMs = 60000) {
+      const key = `${active?.id || ''}:${bucket}`;
+      const now = Date.now();
+      const list = (bridgeRateState.get(key) || []).filter(t => now - t < windowMs);
+      if (list.length >= limit) { bridgeRateState.set(key, list); return false; }
+      list.push(now); bridgeRateState.set(key, list);
+      return true;
+    }
     window.addEventListener('message', e => {
       const hostFrame = $('scriptHostFrame');
       const mainFrame = inline ? inlineFrame : dock;
@@ -2920,6 +2944,39 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
           try { e.source.postMessage({ type: 'pi-tavern-ack', reqId: d.reqId, result: result ?? true }, '*'); } catch {}
         }
       };
+      const bridgePolicy = settings?.cardScriptPolicy === 'trusted' ? 'trusted' : 'sandboxed';
+      const frameRole = sourceFrame === hostFrame ? 'script-host' : (sourceFrame === dock ? 'canvas-frame' : 'inline-frame');
+      const denyBridge = (capability, detail = '') => {
+        const entry = { time: Date.now(), sessionId: reqSessionId, role: frameRole, type: String(d?.type || ''), capability, detail };
+        window.__ptBridgeAudit.push(entry);
+        if (window.__ptBridgeAudit.length > 300) window.__ptBridgeAudit.shift();
+        console.warn('[pi-tavern] card-script sandbox blocked bridge action', entry);
+        const noticeKey = `${reqSessionId}:${frameRole}:${capability}`;
+        if (!bridgeDenyNotice.has(noticeKey)) {
+          bridgeDenyNotice.add(noticeKey);
+          showToast(`卡片脚本沙箱已拦截越权操作：${capability}`);
+        }
+        ack({ ok: false, blocked: true, capability });
+      };
+      const tooLarge = (value, maxBytes, capability) => {
+        try {
+          if (JSON.stringify(value).length <= maxBytes) return false;
+        } catch { return true; }
+        denyBridge(capability, `payload>${maxBytes}`);
+        return true;
+      };
+      if (bridgePolicy === 'sandboxed' && frameRole !== 'script-host' && !BRIDGE_UNTRUSTED_ALLOWED.has(d?.type)) {
+        denyBridge('bridge.' + String(d?.type || 'unknown').replace(/^pi-tavern-/, ''), 'role:' + frameRole);
+        return;
+      }
+      if (bridgePolicy === 'sandboxed') {
+        const generationType = d?.type === 'pi-tavern-send' || d?.type === 'pi-tavern-trigger' || d?.type === 'pi-tavern-generate-raw';
+        const slashGenerates = d?.type === 'pi-tavern-slash' && /^\/(?:trigger|continue|send|sendas)(?:\s|$)/i.test(String(d.cmd || '').trim());
+        if ((generationType || slashGenerates) && !bridgeRateAllow('llm', 8, 60000)) {
+          denyBridge('llm_rate_limit', d?.type);
+          return;
+        }
+      }
       if (d?.type === 'pi-tavern-inline-height' && Number.isFinite(d.height)) {
         const f = d.frameKey ? inlineLiveFrames.get(d.frameKey) : inlineLiveFrames.get(d.blockIdx);
         if (f?.contentWindow === e.source) f.style.height = `${Math.max(32, Math.min(1400, d.height))}px`;
@@ -2964,6 +3021,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         return;
       }
       if (d?.type === 'pi-tavern-generate-raw' && d.opts) {
+        if (tooLarge(d.opts, 500000, 'llm.generate_raw')) return;
         run(async () => {
           const res = await api('agent/generate-raw', {
             sessionId: reqSessionId,
@@ -2978,6 +3036,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         return;
       }
       if (d?.type === 'pi-tavern-send' && typeof d.text === 'string') {
+        if (d.text.length > 50000) { denyBridge('chat.send', 'text>50000'); return; }
         clearTimeout(autoTriggerTimer);
         ack(true);
         run(() => stillCurrent() && send(d.text));
@@ -2994,18 +3053,22 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         return;
       }
       if (d?.type === 'pi-tavern-vars' && d.vars && typeof d.vars === 'object') {
+        const varsLimit = frameRole === 'script-host' ? 2000000 : 512000;
+        if (tooLarge(d.vars, varsLimit, 'vars.write')) return;
         const varsJson = JSON.stringify(d.vars);
         active.varsJson = varsJson;
         prevVars = currVars;
         currVars = d.vars;
         diff(e.source);
+        const varsSource = frameRole === 'script-host' ? 'card_script' : (frameRole === 'canvas-frame' ? 'canvas_script' : 'inline_widget');
         run(async () => {
-          await api('sessions/vars', { sessionId: reqSessionId, varsJson, source: 'bridge' });
+          await api('sessions/vars', { sessionId: reqSessionId, varsJson, source: varsSource });
           ack(d.vars);
         });
         return;
       }
       if (d?.type === 'pi-tavern-create-msgs' && Array.isArray(d.msgs)) {
+        if (d.msgs.length > 100 || tooLarge(d.msgs, 2000000, 'chat.create')) return;
         run(async () => {
           let addedUser = false;
           for (const m of d.msgs) {
@@ -3034,6 +3097,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         return;
       }
       if (d?.type === 'pi-tavern-worldbook-update' && Array.isArray(d.entries)) {
+        if (d.entries.length > 500 || tooLarge(d.entries, 4000000, 'worldbook.update')) return;
         run(async () => {
           const eff = getEffectiveLoreEntries();
           const byKey = new Map(eff.map(e => [e._key, e]));
@@ -3065,6 +3129,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         return;
       }
       if (d?.type === 'pi-tavern-set-msgs' && Array.isArray(d.msgs)) {
+        if (d.msgs.length > 500 || tooLarge(d.msgs, 4000000, 'chat.set')) return;
         run(async () => {
           let touched = false;
           for (const m of d.msgs) {
@@ -3105,6 +3170,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         return;
       }
       if (d?.type === 'pi-tavern-delete-msgs' && Array.isArray(d.ids)) {
+        if (d.ids.length > 500) { denyBridge('chat.delete', 'ids>500'); return; }
         run(async () => {
           for (const idOrIdx of d.ids) {
             if (!stillCurrent()) return;
@@ -3124,6 +3190,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         return;
       }
       if (d?.type === 'pi-tavern-slash' && typeof d.cmd === 'string') {
+        if (d.cmd.length > 20000) { denyBridge('chat.slash', 'cmd>20000'); return; }
         const cmd = d.cmd.trim();
         if (/^\/(trigger|continue)\b/i.test(cmd)) {
           clearTimeout(autoTriggerTimer);
