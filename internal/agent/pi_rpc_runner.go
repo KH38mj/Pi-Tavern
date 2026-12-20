@@ -55,9 +55,9 @@ func (e *Engine) runTurnViaPiRPC(
 	outputScript string,
 	presetToolRuntimes []*presetToolRuntime,
 	emit func(StreamEvent),
-) error {
+) (bool, error) {
 	if e.piClient == nil {
-		return fmt.Errorf("本机 Pi RPC 客户端未初始化")
+		return false, fmt.Errorf("本机 Pi RPC 客户端未初始化")
 	}
 
 	sysForPi := sysPrompt
@@ -163,6 +163,9 @@ func (e *Engine) runTurnViaPiRPC(
 		HasRecall:       coldCutIdx > 0,
 		Handlers: pirpc.ToolHandlers{
 			OnCardLore: func(query string) (string, error) {
+				if ctx.Err() != nil {
+					return "", ctx.Err()
+				}
 				stateMu.Lock()
 				varsSnap := *currVarsJSON
 				stateMu.Unlock()
@@ -182,6 +185,9 @@ func (e *Engine) runTurnViaPiRPC(
 				return out, nil
 			},
 			OnUpdateVars: func(updates map[string]any) (string, error) {
+				if ctx.Err() != nil {
+					return "", ctx.Err()
+				}
 				stateMu.Lock()
 				varsSnap := *currVarsJSON
 				stateMu.Unlock()
@@ -207,6 +213,9 @@ func (e *Engine) runTurnViaPiRPC(
 				return out, nil
 			},
 			OnMemoryStore: func(action, query, category, content string, id int64) (string, error) {
+				if ctx.Err() != nil {
+					return "", ctx.Err()
+				}
 				rawArgs, _ := json.Marshal(map[string]any{
 					"action": action, "query": query, "category": category, "content": content, "id": id,
 				})
@@ -228,6 +237,9 @@ func (e *Engine) runTurnViaPiRPC(
 				return out, nil
 			},
 			OnPresetTool: func(name string, args map[string]any) (string, error) {
+				if ctx.Err() != nil {
+					return "", ctx.Err()
+				}
 				var rt *presetToolRuntime
 				for _, candidate := range presetToolRuntimes {
 					if candidate != nil && candidate.name == name {
@@ -252,6 +264,9 @@ func (e *Engine) runTurnViaPiRPC(
 				return out, err
 			},
 			OnRecallHistory: func(startFloor, endFloor int, query string) (string, error) {
+				if ctx.Err() != nil {
+					return "", ctx.Err()
+				}
 				out, tr := executeRecallHistoryTool(promptTurns, coldCutIdx, startFloor, endFloor, query)
 				stateMu.Lock()
 				*traces = append(*traces, tr)
@@ -265,6 +280,9 @@ func (e *Engine) runTurnViaPiRPC(
 		},
 		Callbacks: pirpc.StreamCallbacks{
 			OnTextDelta: func(rawDelta string) {
+				if ctx.Err() != nil {
+					return
+				}
 				chunk := rawDelta
 				stateMu.Lock()
 				if decoder != nil {
@@ -282,6 +300,9 @@ func (e *Engine) runTurnViaPiRPC(
 				}
 			},
 			OnToolStart: func(callID, name string, args map[string]any) {
+				if ctx.Err() != nil {
+					return
+				}
 				// Tavern bridge tools already emit rich traces inside their Handlers above
 				if isHostToolName(name) {
 					return
@@ -291,6 +312,9 @@ func (e *Engine) runTurnViaPiRPC(
 				stateMu.Unlock()
 			},
 			OnToolEnd: func(callID, name, resultText string, isErr bool) {
+				if ctx.Err() != nil {
+					return
+				}
 				if isHostToolName(name) {
 					return
 				}
@@ -321,7 +345,15 @@ func (e *Engine) runTurnViaPiRPC(
 				stateMu.Unlock()
 				emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
 			},
+			OnReset: func() {
+				stateMu.Lock()
+				finalBuilder.Reset()
+				stateMu.Unlock()
+			},
 			OnUsage: func(promptTok, cachedTok, _ int) {
+				if ctx.Err() != nil {
+					return
+				}
 				if promptTok > 0 {
 					ratio := 0.0
 					if cachedTok > 0 && cachedTok <= promptTok {
@@ -337,6 +369,16 @@ func (e *Engine) runTurnViaPiRPC(
 			},
 		},
 	})
+
+	if err != nil {
+		return false, err
+	}
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	if res.Handled {
+		return true, nil
+	}
 
 	stateMu.Lock()
 	if decoder != nil {
@@ -376,7 +418,7 @@ func (e *Engine) runTurnViaPiRPC(
 	}
 	stateMu.Unlock()
 
-	return err
+	return false, nil
 }
 
 func summarizePiToolArgs(name string, args map[string]any) string {

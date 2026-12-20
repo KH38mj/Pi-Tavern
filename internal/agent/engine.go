@@ -51,7 +51,7 @@ type TraceRecord struct {
 type Engine struct {
 	store      *store.Store
 	httpClient *http.Client
-	piClient   *pirpc.Client
+	piClient   pirpc.Runtime
 }
 
 func NewEngine(st *store.Store) *Engine {
@@ -76,8 +76,14 @@ func (e *Engine) SetPiClient(c *pirpc.Client) {
 	e.piClient = c
 }
 
+// SetRuntime injects a Runtime adapter (used by tests and future SDK backend).
+func (e *Engine) SetRuntime(r pirpc.Runtime) {
+	e.piClient = r
+}
+
 func (e *Engine) PiClient() *pirpc.Client {
-	return e.piClient
+	c, _ := e.piClient.(*pirpc.Client)
+	return c
 }
 
 func (e *Engine) UsePiRPC(cfg store.AppSettings) bool {
@@ -632,9 +638,15 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 		}
 	}
 	if usePi {
-		err = e.runTurnViaPiRPC(ctx, cfg, model, sess, isScratch, parsedCard, promptTurns, coldCutIdx, sysPrompt, dynamicContextBlock, msgs, &currVarsJSON, &varsDirty, &traces, &finalBuilder, lastUserMsg, outputScript, presetToolRuntimes, emit)
+		handled, err := e.runTurnViaPiRPC(ctx, cfg, model, sess, isScratch, parsedCard, promptTurns, coldCutIdx, sysPrompt, dynamicContextBlock, msgs, &currVarsJSON, &varsDirty, &traces, &finalBuilder, lastUserMsg, outputScript, presetToolRuntimes, emit)
 		if err != nil {
 			return err
+		}
+		if handled {
+			// Synchronous Pi commands (for example /switch) did not start an
+			// agent run: finish without synthesizing an assistant reply.
+			emit(StreamEvent{Type: "done"})
+			return nil
 		}
 	} else {
 		if activePreset != nil && len(activePreset.Scripts.TavernHelperScripts) > 0 {

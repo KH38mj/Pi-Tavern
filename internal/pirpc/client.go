@@ -2,7 +2,6 @@ package pirpc
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -150,6 +149,10 @@ type StreamCallbacks struct {
 	OnToolStart     func(callID, name string, args map[string]any)
 	OnToolEnd       func(callID, name, resultText string, isErr bool)
 	OnUsage         func(promptTokens, cachedTokens, completionTokens int)
+	// OnReset tells the host that Pi started an automatic retry and any
+	// uncommitted preview accumulated from the previous attempt should be
+	// discarded before the retry's events arrive.
+	OnReset func()
 }
 
 type TurnRequest struct {
@@ -174,6 +177,9 @@ type TurnResult struct {
 	CachedTokens     int
 	CompletionTokens int
 	ActiveModel      string
+	// Handled is true when Pi accepted the prompt as a synchronous command
+	// (response disposition "handled"). No agent run will settle afterwards.
+	Handled bool
 }
 
 type Client struct {
@@ -549,20 +555,35 @@ func (c *Client) ensureProcessLocked() error {
 func (c *Client) readLoop(stdout io.Reader, cmd *exec.Cmd, stderrBuf *boundedBuffer, done chan struct{}) {
 	defer close(done)
 	reader := bufio.NewReaderSize(stdout, 256*1024)
+	protocolErr := ""
 	for {
-		line, err := reader.ReadBytes('\n')
+		line, err := readBoundedLine(reader, maxRPCFrameBytes)
 		if len(line) > 0 {
-			trimmed := bytes.TrimSpace(line)
+			trimmed := trimFrameLine(line)
 			if len(trimmed) > 0 {
 				c.dispatchLine(trimmed)
 			}
 		}
 		if err != nil {
+			if errors.Is(err, errRPCFrameTooLarge) {
+				protocolErr = err.Error()
+				_ = terminateProcessTree(cmd)
+			}
 			break
 		}
 	}
-	_ = cmd.Wait()
+	waitErr := cmd.Wait()
 	errText := strings.TrimSpace(stderrBuf.String())
+	if waitErr != nil && errText == "" {
+		errText = "pi rpc process exited: " + waitErr.Error()
+	}
+	if protocolErr != "" {
+		if errText != "" {
+			errText = protocolErr + ": " + errText
+		} else {
+			errText = protocolErr
+		}
+	}
 	if c.bridgeToken != "" {
 		errText = strings.ReplaceAll(errText, c.bridgeToken, "[redacted]")
 	}
@@ -589,14 +610,83 @@ func (c *Client) readLoop(stdout io.Reader, cmd *exec.Cmd, stderrBuf *boundedBuf
 
 	c.turnMu.Lock()
 	if c.settledCh != nil {
-		if c.streamState != nil && errText != "" {
+		if c.streamState != nil {
 			c.streamState.mu.Lock()
 			if c.streamState.errMsg == "" {
-				c.streamState.errMsg = "pi rpc exited: " + errText
+				if errText != "" {
+					c.streamState.errMsg = "pi rpc exited: " + errText
+				} else {
+					c.streamState.errMsg = "pi rpc exited before agent_settled"
+				}
 			}
 			c.streamState.mu.Unlock()
 		}
 		close(c.settledCh)
+		c.settledCh = nil
+		c.streamActive = false
+	}
+	c.turnMu.Unlock()
+}
+
+func (c *Client) Abort(ctx context.Context) error {
+	c.procMu.Lock()
+	running := c.cmd != nil && c.stdin != nil
+	c.procMu.Unlock()
+	if !running {
+		return nil
+	}
+	resp, err := c.sendCmd(ctx, map[string]any{"type": "abort"})
+	if err != nil {
+		return err
+	}
+	if !resp.Success && resp.Error != "" {
+		return fmt.Errorf("pi abort failed: %s", resp.Error)
+	}
+	return nil
+}
+
+func (c *Client) silenceStreamCallbacks(settledCh chan struct{}) {
+	c.turnMu.Lock()
+	if c.settledCh == settledCh {
+		c.streamCB = StreamCallbacks{}
+	}
+	c.turnMu.Unlock()
+}
+
+func (c *Client) waitForStreamSettle(settledCh chan struct{}, timeout time.Duration) bool {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-settledCh:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+func (c *Client) terminateActiveProcess() {
+	c.procMu.Lock()
+	cmd := c.cmd
+	done := c.procDone
+	c.procMu.Unlock()
+	if cmd == nil {
+		return
+	}
+	_ = terminateProcessTree(cmd)
+	if done != nil {
+		timer := time.NewTimer(2 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+		}
+	}
+}
+
+func (c *Client) forceSettleStream(settledCh chan struct{}) {
+	c.turnMu.Lock()
+	if settledCh != nil && c.settledCh == settledCh {
+		close(settledCh)
 		c.settledCh = nil
 		c.streamActive = false
 	}
@@ -761,6 +851,10 @@ func (c *Client) dispatchLine(raw []byte) {
 			}
 			if ev.Message.StopReason == "error" && ev.Message.ErrorMessage != "" {
 				st.errMsg = ev.Message.ErrorMessage
+			} else if ev.Message.StopReason != "aborted" && ev.Message.StopReason != "error" {
+				// A successful assistant message supersedes an earlier failed
+				// attempt (for example after Pi's automatic retry).
+				st.errMsg = ""
 			}
 			pTok, cTok, oTok := st.promptTokens, st.cachedTokens, st.completionTokens
 			st.mu.Unlock()
@@ -804,7 +898,31 @@ func (c *Client) dispatchLine(raw []byte) {
 			cb.OnToolEnd(ev.ToolCallID, ev.ToolName, sb.String(), ev.IsError)
 		}
 
+	case "auto_retry_start":
+		// agent_end is not the commit point: Pi may retry after an upstream
+		// failure. Discard the failed attempt's uncommitted accumulator so a
+		// retry cannot duplicate or keep partial prose.
+		st.mu.Lock()
+		st.errMsg = ""
+		st.finalAssistant = ""
+		st.currentMsgText.Reset()
+		st.thinkingBuf.Reset()
+		st.mu.Unlock()
+		if cb.OnReset != nil {
+			cb.OnReset()
+		}
+
 	case "agent_settled":
+		var ev struct {
+			Aborted bool `json:"aborted"`
+		}
+		if json.Unmarshal(raw, &ev) == nil && ev.Aborted {
+			st.mu.Lock()
+			if st.errMsg == "" {
+				st.errMsg = "pi rpc run aborted"
+			}
+			st.mu.Unlock()
+		}
 		c.turnMu.Lock()
 		if c.settledCh == settledCh && c.settledCh != nil {
 			close(c.settledCh)
@@ -1149,23 +1267,34 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 	}
 
 	// Check if a slash command was handled synchronously without starting an agent turn
-	var disp struct {
-		Disposition string `json:"disposition"`
-	}
-	if json.Unmarshal(pResp.Data, &disp) == nil && disp.Disposition == "handled" {
-		return TurnResult{FinalText: "(Pi 命令已执行)", ActiveModel: activeModel}, nil
+	if isHandledDisposition(pResp.Data) {
+		return TurnResult{Handled: true, ActiveModel: activeModel}, nil
 	}
 
-	// 5. Wait for `agent_settled` or caller cancellation
+	// 5. Wait for `agent_settled` or caller cancellation. Cancellation first
+	// suppresses callbacks, then asks Pi to abort, then drains the old stream
+	// before a subsequent turn can start. If drain times out, the old process
+	// instance is destroyed so late events cannot pollute the next turn.
 	select {
 	case <-settledCh:
 	case <-ctx.Done():
+		c.silenceStreamCallbacks(settledCh)
 		abortCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_, _ = c.sendCmd(abortCtx, map[string]any{"type": "abort"})
 		cancel()
+		if !c.waitForStreamSettle(settledCh, 2*time.Second) {
+			c.terminateActiveProcess()
+			if !c.waitForStreamSettle(settledCh, 2*time.Second) {
+				c.forceSettleStream(settledCh)
+			}
+		}
 		return TurnResult{}, ctx.Err()
 	}
 
+	return finalizeRunResult(st, activeModel)
+}
+
+func finalizeRunResult(st *runStreamState, activeModel string) (TurnResult, error) {
 	st.mu.Lock()
 	res := TurnResult{
 		FinalText:        st.finalAssistant,
@@ -1178,7 +1307,9 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 	errMsg := st.errMsg
 	st.mu.Unlock()
 
-	if errMsg != "" && strings.TrimSpace(res.FinalText) == "" {
+	if errMsg != "" {
+		// Never turn a partial stream or a crashed/aborted run into a
+		// successful result merely because some deltas arrived earlier.
 		return res, errors.New(errMsg)
 	}
 	return res, nil
