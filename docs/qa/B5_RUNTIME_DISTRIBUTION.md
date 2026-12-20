@@ -43,3 +43,11 @@
 - 真机高刷：显示器 2560×1440@240Hz；非无头 Edge 1440×900，601 楼会话，虚拟列表活跃行 6、DOM 节点 543、iframe 2、JS 堆 5,997,162 字节；4 秒 956 帧，rAF 240.0fps，帧间隔 p50 4.2ms / p95 4.3ms / max 4.4ms，超过 8.33ms 为 0%。
 - 2 小时桌面 soak 已启动后台自动化（`scripts/desktop_soak.py`，真实桌面 WebView + 本地夹具 SSE，重复切换会话/发送/停止/重生成，记录 JS 堆、DOM、进程树 RSS 与孤儿进程），输出 `dist/soak-2h/`；本次记录时尚未满 2 小时，结果待跑完后核对，不能预签。
 - 独立复核仍未进行。
+
+## 2 小时桌面 WebView soak 结果（2026-12-20 16:39–18:39）
+
+- 命令：`python scripts/desktop_soak.py --binary dist/pi-tavern-dev.exe --duration 7200 --out dist/soak-2h`，真实桌面 WebView（WebView2 + 随包 Pi RPC 启动路径下的 `pi_rpc` 运行时，实际发送走直连夹具上游，本地 SSE，24 片段/次，0.05s 间隔）。
+- 结果：`ok:true`，337 轮，耗时 7185.8s，无异常、无残留进程（结束后按命令行核对 `soak-2h` 为 0）。轮次组成：发送并等完成 112、发送后中途停止 113、重新生成 112（其中第 1 轮重生成因尚无助手楼未提交，属预期）。会话 SoakA/SoakB 楼层单调递增至 224/113。
+- 资源趋势（每 15 轮采样，四分位均值）：JS 堆 4771.7 → 4808.7 → 4942.3 → 4937.7 KB（末段回落，无持续增长）；进程树 RSS 585.9 → 591.3 → 595.1 → 599.4 MB（2 小时约 +2.3%）；DOM 节点 617 稳定（491–624）；活跃消息行 10.5 → 12.3 稳定（0–13）；iframe 恒为 2。
+- 数据一致性：SQLite `integrity_check` = ok；账本 `regenerate/committed 111`、`send/committed 112`、`send/revoked 113`，无 `in_progress` 残留事务；`turn_audit` 672 行；无空内容助手楼。
+- 仍未闭环：蔚蓝星区卡 `S.A.M.` iframe 的 `reading 'location'` 运行时报错与第三方 three.js CDN 拦截；独立复核未做。
