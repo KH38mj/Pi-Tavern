@@ -58,3 +58,26 @@
 - 修复（提交 `18a3999`）：新增 `getSTChat()`，在 `SillyTavern.chat` 与 `getContext().chat` 返回 ST 形状（含 `mes`、`is_user`、`swipe_id`、`swipes`、`send_date`、`extra` 等）；补 `eventRemoveListener`（并接到 `eventSource.removeListener`）。
 - 复核：最新 `dist/pi-tavern-dev.exe`（2026-12-20 19:03，SHA-256 前缀 `d7ed2eef2e45fbd8`），隔离数据目录加载蔚蓝星区真实卡，无头 Edge 打开会话：无异常，`SAM_data.static.mc.location = "右滑|启动开局"`，`UI` iframe 正常渲染数据网格（截图为证），截图未见红色报错；`scripts/browser-regression.py` 10 项全 PASS（新增「SillyTavern.chat / getContext().chat 暴露 ST mes+is_user 形状与 eventRemoveListener」用例）。
 - 仍未闭环：该卡 iframe 引用的 three.js（cdnjs / unpkg）仍为第三方 CDN 依赖，本次在线环境下加载成功；离线时属于已知外来源脚本边界。独立复核未做。
+
+## G5 收尾补证（2026-12-20 19:10–19:45）
+
+- **three.js 本地化**：`internal/webui/static/vendor/` 新增 `three.r128.min.js`（603,445 字节）与 `three.r128.OrbitControls.js`（26,375 字节）及 `LICENSE-three.txt`；`app.js` 的 `rewriteCardCDNImports` 把 cdnjs `three.js/r128/three.min.js` 与 unpkg `three@0.128.0/.../OrbitControls.js` 重写到本地 `/vendor/`。`browser-regression.py` 增至 11 项全 PASS（新增 three.js 探针帧：srcdoc 只含本地 vendor、无 `src="https://`，THREE 场景与 OrbitControls 可构造）。
+- **蔚蓝星区卡断网 CDN 复核**：隔离数据目录 + 无头 Edge，CDP 拦截 `*cdnjs.cloudflare.com*`、`*unpkg.com*`、`*cdn.jsdelivr.net*` 后打开该卡会话：`S.A.M.` iframe 正常渲染（截图确认无红色 `reading 'location'` 报错），`S.A.M.` 面板显示状态字段（`SAM_data.static.mc.location = 右滑|启动开局`），iframe srcdoc 中 three.js 脚本地址已是本地 `/vendor/three.r128.min.js`，无外部 script src。
+- **断电/升级中断演练**：`rollback_drill.py` 增加两项并跑通（`POWER_LOSS_DRILL_PASS`、`ROLLBACK_DRILL_PASS`）：
+  - 打包 exe 写入会话 `PowerLoss` 与一条 `@用户` 回合后 `taskkill /T /F` 硬杀（无优雅关闭、无退出前 WAL checkpoint），重启后会话与回合完整可读，`PRAGMA integrity_check = ok`。
+  - `active.txt` 指向只含 manifest 的半拷贝 v3 目录：`/api/pi/status` fail-closed（`available:false`，Node 校验失败），切回 v1 后恢复 `available:true, source:bundled`，数据无损。
+- **G5 真实模型固定样本（脚本 `scripts/runtime/g5_real_smoke.py`，隔离目录、随包 Pi、`one/deepseek-flash【神秘】`，`G5_REAL_SMOKE_PASS`）**：
+  - 短流式：4.26s，2 delta，回复「真实正常」，落库 2 楼一致，usage prompt 815 / cached 640（78.5%）。
+  - 长回复：2.98s，213 delta，291 字，流式拼接与落库正文逐字一致，cached 77.1%。
+  - 工具调用：7.02s，触发 `update_vars` trace，调用后变量落为 `affinity = 42`，回复「已设置。」。
+  - 中途停止：收到首个 delta（3.33s）即断开，2.5s 后会话只有 1 条 user 回合，无半截助手楼，服务健康。
+  - 重新生成两次：均成功替换最后一楼，楼层数保持 2；失败恢复：`one/no-such-model-xyz` 返回明确错误（`Pi 切换模型 … 失败: Model not found …`），换回有效模型立即返回「恢复」，楼层 3；跨会话隔离：B 会话发送后 A 楼层数不变。
+  - 直连复测：同 exe `runtimeMode:direct` + OpenAI 兼容 `baseUrl` 调 `one/deepseek-flash【神秘】` 1.56s 返回「直连正常」，2 楼落库。
+- **桌面 WebView（同构建 exe）**：隔离数据目录启动桌面窗口，徽章「随包 Pi · 在线」，模型 `deepseek-flash【神秘】`；输入框发送「只回复两个字：桌好」后界面回「桌好」、楼层 2、状态栏 `缓存 78.6% (0.8k)`；关闭窗口进程退出，SQLite 两楼完整且 `integrity_check = ok`。
+- **最新构建**：`dist/pi-tavern-dev.exe`（2026-12-20 19:13，SHA-256 前缀 `ffac37e71e03b545`），已内嵌 three.js vendor 与桥接修复；`browser-regression.py` 11 项全 PASS。
+
+### 仍余
+
+- 独立复核：交由其他模型执行，尚未出结论。
+- 发布产物来源签名（manifest 签名/签名分发）尚未做；不切发行默认、不推 tag、不发包。
+- 除已本地化的 mvu shim、VueRouter、three.js 之外的任意第三方 CDN 模块仍依赖联网；离线时只记录控制台错误、不阻断卡面。
