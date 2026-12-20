@@ -38,6 +38,8 @@ type Options struct {
 	DataDir       string
 	PickDirectory func() (string, error)
 	PickFiles     func() ([]string, error)
+	// PiRuntime optionally injects a Pi Runtime adapter (tests / SDK backend).
+	PiRuntime pirpc.Runtime
 }
 
 func newShortID() string {
@@ -59,6 +61,9 @@ func NewHandler(st *store.Store) http.Handler {
 // NewHandlerWithOptions wires embedded static UI + JSON API endpoints + native OS dialogs & drag-drop import.
 func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 	eng := agent.NewEngine(st)
+	if opts.PiRuntime != nil {
+		eng.SetRuntime(opts.PiRuntime)
+	}
 	managedCardsDir := ""
 	var piCli *pirpc.Client
 	if opts.DataDir != "" {
@@ -377,6 +382,23 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			"worldbookEntries": worldbookEntries,
 			"hasAvatar":        strings.ToLower(filepath.Ext(filePath)) == ".png",
 		})
+	})
+
+	mux.HandleFunc("POST /api/pi/extension-ui-response", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID        string `json:"id"`
+			SessionID string `json:"sessionId"`
+			pirpc.ExtensionUIResponse
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil || strings.TrimSpace(req.ID) == "" || strings.TrimSpace(req.SessionID) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing id or sessionId"})
+			return
+		}
+		if !eng.RespondExtensionUI(req.ID, req.SessionID, req.ExtensionUIResponse) {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "dialog no longer pending"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
 	mux.HandleFunc("GET /api/pi/status", func(w http.ResponseWriter, r *http.Request) {

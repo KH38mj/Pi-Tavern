@@ -2798,6 +2798,45 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
                 renderMessageWindow(true);
               }
               ensureAssistantRow();
+            } else if (ev.type === 'extension_ui' && ev.extensionUI) {
+              const ui = ev.extensionUI;
+              if (ui.method === 'notify') {
+                showToast(ui.message || '');
+              } else if (ui.method === 'select' || ui.method === 'confirm' || ui.method === 'input' || ui.method === 'editor') {
+                (async () => {
+                  const body = { id: ui.id, sessionId: id };
+                  const promptText = (ui.title || '') + (ui.message ? '
+
+' + ui.message : '');
+                  try {
+                    if (ui.method === 'confirm') {
+                      body.confirmed = window.confirm(promptText || '确认？');
+                    } else if (ui.method === 'select') {
+                      const options = Array.isArray(ui.options) ? ui.options : [];
+                      const ans = window.prompt((promptText || '请选择') + '
+
+' + options.join('
+'), options[0] || '');
+                      if (ans === null || !options.includes(ans)) body.cancelled = true;
+                      else body.value = ans;
+                    } else {
+                      const fallback = ui.method === 'editor' ? (ui.prefill || '') : (ui.placeholder || '');
+                      const ans = window.prompt(promptText || '输入', fallback);
+                      if (ans === null) body.cancelled = true;
+                      else body.value = ans;
+                    }
+                  } catch (_) {
+                    body.cancelled = true;
+                  }
+                  try {
+                    await fetch('/api/pi/extension-ui-response', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify(body)
+                    });
+                  } catch (_) {}
+                })();
+              }
             } else if (ev.type === 'tool_trace') {
               ensureAssistantRow();
               traceSlot.append(makeTraceNode(ev.toolTitle || ev.toolName, ev.toolDetail || ''));

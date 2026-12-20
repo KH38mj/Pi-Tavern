@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
@@ -27,18 +28,19 @@ import (
 
 // StreamEvent represents an incremental SSE packet emitted to the workbench UI.
 type StreamEvent struct {
-	Type       string                `json:"type"`                 // "delta" | "tool_trace" | "vars_updated" | "chapter_rollup" | "usage" | "done" | "error"
-	Delta      string                `json:"delta,omitempty"`      // streamed text chunk
-	ToolName   string                `json:"toolName,omitempty"`   // "card_lore" | "update_vars" | "memory_store" | "recall_history"
-	ToolTitle  string                `json:"toolTitle,omitempty"`  // concise 1-line CC-Desktop pill label
-	ToolDetail string                `json:"toolDetail,omitempty"` // expandable body
-	VarsJSON   string                `json:"varsJson,omitempty"`   // updated session vars JSON
-	Chapter    *store.SessionChapter `json:"chapter,omitempty"`    // newly frozen chapter card
-	Turn       *store.Turn           `json:"turn,omitempty"`       // persisted assistant turn on "done"
-	PromptToks int                   `json:"promptTokens,omitempty"`
-	CachedToks int                   `json:"cachedTokens,omitempty"`
-	CacheRatio float64               `json:"cacheRatio,omitempty"`
-	Error      string                `json:"error,omitempty"`
+	Type        string                    `json:"type"`                 // "delta" | "tool_trace" | "vars_updated" | "chapter_rollup" | "usage" | "done" | "error"
+	Delta       string                    `json:"delta,omitempty"`      // streamed text chunk
+	ToolName    string                    `json:"toolName,omitempty"`   // "card_lore" | "update_vars" | "memory_store" | "recall_history"
+	ToolTitle   string                    `json:"toolTitle,omitempty"`  // concise 1-line CC-Desktop pill label
+	ToolDetail  string                    `json:"toolDetail,omitempty"` // expandable body
+	VarsJSON    string                    `json:"varsJson,omitempty"`   // updated session vars JSON
+	Chapter     *store.SessionChapter     `json:"chapter,omitempty"`    // newly frozen chapter card
+	Turn        *store.Turn               `json:"turn,omitempty"`       // persisted assistant turn on "done"
+	PromptToks  int                       `json:"promptTokens,omitempty"`
+	CachedToks  int                       `json:"cachedTokens,omitempty"`
+	CacheRatio  float64                   `json:"cacheRatio,omitempty"`
+	Error       string                    `json:"error,omitempty"`
+	ExtensionUI *pirpc.ExtensionUIRequest `json:"extensionUI,omitempty"`
 }
 
 // TraceRecord is stored inside Turn.StateJSON so collapsible CC-Desktop tool pills persist across reloads.
@@ -52,6 +54,14 @@ type Engine struct {
 	store      *store.Store
 	httpClient *http.Client
 	piClient   pirpc.Runtime
+
+	uiMu      sync.Mutex
+	uiPending map[string]pendingExtensionUI
+}
+
+type pendingExtensionUI struct {
+	sessionID string
+	ch        chan pirpc.ExtensionUIResponse
 }
 
 func NewEngine(st *store.Store) *Engine {
@@ -69,6 +79,7 @@ func NewEngine(st *store.Store) *Engine {
 			Timeout:   240 * time.Second,
 			Transport: tr,
 		},
+		uiPending: map[string]pendingExtensionUI{},
 	}
 }
 
@@ -84,6 +95,60 @@ func (e *Engine) SetRuntime(r pirpc.Runtime) {
 func (e *Engine) PiClient() *pirpc.Client {
 	c, _ := e.piClient.(*pirpc.Client)
 	return c
+}
+
+// RespondExtensionUI settles a pending dialog only if the request is still
+// active for the same session. Responses after switch/cancel/timeout are rejected.
+func (e *Engine) RespondExtensionUI(id, sessionID string, resp pirpc.ExtensionUIResponse) bool {
+	e.uiMu.Lock()
+	pending, ok := e.uiPending[id]
+	if !ok || (sessionID != "" && pending.sessionID != sessionID) {
+		e.uiMu.Unlock()
+		return false
+	}
+	delete(e.uiPending, id)
+	e.uiMu.Unlock()
+	select {
+	case pending.ch <- resp:
+		return true
+	default:
+		return false
+	}
+}
+
+func (e *Engine) waitExtensionUI(ctx context.Context, sessionID string, req pirpc.ExtensionUIRequest, emit func(StreamEvent)) (pirpc.ExtensionUIResponse, bool) {
+	if ctx.Err() != nil || req.ID == "" {
+		return pirpc.ExtensionUIResponse{Cancelled: true}, true
+	}
+	ch := make(chan pirpc.ExtensionUIResponse, 1)
+	e.uiMu.Lock()
+	if e.uiPending == nil {
+		e.uiPending = map[string]pendingExtensionUI{}
+	}
+	e.uiPending[req.ID] = pendingExtensionUI{sessionID: sessionID, ch: ch}
+	e.uiMu.Unlock()
+	defer func() {
+		e.uiMu.Lock()
+		if cur, ok := e.uiPending[req.ID]; ok && cur.ch == ch {
+			delete(e.uiPending, req.ID)
+		}
+		e.uiMu.Unlock()
+	}()
+	emit(StreamEvent{Type: "extension_ui", ExtensionUI: &req})
+	var timeout <-chan time.Time
+	if req.Timeout > 0 {
+		tm := time.NewTimer(time.Duration(req.Timeout) * time.Millisecond)
+		defer tm.Stop()
+		timeout = tm.C
+	}
+	select {
+	case resp := <-ch:
+		return resp, true
+	case <-ctx.Done():
+		return pirpc.ExtensionUIResponse{Cancelled: true}, true
+	case <-timeout:
+		return pirpc.ExtensionUIResponse{Cancelled: true}, true
+	}
 }
 
 func (e *Engine) UsePiRPC(cfg store.AppSettings) bool {

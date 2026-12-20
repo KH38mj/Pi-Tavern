@@ -366,6 +366,16 @@ func (e *Engine) runTurnViaPiRPC(
 				stateMu.Unlock()
 				emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
 			},
+			OnExtensionUIRequest: func(req pirpc.ExtensionUIRequest) (pirpc.ExtensionUIResponse, bool) {
+				if ctx.Err() != nil {
+					return pirpc.ExtensionUIResponse{Cancelled: true}, true
+				}
+				if !req.IsDialog() {
+					emit(StreamEvent{Type: "extension_ui", ExtensionUI: &req})
+					return pirpc.ExtensionUIResponse{}, true
+				}
+				return e.waitExtensionUI(ctx, sess.ID, req, emit)
+			},
 			OnReset: func() {
 				stateMu.Lock()
 				finalBuilder.Reset()
