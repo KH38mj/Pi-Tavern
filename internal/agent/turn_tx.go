@@ -10,6 +10,22 @@ import (
 	"github.com/pi-tavern/pi-tavern/internal/store"
 )
 
+type turnApprovalCheckKey struct{}
+
+// withTurnApprovalCheck attaches a live approval check shared by every tool
+// execution path and the final commit of one turn.
+func withTurnApprovalCheck(ctx context.Context, check func() error) context.Context {
+	return context.WithValue(ctx, turnApprovalCheckKey{}, check)
+}
+
+func checkTurnApproval(ctx context.Context) error {
+	check, _ := ctx.Value(turnApprovalCheckKey{}).(func() error)
+	if check == nil {
+		return nil
+	}
+	return check()
+}
+
 // executeTool wraps the legacy tool implementation with per-turn authorization,
 // durable call idempotency (runId+callId) and audit completion.
 func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *card.ParsedCard, allTurns []store.Turn, coldCutIdx int, currVarsJSON, lastUserMsg, userName string, tc toolCall, extraTools ...map[string]*presetToolRuntime) (string, TraceRecord, string) {
@@ -18,6 +34,11 @@ func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *
 		return e.executeToolInner(ctx, sessionID, cardID, pc, allTurns, coldCutIdx, currVarsJSON, lastUserMsg, userName, tc, extraTools...)
 	}
 	name := tc.Function.Name
+	if err := checkTurnApproval(ctx); err != nil {
+		_ = e.store.RevokeTurnTransaction(context.Background(), tx.RunID, "runtime resource approval revoked: "+err.Error())
+		out := "工具调用被拒绝: " + err.Error()
+		return out, TraceRecord{ToolName: name, Title: "工具调用被拒绝 · " + name, Detail: err.Error()}, ""
+	}
 	auth, err := e.store.AuthorizeTurnToolCall(ctx, tx, tc.ID, name, tc.Function.Arguments)
 	if err != nil {
 		out := "工具调用被拒绝: " + err.Error()

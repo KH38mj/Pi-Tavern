@@ -32,6 +32,9 @@ func (f *extensionUIFakeRuntime) ListModels(context.Context) ([]pirpc.ModelInfo,
 func (f *extensionUIFakeRuntime) SelectModel(context.Context, string) (string, error) {
 	return "qa/qa-model", nil
 }
+func (f *extensionUIFakeRuntime) CaptureResourceApproval() (*pirpc.ResourceApproval, error) {
+	return nil, nil
+}
 func (f *extensionUIFakeRuntime) Close()                      {}
 func (f *extensionUIFakeRuntime) Abort(context.Context) error { return nil }
 func (f *extensionUIFakeRuntime) RunTurn(ctx context.Context, req pirpc.TurnRequest) (pirpc.TurnResult, error) {

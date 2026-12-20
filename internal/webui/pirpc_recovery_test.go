@@ -31,6 +31,9 @@ func (f *truncatedRecoveryFakeRuntime) ListModels(context.Context) ([]pirpc.Mode
 func (f *truncatedRecoveryFakeRuntime) SelectModel(context.Context, string) (string, error) {
 	return "qa/qa-model", nil
 }
+func (f *truncatedRecoveryFakeRuntime) CaptureResourceApproval() (*pirpc.ResourceApproval, error) {
+	return nil, nil
+}
 func (f *truncatedRecoveryFakeRuntime) Close()                      {}
 func (f *truncatedRecoveryFakeRuntime) Abort(context.Context) error { return nil }
 func (f *truncatedRecoveryFakeRuntime) RunTurn(ctx context.Context, req pirpc.TurnRequest) (pirpc.TurnResult, error) {

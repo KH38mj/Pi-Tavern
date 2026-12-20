@@ -120,8 +120,8 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 				if (skill?.name && skill?.filePath) approvedSkillFiles.set(String(skill.name), String(skill.filePath));
 			}
 			if (cachedTurnCtx) {
-				const active = new Set<string>(pi.getActiveTools());
-				const hadPresetTool = active.has("preset_tool");
+				const currentTools = pi.getActiveTools();
+				const active = new Set<string>(currentTools);
 				if (cachedTurnCtx.active && cachedTurnCtx.hasPresetTools) {
 					active.add("preset_tool");
 				} else {
@@ -132,8 +132,10 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 				} else {
 					active.delete("skill_read");
 				}
-				if (skills.length > 0 || active.has("preset_tool") !== hadPresetTool || active.has("skill_read") !== (skills.length > 0)) {
-					pi.setActiveTools(Array.from(active));
+				const desired = Array.from(active);
+				const changed = desired.length !== currentTools.length || desired.some((name) => !currentTools.includes(name));
+				if (changed) {
+					pi.setActiveTools(desired);
 				}
 			}
 			if (cachedTurnCtx && cachedTurnCtx.active && typeof cachedTurnCtx.systemPrompt === "string") {

@@ -124,6 +124,11 @@ func (f *FakeRuntime) RunTurn(ctx context.Context, req TurnRequest) (TurnResult,
 	return scripted.Result, nil
 }
 
+// CaptureResourceApproval returns no approved resources for the fake runtime.
+func (f *FakeRuntime) CaptureResourceApproval() (*ResourceApproval, error) {
+	return nil, nil
+}
+
 func (f *FakeRuntime) Abort(ctx context.Context) error {
 	f.mu.Lock()
 	f.AbortCalls++

@@ -20,6 +20,7 @@ type Runtime interface {
 	ListModels(ctx context.Context) ([]ModelInfo, string, error)
 	SelectModel(ctx context.Context, spec string) (string, error)
 	RunTurn(ctx context.Context, req TurnRequest) (TurnResult, error)
+	CaptureResourceApproval() (*ResourceApproval, error)
 	Abort(ctx context.Context) error
 	Close()
 }

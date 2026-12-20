@@ -553,6 +553,15 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 		}
 	}()
 	txCtx := store.WithTurnTransaction(ctx, turnTx)
+	if usePi && e.piClient != nil {
+		approval, approvalErr := e.piClient.CaptureResourceApproval()
+		if approvalErr != nil {
+			return fmt.Errorf("读取运行时资源批准状态失败: %w", approvalErr)
+		}
+		if approval != nil {
+			txCtx = withTurnApprovalCheck(txCtx, approval.Revoked)
+		}
+	}
 	dynamicContextBlock, dynamicTitles := renderDynamicWorldInfoTail(parsedCard, wiRes, macroEnv, evalCtx)
 	if len(dynamicTitles) > 0 {
 		tr := TraceRecord{
@@ -974,6 +983,11 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 			PostWIStateJSON: nextWIStateJSON,
 		})
 		stateJSON = string(stateBytes)
+	}
+	if err := checkTurnApproval(txCtx); err != nil {
+		_ = e.store.RevokeTurnTransaction(context.Background(), turnTx.RunID, "runtime resource approval revoked: "+err.Error())
+		txActive = false
+		return fmt.Errorf("运行时资源批准已撤销: %w", err)
 	}
 	payload := store.TurnCommitPayload{
 		Content:         finalText,
