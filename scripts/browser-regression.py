@@ -137,6 +137,7 @@ fetch({json.dumps(base+'/api/sessions/vars')},{{method:'POST',mode:'no-cors',hea
 document.querySelector('#bridge').onclick=()=>replaceVariables({{stat_data:{{bridgeOk:true}}}});
 </script></body></html>
 ```'''
+                append(a, 'assistant', '文本围栏校验\n```text\n<!DOCTYPE html>\n<html><head><title>文本围栏卡片</title><style>/* comment */ .card { color: red; }</style></head><body><div class="card">TEXT_FENCE_LAYOUT_PROBE</div><script>document.title = "文本围栏卡片"</script></body></html>\n```')
                 append(a, 'assistant', 'Original reply marker\n' + hostile)
                 # A direct opaque-origin simple POST must not reach the JSON handler.
                 try:
@@ -159,16 +160,18 @@ document.querySelector('#bridge').onclick=()=>replaceVariables({{stat_data:{{bri
                 # Use actual sandbox frame executionContext via a click dispatched to the frame's button.
                 browser.call('Runtime.enable')
                 # A browser coordinate click is possible without accessing the opaque frame DOM.
-                box = browser.until("(()=>{const f=document.querySelector('.inline-iframe-embed');if(!f)return null;const r=f.getBoundingClientRect();return r.width&&r.height?{x:r.left+28,y:r.top+18}:null})()", 'inline frame mounted')
-                browser.js("document.querySelector('.inline-iframe-embed').scrollIntoView({block:'center'})")
+                box = browser.until("(()=>{const f=document.querySelector('iframe.inline-iframe-embed[title=\"Bridge fixture\"]');if(!f)return null;const r=f.getBoundingClientRect();return r.width&&r.height?{x:r.left+28,y:r.top+18}:null})()", 'inline frame mounted')
+                browser.js("document.querySelector('iframe.inline-iframe-embed[title=\"Bridge fixture\"]').scrollIntoView({block:'center'})")
                 time.sleep(.3)
-                box = browser.js("(()=>{const r=document.querySelector('.inline-iframe-embed').getBoundingClientRect();return {x:r.left+28,y:r.top+11}})()")
+                box = browser.js("(()=>{const r=document.querySelector('iframe.inline-iframe-embed[title=\"Bridge fixture\"]').getBoundingClientRect();return {x:r.left+28,y:r.top+11}})()")
                 for kind in ['mousePressed', 'mouseReleased']:
                     browser.call('Input.dispatchMouseEvent', type=kind, x=box['x'], y=box['y'], button='left', clickCount=1)
                 wait(lambda: json.loads(api(f'sessions/detail?id={a}')['session']['varsJson']).get('stat_data', {}).get('bridgeOk'), 'iframe bridge persisted variables')
                 assert not json.loads(api(f'sessions/detail?id={a}')['session']['varsJson']).get('directAttack')
-                assert browser.js("(()=>{try{return !document.querySelector('.inline-iframe-embed').contentWindow.document}catch(e){return true}})()")
+                assert browser.js("(()=>{try{return !document.querySelector('iframe.inline-iframe-embed[title=\"Bridge fixture\"]').contentWindow.document}catch(e){return true}})()")
                 print('PASS opaque iframe, same-session bridge and API rejection')
+                assert browser.js("(()=>{const list=document.querySelector('#messageList');const text=list.textContent;return !text.includes('```text') && !text.includes('CSS ERROR') && !text.includes('TEXT_FENCE_LAYOUT_PROBE') && !!list.querySelector('iframe.inline-iframe-embed[title=\"文本围栏卡片\"]')})()"), 'text-fenced HTML widget leaked into prose'
+                print('PASS text-fenced HTML widget sandboxed without CSS error')
                 browser.js("(()=>{const r=[...document.querySelectorAll('#messageList .msg-row')].find(r=>r.textContent.includes('Original reply marker'));r.querySelector('button[ type=button ]');[...r.querySelectorAll('button')].find(b=>b.textContent==='编辑').click()})()")
                 browser.until("document.activeElement?.classList.contains('turn-edit-area')", 'edit row focused')
                 browser.js("document.querySelector('#messageViewport').scrollTop=0")

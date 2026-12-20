@@ -771,10 +771,18 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         blocks.push({ idx, kind, html, title: extractBlockTitle(html, idx, kind === 'canvas' ? 'canvas' : 'inline') });
         return `\n[[PT_BLOCK_${idx}]]\n`;
       };
-      // Treat an explicit HTML code fence as one widget block, consuming its
-      // delimiters too; leaving ```html around the panel makes the chat look broken.
-      const fencedHtmlPattern = /(^|\n)([ \t]*)(```|~~~)[ \t]*(?:html|xhtml)[ \t]*\r?\n([\s\S]*?)\r?\n\2\3(?=[ \t]*(?:\r?\n|$))/gi;
-      text = text.replace(fencedHtmlPattern, (_whole, prefix, _indent, _fence, fencedHtml) => `${prefix}${pushBlock(fencedHtml)}`);
+      // Treat HTML code fences as widget blocks, consuming their delimiters too;
+      // leaving the fence around the panel makes the chat look broken. Card
+      // frontends (TavernHelper-style) also wrap full HTML documents in
+      // ```text fences, so accept any fence whose body is an HTML document.
+      const fencedBlockPattern = /(^|\n)([ \t]*)(```|~~~)([^\n]*)\r?\n([\s\S]*?)\r?\n\2\3(?=[ \t]*(?:\r?\n|$))/gi;
+      text = text.replace(fencedBlockPattern, (whole, prefix, _indent, _fence, info, body) => {
+        const lang = String(info ?? '').trim().toLowerCase();
+        const explicitHtml = /^(?:html|xhtml)\b/.test(lang);
+        const htmlDocument = /<!doctype\s+html\b/i.test(body) || /^\s*<html(?:\s|>)/i.test(body);
+        if (!explicitHtml && !htmlDocument) return whole;
+        return `${prefix}${pushBlock(body)}`;
+      });
       const fullPattern = /(?:<!doctype\s+html\b[^>]*>[\s\S]*?|<html\b[^>]*>)[\s\S]*?<\/html\s*>/gi;
       text = text.replace(fullPattern, whole => pushBlock(whole));
       return { text: text.trim(), blocks };
