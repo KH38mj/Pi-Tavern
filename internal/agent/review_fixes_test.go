@@ -413,3 +413,45 @@ func TestReviewManagedPiResolvesOpaqueModelKey(t *testing.T) {
 		t.Fatalf("legacy explicit provider/model changed: %v", gotModels)
 	}
 }
+
+func TestReviewChatFinishReasonFailureNotOverwrittenByLaterStop(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			name: "length-then-stop",
+			body: "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n" +
+				"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n" +
+				"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" +
+				"data: [DONE]\n\n",
+			want: "length",
+		},
+		{
+			name: "content-filter-then-stop",
+			body: "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"content_filter\"}]}\n\n" +
+				"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" +
+				"data: [DONE]\n\n",
+			want: "content_filter",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, tc.body)
+			}))
+			defer upstream.Close()
+			e := &Engine{httpClient: &http.Client{}}
+			cfg := store.DefaultAppSettings()
+			cfg.BaseURL = upstream.URL + "/v1"
+			cfg.APIKey = "fixture"
+			var got strings.Builder
+			_, _, _, err := e.streamOpenAIOnce(context.Background(), cfg, "sample", []chatMsg{{Role: "user", Content: "hi"}}, false, func(s string) { got.WriteString(s) }, nil)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected terminal failure %q preserved, got err=%v", tc.want, err)
+			}
+		})
+	}
+}

@@ -2113,8 +2113,17 @@ func (e *Engine) streamOpenAIOnce(
 		if len(chunk.Choices) == 0 {
 			continue
 		}
-		if chunk.Choices[0].FinishReason != nil && strings.TrimSpace(*chunk.Choices[0].FinishReason) != "" {
-			finishReason = strings.TrimSpace(*chunk.Choices[0].FinishReason)
+		if chunk.Choices[0].FinishReason != nil {
+			if fr := strings.TrimSpace(*chunk.Choices[0].FinishReason); fr != "" {
+				// Some upstreams append a later stop chunk after an explicit
+				// truncation/failure terminal. Failure must win over success;
+				// an already-recorded failure must never be overwritten by stop.
+				if finishReason == "" {
+					finishReason = fr
+				} else if validateChatCompletionFinishReason(finishReason) == nil && validateChatCompletionFinishReason(fr) != nil {
+					finishReason = fr
+				}
+			}
 		}
 		d := chunk.Choices[0].Delta
 		if d.Content != "" {
