@@ -270,15 +270,16 @@ type Client struct {
 	policyMu     sync.RWMutex
 	sourcePolicy SourcePolicy
 
-	procMu      sync.Mutex
-	runMu       sync.Mutex // serializes full turns on the shared RPC process
-	cmd         *exec.Cmd
-	stdin       io.WriteCloser
-	procDone    chan struct{}
-	pendingMu   sync.Mutex
-	pendingResp map[string]chan rpcResponse
-	reqSeq      atomic.Int64
-	lastErr     string
+	procMu          sync.Mutex
+	runMu           sync.Mutex // serializes full turns on the shared RPC process
+	cmd             *exec.Cmd
+	stdin           io.WriteCloser
+	procDone        chan struct{}
+	procFingerprint string
+	pendingMu       sync.Mutex
+	pendingResp     map[string]chan rpcResponse
+	reqSeq          atomic.Int64
+	lastErr         string
 }
 
 type rpcResponse struct {
@@ -596,10 +597,14 @@ func (c *Client) SetSourcePolicy(policy SourcePolicy) {
 	stdin := c.stdin
 	cmd := c.cmd
 	done := c.procDone
+	c.cmd = nil
+	c.stdin = nil
+	c.procDone = nil
+	c.procFingerprint = ""
+	c.procMu.Unlock()
 	if stdin != nil {
 		_ = stdin.Close()
 	}
-	c.procMu.Unlock()
 	if done != nil {
 		select {
 		case <-done:
@@ -615,16 +620,65 @@ func (c *Client) SetSourcePolicy(policy SourcePolicy) {
 	} else if cmd != nil {
 		_ = terminateProcessTree(cmd)
 	}
-	c.procMu.Lock()
-	if c.cmd == cmd {
-		c.cmd = nil
-		c.stdin = nil
-		c.procDone = nil
+	c.failPendingResponses("pi rpc process restarted: runtime source policy changed")
+}
+
+func (c *Client) failPendingResponses(message string) {
+	c.pendingMu.Lock()
+	for id, ch := range c.pendingResp {
+		select {
+		case ch <- rpcResponse{ID: id, Type: "response", Success: false, Error: message}:
+		default:
+		}
+		delete(c.pendingResp, id)
 	}
+	c.pendingMu.Unlock()
+}
+
+// ensureFreshProcess stops a running Pi instance when the host-approved
+// resource manifest/MCP/provider files changed since launch. Revocation and
+// reuse callers therefore never keep talking to a stale process.
+func (c *Client) ensureFreshProcess() {
+	src, err := c.resolveSource()
+	if err != nil {
+		return
+	}
+	agentDir := c.refreshAgentDir(src)
+	fp := runtimeFingerprint(agentDir, src, c.extPath)
+	c.procMu.Lock()
+	if c.cmd == nil || c.stdin == nil || c.procFingerprint == fp {
+		c.procMu.Unlock()
+		return
+	}
+	cmd, stdin, done := c.cmd, c.stdin, c.procDone
+	c.cmd = nil
+	c.stdin = nil
+	c.procDone = nil
+	c.procFingerprint = ""
 	c.procMu.Unlock()
+	if stdin != nil {
+		_ = stdin.Close()
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			if cmd != nil {
+				_ = terminateProcessTree(cmd)
+			}
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+			}
+		}
+	} else if cmd != nil {
+		_ = terminateProcessTree(cmd)
+	}
+	c.failPendingResponses("pi rpc process restarted: runtime resources changed")
 }
 
 func (c *Client) GetStatus(ctx context.Context) Status {
+	c.ensureFreshProcess()
 	src, err := c.resolveSource()
 	agentDir := c.refreshAgentDir(src)
 	st := Status{
@@ -701,6 +755,7 @@ func (c *Client) ensureProcessLocked() error {
 		c.lastErr = err.Error()
 		return err
 	}
+	fingerprint := runtimeFingerprint(agentDir, src, c.extPath)
 	args := buildRPCArgsWithResources(src, c.extPath, resources)
 	cmdEnv, err := prepareChildEnv(c.dataDir, src, agentDir, c.bridgeURL, c.bridgeToken)
 	if err != nil {
@@ -732,6 +787,7 @@ func (c *Client) ensureProcessLocked() error {
 	c.cmd = cmd
 	c.stdin = stdin
 	c.procDone = done
+	c.procFingerprint = fingerprint
 	c.lastErr = ""
 
 	go c.readLoop(stdout, cmd, stderrBuf, done)
@@ -778,6 +834,8 @@ func (c *Client) readLoop(stdout io.Reader, cmd *exec.Cmd, stderrBuf *boundedBuf
 	if c.cmd == cmd {
 		c.cmd = nil
 		c.stdin = nil
+		c.procDone = nil
+		c.procFingerprint = ""
 		if errText != "" {
 			c.lastErr = errText
 		}
@@ -1225,6 +1283,7 @@ func (c *Client) dispatchLine(raw []byte) {
 }
 
 func (c *Client) sendCmd(ctx context.Context, payload map[string]any) (rpcResponse, error) {
+	c.ensureFreshProcess()
 	c.procMu.Lock()
 	if err := c.ensureProcessLocked(); err != nil {
 		c.procMu.Unlock()

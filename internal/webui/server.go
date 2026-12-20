@@ -42,22 +42,46 @@ type Options struct {
 	PiRuntime pirpc.Runtime
 }
 
-// provisionPiModelsFromSettings bootstraps the isolated bundled Pi models.json
-// from the provider settings entered in the tavern. Existing files are never
-// overwritten, so advanced users can keep hand-authored provider profiles.
+type piModelsManagedState struct {
+	Version int    `json:"version"`
+	Managed bool   `json:"managed"`
+	SHA256  string `json:"sha256"`
+}
+
+// provisionPiModelsFromSettings is the legacy provisioning entrypoint retained
+// for callers/tests: it bootstraps a missing managed config and never overwrites
+// a hand-authored file.
 func provisionPiModelsFromSettings(dataDir string, cfg store.AppSettings) error {
-	if strings.TrimSpace(dataDir) == "" {
-		return nil
+	_, _, _, err := syncManagedPiModels(dataDir, cfg)
+	return err
+}
+
+func piModelsStatePath(dataDir string) string {
+	return filepath.Join(dataDir, "pi-models-managed.json")
+}
+
+func modelsSHA256(raw []byte) string {
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func readPiModelsManagedState(dataDir string) (piModelsManagedState, bool) {
+	raw, err := os.ReadFile(piModelsStatePath(dataDir))
+	if err != nil {
+		return piModelsManagedState{}, false
 	}
-	piDir := filepath.Join(dataDir, "pi")
-	modelsPath := filepath.Join(piDir, "models.json")
-	if _, err := os.Stat(modelsPath); err == nil {
-		return nil // preserve existing user/advanced config
+	var st piModelsManagedState
+	if json.Unmarshal(raw, &st) != nil || !st.Managed || st.SHA256 == "" {
+		return piModelsManagedState{}, false
 	}
+	return st, true
+}
+
+func buildPiModelsJSON(cfg store.AppSettings) ([]byte, bool) {
 	baseURL := strings.TrimSpace(cfg.BaseURL)
 	defaultModel := strings.TrimSpace(cfg.DefaultModel)
 	if baseURL == "" || defaultModel == "" {
-		return nil
+		return nil, false
 	}
 	api := "openai-completions"
 	if strings.EqualFold(strings.TrimSpace(cfg.ProviderType), "gemini") {
@@ -112,14 +136,77 @@ func provisionPiModelsFromSettings(dataDir string, cfg store.AppSettings) error 
 			addModel(pr, id)
 		}
 	}
-	if err := os.MkdirAll(piDir, 0o755); err != nil {
-		return err
-	}
 	raw, err := json.Marshal(map[string]any{"providers": providers})
 	if err != nil {
-		return err
+		return nil, false
 	}
-	return os.WriteFile(modelsPath, raw, 0o600)
+	return raw, true
+}
+
+// inspectPiModelsConfig classifies the isolated Pi models.json without writing:
+// "missing", "managed" (created/owned by tavern and unchanged since last sync),
+// or "manual" (hand-authored or edited outside the tavern).
+func inspectPiModelsConfig(dataDir string) string {
+	if strings.TrimSpace(dataDir) == "" {
+		return "missing"
+	}
+	raw, err := os.ReadFile(filepath.Join(dataDir, "pi", "models.json"))
+	if err != nil {
+		return "missing"
+	}
+	st, ok := readPiModelsManagedState(dataDir)
+	if ok && st.SHA256 == modelsSHA256(raw) {
+		return "managed"
+	}
+	return "manual"
+}
+
+// syncManagedPiModels is called only from explicit settings saves. It never
+// overwrites a hand-authored file; a managed file is updated in place when the
+// provider URL/key/model list changes so the running Pi instance must reload.
+func syncManagedPiModels(dataDir string, cfg store.AppSettings) (kind string, updated bool, notice string, err error) {
+	if strings.TrimSpace(dataDir) == "" {
+		return "missing", false, "", nil
+	}
+	kind = inspectPiModelsConfig(dataDir)
+	if kind == "manual" {
+		return "manual", false, "检测到手工维护的 Pi models.json，已保留原文件未自动覆盖；如需让设置生效请手动更新其中的模型地址或密钥。", nil
+	}
+	desired, ok := buildPiModelsJSON(cfg)
+	modelsPath := filepath.Join(dataDir, "pi", "models.json")
+	if !ok {
+		if kind == "managed" {
+			empty := []byte(`{"providers":{}}`)
+			if existing, readErr := os.ReadFile(modelsPath); readErr == nil && string(existing) == string(empty) {
+				return "managed", false, "", nil
+			}
+			if err = os.WriteFile(modelsPath, empty, 0o600); err != nil {
+				return kind, false, "", err
+			}
+			stateRaw, _ := json.Marshal(piModelsManagedState{Version: 1, Managed: true, SHA256: modelsSHA256(empty)})
+			if err = os.WriteFile(piModelsStatePath(dataDir), stateRaw, 0o600); err != nil {
+				return "managed", true, "", err
+			}
+			return "managed", true, "", nil
+		}
+		return kind, false, "", nil
+	}
+	if kind == "managed" {
+		if existing, readErr := os.ReadFile(modelsPath); readErr == nil && string(existing) == string(desired) {
+			return "managed", false, "", nil
+		}
+	}
+	if err = os.MkdirAll(filepath.Join(dataDir, "pi"), 0o755); err != nil {
+		return kind, false, "", err
+	}
+	if err = os.WriteFile(modelsPath, desired, 0o600); err != nil {
+		return kind, false, "", err
+	}
+	stateRaw, _ := json.Marshal(piModelsManagedState{Version: 1, Managed: true, SHA256: modelsSHA256(desired)})
+	if err = os.WriteFile(piModelsStatePath(dataDir), stateRaw, 0o600); err != nil {
+		return "managed", true, "", err
+	}
+	return "managed", true, "", nil
 }
 
 func newShortID() string {
@@ -518,13 +605,19 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "本机 Pi RPC 未初始化"})
 			return
 		}
-		if cfg, err := st.GetSettings(r.Context(), true); err == nil && eng.UsePiRPC(cfg) && piCli.GetStatus(r.Context()).Available {
-			_ = provisionPiModelsFromSettings(opts.DataDir, cfg)
+		var models []pirpc.ModelInfo
+		activeModel := ""
+		var err error
+		piMode := false
+		if cfg, cErr := st.GetSettings(r.Context(), true); cErr == nil {
+			piMode = eng.UsePiRPC(cfg)
 		}
-		models, activeModel, err := piCli.ListModels(r.Context())
-		if err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
-			return
+		if piMode {
+			models, activeModel, err = piCli.ListModels(r.Context())
+			if err != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+				return
+			}
 		}
 		stInfo := piCli.GetStatus(r.Context())
 		if activeModel != "" {
@@ -535,10 +628,11 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			flat = append(flat, m.ID)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"piModels":    models,
-			"models":      flat,
-			"activeModel": activeModel,
-			"pi":          stInfo,
+			"piModels":       models,
+			"models":         flat,
+			"activeModel":    activeModel,
+			"pi":             stInfo,
+			"piModelsConfig": inspectPiModelsConfig(opts.DataDir),
 		})
 	})
 
@@ -563,6 +657,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			"settings":             cfg,
 			"effectiveRuntimeMode": eff,
 			"pi":                   status,
+			"piModelsConfig":       inspectPiModelsConfig(opts.DataDir),
 		})
 	})
 
@@ -579,15 +674,18 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		}
 		applyRuntimePolicy(saved)
 		eff := "direct"
+		piModelsConfig := inspectPiModelsConfig(opts.DataDir)
+		piModelsUpdated := false
+		piModelsNotice := ""
 		if eng.UsePiRPC(saved) {
 			eff = "pi_rpc"
-			if piCli != nil && piCli.GetStatus(r.Context()).Available {
-				full, _ := st.GetSettings(r.Context(), true)
-				if pErr := provisionPiModelsFromSettings(opts.DataDir, full); pErr != nil {
-					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "写入隔离 Pi 配置失败: " + pErr.Error()})
-					return
-				}
+			full, _ := st.GetSettings(r.Context(), true)
+			kind, updated, notice, pErr := syncManagedPiModels(opts.DataDir, full)
+			if pErr != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "写入隔离 Pi 配置失败: " + pErr.Error()})
+				return
 			}
+			piModelsConfig, piModelsUpdated, piModelsNotice = kind, updated, notice
 		}
 		var status any
 		if piCli != nil {
@@ -597,6 +695,9 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			"settings":             saved,
 			"effectiveRuntimeMode": eff,
 			"pi":                   status,
+			"piModelsConfig":       piModelsConfig,
+			"piModelsUpdated":      piModelsUpdated,
+			"piModelsNotice":       piModelsNotice,
 		})
 	})
 
@@ -1309,7 +1410,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 				limit = parsed
 			}
 		}
-		items, err := st.SearchMemories(r.Context(), sess.CardID, strings.TrimSpace(r.URL.Query().Get("query")), limit)
+		items, err := st.SearchMemoriesVisible(r.Context(), sess.CardID, sess.ID, strings.TrimSpace(r.URL.Query().Get("query")), limit)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
@@ -1333,7 +1434,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "临时无痕会话不写入长期记忆库"})
 			return
 		}
-		deleted, err := st.DeleteMemory(r.Context(), sess.CardID, id)
+		deleted, err := st.DeleteMemoryForSession(r.Context(), sess.CardID, sess.ID, id)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return

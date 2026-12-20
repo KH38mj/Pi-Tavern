@@ -35,7 +35,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
     let loreOverrides = {}, loreModeFilter = 'all', inspectorSubTab = 'lore', expandedLoreKeys = new Set();
     let sessionChapters = [], expandedChapterIds = new Set(), rollupBusy = false;
     let longTermMemories = [], varsLedger = [], ledgerRefreshSeq = 0;
-    let piModels = [], piStatus = null, effectiveRuntimeMode = 'direct', selectedRuntimeMode = '';
+    let piModels = [], piStatus = null, piModelsConfig = 'missing', effectiveRuntimeMode = 'direct', selectedRuntimeMode = '';
     let personas = [], editingPersonaId = '', editingPersonaAvatar = '', effectivePersona = null;
     let worldbooks = [], externalEntries = [], pendingImages = [];
 
@@ -2352,7 +2352,17 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       $('btnModePiRpc')?.classList.toggle('is-active', mode === 'pi_rpc');
       $('btnModeDirect')?.classList.toggle('is-active', mode !== 'pi_rpc');
       if ($('piRpcPanel')) $('piRpcPanel').hidden = mode !== 'pi_rpc';
-      if ($('directEndpointSection')) $('directEndpointSection').hidden = mode === 'pi_rpc';
+      // Keep endpoint/model source fields visible in Pi mode so a fresh install
+      // can finish first-time configuration through the real UI.
+      if ($('directEndpointSection')) $('directEndpointSection').hidden = false;
+      const modelsBadge = $('piModelsConfigBadge');
+      if (modelsBadge) {
+        modelsBadge.textContent = piModelsConfig === 'managed'
+          ? '模型配置：由本应用受管（设置变更时自动更新）'
+          : piModelsConfig === 'manual'
+            ? '模型配置：手工维护（保存设置时不会覆盖）'
+            : '模型配置：尚未建立（保存设置后自动创建）';
+      }
 
       const dot = $('piHealthDot');
       const detailEl = $('piRpcDetailText');
@@ -2388,6 +2398,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         const res = await api('pi/models');
         piModels = Array.isArray(res.piModels) ? res.piModels : [];
         if (res.pi) piStatus = res.pi;
+        if (res.piModelsConfig) piModelsConfig = res.piModelsConfig;
         const profileIds = new Set(piModels.filter(m => m.source === 'profile').map(m => m.id));
         const savedModel = settings?.defaultModel || '';
         const savedIsProfile = !profileIds.size || profileIds.has(savedModel);
@@ -2580,6 +2591,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       effectiveRuntimeMode = res.effectiveRuntimeMode || settings.runtimeMode || 'direct';
       selectedRuntimeMode = effectiveRuntimeMode;
       if (res.pi) piStatus = res.pi;
+      if (res.piModelsConfig) piModelsConfig = res.piModelsConfig;
       presets = pres.presets || [];
       populateModelSelects(settings.models, settings.defaultModel);
       syncPiRuntimeUI();
@@ -2612,12 +2624,25 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
     }
     async function fetchUpstreamModels() {
       $('settingsStatusText').textContent = '正在拉取模型列表…';
-      const res = await api('settings/models', {
+      const payload = {
         runtimeMode: selectedRuntimeMode || effectiveRuntimeMode,
         providerType: $('cfgProviderType').value,
         baseUrl: $('cfgBaseUrl').value.trim(),
         apiKey: $('cfgApiKey').value.trim()
-      });
+      };
+      let res = null;
+      // In Pi mode, first-time configuration needs the upstream model list before
+      // an isolated Pi models.json exists; probe the entered endpoint directly.
+      if (payload.runtimeMode === 'pi_rpc' && payload.baseUrl) {
+        try {
+          res = await api('settings/models', { ...payload, runtimeMode: 'direct' });
+        } catch (_) {
+          res = null;
+        }
+      }
+      if (!res || !(res.models?.length)) {
+        res = await api('settings/models', payload);
+      }
       if (Array.isArray(res.piModels) && res.piModels.length) piModels = res.piModels;
       populateModelSelects(res.models, $('cfgDefaultModel').value || res.activeModel);
       syncPiRuntimeUI();
@@ -2652,9 +2677,18 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       effectiveRuntimeMode = res.effectiveRuntimeMode || payload.runtimeMode;
       selectedRuntimeMode = effectiveRuntimeMode;
       if (res.pi) piStatus = res.pi;
+      if (res.piModelsConfig) piModelsConfig = res.piModelsConfig;
+      if (effectiveRuntimeMode === 'pi_rpc') {
+        await syncPiModelsNow(true);
+        if (res.piModelsConfig) piModelsConfig = res.piModelsConfig;
+      }
       populateModelSelects(settings.models, settings.defaultModel);
       syncPiRuntimeUI();
       refreshActiveTurnRegexRendering();
+      if (res.piModelsNotice) {
+        $('settingsStatusText').textContent = res.piModelsNotice;
+        return;
+      }
       $('settingsStatusText').textContent = '设置已保存';
       setTimeout(closeSettings, 350);
     }
