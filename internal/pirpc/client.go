@@ -330,7 +330,7 @@ func (c *Client) startBridgeHTTP() error {
 
 	mux.HandleFunc("/tool/update_vars", authWrap(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Updates map[string]any `json:"updates"`
+			Patch map[string]any `json:"patch"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		c.turnMu.RLock()
@@ -340,7 +340,7 @@ func (c *Client) startBridgeHTTP() error {
 			_ = json.NewEncoder(w).Encode(map[string]any{"result": "{}"})
 			return
 		}
-		out, err := fn(body.Updates)
+		out, err := fn(body.Patch)
 		if err != nil {
 			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: " + err.Error(), "isError": true})
 			return
