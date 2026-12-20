@@ -123,6 +123,17 @@ def main():
                 def append(sid, role, content):
                     api('sessions/turn', {'sessionId': sid, 'role': role, 'content': content})
                 append(b, 'assistant', 'SESSION_B_ONLY')
+                three_block = '''```html
+<html><head><title>Three 探针</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://unpkg.com/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+</head><body><div id="three-probe">pending</div><script>
+const el=document.getElementById('three-probe');
+if(typeof THREE==='undefined'||typeof THREE.OrbitControls==='undefined'){el.textContent='THREE_MISSING';}
+else{try{const scene=new THREE.Scene();const cam=new THREE.PerspectiveCamera(60,1,1,10);const r=new THREE.WebGLRenderer({alpha:true});const c=new THREE.OrbitControls(cam,r.domElement);el.textContent='THREE_RENDER_OK';}catch(e){el.textContent='THREE_ERR '+e.message;}}
+</script></body></html>
+```'''
+                append(b, 'assistant', three_block)
                 panel = lambda title: f'```html\n<html><head><title>{title}</title></head><body><div class="phone">{title}</div></body></html>\n```'
                 append(a, 'assistant', panel('Old canvas fixture'))
                 for i in range(100):
@@ -217,6 +228,10 @@ sendTavernMessage('INLINE_SEND_SHOULD_NOT_APPEAR').catch(()=>{{}});
                 time.sleep(.4)
                 assert browser.js("document.querySelector('#messageList').textContent.includes('SESSION_B_ONLY') && !document.querySelector('#messageList').textContent.includes('OLD_SESSION_RACE_MARKER')")
                 print('PASS completion cannot overwrite another session')
+                three_srcdoc = browser.until("(()=>{const f=document.querySelector('iframe.inline-iframe-embed[title=\"Three 探针\"]');return f?f.srcdoc:null})()", 'three probe frame mounted')
+                assert '/vendor/three.r128.min.js' in three_srcdoc and '/vendor/three.r128.OrbitControls.js' in three_srcdoc, 'three.js CDN URLs not rewritten to local vendor'
+                assert 'src="https://' not in three_srcdoc and "src='https://" not in three_srcdoc, 'three.js still references external CDN'
+                print('PASS three.js r128 + OrbitControls rewritten to local vendor')
                 for width, height in [(1024, 768), (390, 844)]:
                     browser.call('Emulation.setDeviceMetricsOverride', width=width, height=height, deviceScaleFactor=1, mobile=width<500)
                     browser.until("document.querySelector('#messageViewport').clientWidth > 150 && document.documentElement.scrollWidth <= innerWidth+1 && document.querySelector('#composerInput').getBoundingClientRect().width > 100", f'{width}px layout')

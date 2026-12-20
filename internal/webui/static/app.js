@@ -807,7 +807,9 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       [/https?:\/\/[^'"\s)]*MagVarUpdate[^'"\s)]*bundle(?:\.min)?\.js/gi, '/vendor/mvu-bundle-shim.js'],
       [/https?:\/\/[^'"\s)]*mvu_zod(?:\.min)?\.js/gi, '/vendor/mvu_zod.js'],
       [/https?:\/\/[^'"\s)]*(?:自动关闭前端卡不兼容选项|%E8%87%AA%E5%8A%A8%E5%85%B3%E9%97%AD%E5%89%8D%E7%AB%AF%E5%8D%A1%E4%B8%8D%E5%85%BC%E5%AE%B9%E9%80%89%E9%A1%B9)[^'"\s)]*/g, '/vendor/tavhelper-auto-frontend-options.js'],
-      [/https?:\/\/[^'"\s)]*(?:自动开启角色卡局部正则|%E8%87%AA%E5%8A%A8%E5%BC%80%E5%90%AF%E8%A7%92%E8%89%B2%E5%8D%A1%E5%B1%80%E9%83%A8%E6%AD%A3%E5%88%99)[^'"\s)]*/g, '/vendor/tavhelper-auto-char-regex.js']
+      [/https?:\/\/[^'"\s)]*(?:自动开启角色卡局部正则|%E8%87%AA%E5%8A%A8%E5%BC%80%E5%90%AF%E8%A7%92%E8%89%B2%E5%8D%A1%E5%B1%80%E9%83%A8%E6%AD%A3%E5%88%99)[^'"\s)]*/g, '/vendor/tavhelper-auto-char-regex.js'],
+      [/https?:\/\/[^'"\s)]*three(?:\.js)?[@/][^'"\s)]*\/three(?:\.min)?\.js/gi, '/vendor/three.r128.min.js'],
+      [/https?:\/\/[^'"\s)]*three(?:\.js)?[@/][^'"\s)]*\/OrbitControls(?:\.min)?\.js/gi, '/vendor/three.r128.OrbitControls.js']
     ];
     function rewriteCardCDNImports(text) {
       let out = String(text ?? '');
