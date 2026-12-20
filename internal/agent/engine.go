@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	neturl "net/url"
+	"os"
 	"regexp"
 	"sort"
 	"strings"
@@ -89,6 +90,12 @@ func (e *Engine) UsePiRPC(cfg store.AppSettings) bool {
 	case "pi_rpc":
 		return true
 	default:
+		// An explicitly configured bundled runtime is a source selection, not a
+		// reason to silently fall back to direct/personal Pi when its manifest is
+		// missing or corrupted. The explicit "direct" mode above still wins.
+		if strings.TrimSpace(os.Getenv(pirpc.EnvPiRuntimeDir)) != "" {
+			return true
+		}
 		_, _, _, err := pirpc.DiscoverPiCommand()
 		return err == nil
 	}

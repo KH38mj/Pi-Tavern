@@ -15,7 +15,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -138,6 +137,9 @@ type Status struct {
 	Running      bool   `json:"running"`
 	AgentDir     string `json:"agentDir"`
 	Launcher     string `json:"launcher"`
+	Source       string `json:"source,omitempty"`
+	Version      string `json:"version,omitempty"`
+	NodeVersion  string `json:"nodeVersion,omitempty"`
 	ActiveModel  string `json:"activeModel,omitempty"`
 	ErrorMessage string `json:"error,omitempty"`
 }
@@ -195,6 +197,7 @@ type Client struct {
 	runMu       sync.Mutex // serializes full turns on the shared RPC process
 	cmd         *exec.Cmd
 	stdin       io.WriteCloser
+	procDone    chan struct{}
 	pendingMu   sync.Mutex
 	pendingResp map[string]chan rpcResponse
 	reqSeq      atomic.Int64
@@ -232,10 +235,11 @@ func NewClient(dataDir string) (*Client, error) {
 
 	tokBytes := make([]byte, 16)
 	_, _ = rand.Read(tokBytes)
+	source, _ := ResolvePiSource()
 	c := &Client{
 		dataDir:     dataDir,
 		extPath:     extPath,
-		agentDir:    resolvePiAgentDir(),
+		agentDir:    resolvePiAgentDir(dataDir, source),
 		bridgeToken: hex.EncodeToString(tokBytes),
 		pendingResp: make(map[string]chan rpcResponse),
 	}
@@ -245,9 +249,12 @@ func NewClient(dataDir string) (*Client, error) {
 	return c, nil
 }
 
-func resolvePiAgentDir() string {
+func resolvePiAgentDir(dataDir string, source PiSource) string {
 	if env := strings.TrimSpace(os.Getenv("PI_CODING_AGENT_DIR")); env != "" {
 		return env
+	}
+	if source.Kind == "bundled" || strings.TrimSpace(os.Getenv(EnvPiRuntimeDir)) != "" {
+		return filepath.Join(dataDir, "pi")
 	}
 	home, _ := os.UserHomeDir()
 	if home != "" {
@@ -256,39 +263,15 @@ func resolvePiAgentDir() string {
 	return ""
 }
 
-// DiscoverPiCommand finds the cleanest way to invoke the user's installed `pi` CLI
-// without spawning an extra cmd.exe console window on Windows.
+// DiscoverPiCommand finds the selected Pi launcher without spawning an extra
+// cmd.exe console window on Windows. Bundled runtime selection is explicit via
+// PI_TAVERN_PI_RUNTIME and never falls back to personal Pi on validation error.
 func DiscoverPiCommand() (bin string, baseArgs []string, display string, err error) {
-	if envBin := strings.TrimSpace(os.Getenv("PI_TAVERN_PI_BIN")); envBin != "" {
-		return envBin, nil, envBin, nil
+	src, err := ResolvePiSource()
+	if err != nil {
+		return "", nil, "", err
 	}
-	// Prefer `node <global npm>/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js` on Windows
-	if nodePath, nErr := exec.LookPath("node"); nErr == nil {
-		var candidates []string
-		if appData := os.Getenv("APPDATA"); appData != "" {
-			candidates = append(candidates, filepath.Join(appData, "npm", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js"))
-		}
-		if home, hErr := os.UserHomeDir(); hErr == nil && home != "" {
-			candidates = append(candidates,
-				filepath.Join(home, "AppData", "Roaming", "npm", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js"),
-				filepath.Join(home, ".npm-global", "lib", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js"),
-			)
-		}
-		for _, cliJS := range candidates {
-			if st, sErr := os.Stat(cliJS); sErr == nil && !st.IsDir() {
-				return nodePath, []string{cliJS}, "node " + cliJS, nil
-			}
-		}
-	}
-	if runtime.GOOS == "windows" {
-		if p, lErr := exec.LookPath("pi.cmd"); lErr == nil {
-			return p, nil, p, nil
-		}
-	}
-	if p, lErr := exec.LookPath("pi"); lErr == nil {
-		return p, nil, p, nil
-	}
-	return "", nil, "", errors.New("未检测到本机安装的 pi CLI（@earendil-works/pi-coding-agent）")
+	return src.Bin, src.BaseArgs, src.Display, nil
 }
 
 func (c *Client) startBridgeHTTP() error {
@@ -431,13 +414,34 @@ func (c *Client) startBridgeHTTP() error {
 
 func (c *Client) Close() {
 	c.procMu.Lock()
-	if c.stdin != nil {
-		_ = c.stdin.Close()
-		c.stdin = nil
+	stdin := c.stdin
+	cmd := c.cmd
+	done := c.procDone
+	if stdin != nil {
+		_ = stdin.Close()
 	}
-	if c.cmd != nil && c.cmd.Process != nil {
-		_ = c.cmd.Process.Kill()
+	c.procMu.Unlock()
+
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			if cmd != nil {
+				_ = terminateProcessTree(cmd)
+			}
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+			}
+		}
+	} else if cmd != nil {
+		_ = terminateProcessTree(cmd)
+	}
+	c.procMu.Lock()
+	if c.cmd == cmd {
 		c.cmd = nil
+		c.stdin = nil
+		c.procDone = nil
 	}
 	c.procMu.Unlock()
 	if c.bridgeSrv != nil {
@@ -446,16 +450,19 @@ func (c *Client) Close() {
 }
 
 func (c *Client) GetStatus(ctx context.Context) Status {
-	_, _, display, err := DiscoverPiCommand()
+	src, err := ResolvePiSource()
 	st := Status{
-		Available: err == nil,
-		AgentDir:  c.agentDir,
-		Launcher:  display,
+		Available:   err == nil,
+		AgentDir:    c.agentDir,
+		Source:      src.Kind,
+		Version:     src.PiVersion,
+		NodeVersion: src.NodeVersion,
 	}
 	if err != nil {
 		st.ErrorMessage = err.Error()
 		return st
 	}
+	st.Launcher = src.Display
 	c.procMu.Lock()
 	running := c.cmd != nil && c.stdin != nil
 	lastErr := c.lastErr
@@ -465,7 +472,9 @@ func (c *Client) GetStatus(ctx context.Context) Status {
 		st.ErrorMessage = lastErr
 	}
 	if running {
-		if resp, rErr := c.sendCmd(ctx, map[string]any{"type": "get_state"}); rErr == nil && resp.Success {
+		statusCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if resp, rErr := c.sendCmd(statusCtx, map[string]any{"type": "get_state"}); rErr == nil && resp.Success {
 			var stateData struct {
 				Model *struct {
 					Provider string `json:"provider"`
@@ -484,31 +493,32 @@ func (c *Client) ensureProcessLocked() error {
 	if c.cmd != nil && c.stdin != nil {
 		return nil
 	}
-	bin, baseArgs, _, err := DiscoverPiCommand()
+	src, err := ResolvePiSource()
 	if err != nil {
 		c.lastErr = err.Error()
 		return err
 	}
+	if src.Kind == "bundled" {
+		if vErr := verifyNodeVersion(context.Background(), src); vErr != nil {
+			c.lastErr = vErr.Error()
+			return vErr
+		}
+	}
 	rpcWorkDir := filepath.Join(c.dataDir, "pi-rpc-cwd")
-	_ = os.MkdirAll(rpcWorkDir, 0o755)
+	if err := os.MkdirAll(rpcWorkDir, 0o755); err != nil {
+		c.lastErr = err.Error()
+		return err
+	}
+	args := buildRPCArgs(src, c.extPath)
+	cmdEnv, err := prepareChildEnv(c.dataDir, src, c.agentDir, c.bridgeURL, c.bridgeToken)
+	if err != nil {
+		c.lastErr = err.Error()
+		return err
+	}
 
-	args := append([]string{}, baseArgs...)
-	args = append(args,
-		"--mode", "rpc",
-		"--no-builtin-tools",
-		"--exclude-tools", "bash,read,edit,write,grep,find,ls,ask_question,ask_user_question,todo,subagent",
-		"--no-context-files",
-		"--sysprompt", "none",
-		"--no-session",
-		"-e", c.extPath,
-	)
-
-	cmd := exec.Command(bin, args...)
+	cmd := exec.Command(src.Bin, args...)
 	cmd.Dir = rpcWorkDir
-	cmd.Env = append(os.Environ(),
-		"PI_TAVERN_BRIDGE_URL="+c.bridgeURL,
-		"PI_TAVERN_BRIDGE_TOKEN="+c.bridgeToken,
-	)
+	cmd.Env = cmdEnv
 	hideConsoleWindow(cmd)
 
 	stdin, err := cmd.StdinPipe()
@@ -519,22 +529,25 @@ func (c *Client) ensureProcessLocked() error {
 	if err != nil {
 		return err
 	}
-	var stderrBuf bytes.Buffer
-	cmd.Stderr = &stderrBuf
+	stderrBuf := &boundedBuffer{max: 8 * 1024}
+	cmd.Stderr = stderrBuf
 
 	if err := cmd.Start(); err != nil {
 		c.lastErr = err.Error()
 		return fmt.Errorf("start pi --mode rpc: %w", err)
 	}
+	done := make(chan struct{})
 	c.cmd = cmd
 	c.stdin = stdin
+	c.procDone = done
 	c.lastErr = ""
 
-	go c.readLoop(stdout, cmd, &stderrBuf)
+	go c.readLoop(stdout, cmd, stderrBuf, done)
 	return nil
 }
 
-func (c *Client) readLoop(stdout io.Reader, cmd *exec.Cmd, stderrBuf *bytes.Buffer) {
+func (c *Client) readLoop(stdout io.Reader, cmd *exec.Cmd, stderrBuf *boundedBuffer, done chan struct{}) {
+	defer close(done)
 	reader := bufio.NewReaderSize(stdout, 256*1024)
 	for {
 		line, err := reader.ReadBytes('\n')
@@ -550,6 +563,9 @@ func (c *Client) readLoop(stdout io.Reader, cmd *exec.Cmd, stderrBuf *bytes.Buff
 	}
 	_ = cmd.Wait()
 	errText := strings.TrimSpace(stderrBuf.String())
+	if c.bridgeToken != "" {
+		errText = strings.ReplaceAll(errText, c.bridgeToken, "[redacted]")
+	}
 
 	c.procMu.Lock()
 	if c.cmd == cmd {
