@@ -150,6 +150,7 @@ func main() {
 		mygo.App.Quit()
 	})
 	mygo.App.WhenReady(func() {
+		defer prepareWebView()()
 		w := mygo.NewWindow(mygo.WindowOptions{
 			Title:           "Pi-Tavern",
 			URL:             localURL,
