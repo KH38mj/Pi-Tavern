@@ -2805,18 +2805,13 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
               } else if (ui.method === 'select' || ui.method === 'confirm' || ui.method === 'input' || ui.method === 'editor') {
                 (async () => {
                   const body = { id: ui.id, sessionId: id };
-                  const promptText = (ui.title || '') + (ui.message ? '
-
-' + ui.message : '');
+                  const promptText = (ui.title || '') + (ui.message ? '\n\n' + ui.message : '');
                   try {
                     if (ui.method === 'confirm') {
                       body.confirmed = window.confirm(promptText || '确认？');
                     } else if (ui.method === 'select') {
                       const options = Array.isArray(ui.options) ? ui.options : [];
-                      const ans = window.prompt((promptText || '请选择') + '
-
-' + options.join('
-'), options[0] || '');
+                      const ans = window.prompt((promptText || '请选择') + '\n\n' + options.join('\n'), options[0] || '');
                       if (ans === null || !options.includes(ans)) body.cancelled = true;
                       else body.value = ans;
                     } else {
