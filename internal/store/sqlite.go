@@ -274,6 +274,29 @@ func (s *Store) migrate() error {
 	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN importance INTEGER NOT NULL DEFAULT 50`)
 	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN confidence REAL NOT NULL DEFAULT 0.8`)
+	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN source_swipe_index INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN active INTEGER NOT NULL DEFAULT 1`)
+	// A process crash/forced termination cannot leave a prior turn in staging:
+	// no external side effects may be replayed after restart. Mark leftovers
+	// revoked and keep their audit trail for inspection.
+	now := time.Now().UnixMilli()
+	rows, err := s.db.Query(`SELECT run_id, session_id FROM turn_transactions WHERE status='staging'`)
+	if err == nil {
+		type staleTx struct{ runID, sessionID string }
+		var stale []staleTx
+		for rows.Next() {
+			var x staleTx
+			if rows.Scan(&x.runID, &x.sessionID) == nil {
+				stale = append(stale, x)
+			}
+		}
+		_ = rows.Close()
+		for _, x := range stale {
+			_, _ = s.db.Exec(`UPDATE turn_transactions SET status='revoked', reason=?, revoked_at=?, updated_at=? WHERE run_id=? AND status='staging'`, "interrupted: process restarted before commit", now, now, x.runID)
+			_, _ = s.db.Exec(`UPDATE turn_tool_calls SET status='interrupted', updated_at=? WHERE run_id=? AND status='running'`, now, x.runID)
+			_, _ = s.db.Exec(`INSERT INTO turn_audit(run_id,session_id,call_id,tool_name,action,allowed,detail,created_at) VALUES(?,?,?,?,?,?,?,?)`, x.runID, x.sessionID, "", "", "recover_revoke", 1, "interrupted: process restarted before commit", now)
+		}
+	}
 	return nil
 }
 
@@ -544,10 +567,36 @@ func (s *Store) DeleteSession(ctx context.Context, sessionID string) error {
 	if IsEphemeralSession(sessionID) {
 		return s.deleteEphemeralSession(sessionID)
 	}
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM turns WHERE session_id = ?`, sessionID)
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM session_var_events WHERE session_id = ?`, sessionID)
-	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, sessionID)
-	return err
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM turn_transaction_ops WHERE run_id IN (SELECT run_id FROM turn_transactions WHERE session_id = ?)`, sessionID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM turn_tool_calls WHERE run_id IN (SELECT run_id FROM turn_transactions WHERE session_id = ?)`, sessionID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM turn_audit WHERE session_id = ?`, sessionID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM turn_transactions WHERE session_id = ?`, sessionID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM turns WHERE session_id = ?`, sessionID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM session_var_events WHERE session_id = ?`, sessionID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM memories WHERE source_session_id = ?`, sessionID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, sessionID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 type WatchedDir struct {
@@ -758,6 +807,7 @@ type MemoryItem struct {
 	Content         string  `json:"content"`
 	SourceSessionID string  `json:"sourceSessionId,omitempty"`
 	SourceTurnID    int64   `json:"sourceTurnId,omitempty"`
+	SourceSwipeIdx  int     `json:"sourceSwipeIndex,omitempty"`
 	Importance      int     `json:"importance,omitempty"`
 	Confidence      float64 `json:"confidence,omitempty"`
 	CreatedAt       int64   `json:"createdAt"`
@@ -845,7 +895,7 @@ func (s *Store) SearchMemories(ctx context.Context, cardID, query string, limit 
 	if query == "" {
 		rows, err := s.db.QueryContext(ctx, `
 			SELECT id, card_id, category, content, source_session_id, source_turn_id, importance, confidence, created_at, updated_at
-			FROM memories WHERE card_id = ? ORDER BY id DESC LIMIT ?
+			FROM memories WHERE card_id = ? AND active = 1 ORDER BY id DESC LIMIT ?
 		`, cardID, limit)
 		if err != nil {
 			return nil, err
@@ -865,7 +915,7 @@ func (s *Store) SearchMemories(ctx context.Context, cardID, query string, limit 
 	// This keeps Chinese multi-keyword recall working without requiring an FTS tokenizer.
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, card_id, category, content, source_session_id, source_turn_id, importance, confidence, created_at, updated_at
-		FROM memories WHERE card_id = ? ORDER BY id DESC
+		FROM memories WHERE card_id = ? AND active = 1 ORDER BY id DESC
 	`, cardID)
 	if err != nil {
 		return nil, err
@@ -1060,7 +1110,13 @@ func (s *Store) UpdateTurnContent(ctx context.Context, turnID int64, content str
 			t.StateJSON = string(b)
 		}
 	}
+	now := time.Now().UnixMilli()
 	_, err = s.db.ExecContext(ctx, `UPDATE turns SET content = ?, state_json = ? WHERE id = ?`, content, t.StateJSON, turnID)
+	if err == nil {
+		// Editing content is an explicit state mutation: serialize it with any
+		// in-flight turn transaction so stale snapshots cannot commit over it.
+		_, err = s.db.ExecContext(ctx, `UPDATE sessions SET updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, now, t.SessionID)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1286,6 +1342,14 @@ func (s *Store) SwitchTurnSwipe(ctx context.Context, turnID int64, targetIdx int
 	return t, err
 }
 
+func syncMemoriesActiveForTurnTx(ctx context.Context, tx *sql.Tx, sessionID string, turnID int64, swipeIndex int) error {
+	if sessionID == "" || turnID <= 0 {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE memories SET active = CASE WHEN COALESCE(source_swipe_index,0) = ? THEN 1 ELSE 0 END WHERE source_session_id = ? AND source_turn_id = ?`, swipeIndex, sessionID, turnID)
+	return err
+}
+
 // SwitchTurnSwipeWithSession switches active swipe candidate and restores its post-turn vars/WI state in one transaction.
 func (s *Store) SwitchTurnSwipeWithSession(ctx context.Context, turnID int64, targetIdx int) (*Turn, *Session, error) {
 	if IsEphemeralTurn(turnID) {
@@ -1339,6 +1403,9 @@ func (s *Store) SwitchTurnSwipeWithSession(ctx context.Context, turnID int64, ta
 		_, err = tx.ExecContext(ctx, `UPDATE sessions SET updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, now, t.SessionID)
 	}
 	if err != nil {
+		return nil, nil, err
+	}
+	if err := syncMemoriesActiveForTurnTx(ctx, tx, t.SessionID, t.ID, idx); err != nil {
 		return nil, nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1425,6 +1492,9 @@ func (s *Store) ReplaceTurnSwipes(ctx context.Context, turnID int64, swipes []st
 	if err != nil {
 		return nil, nil, err
 	}
+	if err := syncMemoriesActiveForTurnTx(ctx, tx, t.SessionID, t.ID, idx); err != nil {
+		return nil, nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, nil, err
 	}
@@ -1459,6 +1529,43 @@ func (s *Store) ForkSession(ctx context.Context, newID, srcSessionID string, upT
 		return nil, err
 	}
 	srcChapters, _ := s.ListSessionChapters(ctx, srcSessionID)
+	// A fork inherits the facts visible at the branch point, not the current
+	// (possibly future) state of the source session.
+	forkVars := src.VarsJSON
+	forkWI := "{}"
+	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(wi_state_json,'{}') FROM sessions WHERE id=?`, srcSessionID).Scan(&forkWI)
+	if strings.TrimSpace(forkWI) == "" {
+		forkWI = "{}"
+	}
+	hasSnapshot := false
+	for i := len(turns) - 1; i >= 0; i-- {
+		if upToTurnID > 0 && turns[i].ID > upToTurnID {
+			continue
+		}
+		if v, w, hasV, hasW := turnSnapshotFromState(turns[i].StateJSON, false); hasV || hasW {
+			if hasV {
+				forkVars = v
+			}
+			if hasW {
+				forkWI = w
+			}
+			hasSnapshot = true
+			break
+		}
+	}
+	if !hasSnapshot {
+		var afterVars string
+		q := `SELECT after_json FROM session_var_events WHERE session_id = ?`
+		args := []any{srcSessionID}
+		if upToTurnID > 0 {
+			q += ` AND turn_id <= ?`
+			args = append(args, upToTurnID)
+		}
+		q += ` ORDER BY id DESC LIMIT 1`
+		if err := s.db.QueryRowContext(ctx, q, args...).Scan(&afterVars); err == nil && strings.TrimSpace(afterVars) != "" {
+			forkVars = afterVars
+		}
+	}
 	now := time.Now().UnixMilli()
 	title := src.Title + " · 分支"
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -1477,9 +1584,9 @@ func (s *Store) ForkSession(ctx context.Context, newID, srcSessionID string, upT
 		wbJSON = "[]"
 	}
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO sessions (id, card_id, title, vars_json, scratch_prompt, lore_overrides_json, persona_id, worldbook_ids_json, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, newID, src.CardID, title, src.VarsJSON, src.ScratchPrompt, loreOverrides, src.PersonaID, wbJSON, now, now)
+		INSERT INTO sessions (id, card_id, title, vars_json, wi_state_json, scratch_prompt, lore_overrides_json, persona_id, worldbook_ids_json, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, newID, src.CardID, title, forkVars, forkWI, src.ScratchPrompt, loreOverrides, src.PersonaID, wbJSON, now, now)
 	if err != nil {
 		return nil, err
 	}
@@ -1537,7 +1644,11 @@ func (s *Store) ForkSession(ctx context.Context, newID, srcSessionID string, upT
 		}
 		_ = evRows.Close()
 		for _, re := range events {
-			_, _ = tx.ExecContext(ctx, `INSERT INTO session_var_events (session_id, turn_id, source, reason, patch_json, before_json, after_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, newID, turnIDMap[re.turnID], re.source, re.reason, re.patch, re.beforeJSON, re.afterJSON, re.createdAt)
+			mappedTID, keep := turnIDMap[re.turnID]
+			if re.turnID > 0 && !keep {
+				continue // event after the fork point (or from removed turns)
+			}
+			_, _ = tx.ExecContext(ctx, `INSERT INTO session_var_events (session_id, turn_id, source, reason, patch_json, before_json, after_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, newID, mappedTID, re.source, re.reason, re.patch, re.beforeJSON, re.afterJSON, re.createdAt)
 		}
 	}
 	if err := tx.Commit(); err != nil {

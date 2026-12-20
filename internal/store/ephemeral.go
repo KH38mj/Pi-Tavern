@@ -592,6 +592,33 @@ func (s *Store) forkEphemeralSession(newID, srcSessionID string, upToTurnID int6
 	if !ok {
 		return nil, sql.ErrNoRows
 	}
+	forkVars, forkWI := src.session.VarsJSON, src.wiStateJSON
+	hasSnapshot := false
+	for i := len(src.turns) - 1; i >= 0; i-- {
+		if upToTurnID > 0 && src.turns[i].ID > upToTurnID {
+			continue
+		}
+		if v, w, hasV, hasW := turnSnapshotFromState(src.turns[i].StateJSON, false); hasV || hasW {
+			if hasV {
+				forkVars = v
+			}
+			if hasW {
+				forkWI = w
+			}
+			hasSnapshot = true
+			break
+		}
+	}
+	if !hasSnapshot {
+		for _, ev := range src.varEvents {
+			if upToTurnID > 0 && ev.TurnID > upToTurnID {
+				continue
+			}
+			if strings.TrimSpace(ev.AfterJSON) != "" {
+				forkVars = ev.AfterJSON
+			}
+		}
+	}
 	now := time.Now().UnixMilli()
 	next := &ephemeralEntry{
 		session: Session{
@@ -599,7 +626,7 @@ func (s *Store) forkEphemeralSession(newID, srcSessionID string, upToTurnID int6
 			CardID:            src.session.CardID,
 			CardName:          src.session.CardName,
 			Title:             src.session.Title + " · 分支",
-			VarsJSON:          src.session.VarsJSON,
+			VarsJSON:          forkVars,
 			ScratchPrompt:     src.session.ScratchPrompt,
 			LoreOverridesJSON: src.session.LoreOverridesJSON,
 			PersonaID:         src.session.PersonaID,
@@ -608,7 +635,7 @@ func (s *Store) forkEphemeralSession(newID, srcSessionID string, upToTurnID int6
 			CreatedAt:         now,
 			UpdatedAt:         now,
 		},
-		wiStateJSON: src.wiStateJSON,
+		wiStateJSON: forkWI,
 		turns:       make([]Turn, 0, len(src.turns)),
 	}
 	turnIDMap := make(map[int64]int64, len(src.turns))
@@ -643,6 +670,8 @@ func (s *Store) forkEphemeralSession(newID, srcSessionID string, upToTurnID int6
 		cp.SessionID = newID
 		if mapped, ok := turnIDMap[ev.TurnID]; ok {
 			cp.TurnID = mapped
+		} else if ev.TurnID > 0 {
+			continue // event after the fork point (or from removed turns)
 		}
 		next.varEvents = append(next.varEvents, cp)
 	}

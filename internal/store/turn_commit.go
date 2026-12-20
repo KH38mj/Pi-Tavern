@@ -61,6 +61,16 @@ func (s *Store) CommitTurnTransaction(ctx context.Context, tx *TurnTransaction, 
 		return nil, err
 	}
 
+	swipeIndex := 0
+	if payload.Regenerate {
+		var st TurnState
+		if saved.StateJSON != "" && json.Unmarshal([]byte(saved.StateJSON), &st) == nil && len(st.Swipes) > 0 {
+			swipeIndex = st.SwipeIndex
+		}
+	}
+	if err := syncMemoriesActiveForTurnTx(ctx, sqlTx, tx.SessionID, saved.ID, swipeIndex); err != nil {
+		return nil, err
+	}
 	ops, err := loadTurnOpsTx(ctx, sqlTx, tx.RunID)
 	if err != nil {
 		return nil, err
@@ -92,7 +102,9 @@ func (s *Store) CommitTurnTransaction(ctx context.Context, tx *TurnTransaction, 
 			if conf == 0 {
 				conf = 0.8
 			}
-			if _, err := addMemoryTx(ctx, sqlTx, cardID, mp.Category, mp.Content, mp.SourceSessionID, mp.SourceTurnID, imp, conf, true, now); err != nil {
+			// Memory provenance is the committed assistant floor (and the active
+			// swipe candidate) so swipe/delete can roll back exactly this version.
+			if _, err := addMemoryTx(ctx, sqlTx, cardID, mp.Category, mp.Content, tx.SessionID, saved.ID, swipeIndex, imp, conf, true, now); err != nil {
 				return nil, err
 			}
 		case "memory_forget":
@@ -231,37 +243,38 @@ func applyRegenerateTurnTx(ctx context.Context, tx *sql.Tx, sessionID string, pa
 	return &last, nil
 }
 
-func addMemoryTx(ctx context.Context, tx *sql.Tx, cardID, category, content, sourceSessionID string, sourceTurnID int64, importance int, confidence float64, setMeta bool, now int64) (*MemoryItem, error) {
+func addMemoryTx(ctx context.Context, tx *sql.Tx, cardID, category, content, sourceSessionID string, sourceTurnID int64, sourceSwipeIndex int, importance int, confidence float64, setMeta bool, now int64) (*MemoryItem, error) {
 	content = strings.TrimSpace(content)
 	if category == "" {
 		category = "story"
 	}
 	var existing MemoryItem
-	err := tx.QueryRowContext(ctx, `SELECT id, card_id, category, content, source_session_id, source_turn_id, importance, confidence, created_at, updated_at FROM memories WHERE card_id=? AND content=? ORDER BY id ASC LIMIT 1`, cardID, content).
+	err := tx.QueryRowContext(ctx, `SELECT id, card_id, category, content, source_session_id, source_turn_id, importance, confidence, created_at, updated_at FROM memories WHERE card_id=? AND content=? AND source_session_id=? AND source_turn_id=? AND COALESCE(source_swipe_index,0)=? ORDER BY id ASC LIMIT 1`, cardID, content, sourceSessionID, sourceTurnID, sourceSwipeIndex).
 		Scan(&existing.ID, &existing.CardID, &existing.Category, &existing.Content, &existing.SourceSessionID, &existing.SourceTurnID, &existing.Importance, &existing.Confidence, &existing.CreatedAt, &existing.UpdatedAt)
 	if err == nil {
 		if setMeta {
 			existing.Importance = importance
 			existing.Confidence = confidence
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE memories SET category=?, source_session_id=?, source_turn_id=?, importance=?, confidence=?, updated_at=? WHERE id=?`, category, sourceSessionID, sourceTurnID, existing.Importance, existing.Confidence, now, existing.ID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE memories SET category=?, source_session_id=?, source_turn_id=?, source_swipe_index=?, active=1, importance=?, confidence=?, updated_at=? WHERE id=?`, category, sourceSessionID, sourceTurnID, sourceSwipeIndex, existing.Importance, existing.Confidence, now, existing.ID); err != nil {
 			return nil, err
 		}
 		existing.Category = category
 		existing.SourceSessionID = sourceSessionID
 		existing.SourceTurnID = sourceTurnID
+		existing.SourceSwipeIdx = sourceSwipeIndex
 		existing.UpdatedAt = now
 		return &existing, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	res, err := tx.ExecContext(ctx, `INSERT INTO memories(card_id,category,content,source_session_id,source_turn_id,importance,confidence,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)`, cardID, category, content, sourceSessionID, sourceTurnID, importance, confidence, now, now)
+	res, err := tx.ExecContext(ctx, `INSERT INTO memories(card_id,category,content,source_session_id,source_turn_id,source_swipe_index,active,importance,confidence,created_at,updated_at) VALUES(?,?,?,?,?,?,1,?,?,?,?)`, cardID, category, content, sourceSessionID, sourceTurnID, sourceSwipeIndex, importance, confidence, now, now)
 	if err != nil {
 		return nil, err
 	}
 	id, _ := res.LastInsertId()
-	return &MemoryItem{ID: id, CardID: cardID, Category: category, Content: content, SourceSessionID: sourceSessionID, SourceTurnID: sourceTurnID, Importance: importance, Confidence: confidence, CreatedAt: now, UpdatedAt: now}, nil
+	return &MemoryItem{ID: id, CardID: cardID, Category: category, Content: content, SourceSessionID: sourceSessionID, SourceTurnID: sourceTurnID, SourceSwipeIdx: sourceSwipeIndex, Importance: importance, Confidence: confidence, CreatedAt: now, UpdatedAt: now}, nil
 }
 
 func (s *Store) commitEphemeralTurnTransaction(tx *TurnTransaction, payload TurnCommitPayload) (*Turn, error) {
