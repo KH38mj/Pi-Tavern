@@ -705,72 +705,28 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		var probe store.AppSettings
 		_ = json.NewDecoder(r.Body).Decode(&probe)
 		stored, _ := st.GetSettings(r.Context(), true)
-		if probe.RuntimeMode == "" {
-			probe.RuntimeMode = stored.RuntimeMode
-		}
-		if eng.UsePiRPC(probe) && piCli != nil {
-			piModels, activeModel, err := piCli.ListModels(r.Context())
-			if err != nil {
-				writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
-				return
-			}
-			models := make([]string, 0, len(piModels))
-			sourceByID := make(map[string]string, len(piModels))
-			for _, m := range piModels {
-				models = append(models, m.ID)
-				sourceByID[m.ID] = m.Source
-			}
-			stInfo := piCli.GetStatus(r.Context())
-			if activeModel != "" {
-				stInfo.ActiveModel = activeModel
-			}
-			stored.Models = models
-			current := strings.TrimSpace(stored.DefaultModel)
-			stillListed := false
-			for _, id := range models {
-				if id == current {
-					stillListed = true
-					break
-				}
-			}
-			// When the user has an active provider-profile group, that group's default
-			// model is the authoritative Pi RPC default. Stored defaults pointing at a
-			// Pi built-in provider (or legacy bare model IDs) get realigned here.
-			activeIsProfile := sourceByID[activeModel] == "profile"
-			currentIsProfile := sourceByID[current] == "profile"
-			if activeModel != "" && (current == "" || current == "gemini-4-carbon" || !stillListed || (activeIsProfile && !currentIsProfile)) {
-				stored.DefaultModel = activeModel
-			} else if len(models) > 0 && current == "" {
-				stored.DefaultModel = models[0]
-			}
-			_, _ = st.SaveSettings(r.Context(), stored)
-			writeJSON(w, http.StatusOK, map[string]any{
-				"models":      models,
-				"piModels":    piModels,
-				"activeModel": activeModel,
-			})
-			return
-		}
 		if strings.TrimSpace(probe.BaseURL) == "" {
 			probe.BaseURL = stored.BaseURL
 		}
-		if strings.TrimSpace(probe.ProviderType) == "" {
-			probe.ProviderType = stored.ProviderType
-		}
-		if strings.TrimSpace(probe.APIKey) == "" {
+		// Credentials are strictly scoped to the same endpoint and protocol.
+		// A blank key from a changed address/protocol must never reuse a saved key.
+		if strings.TrimSpace(probe.APIKey) == "" && store.CredentialScopeMatches(stored.BaseURL, stored.ProviderType, probe.BaseURL, probe.ProviderType) {
 			probe.APIKey = stored.APIKey
 		}
+		if strings.TrimSpace(probe.BaseURL) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请先填写上游地址"})
+			return
+		}
+		// Probing is read-only: it queries the entered upstream endpoint and never
+		// falls back to cached Pi lists or mutates saved settings.
 		models, err := eng.FetchModels(r.Context(), probe)
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 			return
 		}
-		// Persist fetched model list into stored settings for convenience
-		stored.Models = models
-		if len(models) > 0 && strings.TrimSpace(stored.DefaultModel) == "" {
-			stored.DefaultModel = models[0]
+		if models == nil {
+			models = []string{}
 		}
-		_, _ = st.SaveSettings(r.Context(), stored)
 		writeJSON(w, http.StatusOK, map[string]any{"models": models})
 	})
 

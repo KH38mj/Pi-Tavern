@@ -350,3 +350,37 @@ func TestReviewDeleteWithoutSnapshotRejectsInFlightTurn(t *testing.T) {
 		t.Fatal("deleted turn resurrected after stale transaction rejection")
 	}
 }
+
+func TestReviewCredentialScopeRequiresSameEndpointAndProtocol(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "scope.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.SaveSettings(ctx, AppSettings{ProviderType: "openai", BaseURL: "https://a.example/v1", APIKey: "SYNTH-A", DefaultModel: "model-a"}); err != nil {
+		t.Fatal(err)
+	}
+	// Same endpoint and protocol with blank key keeps the saved key.
+	if _, err := st.SaveSettings(ctx, AppSettings{ProviderType: "openai", BaseURL: "https://a.example/v1/", APIKey: "", DefaultModel: "model-a"}); err != nil {
+		t.Fatal(err)
+	}
+	same, err := st.GetSettings(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if same.APIKey != "SYNTH-A" {
+		t.Fatalf("same scope should reuse key, got %q", same.APIKey)
+	}
+	// Same endpoint but different protocol must not reuse the credential.
+	if _, err := st.SaveSettings(ctx, AppSettings{ProviderType: "gemini", BaseURL: "https://a.example/v1", APIKey: "", DefaultModel: "model-a"}); err != nil {
+		t.Fatal(err)
+	}
+	protocolChanged, err := st.GetSettings(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if protocolChanged.APIKey != "" {
+		t.Fatalf("protocol change leaked stored key: %q", protocolChanged.APIKey)
+	}
+}

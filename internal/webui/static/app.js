@@ -2286,7 +2286,21 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       const s = recent().find(s => !s.ephemeral && s.cardId === active.cardId && (greetingIndices.get(s.id) ?? s.greetingIndex) === i);
       return s ? select(s.id, null, i) : create(active.cardId, i);
     }
-    function populateModelSelects(models, preferred, groupedOverride = null) {
+    function populateModelSelects(models, preferred, groupedOverride = null, exact = false) {
+      if (exact) {
+        const list = [...new Set((models || []).filter(Boolean))];
+        for (const sel of [$('modelSelect'), $('cfgDefaultModel')]) {
+          if (!sel) continue;
+          sel.replaceChildren(...list.map(m => {
+            const opt = node('option', '', m);
+            opt.value = m;
+            return opt;
+          }));
+          const cur = preferred && list.includes(preferred) ? preferred : (list[0] || '');
+          if (cur) sel.value = cur;
+        }
+        return;
+      }
       const useGrouped = (selectedRuntimeMode || effectiveRuntimeMode) === 'pi_rpc' && Array.isArray(groupedOverride || piModels) && (groupedOverride || piModels).length > 0;
       const gList = groupedOverride || piModels;
       if (useGrouped) {
@@ -2623,30 +2637,34 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       settingsModal.hidden = true;
     }
     async function fetchUpstreamModels() {
-      $('settingsStatusText').textContent = '正在拉取模型列表…';
       const payload = {
-        runtimeMode: selectedRuntimeMode || effectiveRuntimeMode,
         providerType: $('cfgProviderType').value,
         baseUrl: $('cfgBaseUrl').value.trim(),
         apiKey: $('cfgApiKey').value.trim()
       };
+      if (!payload.baseUrl) {
+        $('settingsStatusText').textContent = '拉取模型列表失败：请先填写接口地址';
+        return;
+      }
+      $('settingsStatusText').textContent = '正在拉取模型列表…';
       let res = null;
-      // In Pi mode, first-time configuration needs the upstream model list before
-      // an isolated Pi models.json exists; probe the entered endpoint directly.
-      if (payload.runtimeMode === 'pi_rpc' && payload.baseUrl) {
-        try {
-          res = await api('settings/models', { ...payload, runtimeMode: 'direct' });
-        } catch (_) {
-          res = null;
-        }
-      }
-      if (!res || !(res.models?.length)) {
+      try {
         res = await api('settings/models', payload);
+      } catch (err) {
+        // Keep the failure explicit and never fall back to cached Pi lists or saved models.
+        $('settingsStatusText').textContent = `拉取模型列表失败：${err.message || err}`;
+        return;
       }
-      if (Array.isArray(res.piModels) && res.piModels.length) piModels = res.piModels;
-      populateModelSelects(res.models, $('cfgDefaultModel').value || res.activeModel);
+      const models = Array.isArray(res?.models) ? res.models.filter(Boolean) : [];
+      if (!models.length) {
+        $('settingsStatusText').textContent = '拉取模型列表失败：当前上游未返回可用模型';
+        return;
+      }
+      // The live probe list is authoritative; do not merge stale defaults or Pi groups.
+      piModels = [];
+      populateModelSelects(models, null, null, true);
       syncPiRuntimeUI();
-      $('settingsStatusText').textContent = `已拉取 ${res.models?.length || 0} 个模型`;
+      $('settingsStatusText').textContent = `已拉取 ${models.length} 个模型`;
     }
     async function saveSettingsForm() {
       const currentModels = [...$('cfgDefaultModel').options].map(o => o.value);
@@ -3454,6 +3472,14 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
     on('btnSyncPiModels', 'click', () => syncPiModelsNow(false));
     on('settingsCloseBtn', 'click', closeSettings);
     settingsModal.addEventListener('click', e => { if (e.target === settingsModal) closeSettings(); });
+    function markCredentialScopeChanged() {
+      const keyEl = $('cfgApiKey');
+      if (keyEl) keyEl.value = '';
+      if ($('cfgKeyHint')) $('cfgKeyHint').textContent = '（地址或协议已变更，请重新输入密钥）';
+      piModels = [];
+    }
+    on('cfgBaseUrl', 'input', markCredentialScopeChanged);
+    on('cfgProviderType', 'change', markCredentialScopeChanged);
     on('btnFetchModels', 'click', fetchUpstreamModels);
     on('btnSaveSettings', 'click', saveSettingsForm);
     on('btnImportPreset', 'click', () => $('presetFileInput').click());
@@ -3504,8 +3530,10 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
           ollama: ['openai', 'http://127.0.0.1:11434/v1']
         }[p];
         if (!map) return;
+        const scopeChanged = $('cfgProviderType').value !== map[0] || $('cfgBaseUrl').value.trim() !== map[1];
         $('cfgProviderType').value = map[0];
         $('cfgBaseUrl').value = map[1];
+        if (scopeChanged) markCredentialScopeChanged();
         run(fetchUpstreamModels);
       });
     }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -201,5 +202,183 @@ func TestReviewMemorySessionIsolationAndDeletePermission(t *testing.T) {
 	_ = json.NewDecoder(resp2.Body).Decode(&del2)
 	if del2["deleted"] != true {
 		t.Fatalf("shared fact deletion should succeed: %v", del2)
+	}
+}
+
+func TestReviewFetchModelsCredentialScopeAndNoPersist(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "fetch.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	if _, err := st.SaveSettings(ctx, store.AppSettings{
+		RuntimeMode: "pi_rpc", ProviderType: "openai", BaseURL: "https://a.example/v1",
+		APIKey: "SYNTHETIC-MARKER-A", DefaultModel: "model-a", Models: []string{"model-a"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var bAuth, aAuth, geminiKey string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/a/v1/models":
+			aAuth = r.Header.Get("Authorization")
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"data":[{"id":"model-a"}]}`)
+		case "/b/v1/models":
+			bAuth = r.Header.Get("Authorization")
+			if bAuth == "Bearer SYNTHETIC-MARKER-A" {
+				t.Errorf("B endpoint received A credential: %q", bAuth)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"data":[{"id":"model-b"}]}`)
+		case "/b/v1beta/models":
+			geminiKey = r.Header.Get("x-goog-api-key")
+			if geminiKey == "SYNTHETIC-MARKER-A" {
+				t.Errorf("gemini protocol on B received A credential: %q", geminiKey)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"models":[{"name":"models/gemini-b"}]}`)
+		case "/fail/v1/models":
+			http.Error(w, "synthetic upstream down", http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	// Replace saved endpoint with the local server while preserving strict scope checks.
+	if _, err := st.SaveSettings(ctx, store.AppSettings{
+		RuntimeMode: "pi_rpc", ProviderType: "openai", BaseURL: upstream.URL + "/a/v1",
+		APIKey: "SYNTHETIC-MARKER-A", DefaultModel: "model-a", Models: []string{"model-a"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(NewHandlerWithOptions(st, Options{DataDir: tmp}))
+	defer srv.Close()
+	postModels := func(baseURL, key, provider string) (int, map[string]any) {
+		body, _ := json.Marshal(store.AppSettings{
+			RuntimeMode: "pi_rpc", ProviderType: provider, BaseURL: baseURL, APIKey: key,
+			DefaultModel: "model-a", Models: []string{"model-a"},
+		})
+		r, err := http.Post(srv.URL+"/api/settings/models", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&out)
+		return r.StatusCode, out
+	}
+	modelsOf := func(out map[string]any) []string {
+		var res []string
+		arr, _ := out["models"].([]any)
+		for _, x := range arr {
+			if s, ok := x.(string); ok {
+				res = append(res, s)
+			}
+		}
+		return res
+	}
+	// 1) Pulling from a new endpoint with a blank key must not reuse stored A key.
+	status, out := postModels(upstream.URL+"/b/v1", "", "openai")
+	if status != 200 || strings.Join(modelsOf(out), ",") != "model-b" {
+		t.Fatalf("B pull failed or returned wrong list: status=%d out=%v", status, out)
+	}
+	if strings.Contains(bAuth, "SYNTHETIC-MARKER-A") || bAuth != "" {
+		t.Fatalf("B received stale credential %q", bAuth)
+	}
+	// Must not persist probed list/default into the saved settings.
+	saved, err := st.GetSettings(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.BaseURL != upstream.URL+"/a/v1" || saved.DefaultModel != "model-a" || len(saved.Models) != 1 || saved.Models[0] != "model-a" || saved.APIKey != "SYNTHETIC-MARKER-A" {
+		t.Fatalf("pull polluted persisted settings: %+v", saved)
+	}
+	// 2) Same endpoint + same protocol may reuse stored credential when key is blank.
+	status, out = postModels(upstream.URL+"/a/v1", "", "openai")
+	if status != 200 || strings.Join(modelsOf(out), ",") != "model-a" {
+		t.Fatalf("A pull failed: status=%d out=%v", status, out)
+	}
+	if aAuth != "Bearer SYNTHETIC-MARKER-A" {
+		t.Fatalf("same-endpoint pull should reuse A key, got %q", aAuth)
+	}
+	// 3) Same host but different protocol must not carry stored credential.
+	status, out = postModels(upstream.URL+"/b", "", "gemini")
+	if status != 200 || strings.Join(modelsOf(out), ",") != "gemini-b" {
+		t.Fatalf("gemini pull failed: status=%d out=%v", status, out)
+	}
+	if strings.Contains(geminiKey, "SYNTHETIC-MARKER-A") || geminiKey != "" {
+		t.Fatalf("gemini protocol received stale credential %q", geminiKey)
+	}
+	// 4) Failed pull returns explicit error and does not mutate saved model config.
+	status, out = postModels(upstream.URL+"/fail/v1", "", "openai")
+	if status == 200 || out["error"] == nil || out["error"] == "" {
+		t.Fatalf("failed pull should return explicit error: status=%d out=%v", status, out)
+	}
+	saved2, _ := st.GetSettings(ctx, true)
+	if saved2.DefaultModel != "model-a" || len(saved2.Models) != 1 || saved2.Models[0] != "model-a" {
+		t.Fatalf("failed pull polluted saved models: %+v", saved2)
+	}
+}
+
+func TestReviewManagedPiModelsSyncScopeAndManualBoundary(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "managed-pi.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	srv := httptest.NewServer(NewHandlerWithOptions(st, Options{DataDir: tmp}))
+	defer srv.Close()
+	save := func(cfg store.AppSettings) map[string]any {
+		cfg.RuntimeMode = "pi_rpc"
+		body, _ := json.Marshal(cfg)
+		res, err := http.Post(srv.URL+"/api/settings", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(res.Body).Decode(&out)
+		if res.StatusCode != 200 {
+			t.Fatalf("save status=%d out=%v", res.StatusCode, out)
+		}
+		return out
+	}
+	modelsPath := filepath.Join(tmp, "pi", "models.json")
+	read := func() string {
+		raw, err := os.ReadFile(modelsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	save(store.AppSettings{ProviderType: "openai", BaseURL: "https://a.example/v1", APIKey: "SYNTH-A", DefaultModel: "model-a", Models: []string{"model-a"}})
+	if got := read(); !strings.Contains(got, "SYNTH-A") || !strings.Contains(got, "https://a.example/v1") || !strings.Contains(got, "model-a") {
+		t.Fatalf("A managed config missing A key/model: %s", got)
+	}
+	// Switching address with blank key (frontend cleared stale input) must not carry A key.
+	out := save(store.AppSettings{ProviderType: "openai", BaseURL: "https://b.example/v1", APIKey: "", DefaultModel: "model-b", Models: []string{"model-b"}})
+	if strings.Contains(read(), "SYNTH-A") || !strings.Contains(read(), "https://b.example/v1") || !strings.Contains(read(), "model-b") {
+		t.Fatalf("B managed config leaked A key or missed B endpoint: %s out=%v", read(), out)
+	}
+	// Refilling B key updates managed config; restart will see new fingerprint.
+	save(store.AppSettings{ProviderType: "openai", BaseURL: "https://b.example/v1", APIKey: "SYNTH-B", DefaultModel: "model-b", Models: []string{"model-b"}})
+	if got := read(); !strings.Contains(got, "SYNTH-B") || strings.Contains(got, "SYNTH-A") {
+		t.Fatalf("B refill key not synced cleanly: %s", got)
+	}
+	// Hand-authored file must remain untouched.
+	manual := `{"providers":{"manual":{"baseUrl":"https://manual.example/v1","apiKey":"MANUAL-KEY","models":[{"id":"manual-model"}]}}}`
+	if err := os.WriteFile(modelsPath, []byte(manual), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out = save(store.AppSettings{ProviderType: "openai", BaseURL: "https://c.example/v1", APIKey: "SYNTH-C", DefaultModel: "model-c", Models: []string{"model-c"}})
+	if read() != manual {
+		t.Fatalf("manual models.json was overwritten: %s", read())
+	}
+	if out["piModelsConfig"] != "manual" || out["piModelsNotice"] == "" {
+		t.Fatalf("expected manual notice boundary: %v", out)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -751,19 +752,57 @@ func (s *Store) GetSettings(ctx context.Context, includeSecret bool) (AppSetting
 	return cfg, nil
 }
 
+// NormalizeCredentialEndpoint canonicalizes an endpoint for credential scoping.
+func NormalizeCredentialEndpoint(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return strings.TrimRight(trimmed, "/")
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = strings.ToLower(u.Host)
+	u.Path = strings.TrimRight(u.Path, "/")
+	u.RawQuery = ""
+	u.Fragment = ""
+	return strings.TrimRight(u.String(), "/")
+}
+
+// NormalizeCredentialProtocol folds provider aliases into protocol families.
+func NormalizeCredentialProtocol(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "openai", "openai-compatible", "openai-completions":
+		return "openai"
+	case "gemini", "google", "google-gemini":
+		return "gemini"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
+// CredentialScopeMatches reports whether a stored credential may be reused for
+// the target endpoint and protocol. Both dimensions must match exactly.
+func CredentialScopeMatches(storedEndpoint, storedProtocol, targetEndpoint, targetProtocol string) bool {
+	if NormalizeCredentialEndpoint(storedEndpoint) == "" || NormalizeCredentialEndpoint(targetEndpoint) == "" {
+		return false
+	}
+	return NormalizeCredentialEndpoint(storedEndpoint) == NormalizeCredentialEndpoint(targetEndpoint) &&
+		NormalizeCredentialProtocol(storedProtocol) == NormalizeCredentialProtocol(targetProtocol)
+}
+
 func (s *Store) SaveSettings(ctx context.Context, next AppSettings) (AppSettings, error) {
 	curr, _ := s.GetSettings(ctx, true)
-	if strings.TrimSpace(next.APIKey) == "" {
-		oldEndpoint := strings.TrimRight(strings.TrimSpace(curr.BaseURL), "/")
-		newEndpoint := strings.TrimRight(strings.TrimSpace(next.BaseURL), "/")
-		// Never carry an existing credential over to a different endpoint.
-		if oldEndpoint != newEndpoint {
-			next.APIKey = ""
-		} else {
-			next.APIKey = curr.APIKey
-		}
-	} else if next.APIKey == "__CLEAR__" {
+	if next.APIKey == "__CLEAR__" {
 		next.APIKey = ""
+	} else if strings.TrimSpace(next.APIKey) == "" {
+		// Never carry an existing credential over to a different endpoint or protocol.
+		if CredentialScopeMatches(curr.BaseURL, curr.ProviderType, next.BaseURL, next.ProviderType) {
+			next.APIKey = curr.APIKey
+		} else {
+			next.APIKey = ""
+		}
 	}
 	if next.RuntimeMode != "" && next.RuntimeMode != "pi_rpc" && next.RuntimeMode != "direct" {
 		next.RuntimeMode = ""
