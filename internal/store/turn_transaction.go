@@ -448,7 +448,7 @@ func (s *Store) ListTurnOperations(ctx context.Context, runID string) ([]TurnOpe
 		return nil, err
 	}
 	defer rows.Close()
-	var out []TurnOperation
+	out := make([]TurnOperation, 0)
 	for rows.Next() {
 		var op TurnOperation
 		if err := rows.Scan(&op.ID, &op.RunID, &op.CallID, &op.OpType, &op.PayloadJSON, &op.CreatedAt); err != nil {
@@ -464,7 +464,7 @@ func (s *Store) ListTurnAudit(ctx context.Context, sessionID string, limit int) 
 	if limit <= 0 {
 		limit = 200
 	}
-	var out []TurnAudit
+	out := make([]TurnAudit, 0)
 	if IsEphemeralSession(sessionID) {
 		s.ephMu.RLock()
 		if entry, ok := s.ephSessions[sessionID]; ok {
@@ -514,7 +514,7 @@ func (s *Store) ListTurnTransactions(ctx context.Context, sessionID string, limi
 	if IsEphemeralSession(sessionID) {
 		s.ephMu.RLock()
 		defer s.ephMu.RUnlock()
-		var out []TurnTransaction
+		out := make([]TurnTransaction, 0)
 		if entry, ok := s.ephSessions[sessionID]; ok {
 			for _, st := range entry.turnTxs {
 				out = append(out, st.tx)
@@ -527,7 +527,7 @@ func (s *Store) ListTurnTransactions(ctx context.Context, sessionID string, limi
 		return nil, err
 	}
 	defer rows.Close()
-	var out []TurnTransaction
+	out := make([]TurnTransaction, 0)
 	for rows.Next() {
 		var tx TurnTransaction
 		var allowedJSON string
