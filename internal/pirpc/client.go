@@ -1445,11 +1445,21 @@ func (c *Client) dispatchLine(raw []byte) {
 }
 
 func (c *Client) sendCmd(ctx context.Context, payload map[string]any) (rpcResponse, error) {
+	return c.sendToProcess(ctx, payload, nil)
+}
+
+// Never replay a discovered command on a replacement process: unregistered
+// slash commands become ordinary, potentially billable model prompts.
+func (c *Client) sendToProcess(ctx context.Context, payload map[string]any, expected chan struct{}) (rpcResponse, error) {
 	c.ensureFreshProcess()
 	c.procMu.Lock()
 	if err := c.ensureProcessLocked(); err != nil {
 		c.procMu.Unlock()
 		return rpcResponse{}, err
+	}
+	if expected != nil && expected != c.procDone {
+		c.procMu.Unlock()
+		return rpcResponse{}, fmt.Errorf("Pi runtime changed during model selection")
 	}
 	id := fmt.Sprintf("pt-%d", c.reqSeq.Add(1))
 	payload["id"] = id
@@ -1636,6 +1646,51 @@ func splitProviderModel(spec string) (provider, modelID string) {
 	return "", spec
 }
 
+// Only a declared external profile with an actual extension command can be
+// activated via /switch. A skill or prompt template with this name is not it.
+func (c *Client) profileSwitchProcess(ctx context.Context, provider, modelID string) chan struct{} {
+	src, err := c.resolveSource()
+	if err != nil || src.Kind != "external" || len(strings.Fields(provider)) != 1 {
+		return nil
+	}
+	models, _, err := c.ListModels(ctx)
+	if err != nil {
+		return nil
+	}
+	for _, m := range models {
+		if m.Source != "profile" || m.Provider != provider || m.ModelID != modelID {
+			continue
+		}
+		c.procMu.Lock()
+		current := c.procDone
+		c.procMu.Unlock()
+		if current == nil {
+			return nil
+		}
+		resp, err := c.sendToProcess(ctx, map[string]any{"type": "get_commands"}, current)
+		if err == nil && resp.Success && hasSwitchCommand(resp.Data) {
+			return current
+		}
+		break
+	}
+	return nil
+}
+
+func hasSwitchCommand(data json.RawMessage) bool {
+	var list struct {
+		Commands []struct{ Name, Source string }
+	}
+	if json.Unmarshal(data, &list) != nil {
+		return false
+	}
+	for _, cmd := range list.Commands {
+		if cmd.Name == "switch" && cmd.Source == "extension" {
+			return true
+		}
+	}
+	return false
+}
+
 // SelectModel activates `<provider>/<modelId>` inside `pi --mode rpc` (running `/switch <provider>`
 // first if the group lives in `provider-profiles.json` and isn't registered yet).
 func (c *Client) SelectModel(ctx context.Context, spec string) (string, error) {
@@ -1644,16 +1699,20 @@ func (c *Client) SelectModel(ctx context.Context, spec string) (string, error) {
 		return "", nil
 	}
 	if provider == "" {
-		// Try matching against known models list
-		models, _, _ := c.ListModels(ctx)
+		models, _, err := c.ListModels(ctx)
+		if err != nil {
+			return "", err
+		}
 		for _, m := range models {
 			if m.ModelID == modelID {
+				if provider != "" && provider != m.Provider {
+					return "", fmt.Errorf("ambiguous model: %s; specify provider/model", modelID)
+				}
 				provider = m.Provider
-				break
 			}
 		}
 		if provider == "" {
-			return spec, nil
+			return "", fmt.Errorf("Model not found: %s", modelID)
 		}
 	}
 
@@ -1667,15 +1726,17 @@ func (c *Client) SelectModel(ctx context.Context, spec string) (string, error) {
 		return "", err
 	}
 	if !resp.Success {
-		// Provider might be an unloaded group in provider-profiles.json -> invoke `/switch <provider>`
-		swResp, swErr := c.sendCmd(ctx, map[string]any{
-			"type":    "prompt",
-			"message": "/switch " + provider,
-		})
+		current := c.profileSwitchProcess(ctx, provider, modelID)
+		if current == nil {
+			return "", fmt.Errorf("Pi 切换模型 %s/%s 失败: %s", provider, modelID, resp.Error)
+		}
+		swResp, swErr := c.sendToProcess(ctx, map[string]any{"type": "prompt", "message": "/switch " + provider}, current)
 		if swErr != nil {
 			return "", swErr
 		}
-		_ = swResp
+		if !swResp.Success || !isHandledDisposition(swResp.Data) {
+			return "", fmt.Errorf("Pi profile switch not handled: %s", provider)
+		}
 		resp, err = c.sendCmd(ctx, map[string]any{
 			"type":     "set_model",
 			"provider": provider,
