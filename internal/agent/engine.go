@@ -2258,6 +2258,8 @@ func (e *Engine) streamGeminiOnce(
 	var (
 		outCalls             []toolCall
 		promptTok, cachedTok int
+		finishReason         string
+		blockReason          string
 	)
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
@@ -2286,9 +2288,13 @@ func (e *Engine) streamGeminiOnce(
 			return nil, promptTok, cachedTok, fmt.Errorf("Gemini 流返回错误帧: %s", sseErrorText(dataStr))
 		}
 		var pkt struct {
-			Error      json.RawMessage `json:"error"`
+			Error          json.RawMessage `json:"error"`
+			PromptFeedback *struct {
+				BlockReason string `json:"blockReason"`
+			} `json:"promptFeedback"`
 			Candidates []struct {
-				Content struct {
+				FinishReason string `json:"finishReason"`
+				Content      struct {
 					Parts []struct {
 						Text         string `json:"text"`
 						Thought      bool   `json:"thought"`
@@ -2310,12 +2316,18 @@ func (e *Engine) streamGeminiOnce(
 		if errText := sseErrorValue(pkt.Error); errText != "" {
 			return nil, promptTok, cachedTok, fmt.Errorf("Gemini 流返回错误帧: %s", errText)
 		}
+		if pkt.PromptFeedback != nil && strings.TrimSpace(pkt.PromptFeedback.BlockReason) != "" {
+			blockReason = strings.TrimSpace(pkt.PromptFeedback.BlockReason)
+		}
 		if pkt.UsageMetadata != nil && pkt.UsageMetadata.PromptTokenCount > 0 {
 			promptTok = pkt.UsageMetadata.PromptTokenCount
 			cachedTok = pkt.UsageMetadata.CachedContentTokenCount
 		}
 		if len(pkt.Candidates) == 0 {
 			continue
+		}
+		if fr := strings.TrimSpace(pkt.Candidates[0].FinishReason); fr != "" {
+			finishReason = fr
 		}
 		for _, p := range pkt.Candidates[0].Content.Parts {
 			if p.Thought {
@@ -2336,7 +2348,19 @@ func (e *Engine) streamGeminiOnce(
 			}
 		}
 	}
-	return outCalls, promptTok, cachedTok, scanner.Err()
+	if err := scanner.Err(); err != nil {
+		return nil, promptTok, cachedTok, err
+	}
+	if blockReason != "" {
+		return nil, promptTok, cachedTok, fmt.Errorf("Gemini 流被上游拦截: blockReason=%s", blockReason)
+	}
+	if finishReason == "" {
+		return nil, promptTok, cachedTok, fmt.Errorf("Gemini 流意外结束：未收到 finishReason（连接提前关闭）")
+	}
+	if !strings.EqualFold(finishReason, "STOP") {
+		return nil, promptTok, cachedTok, fmt.Errorf("Gemini 流未正常完成：finishReason=%s", finishReason)
+	}
+	return outCalls, promptTok, cachedTok, nil
 }
 
 func (e *Engine) streamOpenAIResponsesOnce(
@@ -2442,6 +2466,7 @@ func (e *Engine) streamOpenAIResponsesOnce(
 	var (
 		outCalls             []toolCall
 		promptTok, cachedTok int
+		completed            bool
 	)
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
@@ -2477,7 +2502,11 @@ func (e *Engine) streamOpenAIResponsesOnce(
 				Arguments string `json:"arguments"`
 			} `json:"item"`
 			Response *struct {
-				Error json.RawMessage `json:"error"`
+				Status            string          `json:"status"`
+				Error             json.RawMessage `json:"error"`
+				IncompleteDetails *struct {
+					Reason string `json:"reason"`
+				} `json:"incomplete_details"`
 				Usage *struct {
 					InputTokens        int `json:"input_tokens"`
 					InputTokensDetails struct {
@@ -2502,6 +2531,20 @@ func (e *Engine) streamOpenAIResponsesOnce(
 				msg = strings.TrimSpace(dataStr)
 			}
 			return nil, promptTok, cachedTok, fmt.Errorf("Responses 流返回错误帧: %s", msg)
+		case "response.incomplete":
+			reason := ""
+			if ev.Response != nil {
+				if ev.Response.IncompleteDetails != nil {
+					reason = strings.TrimSpace(ev.Response.IncompleteDetails.Reason)
+				}
+				if reason == "" {
+					reason = sseErrorValue(ev.Response.Error)
+				}
+			}
+			if reason == "" {
+				reason = "unknown"
+			}
+			return nil, promptTok, cachedTok, fmt.Errorf("Responses 流未完整结束（response.incomplete）: %s", reason)
 		case "response.output_text.delta":
 			if ev.Delta != "" {
 				onDelta(ev.Delta)
@@ -2522,13 +2565,23 @@ func (e *Engine) streamOpenAIResponsesOnce(
 				})
 			}
 		case "response.completed":
+			if ev.Response != nil && ev.Response.Status != "" && !strings.EqualFold(ev.Response.Status, "completed") {
+				return nil, promptTok, cachedTok, fmt.Errorf("Responses 流未正常完成：status=%s", ev.Response.Status)
+			}
+			completed = true
 			if ev.Response != nil && ev.Response.Usage != nil {
 				promptTok = ev.Response.Usage.InputTokens
 				cachedTok = ev.Response.Usage.InputTokensDetails.CachedTokens
 			}
 		}
 	}
-	return outCalls, promptTok, cachedTok, scanner.Err()
+	if err := scanner.Err(); err != nil {
+		return nil, promptTok, cachedTok, err
+	}
+	if !completed {
+		return nil, promptTok, cachedTok, fmt.Errorf("Responses 流意外结束：未收到 response.completed（连接提前关闭）")
+	}
+	return outCalls, promptTok, cachedTok, nil
 }
 
 func sseErrorValue(raw json.RawMessage) string {
