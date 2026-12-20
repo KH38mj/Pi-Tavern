@@ -57,6 +57,23 @@ func TestRealPiFinalModelPayloadMatchesFrozenDirectContext(t *testing.T) {
 		bodies = append(bodies, body)
 		w.Header().Set("Content-Type", "text/event-stream")
 		flusher, _ := w.(http.Flusher)
+		lastRole := ""
+		lastText := ""
+		if msgs, ok := body["messages"].([]any); ok && len(msgs) > 0 {
+			if m, ok := msgs[len(msgs)-1].(map[string]any); ok {
+				lastRole = fmt.Sprint(m["role"])
+				lastText = fmt.Sprint(m["content"])
+			}
+		}
+		if lastRole == "user" && strings.Contains(lastText, "请更新好感度") {
+			args := "{\"patch\":{\"affinity\":9}}"
+			fmt.Fprintf(w, "data: {\"id\":\"chatcmpl-fixture\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"qa-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_fixture_1\",\"type\":\"function\",\"function\":{\"name\":\"update_vars\",\"arguments\":%q}}]},\"finish_reason\":null}]}\n\n", args)
+			flusher.Flush()
+			fmt.Fprint(w, "data: {\"id\":\"chatcmpl-fixture\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"qa-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n")
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			flusher.Flush()
+			return
+		}
 		fmt.Fprint(w, "data: {\"id\":\"chatcmpl-fixture\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"qa-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"fixture reply\"},\"finish_reason\":null}]}\n\n")
 		flusher.Flush()
 		fmt.Fprint(w, "data: {\"id\":\"chatcmpl-fixture\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"qa-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\n")
@@ -93,6 +110,17 @@ func TestRealPiFinalModelPayloadMatchesFrozenDirectContext(t *testing.T) {
 		t.Fatalf("expected one direct upstream request, got %d", len(bodies))
 	}
 	directBody := bodies[0]
+	bodies = nil
+	if _, err := st.AppendTurn(ctx, directSess.ID, "user", "请更新好感度", "{}"); err != nil {
+		t.Fatalf("append direct second turn: %v", err)
+	}
+	if err := eng.RunTurn(ctx, directSess.ID, "", false, func(StreamEvent) {}); err != nil {
+		t.Fatalf("direct tool RunTurn: %v", err)
+	}
+	if len(bodies) != 2 {
+		t.Fatalf("expected tool call and tool result requests for direct, got %d", len(bodies))
+	}
+	directToolResultBody := bodies[1]
 	bodies = nil
 
 	agentDir := filepath.Join(tmp, "pi-agent")
@@ -134,6 +162,17 @@ func TestRealPiFinalModelPayloadMatchesFrozenDirectContext(t *testing.T) {
 		t.Fatalf("expected one real Pi upstream request, got %d", len(bodies))
 	}
 	piBody := bodies[0]
+	bodies = nil
+	if _, err := st.AppendTurn(ctx, piSess.ID, "user", "请更新好感度", "{}"); err != nil {
+		t.Fatalf("append pi second turn: %v", err)
+	}
+	if err := eng.RunTurn(piCtx, piSess.ID, "", false, func(StreamEvent) {}); err != nil {
+		t.Fatalf("pi tool RunTurn: %v", err)
+	}
+	if len(bodies) != 2 {
+		t.Fatalf("expected tool call and tool result requests for pi, got %d", len(bodies))
+	}
+	piToolResultBody := bodies[1]
 
 	directJSON, _ := json.MarshalIndent(directBody, "", "  ")
 	piJSON, _ := json.MarshalIndent(piBody, "", "  ")
@@ -210,6 +249,60 @@ func TestRealPiFinalModelPayloadMatchesFrozenDirectContext(t *testing.T) {
 			t.Fatalf("payload field %q differs: direct=%v pi=%v", field, directBody[field], piBody[field])
 		}
 	}
+	// Multi-step tool result payloads: compare the tool use assistant message and
+	// the tool result message produced after update_vars executed in each kernel.
+	dm := bodyMessages(directToolResultBody)
+	pm := bodyMessages(piToolResultBody)
+	var dToolUse, dToolResult, pToolUse, pToolResult any
+	for _, raw := range dm {
+		m, _ := raw.(map[string]any)
+		if m["role"] == "assistant" && strings.Contains(mustJSON(t, m), "call_fixture_1") {
+			dToolUse = m
+		}
+		if m["role"] == "tool" {
+			dToolResult = m
+		}
+	}
+	for _, raw := range pm {
+		m, _ := raw.(map[string]any)
+		if m["role"] == "assistant" && strings.Contains(mustJSON(t, m), "call_fixture_1") {
+			pToolUse = m
+		}
+		if m["role"] == "tool" {
+			pToolResult = m
+		}
+	}
+	if dToolUse == nil || pToolUse == nil || dToolResult == nil || pToolResult == nil {
+		t.Fatalf("missing tool roundtrip messages: direct use=%v result=%v pi use=%v result=%v", dToolUse, dToolResult, pToolUse, pToolResult)
+	}
+	if normalizeToolUseMessage(t, dToolUse) != normalizeToolUseMessage(t, pToolUse) {
+		t.Fatalf("tool call assistant message differs:\nDIRECT=%v\nPI=%v", dToolUse, pToolUse)
+	}
+	if normalizeToolResultMessage(t, dToolResult) != normalizeToolResultMessage(t, pToolResult) {
+		t.Fatalf("tool result message differs:\nDIRECT=%v\nPI=%v", dToolResult, pToolResult)
+	}
+}
+
+func normalizeToolResultMessage(t *testing.T, raw any) string {
+	t.Helper()
+	m, _ := raw.(map[string]any)
+	// OpenAI-compatible providers may include an optional `name` on tool
+	// messages; compare the semantically required role/id/content fields.
+	copyMap := map[string]any{"role": m["role"], "tool_call_id": m["tool_call_id"], "content": m["content"]}
+	return mustJSON(t, copyMap)
+}
+
+func normalizeToolUseMessage(t *testing.T, raw any) string {
+	t.Helper()
+	m, _ := raw.(map[string]any)
+	copyMap := make(map[string]any, len(m))
+	for k, v := range m {
+		if k == "content" && v == nil {
+			continue
+		}
+		copyMap[k] = v
+	}
+	return mustJSON(t, copyMap)
 }
 
 func bodyMessages(body map[string]any) []any { msgs, _ := body["messages"].([]any); return msgs }
