@@ -58,6 +58,73 @@ def probe_status() -> dict:
         time.sleep(0.5)
 
 
+def api(base: str, path: str, data: dict | None = None):
+    body = json.dumps(data).encode() if data is not None else None
+    req = urllib.request.Request(base + "/api/" + path, body, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as res:
+        return json.load(res)
+
+
+def launch():
+    port = free_port()
+    env = {k: v for k, v in os.environ.items() if k not in ("PI_TAVERN_PI_RUNTIME", "PI_TAVERN_PI_BIN", "PI_CODING_AGENT_DIR")}
+    proc = subprocess.Popen(
+        [str(DRILL / "pi-tavern-dev.exe"), "--data-dir", str(DRILL / "data"), "--web", f"127.0.0.1:{port}"],
+        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    base = f"http://127.0.0.1:{port}"
+    end = time.time() + 10
+    while time.time() < end:
+        try:
+            api(base, "health")
+            return proc, base
+        except Exception:
+            time.sleep(0.2)
+    subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    raise RuntimeError("packaged exe did not answer /api/health")
+
+
+def power_loss_drill(platform: Path, pointer: Path) -> None:
+    """Kill the server process tree without shutdown right after a committed write, then restart."""
+    import sqlite3
+
+    proc, base = launch()
+    try:
+        sid = api(base, "sessions", {"cardId": "__scratch__", "title": "PowerLoss", "ephemeral": False})["session"]["id"]
+        api(base, "sessions/turn", {"sessionId": sid, "role": "user", "content": "power-loss-marker"})
+        # Hard kill: no graceful HTTP shutdown, no WAL checkpoint on close.
+        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        proc.wait(timeout=10)
+    finally:
+        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # Simulate an upgrade interrupted mid-copy: active.txt points at a version tree missing most files.
+    partial = platform / "v3"
+    partial.mkdir()
+    shutil.copy2(RUNTIME / "manifest.json", partial / "manifest.json")
+    pointer.write_text("windows-x64/v3" + chr(10), encoding="utf-8")
+    s_partial = probe_status()
+    assert not s_partial["available"] and "内置 Pi 运行时" in s_partial.get("error", ""), s_partial
+    print("interrupted_upgrade_fail_closed", json.dumps({k: s_partial.get(k) for k in ("available", "source")} | {"error": s_partial.get("error", "")[:60]}, ensure_ascii=False))
+    pointer.write_text("windows-x64/v1" + chr(10), encoding="utf-8")
+    proc2, base2 = launch()
+    try:
+        status = api(base2, "pi/status")["pi"]
+        assert status["available"] and status["source"] == "bundled", status
+        detail = api(base2, f"sessions/detail?id={sid}")
+        assert detail.get("session", {}).get("title") == "PowerLoss", detail.get("session")
+        assert any(t.get("content") == "power-loss-marker" for t in detail["turns"]), detail["turns"]
+    finally:
+        subprocess.run(["taskkill", "/PID", str(proc2.pid), "/T", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(0.5)
+    con = sqlite3.connect(DRILL / "data" / "pi-tavern.db")
+    try:
+        integrity = con.execute("PRAGMA integrity_check").fetchone()[0]
+    finally:
+        con.close()
+    assert integrity == "ok", integrity
+    print("power_loss_recovered", json.dumps({"session": "PowerLoss", "integrity_check": integrity, "upgrade_rollback": "v1"}, ensure_ascii=False))
+
+
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -92,6 +159,8 @@ def main() -> int:
         s4 = probe_status()
         assert s4["available"] and s4["source"] == "bundled", s4
         print("rollback_v1", json.dumps(sample(s4), ensure_ascii=False))
+        power_loss_drill(platform, pointer)
+        print("POWER_LOSS_DRILL_PASS")
     finally:
         shutil.rmtree(DRILL, ignore_errors=True)
     print("ROLLBACK_DRILL_PASS")
