@@ -138,6 +138,10 @@ func TestEngineFormalEntryFailureCancellationAndConflict(t *testing.T) {
 	if err := st.UpsertCardSummaries(ctx, summaries); err != nil {
 		t.Fatalf("UpsertCardSummaries: %v", err)
 	}
+	targetMem, err := st.AddMemoryWithMeta(ctx, summaries[0].ID, "fact", "existing forget target", "seed_session", 0, 60, 0.8)
+	if err != nil {
+		t.Fatalf("AddMemoryWithMeta target: %v", err)
+	}
 
 	var mode string
 	var reqCount int
@@ -153,7 +157,11 @@ func TestEngineFormalEntryFailureCancellationAndConflict(t *testing.T) {
 				patch = `{"credits":880}`
 			}
 			patchEsc := strings.ReplaceAll(patch, `"`, `\"`)
-			line := fmt.Sprintf(`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_vars_%d","function":{"name":"update_vars","arguments":"{\"patch\":%s}"}},{"index":1,"id":"call_mem_%d","function":{"name":"memory_store","arguments":"{\"action\":\"save\",\"category\":\"fact\",\"content\":\"%s\",\"importance\":80,\"confidence\":0.9}"}}]}}]}`, reqCount, patchEsc, reqCount, content)
+			forgetCall := ""
+			if mode != "success" {
+				forgetCall = fmt.Sprintf(`,{"index":2,"id":"call_forget_%d","function":{"name":"memory_store","arguments":"{\"action\":\"forget\",\"id\":%d}"}}`, reqCount, targetMem.ID)
+			}
+			line := fmt.Sprintf(`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_vars_%d","function":{"name":"update_vars","arguments":"{\"patch\":%s}"}},{"index":1,"id":"call_mem_%d","function":{"name":"memory_store","arguments":"{\"action\":\"save\",\"category\":\"fact\",\"content\":\"%s\",\"importance\":80,\"confidence\":0.9}"}}%s]}}]}`, reqCount, patchEsc, reqCount, content, forgetCall)
 			fmt.Fprintln(w, line)
 			fmt.Fprintln(w)
 			flusher.Flush()
@@ -199,10 +207,22 @@ func TestEngineFormalEntryFailureCancellationAndConflict(t *testing.T) {
 		t.Fatalf("success RunTurn: %v", err)
 	}
 	got, _ := st.GetSession(ctx, okSess.ID)
-	mems, _ := st.SearchMemories(ctx, summaries[0].ID, "remembered truth", 10)
+	mems, _ := st.SearchMemories(ctx, summaries[0].ID, "", 20)
 	turns, _ := st.ListTurns(ctx, okSess.ID)
-	if !strings.Contains(got.VarsJSON, "880") || len(mems) != 1 || len(turns) != 3 {
+	if !strings.Contains(got.VarsJSON, "880") || len(mems) != 2 || len(turns) != 3 {
 		t.Fatalf("success path mismatch: vars=%s mems=%+v turns=%d", got.VarsJSON, mems, len(turns))
+	}
+	sawTarget, sawSuccess := false, false
+	for _, m := range mems {
+		if m.ID == targetMem.ID {
+			sawTarget = true
+		}
+		if strings.Contains(m.Content, "remembered truth") {
+			sawSuccess = true
+		}
+	}
+	if !sawTarget || !sawSuccess {
+		t.Fatalf("success path memory contents mismatch: %+v", mems)
 	}
 
 	// 2) Upstream fails after tool staging: nothing new persists, transaction revoked.
@@ -222,10 +242,10 @@ func TestEngineFormalEntryFailureCancellationAndConflict(t *testing.T) {
 		t.Fatalf("expected staged tool trace before upstream failure")
 	}
 	got, _ = st.GetSession(ctx, failSess.ID)
-	mems, _ = st.SearchMemories(ctx, summaries[0].ID, "must not leak", 10)
+	mems, _ = st.SearchMemories(ctx, summaries[0].ID, "", 20)
 	turns, _ = st.ListTurns(ctx, failSess.ID)
 	txs, _ := st.ListTurnTransactions(ctx, failSess.ID, 10)
-	if got.VarsJSON != `{"credits":100}` || len(mems) != 0 || len(turns) != 2 {
+	if got.VarsJSON != `{"credits":100}` || len(mems) != 2 || !hasMemoryContent(mems, "existing forget target") || hasMemoryContent(mems, "must not leak") || len(turns) != 2 {
 		t.Fatalf("upstream failure leaked facts: vars=%s mems=%d turns=%d", got.VarsJSON, len(mems), len(turns))
 	}
 	if len(txs) != 1 || txs[0].Status != "revoked" {
@@ -246,9 +266,9 @@ func TestEngineFormalEntryFailureCancellationAndConflict(t *testing.T) {
 		t.Fatalf("expected cancellation error")
 	}
 	got, _ = st.GetSession(ctx, cancelSess.ID)
-	mems, _ = st.SearchMemories(ctx, summaries[0].ID, "must not leak", 10)
+	mems, _ = st.SearchMemories(ctx, summaries[0].ID, "", 20)
 	turns, _ = st.ListTurns(ctx, cancelSess.ID)
-	if got.VarsJSON != `{"credits":100}` || len(mems) != 0 || len(turns) != 2 {
+	if got.VarsJSON != `{"credits":100}` || len(mems) != 2 || !hasMemoryContent(mems, "existing forget target") || hasMemoryContent(mems, "must not leak") || len(turns) != 2 {
 		t.Fatalf("cancel leaked facts: vars=%s mems=%d turns=%d", got.VarsJSON, len(mems), len(turns))
 	}
 
@@ -269,9 +289,9 @@ func TestEngineFormalEntryFailureCancellationAndConflict(t *testing.T) {
 		}
 	}
 	got, _ = st.GetSession(ctx, conflictSess.ID)
-	mems, _ = st.SearchMemories(ctx, summaries[0].ID, "must not leak", 10)
+	mems, _ = st.SearchMemories(ctx, summaries[0].ID, "", 20)
 	turns, _ = st.ListTurns(ctx, conflictSess.ID)
-	if got.VarsJSON != `{"credits":777}` || len(mems) != 0 || len(turns) != 2 {
+	if got.VarsJSON != `{"credits":777}` || len(mems) != 2 || !hasMemoryContent(mems, "existing forget target") || hasMemoryContent(mems, "must not leak") || len(turns) != 2 {
 		t.Fatalf("conflict handling mismatch: vars=%s mems=%d turns=%d", got.VarsJSON, len(mems), len(turns))
 	}
 }
@@ -335,4 +355,13 @@ func TestAgentMemoryForgetStagesAndRollsBackOrCommits(t *testing.T) {
 	if len(all) != 0 {
 		t.Fatalf("committed forget left memory: %+v", all)
 	}
+}
+
+func hasMemoryContent(items []store.MemoryItem, needle string) bool {
+	for _, item := range items {
+		if strings.Contains(item.Content, needle) {
+			return true
+		}
+	}
+	return false
 }

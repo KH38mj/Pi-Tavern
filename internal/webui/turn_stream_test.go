@@ -39,6 +39,10 @@ func TestChatStreamFormalEntrySuccessAndFailureInjection(t *testing.T) {
 	if err := st.UpsertCardSummaries(ctx, summaries); err != nil {
 		t.Fatalf("UpsertCardSummaries: %v", err)
 	}
+	targetMem, err := st.AddMemoryWithMeta(ctx, summaries[0].ID, "fact", "http existing forget target", "seed_session", 0, 60, 0.8)
+	if err != nil {
+		t.Fatalf("AddMemoryWithMeta target: %v", err)
+	}
 
 	mode := "success"
 	reqCount := 0
@@ -54,7 +58,11 @@ func TestChatStreamFormalEntrySuccessAndFailureInjection(t *testing.T) {
 				patch = `{"credits":880}`
 			}
 			patchEsc := strings.ReplaceAll(patch, `"`, `\"`)
-			line := fmt.Sprintf(`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"http_vars_%d","function":{"name":"update_vars","arguments":"{\"patch\":%s}"}},{"index":1,"id":"http_mem_%d","function":{"name":"memory_store","arguments":"{\"action\":\"save\",\"category\":\"fact\",\"content\":\"%s\",\"importance\":80,\"confidence\":0.9}"}}]}}]}`, reqCount, patchEsc, reqCount, content)
+			forgetCall := ""
+			if mode != "success" {
+				forgetCall = fmt.Sprintf(`,{"index":2,"id":"http_forget_%d","function":{"name":"memory_store","arguments":"{\"action\":\"forget\",\"id\":%d}"}}`, reqCount, targetMem.ID)
+			}
+			line := fmt.Sprintf(`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"http_vars_%d","function":{"name":"update_vars","arguments":"{\"patch\":%s}"}},{"index":1,"id":"http_mem_%d","function":{"name":"memory_store","arguments":"{\"action\":\"save\",\"category\":\"fact\",\"content\":\"%s\",\"importance\":80,\"confidence\":0.9}"}}%s]}}]}`, reqCount, patchEsc, reqCount, content, forgetCall)
 			fmt.Fprintln(w, line)
 			fmt.Fprintln(w)
 			flusher.Flush()
@@ -145,10 +153,22 @@ func TestChatStreamFormalEntrySuccessAndFailureInjection(t *testing.T) {
 		t.Fatalf("success stream events unexpected: types=%v errors=%v", types, errs)
 	}
 	got, _ := st.GetSession(ctx, sess.ID)
-	mems, _ := st.SearchMemories(ctx, summaries[0].ID, "stream remembered truth", 10)
+	mems, _ := st.SearchMemories(ctx, summaries[0].ID, "", 20)
 	turns, _ := st.ListTurns(ctx, sess.ID)
-	if !strings.Contains(got.VarsJSON, "880") || len(mems) != 1 || len(turns) != 3 {
-		t.Fatalf("success HTTP commit mismatch: vars=%s mems=%d turns=%d", got.VarsJSON, len(mems), len(turns))
+	if !strings.Contains(got.VarsJSON, "880") || len(mems) != 2 || len(turns) != 3 {
+		t.Fatalf("success HTTP commit mismatch: vars=%s mems=%+v turns=%d", got.VarsJSON, mems, len(turns))
+	}
+	sawTarget, sawSuccess := false, false
+	for _, m := range mems {
+		if m.ID == targetMem.ID {
+			sawTarget = true
+		}
+		if strings.Contains(m.Content, "stream remembered truth") {
+			sawSuccess = true
+		}
+	}
+	if !sawTarget || !sawSuccess {
+		t.Fatalf("success HTTP memories mismatch: %+v", mems)
 	}
 	var memAPI struct {
 		Memories []store.MemoryItem `json:"memories"`
@@ -166,6 +186,39 @@ func TestChatStreamFormalEntrySuccessAndFailureInjection(t *testing.T) {
 		t.Fatalf("cross-check APIs mismatch: mem=%d events=%d turns=%d", len(memAPI.Memories), len(varAPI.Events), len(detailAPI.Turns))
 	}
 
+	// Reopen after the committed stream: a fresh server on the same store must
+	// return the same turns without re-running the model or appending duplicates.
+	reqBeforeReopen := reqCount
+	srvReopen := httptest.NewServer(NewHandlerWithOptions(st, Options{DataDir: ""}))
+	defer srvReopen.Close()
+	respReopen, err := http.Get(srvReopen.URL + "/api/sessions/detail?id=" + sess.ID)
+	if err != nil {
+		t.Fatalf("GET reopened detail: %v", err)
+	}
+	var detailReopen struct {
+		Turns []store.Turn `json:"turns"`
+	}
+	if err := json.NewDecoder(respReopen.Body).Decode(&detailReopen); err != nil {
+		respReopen.Body.Close()
+		t.Fatalf("decode reopened detail: %v", err)
+	}
+	respReopen.Body.Close()
+	if len(detailReopen.Turns) != 3 || reqCount != reqBeforeReopen {
+		t.Fatalf("reopened session duplicated or re-ran turn: turns=%d reqs=%d->%d", len(detailReopen.Turns), reqBeforeReopen, reqCount)
+	}
+	respAgain, err := http.Get(srvReopen.URL + "/api/sessions/detail?id=" + sess.ID)
+	if err != nil {
+		t.Fatalf("GET reopened detail again: %v", err)
+	}
+	var detailAgain struct {
+		Turns []store.Turn `json:"turns"`
+	}
+	_ = json.NewDecoder(respAgain.Body).Decode(&detailAgain)
+	respAgain.Body.Close()
+	if len(detailAgain.Turns) != 3 || reqCount != reqBeforeReopen {
+		t.Fatalf("repeated reopen changed turns or re-ran model: turns=%d reqs=%d->%d", len(detailAgain.Turns), reqBeforeReopen, reqCount)
+	}
+
 	// Upstream failure after tool staging through the real HTTP entry.
 	mode = "fail"
 	reqCount = 0
@@ -174,16 +227,22 @@ func TestChatStreamFormalEntrySuccessAndFailureInjection(t *testing.T) {
 		t.Fatalf("failure stream events unexpected: types=%v errors=%v", types, errs)
 	}
 	got, _ = st.GetSession(ctx, sess.ID)
-	mems, _ = st.SearchMemories(ctx, summaries[0].ID, "", 10)
+	mems, _ = st.SearchMemories(ctx, summaries[0].ID, "", 20)
 	turns, _ = st.ListTurns(ctx, sess.ID)
 	for _, m := range mems {
 		if strings.Contains(m.Content, "must not leak") {
 			t.Fatalf("failure HTTP leaked staged memory: %+v", m)
 		}
 	}
-	// Only the allowed user turn was persisted; no assistant turn or staged facts.
-	if !strings.Contains(got.VarsJSON, "880") || len(mems) != 1 || len(turns) != 4 {
-		t.Fatalf("failure HTTP leaked facts: vars=%s mems=%d turns=%d", got.VarsJSON, len(mems), len(turns))
+	sawTarget = false
+	for _, m := range mems {
+		if m.ID == targetMem.ID {
+			sawTarget = true
+		}
+	}
+	// Only the allowed user turn was persisted; no assistant turn or staged facts, and forget was rolled back.
+	if !strings.Contains(got.VarsJSON, "880") || len(mems) != 2 || !sawTarget || len(turns) != 4 {
+		t.Fatalf("failure HTTP leaked facts: vars=%s mems=%+v turns=%d", got.VarsJSON, mems, len(turns))
 	}
 	var txAPI struct {
 		Transactions []store.TurnTransaction `json:"transactions"`
