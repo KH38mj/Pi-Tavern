@@ -168,8 +168,9 @@ func (e *Engine) UsePiRPC(cfg store.AppSettings) bool {
 			return true
 		}
 		policy := pirpc.SourcePolicy{AllowPackaged: cfg.RuntimePolicyVersion > 0, Preference: cfg.RuntimeSource}
-		_, err := pirpc.ResolvePiSourceWithPolicy(policy)
-		return err == nil
+		// Explicit bundled selection / a discovered but corrupted packaged runtime
+		// must stay on pi_rpc and surface an error, never silently run direct.
+		return pirpc.ExpectedPiRuntime(policy)
 	}
 }
 
@@ -1974,7 +1975,7 @@ func (e *Engine) streamOpenAIOnce(
 			}
 			return single.Choices[0].Message.ToolCalls, single.Usage.PromptTokens, single.Usage.PromptTokensDetails.CachedTokens, nil
 		}
-		return nil, 0, 0, nil
+		return nil, 0, 0, fmt.Errorf("上游响应缺少 choices（非流式响应为空）")
 	}
 
 	type partialCall struct {
@@ -1984,6 +1985,8 @@ func (e *Engine) streamOpenAIOnce(
 	}
 	callMap := make(map[int]*partialCall)
 	var promptTok, cachedTok int
+	sawDone := false
+	finishReason := ""
 
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
@@ -1995,6 +1998,7 @@ func (e *Engine) streamOpenAIOnce(
 		dataStr := strings.TrimSpace(line[5:])
 		if dataStr == "" || dataStr == "[DONE]" {
 			if dataStr == "[DONE]" {
+				sawDone = true
 				break
 			}
 			continue
@@ -2012,6 +2016,7 @@ func (e *Engine) streamOpenAIOnce(
 						} `json:"function"`
 					} `json:"tool_calls"`
 				} `json:"delta"`
+				FinishReason *string `json:"finish_reason"`
 			} `json:"choices"`
 			Usage *struct {
 				PromptTokens        int `json:"prompt_tokens"`
@@ -2033,6 +2038,9 @@ func (e *Engine) streamOpenAIOnce(
 		}
 		if len(chunk.Choices) == 0 {
 			continue
+		}
+		if chunk.Choices[0].FinishReason != nil && strings.TrimSpace(*chunk.Choices[0].FinishReason) != "" {
+			finishReason = strings.TrimSpace(*chunk.Choices[0].FinishReason)
 		}
 		d := chunk.Choices[0].Delta
 		if d.Content != "" {
@@ -2057,6 +2065,9 @@ func (e *Engine) streamOpenAIOnce(
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, promptTok, cachedTok, err
+	}
+	if !sawDone && finishReason == "" {
+		return nil, promptTok, cachedTok, fmt.Errorf("上游流意外结束：未收到 [DONE] 或 finish_reason（连接提前关闭）")
 	}
 
 	indices := make([]int, 0, len(callMap))
