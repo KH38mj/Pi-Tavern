@@ -275,3 +275,64 @@ func TestEngineFormalEntryFailureCancellationAndConflict(t *testing.T) {
 		t.Fatalf("conflict handling mismatch: vars=%s mems=%d turns=%d", got.VarsJSON, len(mems), len(turns))
 	}
 }
+
+func TestAgentMemoryForgetStagesAndRollsBackOrCommits(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "agent_forget_tx.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	sess, err := st.CreateSession(ctx, "s_forget_tx", "card_forget_tx", "遗忘事务", "", `{}`)
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	m, err := st.AddMemoryWithMeta(ctx, "card_forget_tx", "fact", "forget target alpha", sess.ID, 0, 60, 0.8)
+	if err != nil {
+		t.Fatalf("AddMemoryWithMeta: %v", err)
+	}
+	e := NewEngine(st)
+	call := func(txCtx context.Context, id, args string) (string, TraceRecord, string) {
+		return e.executeTool(txCtx, sess.ID, "card_forget_tx", &card.ParsedCard{}, nil, 0, `{}`, "hello", "Player", toolCall{
+			ID: id, Type: "function", Function: toolFunction{Name: "memory_store", Arguments: args},
+		})
+	}
+
+	// Staged forget hides the memory in-turn but does not delete it before commit; revoke restores visibility.
+	tx, _ := st.BeginTurnTransaction(ctx, sess.ID, "send", []string{"memory_store"})
+	txCtx := store.WithTurnTransaction(ctx, tx)
+	out, _, _ := call(txCtx, "f1", fmt.Sprintf(`{"action":"forget","id":%d}`, m.ID))
+	if !strings.Contains(out, "暂存遗忘") {
+		t.Fatalf("expected staged forget: %q", out)
+	}
+	out, _, _ = call(txCtx, "f_search", `{"action":"search","query":"alpha"}`)
+	if strings.Contains(out, "forget target alpha") {
+		t.Fatalf("staged forget memory still searchable in-turn: %q", out)
+	}
+	all, _ := st.SearchMemories(ctx, "card_forget_tx", "", 10)
+	if len(all) != 1 || all[0].ID != m.ID {
+		t.Fatalf("staged forget deleted memory before commit: %+v", all)
+	}
+	if err := st.RevokeTurnTransaction(ctx, tx.RunID, "cancel forget"); err != nil {
+		t.Fatalf("Revoke: %v", err)
+	}
+	all, _ = st.SearchMemories(ctx, "card_forget_tx", "", 10)
+	if len(all) != 1 || all[0].ID != m.ID {
+		t.Fatalf("revoked forget deleted memory: %+v", all)
+	}
+
+	// Fresh transaction commits forget together with the turn.
+	tx2, _ := st.BeginTurnTransaction(ctx, sess.ID, "send", []string{"memory_store"})
+	txCtx2 := store.WithTurnTransaction(ctx, tx2)
+	out, _, _ = call(txCtx2, "f2", fmt.Sprintf(`{"action":"forget","id":%d}`, m.ID))
+	if !strings.Contains(out, "暂存遗忘") {
+		t.Fatalf("expected staged forget in tx2: %q", out)
+	}
+	if _, err := st.CommitTurnTransaction(ctx, tx2, store.TurnCommitPayload{Content: "forgot", StateJSON: `{}`, VarsJSON: `{}`}); err != nil {
+		t.Fatalf("Commit forget: %v", err)
+	}
+	all, _ = st.SearchMemories(ctx, "card_forget_tx", "", 10)
+	if len(all) != 0 {
+		t.Fatalf("committed forget left memory: %+v", all)
+	}
+}
