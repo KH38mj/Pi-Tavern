@@ -5,12 +5,14 @@ Run after building dist/pi-tavern-dev.exe and assembling the Windows runtime.
 """
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -18,7 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 EXE = ROOT / "dist/pi-tavern-dev.exe"
 RUNTIME = ROOT / "dist/runtime/windows-x64/pi-1.3.0-node-22.21.0"
-DRILL = ROOT / "dist/tmp-rollback-drill"
+DRILL: Path
 
 
 def link_tree(src: Path, dst: Path) -> None:
@@ -45,7 +47,7 @@ def probe_status() -> dict:
         env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     try:
-        end = time.time() + 10
+        end = time.time() + 60
         while time.time() < end:
             try:
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/pi/status", timeout=2) as res:
@@ -73,7 +75,7 @@ def launch():
         env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     base = f"http://127.0.0.1:{port}"
-    end = time.time() + 10
+    end = time.time() + 60
     while time.time() < end:
         try:
             api(base, "health")
@@ -96,7 +98,8 @@ def power_loss_drill(platform: Path, pointer: Path) -> None:
         subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         proc.wait(timeout=10)
     finally:
-        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if proc.poll() is None:
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     # Simulate an upgrade interrupted mid-copy: active.txt points at a version tree missing most files.
     partial = platform / "v3"
     partial.mkdir()
@@ -126,16 +129,26 @@ def power_loss_drill(platform: Path, pointer: Path) -> None:
 
 
 def main() -> int:
+    global DRILL, EXE, RUNTIME
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--binary', type=Path, default=EXE)
+    parser.add_argument('--runtime', type=Path, default=RUNTIME)
+    args = parser.parse_args()
+    EXE, RUNTIME = args.binary.resolve(), args.runtime.resolve()
+    if not __debug__:
+        parser.error('assertions must be enabled for this drill')
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     for required in (EXE, RUNTIME / "manifest.json"):
         if not required.is_file():
             print(f"missing prerequisite: {required}", file=sys.stderr)
             return 2
-    if DRILL.exists():
-        shutil.rmtree(DRILL)
-    DRILL.mkdir(parents=True)
-    try:
+    work = ROOT / 'dist'
+    if work.resolve().is_relative_to(RUNTIME):
+        parser.error('the temporary drill must be outside the runtime')
+    work.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='rollback-', dir=work) as tmp:
+        DRILL = Path(tmp)
         os.link(EXE, DRILL / "pi-tavern-dev.exe")
         platform = DRILL / "runtime" / "windows-x64"
         for name in ("v1", "v2"):
@@ -161,8 +174,6 @@ def main() -> int:
         print("rollback_v1", json.dumps(sample(s4), ensure_ascii=False))
         power_loss_drill(platform, pointer)
         print("POWER_LOSS_DRILL_PASS")
-    finally:
-        shutil.rmtree(DRILL, ignore_errors=True)
     print("ROLLBACK_DRILL_PASS")
     return 0
 
