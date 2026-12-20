@@ -226,9 +226,27 @@ sendTavernMessage('INLINE_SEND_SHOULD_NOT_APPEAR').catch(()=>{{}});
 const d = window.parent.document;
 const el = d.createElement('div'); el.id = 'pt-facade-probe'; el.textContent = 'FACADE_OK'; d.body.appendChild(el);
 if (typeof VueRouter === 'undefined') console.error('VueRouter missing');
-updateVariablesWith(async vars => { vars.stat_data = Object.assign({}, vars.stat_data || {}, {asyncVarsOk: true}); return vars; }).catch(e => console.error('async vars probe', e));
+updateVariablesWith(async vars => { vars.stat_data = Object.assign({}, vars.stat_data || {}, {asyncVarsOk: true}); return vars; }).then(() => probeChat()).catch(e => console.error('async vars probe', e));
 try { setLorebookEntries([{uid: 0, content: 'HOST_SCRIPT_UPDATE'}]).catch(e => console.error('lore probe', e)); } catch (e) { console.error('lore probe', e); }
-createChatMessages([{role: 'assistant', message: 'HOST_SCRIPT_MSG'}]).catch(e => console.error('chat probe', e));"""
+createChatMessages([{role: 'assistant', message: 'HOST_SCRIPT_MSG'}]).catch(e => console.error('chat probe', e));
+let removedFired = false;
+const probeCb = () => { removedFired = true; };
+eventOn('pt_probe_evt', probeCb);
+if (typeof eventRemoveListener === 'function') eventRemoveListener('pt_probe_evt', probeCb);
+eventEmit('pt_probe_evt');
+const probeChat = (tries = 0) => {
+  const stChat = Array.isArray(SillyTavern.chat) ? SillyTavern.chat : [];
+  const ctxChat = Array.isArray(SillyTavern.getContext().chat) ? SillyTavern.getContext().chat : [];
+  if ((!stChat.length || !ctxChat.length) && tries < 60) { setTimeout(() => probeChat(tries + 1), 100); return; }
+  updateVariablesWith(vars => { vars.stat_data = Object.assign({}, vars.stat_data || {}, {
+    stChatHasMes: typeof stChat[0]?.mes === 'string',
+    stChatGreeting: stChat.some(m => String(m.mes || '').includes('Facade fixture opening')),
+    ctxChatHasMes: typeof ctxChat[0]?.mes === 'string',
+    removeListenerOk: typeof eventRemoveListener === 'function' && !removedFired,
+    removeListenerApi: typeof TavernHelper.eventRemoveListener === 'function'
+  }); return vars; });
+};
+"""
                 fixture_card = {
                     'spec': 'chara_card_v3', 'spec_version': '3.0',
                     'data': {
@@ -257,7 +275,12 @@ createChatMessages([{role: 'assistant', message: 'HOST_SCRIPT_MSG'}]).catch(e =>
                 assert any(v.get('content') == 'HOST_SCRIPT_UPDATE' for v in ov.values()), ov
                 assert not any(x.get('role') == 'script-host' for x in json.loads(browser.js("JSON.stringify(window.__ptBridgeAudit||[])") or '[]')), 'sandboxed host script was blocked'
                 wait(lambda: json.loads(api(f'sessions/detail?id={fsid}')['session']['varsJson']).get('stat_data', {}).get('asyncVarsOk'), 'async updateVariablesWith persisted')
+                wait(lambda: json.loads(api(f'sessions/detail?id={fsid}')['session']['varsJson']).get('stat_data', {}).get('stChatHasMes'), 'SillyTavern.chat exposes ST mes field')
+                sd = json.loads(api(f'sessions/detail?id={fsid}')['session']['varsJson']).get('stat_data', {})
+                assert sd.get('stChatGreeting') and sd.get('ctxChatHasMes'), sd
+                assert sd.get('removeListenerOk') and sd.get('removeListenerApi'), sd
                 print('PASS script host parent facade, VueRouter global, async variables, lore override and message bridge in sandboxed policy')
+                print('PASS SillyTavern.chat / getContext().chat expose ST mes+is_user shape and eventRemoveListener works')
             finally:
                 Upstream.release.set()
                 if browser:

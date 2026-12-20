@@ -80,6 +80,7 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
           try{__ptNativeParent.postMessage({type:'pi-tavern-relay-event',eventName:ev,args:JSON.parse(JSON.stringify(args))},'*')}catch{}
         }
       };
+      window.eventRemoveListener=(ev,fn)=>{const list=listeners.get(ev);if(!list)return;const i=list.indexOf(fn);if(i!==-1)list.splice(i,1)};
       window.eventClearAll=()=>listeners.clear();
       window.eventClearEvent=(ev)=>listeners.delete(ev);
       window.eventOnButton=(name,fn)=>window.eventOn(window.getButtonEvent(name),fn);
@@ -170,6 +171,7 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         if(rm){let a=Number(rm[1]),b=Number(rm[2]);if(a<0)a=mapped.length+a;if(b<0)b=mapped.length+b;return mapped.slice(Math.max(0,a),b+1)}
         return mapped;
       };
+      window.getSTChat=()=>(window.getChatMessages()||[]).map(m=>({message_id:m.message_id,id:m.id,name:m.name,role:m.role,is_user:m.is_user,is_system:false,mes:m.message,message:m.message,send_date:'',swipe_id:m.swipe_id,swipes:m.swipes,data:m.data,variables:m.variables,extra:{}}));
       window.deleteChatMessages=(ids)=>askParent({type:'pi-tavern-delete-msgs',ids:Array.isArray(ids)?ids:[ids]});
       window.triggerSlash=(cmd)=>askParent({type:'pi-tavern-slash',cmd:String(cmd??'')});
       window.triggerSlashWithResult=window.triggerSlash;
@@ -369,6 +371,9 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         appendInexistentScriptButtons:window.appendInexistentScriptButtons,
         getButtonEvent:window.getButtonEvent,
         eventOn:window.eventOn,
+        eventRemoveListener:window.eventRemoveListener,
+        eventClearEvent:window.eventClearEvent,
+        eventClearAll:window.eventClearAll,
         eventOnce:window.eventOnce,
         eventMakeLast:window.eventMakeLast,
         eventMakeFirst:window.eventMakeFirst,
@@ -405,7 +410,6 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
       const stCtxFn=()=>{
         const vw=Number(window.__ptMeta.viewportWidth)||window.innerWidth;
         const mob=vw<=768;
-        const msgs=window.getChatMessages();
         const lore=(window.__ptLore||[]).reduce((acc,e,i)=>{acc[String(e.uid??i)]=e;return acc},{});
         const regex=Array.isArray(window.__ptMeta.regexScripts)?window.__ptMeta.regexScripts:[];
         const cardFields=Object.assign({name:window.__ptMeta.char,description:'',personality:'',scenario:'',first_mes:'',mes_example:'',system_prompt:'',post_history_instructions:'',alternate_greetings:[]},window.__ptMeta.cardFields||{});
@@ -426,7 +430,7 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
           reloadCurrentChat:async()=>true,
           this_chid:0,
           characters:[{name:window.__ptMeta.char,avatar:'char.png',data:charData}],
-          chat:msgs,
+          get chat(){return window.getSTChat()},
           chatMetadata:{},
           extensionSettings:{regex,world_info:{world_names:worldNames},character_allowed_regex:[]},
           world_info:{world_names:worldNames},
@@ -452,14 +456,14 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
           substitudeMacros:window.substitudeMacros,
           substituteMacros:window.substituteMacros,
           generateQuietPrompt:(p)=>window.generateRaw({prompt:p}),
-          eventSource:{on:(e,fn)=>window.eventOn(e,fn),emit:(e,...a)=>window.eventEmit(e,...a),makeLast:(e,fn)=>window.eventMakeLast(e,fn),makeFirst:(e,fn)=>window.eventMakeFirst(e,fn),removeListener:()=>{}}
+          eventSource:{on:(e,fn)=>window.eventOn(e,fn),emit:(e,...a)=>window.eventEmit(e,...a),makeLast:(e,fn)=>window.eventMakeLast(e,fn),makeFirst:(e,fn)=>window.eventMakeFirst(e,fn),removeListener:(e,fn)=>window.eventRemoveListener(e,fn)}
         };
       };
       const stBase=stCtxFn();
       window.SillyTavern={
         ...stBase,
         getContext:stCtxFn,
-        get chat(){return window.getChatMessages()},
+        get chat(){return window.getSTChat()},
         get name1(){return window.__ptMeta.user},
         get name2(){return window.__ptMeta.char},
         get chatId(){return window.__ptMeta.sessionId},
