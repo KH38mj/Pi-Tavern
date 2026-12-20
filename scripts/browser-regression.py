@@ -140,6 +140,7 @@ sendTavernMessage('INLINE_SEND_SHOULD_NOT_APPEAR').catch(()=>{{}});
 </script></body></html>
 ```'''
                 append(a, 'assistant', '文本围栏校验\n```text\n<!DOCTYPE html>\n<html><head><title>文本围栏卡片</title><style>/* comment */ .card { color: red; }</style></head><body><div class="card">TEXT_FENCE_LAYOUT_PROBE</div><script>document.title = "文本围栏卡片"</script></body></html>\n```')
+                append(a, 'assistant', '头部片段校验\n```text\n<head><title>头体片段</title><style>.hb{color:red}</style></head><body><div class=\"hb\">HEAD_BODY_FENCE_PROBE</div><script>document.title=\x27头体片段\x27</script></body>\n```')
                 append(a, 'assistant', 'Original reply marker\n' + hostile)
                 # A direct opaque-origin simple POST must not reach the JSON handler.
                 try:
@@ -179,8 +180,10 @@ sendTavernMessage('INLINE_SEND_SHOULD_NOT_APPEAR').catch(()=>{{}});
                 assert any(x.get('role') == 'inline-frame' and x.get('capability') == 'bridge.set-msgs' for x in json.loads(audit)), audit[:500]
                 assert any(x.get('role') == 'inline-frame' and x.get('capability') == 'bridge.send' for x in json.loads(audit)), audit[:500]
                 print('PASS opaque iframe, same-session bridge, API rejection and sandbox capability boundary')
-                assert browser.js("(()=>{const list=document.querySelector('#messageList');const text=list.textContent;return !text.includes('```text') && !text.includes('CSS ERROR') && !text.includes('TEXT_FENCE_LAYOUT_PROBE') && !!list.querySelector('iframe.inline-iframe-embed[title=\"文本围栏卡片\"]')})()"), 'text-fenced HTML widget leaked into prose'
-                print('PASS text-fenced HTML widget sandboxed without CSS error')
+                assert browser.js("(()=>{const list=document.querySelector('#messageList');const text=list.textContent;const i1=!!list.querySelector('iframe.inline-iframe-embed[title=\"文本围栏卡片\"]')||text.includes('唤醒内嵌交互面板 · 文本围栏卡片');return !text.includes('```text') && !text.includes('CSS ERROR') && !text.includes('TEXT_FENCE_LAYOUT_PROBE') && !text.includes('HEAD_BODY_FENCE_PROBE') && i1 && !!list.querySelector('iframe.inline-iframe-embed[title=\"头体片段\"]')})()"), 'text-fenced HTML widget leaked into prose'
+                with urllib.request.urlopen(base + '/vendor/mvu-bundle-shim.js', timeout=5) as vendor_res:
+                    assert vendor_res.headers.get('Access-Control-Allow-Origin') == '*', 'vendor module missing CORS header'
+                print('PASS text-fenced HTML widget (doctype + head/body fragment) sandboxed without CSS error and vendor CORS')
                 browser.js("(()=>{const r=[...document.querySelectorAll('#messageList .msg-row')].find(r=>r.textContent.includes('Original reply marker'));r.querySelector('button[ type=button ]');[...r.querySelectorAll('button')].find(b=>b.textContent==='编辑').click()})()")
                 browser.until("document.activeElement?.classList.contains('turn-edit-area')", 'edit row focused')
                 browser.js("document.querySelector('#messageViewport').scrollTop=0")
@@ -222,6 +225,8 @@ sendTavernMessage('INLINE_SEND_SHOULD_NOT_APPEAR').catch(()=>{{}});
                 fixture_script = """window.parent.worldbookScriptHeartbeat = 4242;
 const d = window.parent.document;
 const el = d.createElement('div'); el.id = 'pt-facade-probe'; el.textContent = 'FACADE_OK'; d.body.appendChild(el);
+if (typeof VueRouter === 'undefined') console.error('VueRouter missing');
+updateVariablesWith(async vars => { vars.stat_data = Object.assign({}, vars.stat_data || {}, {asyncVarsOk: true}); return vars; }).catch(e => console.error('async vars probe', e));
 try { setLorebookEntries([{uid: 0, content: 'HOST_SCRIPT_UPDATE'}]).catch(e => console.error('lore probe', e)); } catch (e) { console.error('lore probe', e); }
 createChatMessages([{role: 'assistant', message: 'HOST_SCRIPT_MSG'}]).catch(e => console.error('chat probe', e));"""
                 fixture_card = {
@@ -251,7 +256,8 @@ createChatMessages([{role: 'assistant', message: 'HOST_SCRIPT_MSG'}]).catch(e =>
                 ov = json.loads(fdt['session'].get('loreOverridesJson') or '{}')
                 assert any(v.get('content') == 'HOST_SCRIPT_UPDATE' for v in ov.values()), ov
                 assert not any(x.get('role') == 'script-host' for x in json.loads(browser.js("JSON.stringify(window.__ptBridgeAudit||[])") or '[]')), 'sandboxed host script was blocked'
-                print('PASS script host parent facade, lore override and message bridge in sandboxed policy')
+                wait(lambda: json.loads(api(f'sessions/detail?id={fsid}')['session']['varsJson']).get('stat_data', {}).get('asyncVarsOk'), 'async updateVariablesWith persisted')
+                print('PASS script host parent facade, VueRouter global, async variables, lore override and message bridge in sandboxed policy')
             finally:
                 Upstream.release.set()
                 if browser:
