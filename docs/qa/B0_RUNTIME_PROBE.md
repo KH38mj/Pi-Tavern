@@ -1,10 +1,10 @@
-# B0 运行时探针报告（本机受控隔离）
+# B0 运行时探针报告（本机受控隔离 + Windows Sandbox 干净机）
 
 - 基线：`22ca177e6ed78677c4968363003b5635623e3b08`
 - 日期：2026-12-20
 - 平台：Windows AMD64；Go 1.27.3；Python 3.14.0；psutil 7.2.2
-- 结论：**本机受控隔离环境下通过**。独立打包的 Node 22.21.0 + Pi 1.3.0 运行时在含空格与中文的新解压路径中完成了真实 RPC 握手、合成模型枚举和随包说明扩展发现；5 次独立启动全部通过。
-- 尚未验证的部分见文末；**不能把本次结果写成干净 Windows 机器、真正断网或 Go 可执行文件集成通过**。
+- 结论：**本机受控隔离环境与 Windows Sandbox 干净 Windows 实例均通过**。独立打包的 Node 22.21.0 + Pi 1.3.0 运行时在含空格与中文的新解压路径中完成了真实 RPC 握手、合成模型枚举和随包说明扩展发现；两边各 5 次独立启动全部通过。
+- 仍未验证的部分见文末；**不能把本次结果写成 Go 可执行文件集成或真实模型生成通过**。
 
 ## 固定输入与可重复装配
 
@@ -95,11 +95,46 @@ python -m unittest discover -s scripts/runtime -p "test_*.py" -v
 - 重启就绪时私有内存约 96.5–97.3 MB（92.0–92.8 MiB），峰值工作集约 89.97–93.42 MB。
 - 探针期间没有真实模型提示与联网工具调用；常驻内存按空载 RPC 运行时测量。
 
+## Windows Sandbox 干净机 + 断网复测
+
+2026-12-20 已启用 Windows Sandbox（`Containers-DisposableClientVM`，完整重启 Windows 11 后可用），用随仓库脚本 `scripts/runtime/run_windows_sandbox_probe.py` 启动一个全新的 Windows Sandbox 实例。宿主脚本只读映射输入目录、可写映射输出目录，`.wsb` 设置 `<Networking>Disable</Networking>`，沙箱登录命令执行 `scripts/runtime/windows_sandbox_probe.ps1`，结束后自动关机。
+
+**沙箱环境实测**：
+
+- 镜像：Windows 11 企业版，`10.0.26100` build `26100`，AMD64；用户 `44a425c9-0040-4\wdagutilityaccount`。
+- `PATH` 只有系统目录；`node`、`npm`、`npx`、`pi` 四个命令均为 `$null`；`C:\Program Files\nodejs`、`%USERPROFILE%\.pi`、`%APPDATA%\npm`、宿主用户目录 均不存在；用户列表只有 `ContainerAdministrator`、`ContainerUser`、`Public`、`WDAGUtilityAccount`。
+- 网络适配器列表为空；TCP 探测 `1.1.1.1:443` 与 `8.8.8.8:443` 均 `connected=false`；`offlineNoTcpEgress=true`，`cleanNoGlobalNodePiNpm=true`。
+- 输入 zip 校验：SHA-256 与宿主打包值一致；解压到沙箱内 `C:\b0 探针沙箱\run time probe\`（中文+空格路径），manifest、随包 `node.exe`、Pi CLI、随包扩展的 SHA-256 全部匹配。解压 5,047.9 ms，解压后运行时 197,201,591 字节、15,010 文件（含 manifest，按沙箱目录计数）。干净机打包 zip 为 65,194,233 字节（62.17 MiB）。
+
+**5 次启动（首次空闲 60 秒）**：
+
+| 次序 | 类型 | spawn→get_state (ms) | spawn→models (ms) | spawn→commands (ms) | 就绪时私有内存 (B) | 退出 (ms) |
+|---:|---|---:|---:|---:|---:|---:|
+| 1 | first | 887.14 | 911.56 | 912.48 | 127,623,168 | 31.17 |
+| 2 | restart | 332.84 | 333.77 | 333.97 | 97,214,464 | 12.97 |
+| 3 | restart | 339.95 | 340.78 | 341.55 | 96,542,720 | 14.22 |
+| 4 | restart | 340.61 | 341.35 | 341.58 | 96,591,872 | 13.27 |
+| 5 | restart | 336.20 | 337.10 | 337.44 | 97,931,264 | 12.85 |
+
+- 全部 5 次：`get_state` 返回合成 `pt-qa/probe`；`get_available_models` 包含 fixture；`get_commands` 返回 `b0-probe`，来源为 `extension` 且路径指向解压运行时里的随包扩展；运行进程映像为解压目录里的 `node\node.exe`，命令行入口为随包 CLI；exit code 0、无强制结束、无残留子进程、stderr 0 字节、额外 stdout 记录 0。
+- 重启（n=4）：`spawn→get_state` 中位数 338.075 ms、最大 340.61 ms；`spawn→models` 中位数 338.94 ms、最大 341.35 ms；退出中位数 13.12 ms、最大 14.22 ms。
+- 首次运行：就绪私有内存 127,623,168 B（121.71 MiB），空闲 60 秒后 **89,006,080 B（84.88 MiB）**、RSS 85,475,328 B（81.52 MiB）；进程树为 `node` + `conhost` 两进程求和。
+- 原始报告只留在忽略目录 `dist/sandbox-probe/output/sandbox-report.json`（含沙箱用户名/临时路径），未提交仓库；脚本与可重跑命令见下。
+
+```powershell
+# 需要已启用 Windows Sandbox（Windows 11 专业版/企业版，管理员启用可选功能并重启）
+python scripts/runtime/run_windows_sandbox_probe.py `
+  --runtime dist/runtime/windows-x64/pi-1.3.0-node-22.21.0 `
+  --runs 5 --idle-seconds 60 --timeout-seconds 30 --wait-seconds 360
+```
+
+**本轮仍保留的未验/待办**：打包后的酒馆 exe 入口（B1）、干净 Pi 1.3.0 的 `--sysprompt none` 修复（B1）、真实模型生成（不是 B0）、Node.js 官方 LICENSE 补齐与 manifest 签名；Windows Sandbox 是干净 Windows 客户机而非独立物理机，但满足无全局 Node/Pi/npm、无个人配置、断网、含中文空格路径与不同 cwd 的 G1 条件。
+
 ## 未通过/未验证项与下一步
 
-- **干净 Windows x64 物理机/虚拟机未验**：本机仍有全局 Node、Pi、npm；探针通过空 HOME、独立 `PI_CODING_AGENT_DIR`、哨兵 `PATH` 和绝对路径阻断使用个人运行时，但不能证明完全未安装 Node/Pi 的机器。需要一台干净 Windows x64 环境（可用 Windows Sandbox/新 VM）复跑同一探针。
-- **真正断网未验**：没有脱网或防火墙阻断，仅确认脚本只发送本地 RPC 控制命令、模型 fixture 指向回环地址且无 prompt；不能宣称离线网络行为已实测。
+- ~~干净 Windows x64 未验~~：已由上面的 Windows Sandbox 干净实例补测通过（Windows 11 企业版 10.0.26100 x64，无全局 Node/Pi/npm，无个人配置）。
+- ~~真正断网未验~~：Windows Sandbox 已用 `<Networking>Disable</Networking>`、空适配器列表和 TCP 探测失败确认断网下运行通过。
 - **完整打包后的酒馆 exe 未验**：本轮仅验证随包 Node + Pi RPC，未将 Go 启动器接到新运行时；`/api/pi/status`、`/api/pi/models` 属 B1。
 - **干净 CLI 参数问题仍保留**：现有 `ensureProcessLocked` 的 `--sysprompt none` 在干净 Pi 1.3.0 报 `Error: Unknown option: --sysprompt`，B0 探针没有改产品或假装该问题已解决，B1 负责修复并回归。
 - **许可证/签名**：补齐官方 Node LICENSE；正式发布需来源签名或独立可信校验，不能只依赖可写目录内哈希。
-- 门禁结论：G0 文档/脚本检查通过；G1 的“本机隔离探针”通过，但 G1 的干净机与真正断网子项未验，因此 B0 只能标为“本机受控隔离通过，干净机待验”。下一步 B1 前建议先补干净机；运行时体积（额外约 65 MB 下载、15,009 文件）是否接受由主人/发布决策确认，可另开任务裁剪不需要的文档与开发文件，不在 B0 越权处理。
+- 门禁结论：G0 文档/脚本检查通过；G1 本机隔离探针、Windows Sandbox 干净机、断网、随包 Node/CLI/扩展、5 次独立启动与退出回收均通过。**B0 分发可行性通过**；但打包后的酒馆 Go 入口尚未接入（B1），不能把 B0 当成产品入口或真实模型已验收。运行时体积（额外约 65 MB 下载、15,009 文件）是否接受由主人/发布决策确认，可另开任务裁剪不需要的文档与开发文件，不在 B0 越权处理。
