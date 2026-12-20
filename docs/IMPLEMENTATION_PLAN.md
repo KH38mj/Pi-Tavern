@@ -57,3 +57,5 @@
 **B5 进展记录 1（2026-12-20，部分通过）**：随包运行时自动发现（`runtime/<os>-<arch>/<version>` 与 `runtime/active.txt` 版本指针）、损坏/多版本 fail-closed、旧配置 `runtimePolicyVersion=0` 保留外部来源直到显式迁移、`/api/pi/status` 来源/版本/能力计数输出、设置面板来源下拉与展示、策略切换时先停旧进程树均落地。`CGO_ENABLED=0 go test -count=1 ./...` 全通过，`browser-regression.py` 9 项全 PASS；`dist/pi-tavern-dev.exe`（2026-12-20 16:06，SHA-256 前缀 `8f05d787e2a61430`）。证据见 [B5 运行时分发与来源策略记录](qa/B5_RUNTIME_DISTRIBUTION.md)（已补：Windows Sandbox 默认自动发现首用、真实 exe 的 v1/v2 升级/回退/损坏演练、发布矩阵草稿 `docs/RELEASE_MATRIX.md`）。B5/G5 未全过项已收尾（2026-12-20 19:45）：断电中断与半拷贝升级 fail-closed 演练通过；G5 真实模型固定样本（短/长流式、工具、停止、重生成、失败恢复、跨会话、直连复测）、桌面 WebView 实发、2 小时 soak、240Hz 高刷、5 张真实重卡重启复核、three.js 本地 vendor 离线复核均已完成并有记录；剩独立复核（另行安排）与发布产物来源签名待补。详见 [B5 记录](qa/B5_RUNTIME_DISTRIBUTION.md)。
 
 **B5 候选复核（2026-12-21，部分通过）**：`18ee1dc` 应用与 `48dab8e` 便携构建已实测；升级中断、旧来源迁移与撤权执行计数等通过。以[候选复核](qa/B5_WINDOWS_CANDIDATE.md)区分本次结果、旧版证据与待验项。原沙箱 WebView2 注册错位，默认桌面启动失败。G5 未签收，不发版、不进入 C。
+
+**B5 RC2（2026-12-21，待终报）**：`ef3a58f` 处理 WebView2 机器登记错位；`6cc0243` 防止无效模型误投当前上游。断网沙箱默认桌面首配、真实模型 Web/桌面与直连、重卡重启、迁移回退和高刷对照见[RC2 复核](qa/B5_WINDOWS_CANDIDATE.md)。两小时长稳与最终独立复核未签，不发版。

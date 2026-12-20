@@ -4,7 +4,7 @@
 
 | 平台 | 状态 | 证据 |
 |---|---|---|
-| Windows x64（`windows-x64`） | 已生成本地未签名候选；随包 Node 22.21.0 + Pi 1.3.0 | [候选复核](qa/B5_WINDOWS_CANDIDATE.md)：全量 Go、11 项浏览器及设置回归、迁移与回退；沙箱 WebView2 限制见下 |
+| Windows x64（`windows-x64`） | 已生成本地未签名候选；随包 Node 22.21.0 + Pi 1.3.0 | [候选复核](qa/B5_WINDOWS_CANDIDATE.md)：全量 Go、11 项浏览器及设置回归、迁移与回退；RC2 断网沙箱默认首配、真实模型和重卡重启通过 |
 | Windows arm64 | 未验证 | 仅代码可编译路径，没有随包运行时清单/产物证据 |
 | Linux / macOS | 未验证 | 未打包运行时，未做平台门禁；当前文档不承诺产物 |
 
@@ -44,5 +44,5 @@ python scripts/desktop_soak.py --binary $exe --mode pi_rpc --duration 7200 --out
 
 - 只验证 Windows x64；其他平台没有产物证据。
 - 未做代码签名、来源证明/签名清单、安装器/自动更新器；`manifest.json` 可与文件一同被篡改，当前只解决损坏/误配 fail-closed，不解决可信来源。
-- 沙箱原镜像 WebView2 注册版本与实际文件不一致，默认桌面启动失败；仅测试进程显式指定正确版本后完成首配。未把此对照记为无条件通过。
+- RC2 已复测 WebView2 机器登记错位时的受限恢复；系统仍须有完整的可信 WebView2 组件，不会自动安装。
 - 真实模型、重卡、桌面长稳和高刷以[本次记录](qa/B5_WINDOWS_CANDIDATE.md)为准，旧版结果不能代签。
