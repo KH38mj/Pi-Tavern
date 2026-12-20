@@ -51,3 +51,10 @@
 - 资源趋势（每 15 轮采样，四分位均值）：JS 堆 4771.7 → 4808.7 → 4942.3 → 4937.7 KB（末段回落，无持续增长）；进程树 RSS 585.9 → 591.3 → 595.1 → 599.4 MB（2 小时约 +2.3%）；DOM 节点 617 稳定（491–624）；活跃消息行 10.5 → 12.3 稳定（0–13）；iframe 恒为 2。
 - 数据一致性：SQLite `integrity_check` = ok；账本 `regenerate/committed 111`、`send/committed 112`、`send/revoked 113`，无 `in_progress` 残留事务；`turn_audit` 672 行；无空内容助手楼。
 - 仍未闭环：蔚蓝星区卡 `S.A.M.` iframe 的 `reading 'location'` 运行时报错与第三方 three.js CDN 拦截；独立复核未做。
+
+## S.A.M. iframe 报错修复复核（2026-12-20 19:00）
+
+- 根因：`sandbox-bridge.js` 的 `SillyTavern.chat` 与 `getContext().chat` 直接返回 TavernHelper 形状的消息对象（只有 `message` 字段，没有 ST 原生 `mes`）。蔚蓝星区卡的 `test SAM4CORE` 脚本用 `SillyTavern.chat[i].mes` 解析 `<!--<|state|>…</|state|>-->` 状态块，取不到 `mes` 导致状态停留在空 `INITIAL_STATE`，消息 iframe 的 `UI` 脚本读到 `SAM_data.static.mc === undefined`，渲染红色 `Error: Cannot read properties of undefined (reading 'location')`。
+- 修复（提交 `18a3999`）：新增 `getSTChat()`，在 `SillyTavern.chat` 与 `getContext().chat` 返回 ST 形状（含 `mes`、`is_user`、`swipe_id`、`swipes`、`send_date`、`extra` 等）；补 `eventRemoveListener`（并接到 `eventSource.removeListener`）。
+- 复核：最新 `dist/pi-tavern-dev.exe`（2026-12-20 19:03，SHA-256 前缀 `50f8a46f0f8bd8cc`），隔离数据目录加载蔚蓝星区真实卡，无头 Edge 打开会话：无异常，`SAM_data.static.mc.location = "右滑|启动开局"`，`UI` iframe 正常渲染数据网格（截图为证），截图未见红色报错；`scripts/browser-regression.py` 10 项全 PASS（新增「SillyTavern.chat / getContext().chat 暴露 ST mes+is_user 形状与 eventRemoveListener」用例）。
+- 仍未闭环：该卡 iframe 引用的 three.js（cdnjs / unpkg）仍为第三方 CDN 依赖，本次在线环境下加载成功；离线时属于已知外来源脚本边界。独立复核未做。
