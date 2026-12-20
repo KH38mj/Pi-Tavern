@@ -119,6 +119,14 @@ type ToolHandlers struct {
 	OnRecallHistory func(startFloor, endFloor int, query string) (string, error)
 	OnMemoryStore   func(action, query, category, content string, id int64) (string, error)
 	OnPresetTool    func(name string, args map[string]any) (string, error)
+
+	// Call-id aware variants used by the real RPC bridge. Legacy fields above
+	// remain for older callers/tests.
+	OnCardLoreCall      func(callID, query string) (string, error)
+	OnUpdateVarsCall    func(callID string, updates map[string]any) (string, error)
+	OnRecallHistoryCall func(callID string, startFloor, endFloor int, query string) (string, error)
+	OnMemoryStoreCall   func(callID, action, query, category, content string, id int64, importance int, confidence float64) (string, error)
+	OnPresetToolCall    func(callID, name string, args map[string]any) (string, error)
 }
 
 type ModelInfo struct {
@@ -320,17 +328,27 @@ func NewClient(dataDir string) (*Client, error) {
 }
 
 func resolvePiAgentDir(dataDir string, source PiSource) string {
-	if env := strings.TrimSpace(os.Getenv("PI_CODING_AGENT_DIR")); env != "" {
-		return env
-	}
+	// A bundled runtime is always isolated under the tavern data directory and
+	// never inherits an ambient PI_CODING_AGENT_DIR from the user's personal Pi.
 	if source.Kind == "bundled" || strings.TrimSpace(os.Getenv(EnvPiRuntimeDir)) != "" {
 		return filepath.Join(dataDir, "pi")
+	}
+	if env := strings.TrimSpace(os.Getenv("PI_CODING_AGENT_DIR")); env != "" {
+		return env
 	}
 	home, _ := os.UserHomeDir()
 	if home != "" {
 		return filepath.Join(home, ".pi", "agent")
 	}
 	return ""
+}
+
+// refreshAgentDir recomputes the effective agent directory from the latest
+// runtime source/policy. Bundled selection always ignores ambient overrides.
+func (c *Client) refreshAgentDir(src PiSource) string {
+	dir := resolvePiAgentDir(c.dataDir, src)
+	c.agentDir = dir
+	return dir
 }
 
 // DiscoverPiCommand finds the selected Pi launcher without spawning an extra
@@ -372,17 +390,24 @@ func (c *Client) startBridgeHTTP() error {
 
 	mux.HandleFunc("/tool/card_lore", authWrap(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Query string `json:"query"`
+			CallID string `json:"callId"`
+			Query  string `json:"query"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		c.turnMu.RLock()
-		fn := c.activeTools.OnCardLore
+		fn, fnCall := c.activeTools.OnCardLore, c.activeTools.OnCardLoreCall
 		c.turnMu.RUnlock()
-		if fn == nil {
+		if fn == nil && fnCall == nil {
 			_ = json.NewEncoder(w).Encode(map[string]any{"result": "(当前会话未绑定角色卡世界书)"})
 			return
 		}
-		out, err := fn(body.Query)
+		var out string
+		var err error
+		if fnCall != nil {
+			out, err = fnCall(body.CallID, body.Query)
+		} else {
+			out, err = fn(body.Query)
+		}
 		if err != nil {
 			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: " + err.Error(), "isError": true})
 			return
@@ -392,17 +417,24 @@ func (c *Client) startBridgeHTTP() error {
 
 	mux.HandleFunc("/tool/update_vars", authWrap(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Patch map[string]any `json:"patch"`
+			CallID string         `json:"callId"`
+			Patch  map[string]any `json:"patch"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		c.turnMu.RLock()
-		fn := c.activeTools.OnUpdateVars
+		fn, fnCall := c.activeTools.OnUpdateVars, c.activeTools.OnUpdateVarsCall
 		c.turnMu.RUnlock()
-		if fn == nil {
+		if fn == nil && fnCall == nil {
 			_ = json.NewEncoder(w).Encode(map[string]any{"result": "{}"})
 			return
 		}
-		out, err := fn(body.Patch)
+		var out string
+		var err error
+		if fnCall != nil {
+			out, err = fnCall(body.CallID, body.Patch)
+		} else {
+			out, err = fn(body.Patch)
+		}
 		if err != nil {
 			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: " + err.Error(), "isError": true})
 			return
@@ -412,18 +444,25 @@ func (c *Client) startBridgeHTTP() error {
 
 	mux.HandleFunc("/tool/preset_tool", authWrap(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
+			CallID    string         `json:"callId"`
 			Name      string         `json:"name"`
 			Arguments map[string]any `json:"arguments"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		c.turnMu.RLock()
-		fn := c.activeTools.OnPresetTool
+		fn, fnCall := c.activeTools.OnPresetTool, c.activeTools.OnPresetToolCall
 		c.turnMu.RUnlock()
-		if fn == nil {
+		if fn == nil && fnCall == nil {
 			_ = json.NewEncoder(w).Encode(map[string]any{"result": "预设自定义工具未绑定", "isError": true})
 			return
 		}
-		out, err := fn(body.Name, body.Arguments)
+		var out string
+		var err error
+		if fnCall != nil {
+			out, err = fnCall(body.CallID, body.Name, body.Arguments)
+		} else {
+			out, err = fn(body.Name, body.Arguments)
+		}
 		if err != nil {
 			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: " + err.Error(), "isError": true})
 			return
@@ -433,19 +472,26 @@ func (c *Client) startBridgeHTTP() error {
 
 	mux.HandleFunc("/tool/recall_history", authWrap(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
+			CallID     string `json:"callId"`
 			StartFloor int    `json:"start_floor"`
 			EndFloor   int    `json:"end_floor"`
 			Query      string `json:"query"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		c.turnMu.RLock()
-		fn := c.activeTools.OnRecallHistory
+		fn, fnCall := c.activeTools.OnRecallHistory, c.activeTools.OnRecallHistoryCall
 		c.turnMu.RUnlock()
-		if fn == nil {
+		if fn == nil && fnCall == nil {
 			_ = json.NewEncoder(w).Encode(map[string]any{"result": "(无已归档章节楼层)"})
 			return
 		}
-		out, err := fn(body.StartFloor, body.EndFloor, body.Query)
+		var out string
+		var err error
+		if fnCall != nil {
+			out, err = fnCall(body.CallID, body.StartFloor, body.EndFloor, body.Query)
+		} else {
+			out, err = fn(body.StartFloor, body.EndFloor, body.Query)
+		}
 		if err != nil {
 			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: " + err.Error(), "isError": true})
 			return
@@ -455,21 +501,30 @@ func (c *Client) startBridgeHTTP() error {
 
 	mux.HandleFunc("/tool/memory_store", authWrap(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Action   string `json:"action"`
-			Query    string `json:"query"`
-			Category string `json:"category"`
-			Content  string `json:"content"`
-			ID       int64  `json:"id"`
+			CallID     string  `json:"callId"`
+			Action     string  `json:"action"`
+			Query      string  `json:"query"`
+			Category   string  `json:"category"`
+			Content    string  `json:"content"`
+			ID         int64   `json:"id"`
+			Importance int     `json:"importance"`
+			Confidence float64 `json:"confidence"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		c.turnMu.RLock()
-		fn := c.activeTools.OnMemoryStore
+		fn, fnCall := c.activeTools.OnMemoryStore, c.activeTools.OnMemoryStoreCall
 		c.turnMu.RUnlock()
-		if fn == nil {
+		if fn == nil && fnCall == nil {
 			_ = json.NewEncoder(w).Encode(map[string]any{"result": "长期记忆工具未绑定"})
 			return
 		}
-		out, err := fn(body.Action, body.Query, body.Category, body.Content, body.ID)
+		var out string
+		var err error
+		if fnCall != nil {
+			out, err = fnCall(body.CallID, body.Action, body.Query, body.Category, body.Content, body.ID, body.Importance, body.Confidence)
+		} else {
+			out, err = fn(body.Action, body.Query, body.Category, body.Content, body.ID)
+		}
 		if err != nil {
 			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: " + err.Error(), "isError": true})
 			return
@@ -571,9 +626,10 @@ func (c *Client) SetSourcePolicy(policy SourcePolicy) {
 
 func (c *Client) GetStatus(ctx context.Context) Status {
 	src, err := c.resolveSource()
+	agentDir := c.refreshAgentDir(src)
 	st := Status{
 		Available:   err == nil,
-		AgentDir:    c.agentDir,
+		AgentDir:    agentDir,
 		Source:      src.Kind,
 		Version:     src.PiVersion,
 		NodeVersion: src.NodeVersion,
@@ -592,7 +648,7 @@ func (c *Client) GetStatus(ctx context.Context) Status {
 		st.ErrorMessage = lastErr
 	}
 	caps := &RuntimeCapabilities{BridgeTools: []string{"card_lore", "update_vars", "recall_history", "memory_store", "preset_tool"}}
-	if res, rErr := loadRuntimeResources(c.agentDir); rErr != nil {
+	if res, rErr := loadRuntimeResources(agentDir); rErr != nil {
 		caps.Error = rErr.Error()
 	} else {
 		caps.Extensions = len(res.Extensions)
@@ -639,13 +695,14 @@ func (c *Client) ensureProcessLocked() error {
 		c.lastErr = err.Error()
 		return err
 	}
-	resources, err := loadRuntimeResources(c.agentDir)
+	agentDir := c.refreshAgentDir(src)
+	resources, err := loadRuntimeResources(agentDir)
 	if err != nil {
 		c.lastErr = err.Error()
 		return err
 	}
 	args := buildRPCArgsWithResources(src, c.extPath, resources)
-	cmdEnv, err := prepareChildEnv(c.dataDir, src, c.agentDir, c.bridgeURL, c.bridgeToken)
+	cmdEnv, err := prepareChildEnv(c.dataDir, src, agentDir, c.bridgeURL, c.bridgeToken)
 	if err != nil {
 		c.lastErr = err.Error()
 		return err
@@ -1232,7 +1289,12 @@ func (c *Client) ListModels(ctx context.Context) ([]ModelInfo, string, error) {
 		out = append(out, m)
 	}
 
-	// 1. Read ~/.pi/agent/provider-profiles.json (all provider-switch groups like ayori基米 / one / 临时基米)
+	// 1. Read the selected agent directory's provider-profiles.json.
+	if src, sErr := c.resolveSource(); sErr == nil {
+		c.refreshAgentDir(src)
+	} else {
+		c.refreshAgentDir(src)
+	}
 	activeFromFile := ""
 	if c.agentDir != "" {
 		profPath := filepath.Join(c.agentDir, "provider-profiles.json")

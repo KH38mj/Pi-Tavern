@@ -155,7 +155,164 @@ func (e *Engine) runTurnViaPiRPC(
 	nextCallID := func(prefix string) string {
 		return fmt.Sprintf("%s_%d", prefix, atomic.AddInt64(&piToolSeq, 1))
 	}
-
+	callIDOr := func(callID, prefix string) string {
+		if strings.TrimSpace(callID) != "" {
+			return strings.TrimSpace(callID)
+		}
+		return nextCallID(prefix)
+	}
+	handleCardLore := func(callID, query string) (string, error) {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		stateMu.Lock()
+		varsSnap := *currVarsJSON
+		stateMu.Unlock()
+		rawArgs, _ := json.Marshal(map[string]any{"query": query})
+		out, tr, _ := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, varsSnap, lastUserMsg, cfg.UserName, toolCall{
+			ID:       callIDOr(callID, "pi_lore"),
+			Type:     "function",
+			Function: toolFunction{Name: "card_lore", Arguments: string(rawArgs)},
+		})
+		stateMu.Lock()
+		*traces = append(*traces, tr)
+		stateMu.Unlock()
+		emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+		if cfg.EnableZhuyinCodec {
+			out = gateway.EncodeNaturalText(out)
+		}
+		return out, nil
+	}
+	handleUpdateVars := func(callID string, updates map[string]any) (string, error) {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		stateMu.Lock()
+		varsSnap := *currVarsJSON
+		stateMu.Unlock()
+		rawArgs, _ := json.Marshal(map[string]any{"patch": updates})
+		out, tr, nextVars := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, varsSnap, lastUserMsg, cfg.UserName, toolCall{
+			ID:       callIDOr(callID, "pi_vars"),
+			Type:     "function",
+			Function: toolFunction{Name: "update_vars", Arguments: string(rawArgs)},
+		})
+		stateMu.Lock()
+		if nextVars != "" && nextVars != *currVarsJSON {
+			*currVarsJSON = nextVars
+			*varsDirty = true
+		}
+		*traces = append(*traces, tr)
+		latestVars := *currVarsJSON
+		stateMu.Unlock()
+		emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+		emit(StreamEvent{Type: "vars_updated", VarsJSON: latestVars})
+		if cfg.EnableZhuyinCodec {
+			out = gateway.EncodeNaturalText(out)
+		}
+		return out, nil
+	}
+	handleMemoryStore := func(callID, action, query, category, content string, id int64, importance int, confidence float64) (string, error) {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		argMap := map[string]any{
+			"action": action, "query": query, "category": category, "content": content, "id": id,
+		}
+		if importance > 0 {
+			argMap["importance"] = importance
+		}
+		if confidence > 0 {
+			argMap["confidence"] = confidence
+		}
+		rawArgs, _ := json.Marshal(argMap)
+		stateMu.Lock()
+		varsSnap := *currVarsJSON
+		stateMu.Unlock()
+		out, tr, _ := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, varsSnap, lastUserMsg, cfg.UserName, toolCall{
+			ID:       callIDOr(callID, "pi_memory"),
+			Type:     "function",
+			Function: toolFunction{Name: "memory_store", Arguments: string(rawArgs)},
+		})
+		stateMu.Lock()
+		*traces = append(*traces, tr)
+		stateMu.Unlock()
+		emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+		if cfg.EnableZhuyinCodec {
+			out = gateway.EncodeNaturalText(out)
+		}
+		return out, nil
+	}
+	handlePresetTool := func(callID, name string, args map[string]any) (string, error) {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		var rt *presetToolRuntime
+		for _, candidate := range presetToolRuntimes {
+			if candidate != nil && candidate.name == name {
+				rt = candidate
+				break
+			}
+		}
+		if rt == nil {
+			return "", fmt.Errorf("未知的预设工具: %s", name)
+		}
+		_ = rt
+		rawArgs, _ := json.Marshal(args)
+		stateMu.Lock()
+		varsSnap := *currVarsJSON
+		stateMu.Unlock()
+		out, tr, _ := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, varsSnap, lastUserMsg, cfg.UserName, toolCall{
+			ID:       callIDOr(callID, "pi_preset"),
+			Type:     "function",
+			Function: toolFunction{Name: name, Arguments: string(rawArgs)},
+		}, presetToolRuntimeMap(presetToolRuntimes))
+		stateMu.Lock()
+		*traces = append(*traces, tr)
+		stateMu.Unlock()
+		emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+		if strings.HasPrefix(out, "工具调用被拒绝") {
+			return "", fmt.Errorf("%s", out)
+		}
+		return out, nil
+	}
+	handleRecallHistory := func(callID string, startFloor, endFloor int, query string) (string, error) {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		rawArgs, _ := json.Marshal(map[string]any{"start_floor": startFloor, "end_floor": endFloor, "query": query})
+		stateMu.Lock()
+		varsSnap := *currVarsJSON
+		stateMu.Unlock()
+		out, tr, _ := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, varsSnap, lastUserMsg, cfg.UserName, toolCall{
+			ID:       callIDOr(callID, "pi_recall"),
+			Type:     "function",
+			Function: toolFunction{Name: "recall_history", Arguments: string(rawArgs)},
+		})
+		stateMu.Lock()
+		*traces = append(*traces, tr)
+		stateMu.Unlock()
+		emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+		if cfg.EnableZhuyinCodec {
+			out = gateway.EncodeNaturalText(out)
+		}
+		return out, nil
+	}
+	handlers := pirpc.ToolHandlers{
+		OnCardLore:       func(query string) (string, error) { return handleCardLore("", query) },
+		OnCardLoreCall:   handleCardLore,
+		OnUpdateVars:     func(updates map[string]any) (string, error) { return handleUpdateVars("", updates) },
+		OnUpdateVarsCall: handleUpdateVars,
+		OnMemoryStore: func(action, query, category, content string, id int64) (string, error) {
+			return handleMemoryStore("", action, query, category, content, id, 0, 0)
+		},
+		OnMemoryStoreCall: handleMemoryStore,
+		OnPresetTool:      func(name string, args map[string]any) (string, error) { return handlePresetTool("", name, args) },
+		OnPresetToolCall:  handlePresetTool,
+		OnRecallHistory: func(startFloor, endFloor int, query string) (string, error) {
+			return handleRecallHistory("", startFloor, endFloor, query)
+		},
+		OnRecallHistoryCall: handleRecallHistory,
+	}
 	res, err := e.piClient.RunTurn(ctx, pirpc.TurnRequest{
 		Model:           model,
 		ThinkingLevel:   cfg.ThinkingLevel,
@@ -168,137 +325,7 @@ func (e *Engine) runTurnViaPiRPC(
 		HasMVU:          !isScratch,
 		HasRecall:       coldCutIdx > 0,
 		HasPresetTools:  len(presetToolRuntimes) > 0,
-		Handlers: pirpc.ToolHandlers{
-			OnCardLore: func(query string) (string, error) {
-				if ctx.Err() != nil {
-					return "", ctx.Err()
-				}
-				stateMu.Lock()
-				varsSnap := *currVarsJSON
-				stateMu.Unlock()
-				rawArgs, _ := json.Marshal(map[string]any{"query": query})
-				out, tr, _ := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, varsSnap, lastUserMsg, cfg.UserName, toolCall{
-					ID:       nextCallID("pi_lore"),
-					Type:     "function",
-					Function: toolFunction{Name: "card_lore", Arguments: string(rawArgs)},
-				})
-				stateMu.Lock()
-				*traces = append(*traces, tr)
-				stateMu.Unlock()
-				emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
-				if cfg.EnableZhuyinCodec {
-					out = gateway.EncodeNaturalText(out)
-				}
-				return out, nil
-			},
-			OnUpdateVars: func(updates map[string]any) (string, error) {
-				if ctx.Err() != nil {
-					return "", ctx.Err()
-				}
-				stateMu.Lock()
-				varsSnap := *currVarsJSON
-				stateMu.Unlock()
-				rawArgs, _ := json.Marshal(map[string]any{"patch": updates})
-				out, tr, nextVars := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, varsSnap, lastUserMsg, cfg.UserName, toolCall{
-					ID:       nextCallID("pi_vars"),
-					Type:     "function",
-					Function: toolFunction{Name: "update_vars", Arguments: string(rawArgs)},
-				})
-				stateMu.Lock()
-				if nextVars != "" && nextVars != *currVarsJSON {
-					*currVarsJSON = nextVars
-					*varsDirty = true
-				}
-				*traces = append(*traces, tr)
-				latestVars := *currVarsJSON
-				stateMu.Unlock()
-				emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
-				emit(StreamEvent{Type: "vars_updated", VarsJSON: latestVars})
-				if cfg.EnableZhuyinCodec {
-					out = gateway.EncodeNaturalText(out)
-				}
-				return out, nil
-			},
-			OnMemoryStore: func(action, query, category, content string, id int64) (string, error) {
-				if ctx.Err() != nil {
-					return "", ctx.Err()
-				}
-				rawArgs, _ := json.Marshal(map[string]any{
-					"action": action, "query": query, "category": category, "content": content, "id": id,
-				})
-				stateMu.Lock()
-				varsSnap := *currVarsJSON
-				stateMu.Unlock()
-				out, tr, _ := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, varsSnap, lastUserMsg, cfg.UserName, toolCall{
-					ID:       nextCallID("pi_memory"),
-					Type:     "function",
-					Function: toolFunction{Name: "memory_store", Arguments: string(rawArgs)},
-				})
-				stateMu.Lock()
-				*traces = append(*traces, tr)
-				stateMu.Unlock()
-				emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
-				if cfg.EnableZhuyinCodec {
-					out = gateway.EncodeNaturalText(out)
-				}
-				return out, nil
-			},
-			OnPresetTool: func(name string, args map[string]any) (string, error) {
-				if ctx.Err() != nil {
-					return "", ctx.Err()
-				}
-				var rt *presetToolRuntime
-				for _, candidate := range presetToolRuntimes {
-					if candidate != nil && candidate.name == name {
-						rt = candidate
-						break
-					}
-				}
-				if rt == nil {
-					return "", fmt.Errorf("未知的预设工具: %s", name)
-				}
-				_ = rt
-				rawArgs, _ := json.Marshal(args)
-				stateMu.Lock()
-				varsSnap := *currVarsJSON
-				stateMu.Unlock()
-				out, tr, _ := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, varsSnap, lastUserMsg, cfg.UserName, toolCall{
-					ID:       nextCallID("pi_preset"),
-					Type:     "function",
-					Function: toolFunction{Name: name, Arguments: string(rawArgs)},
-				}, presetToolRuntimeMap(presetToolRuntimes))
-				stateMu.Lock()
-				*traces = append(*traces, tr)
-				stateMu.Unlock()
-				emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
-				if strings.HasPrefix(out, "工具调用被拒绝") {
-					return "", fmt.Errorf("%s", out)
-				}
-				return out, nil
-			},
-			OnRecallHistory: func(startFloor, endFloor int, query string) (string, error) {
-				if ctx.Err() != nil {
-					return "", ctx.Err()
-				}
-				rawArgs, _ := json.Marshal(map[string]any{"start_floor": startFloor, "end_floor": endFloor, "query": query})
-				stateMu.Lock()
-				varsSnap := *currVarsJSON
-				stateMu.Unlock()
-				out, tr, _ := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, varsSnap, lastUserMsg, cfg.UserName, toolCall{
-					ID:       nextCallID("pi_recall"),
-					Type:     "function",
-					Function: toolFunction{Name: "recall_history", Arguments: string(rawArgs)},
-				})
-				stateMu.Lock()
-				*traces = append(*traces, tr)
-				stateMu.Unlock()
-				emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
-				if cfg.EnableZhuyinCodec {
-					out = gateway.EncodeNaturalText(out)
-				}
-				return out, nil
-			},
-		},
+		Handlers:        handlers,
 		Callbacks: pirpc.StreamCallbacks{
 			OnTextDelta: func(rawDelta string) {
 				if ctx.Err() != nil {

@@ -173,10 +173,14 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 			description: spec.description,
 			parameters: spec.parameters,
 			async execute(_id: string, params: any) {
-				const out = await callBridge<{ result: string; isError?: boolean }>("/tool/" + spec.name, params);
+				// Preserve Pi's model-issued tool call id so the host can enforce
+				// runId+callId idempotency and reject conflicting arguments.
+				const payload = Object.assign({}, params || {}, { callId: String(_id || "") });
+				const out = await callBridge<{ result: string; isError?: boolean }>("/tool/" + spec.name, payload);
 				return {
 					content: [{ type: "text", text: String(out.result ?? "") }],
 					details: { tool: spec.name },
+					...(out.isError ? { isError: true } : {}),
 				};
 			},
 		});

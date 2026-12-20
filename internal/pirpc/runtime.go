@@ -257,6 +257,34 @@ func ResolvePiSourceWithPolicy(policy SourcePolicy) (PiSource, error) {
 	return PiSource{}, errors.New("未检测到可用的 Pi 运行时：未配置内置运行时，且本机未安装 pi CLI（@earendil-works/pi-coding-agent）")
 }
 
+// ExpectedPiRuntime reports whether the selected runtime policy commits the
+// host to Pi RPC even if the selected runtime is corrupted/unavailable. In
+// that case callers must fail closed instead of silently falling back to direct.
+func ExpectedPiRuntime(policy SourcePolicy) bool {
+	if strings.TrimSpace(os.Getenv(EnvPiRuntimeDir)) != "" || strings.TrimSpace(os.Getenv(EnvPiBin)) != "" {
+		return true
+	}
+	pref := strings.ToLower(strings.TrimSpace(policy.Preference))
+	if pref == "" {
+		pref = "auto"
+	}
+	if pref == "bundled" {
+		return true
+	}
+	if pref == "auto" && policy.AllowPackaged {
+		exe, err := os.Executable()
+		if err != nil {
+			return false
+		}
+		_, found, derr := discoverPackagedRuntimeRoot(filepath.Dir(exe))
+		if found || derr != nil {
+			return true
+		}
+	}
+	_, err := ResolvePiSourceWithPolicy(policy)
+	return err == nil
+}
+
 func resolveBundledSource(root string) (PiSource, error) {
 	absRoot, err := filepath.Abs(filepath.Clean(root))
 	if err != nil {
