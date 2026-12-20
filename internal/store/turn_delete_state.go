@@ -80,8 +80,8 @@ func deleteMemoriesForTurnTx(ctx context.Context, tx *sql.Tx, sessionID string, 
 		if end > len(turnIDs) {
 			end = len(turnIDs)
 		}
-		args := make([]any, 0, end-start+1)
-		args = append(args, sessionID)
+		args := make([]any, 0, end-start+2)
+		args = append(args, sessionID, sessionID)
 		placeholders := make([]string, 0, end-start)
 		for _, id := range turnIDs[start:end] {
 			if id <= 0 {
@@ -93,7 +93,10 @@ func deleteMemoriesForTurnTx(ctx context.Context, tx *sql.Tx, sessionID string, 
 		if len(placeholders) == 0 {
 			continue
 		}
-		q := "DELETE FROM memories WHERE source_session_id = ? AND source_turn_id IN (" + strings.Join(placeholders, ",") + ")"
+		// Scope by the session's card as well as its id: a memory row is only owned
+		// by this session when both match, so another card's ledger can never be
+		// deleted by a floor operation in this session.
+		q := "DELETE FROM memories WHERE card_id = (SELECT card_id FROM sessions WHERE id = ?) AND source_session_id = ? AND source_turn_id IN (" + strings.Join(placeholders, ",") + ")"
 		if _, err := tx.ExecContext(ctx, q, args...); err != nil {
 			return err
 		}
