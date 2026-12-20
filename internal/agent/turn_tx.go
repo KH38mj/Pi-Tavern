@@ -38,13 +38,28 @@ func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *
 // searchMemoriesForTurn overlays staged memory operations onto committed
 // findings so the model sees its own not-yet-committed intent within the turn,
 // without exposing it to other sessions before commit.
-func (e *Engine) searchMemoriesForTurn(ctx context.Context, tx *store.TurnTransaction, cardID, query string, limit int) ([]store.MemoryItem, error) {
+func (e *Engine) searchMemoriesForTurn(ctx context.Context, tx *store.TurnTransaction, cardID, sessionID, query string, limit int) ([]store.MemoryItem, error) {
 	if tx == nil {
-		return e.store.SearchMemories(ctx, cardID, query, limit)
+		return e.store.SearchMemoriesVisible(ctx, cardID, sessionID, query, limit)
+	}
+	scopeSession := sessionID
+	if tx.SessionID != "" {
+		scopeSession = tx.SessionID
+	}
+	excludeTurnID := int64(0)
+	if tx.Kind == "regenerate" {
+		latest, err := e.store.LatestAssistantTurnID(ctx, tx.SessionID)
+		if err != nil {
+			return nil, err
+		}
+		excludeTurnID = latest
+	}
+	scopedSearch := func(query string, limit int) ([]store.MemoryItem, error) {
+		return e.store.SearchMemoriesVisibleExcludingTurn(ctx, cardID, scopeSession, excludeTurnID, query, limit)
 	}
 	ops, err := e.store.ListTurnOperations(ctx, tx.RunID)
 	if err != nil {
-		return e.store.SearchMemories(ctx, cardID, query, limit)
+		return nil, err
 	}
 	forgotten := map[int64]bool{}
 	staged := map[string]bool{}
@@ -79,7 +94,7 @@ func (e *Engine) searchMemoriesForTurn(ctx context.Context, tx *store.TurnTransa
 			}
 		}
 	}
-	committed, err := e.store.SearchMemories(ctx, cardID, query, limit+len(forgotten)+len(staged))
+	committed, err := scopedSearch(query, limit+len(forgotten)+len(staged))
 	if err != nil {
 		return nil, err
 	}

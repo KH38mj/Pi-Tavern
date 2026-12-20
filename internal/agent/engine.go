@@ -360,7 +360,9 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 		}
 	}
 	promptTurns := turns
+	regenTurnID := int64(0)
 	if regenerate && len(promptTurns) > 1 && promptTurns[len(promptTurns)-1].Role == "assistant" {
+		regenTurnID = promptTurns[len(promptTurns)-1].ID
 		promptTurns = promptTurns[:len(promptTurns)-1]
 	}
 	lastUserMsg := ""
@@ -574,7 +576,7 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 	if !isScratch && !store.IsEphemeralSession(sessionID) {
 		recallQuery := strings.TrimSpace(lastUserMsg)
 		if recallQuery != "" {
-			if mems, mErr := e.store.SearchMemories(ctx, parsedCard.Summary.ID, recallQuery, 5); mErr == nil && len(mems) > 0 {
+			if mems, mErr := e.store.SearchMemoriesVisibleExcludingTurn(ctx, parsedCard.Summary.ID, sessionID, regenTurnID, recallQuery, 5); mErr == nil && len(mems) > 0 {
 				var mb strings.Builder
 				mb.WriteString("<long_term_memories>\n以下为与当前话题相关的长期记忆条目（编号可用于 memory_store forget）：\n")
 				ids := make([]string, 0, len(mems))
@@ -1773,12 +1775,16 @@ func (e *Engine) executeToolInner(ctx context.Context, sessionID, cardID string,
 				return "forget 需要提供有效的记忆编号 id。", TraceRecord{ToolName: "memory_store", Title: "遗忘长期记忆失败", Detail: "缺少有效 id"}, ""
 			}
 			if tx := store.TurnTransactionFromContext(ctx); tx != nil {
-				ok, err := e.store.MemoryBelongsToCard(ctx, cardID, args.ID)
+				ownerSession := sessionID
+				if tx.SessionID != "" {
+					ownerSession = tx.SessionID
+				}
+				ok, err := e.store.MemoryVisibleToSession(ctx, cardID, ownerSession, args.ID)
 				if err != nil {
 					return "删除记忆失败: " + err.Error(), TraceRecord{ToolName: "memory_store", Title: "删除记忆失败", Detail: err.Error()}, ""
 				}
 				if !ok {
-					return fmt.Sprintf("未找到属于当前角色卡的长期记忆 #%d。", args.ID), TraceRecord{ToolName: "memory_store", Title: fmt.Sprintf("遗忘长期记忆 #%d（未找到）", args.ID)}, ""
+					return fmt.Sprintf("当前会话无权访问长期记忆 #%d。", args.ID), TraceRecord{ToolName: "memory_store", Title: fmt.Sprintf("遗忘长期记忆 #%d（无权访问）", args.ID)}, ""
 				}
 				payload := store.StagedMemoryPayload{MemoryID: args.ID, SourceSessionID: sessionID}
 				if err := e.store.StageTurnOperation(ctx, tx, tc.ID, "memory_forget", payload); err != nil {
@@ -1786,14 +1792,14 @@ func (e *Engine) executeToolInner(ctx context.Context, sessionID, cardID string,
 				}
 				return fmt.Sprintf("已暂存遗忘长期记忆 #%d，将在本回合提交后生效。", args.ID), TraceRecord{ToolName: "memory_store", Title: fmt.Sprintf("暂存遗忘长期记忆 #%d（待提交）", args.ID)}, ""
 			}
-			ok, err := e.store.DeleteMemory(ctx, cardID, args.ID)
+			ok, err := e.store.DeleteMemoryForSession(ctx, cardID, sessionID, args.ID)
 			if err != nil {
 				return "删除记忆失败: " + err.Error(), TraceRecord{ToolName: "memory_store", Title: "删除记忆失败", Detail: err.Error()}, ""
 			}
 			if !ok {
-				return fmt.Sprintf("未找到属于当前角色卡的长期记忆 #%d。", args.ID), TraceRecord{
+				return fmt.Sprintf("当前会话无权访问长期记忆 #%d。", args.ID), TraceRecord{
 					ToolName: "memory_store",
-					Title:    fmt.Sprintf("遗忘长期记忆 #%d（未找到）", args.ID),
+					Title:    fmt.Sprintf("遗忘长期记忆 #%d（无权访问）", args.ID),
 				}, ""
 			}
 			return fmt.Sprintf("已遗忘长期记忆 #%d", args.ID), TraceRecord{
@@ -1802,10 +1808,15 @@ func (e *Engine) executeToolInner(ctx context.Context, sessionID, cardID string,
 			}, ""
 		}
 		var items []store.MemoryItem
-		if tx := store.TurnTransactionFromContext(ctx); tx != nil {
-			items, _ = e.searchMemoriesForTurn(ctx, tx, cardID, args.Query, 8)
+		tx := store.TurnTransactionFromContext(ctx)
+		var searchErr error
+		if tx != nil {
+			items, searchErr = e.searchMemoriesForTurn(ctx, tx, cardID, sessionID, args.Query, 8)
 		} else {
-			items, _ = e.store.SearchMemories(ctx, cardID, args.Query, 8)
+			items, searchErr = e.store.SearchMemoriesVisible(ctx, cardID, sessionID, args.Query, 8)
+		}
+		if searchErr != nil {
+			return "检索长期记忆失败: " + searchErr.Error(), TraceRecord{ToolName: "memory_store", Title: "检索长期记忆失败", Detail: searchErr.Error()}, ""
 		}
 		if len(items) == 0 {
 			return "暂无匹配的长期记忆。", TraceRecord{
@@ -1990,20 +2001,33 @@ func (e *Engine) streamOpenAIOnce(
 
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	eventName := ""
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			eventName = ""
+			continue
+		}
+		if strings.HasPrefix(line, "event:") {
+			eventName = strings.TrimSpace(line[6:])
+			continue
+		}
 		if !strings.HasPrefix(line, "data:") {
 			continue
 		}
 		dataStr := strings.TrimSpace(line[5:])
-		if dataStr == "" || dataStr == "[DONE]" {
-			if dataStr == "[DONE]" {
-				sawDone = true
-				break
-			}
+		if dataStr == "" {
 			continue
 		}
+		if dataStr == "[DONE]" {
+			sawDone = true
+			break
+		}
+		if strings.EqualFold(eventName, "error") {
+			return nil, promptTok, cachedTok, fmt.Errorf("上游流返回错误帧: %s", sseErrorText(dataStr))
+		}
 		var chunk struct {
+			Error   json.RawMessage `json:"error"`
 			Choices []struct {
 				Delta struct {
 					Content   string `json:"content"`
@@ -2028,6 +2052,9 @@ func (e *Engine) streamOpenAIOnce(
 		}
 		if json.Unmarshal([]byte(dataStr), &chunk) != nil {
 			continue
+		}
+		if errText := sseErrorValue(chunk.Error); errText != "" {
+			return nil, promptTok, cachedTok, fmt.Errorf("上游流返回错误帧: %s", errText)
 		}
 		if chunk.Usage != nil && chunk.Usage.PromptTokens > 0 {
 			promptTok = chunk.Usage.PromptTokens
@@ -2234,16 +2261,32 @@ func (e *Engine) streamGeminiOnce(
 	)
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	eventName := ""
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			eventName = ""
+			continue
+		}
+		if strings.HasPrefix(line, "event:") {
+			eventName = strings.TrimSpace(line[6:])
+			continue
+		}
 		if !strings.HasPrefix(line, "data:") {
 			continue
 		}
 		dataStr := strings.TrimSpace(line[5:])
-		if dataStr == "" || dataStr == "[DONE]" {
+		if dataStr == "" {
 			continue
 		}
+		if dataStr == "[DONE]" {
+			break
+		}
+		if strings.EqualFold(eventName, "error") {
+			return nil, promptTok, cachedTok, fmt.Errorf("Gemini 流返回错误帧: %s", sseErrorText(dataStr))
+		}
 		var pkt struct {
+			Error      json.RawMessage `json:"error"`
 			Candidates []struct {
 				Content struct {
 					Parts []struct {
@@ -2263,6 +2306,9 @@ func (e *Engine) streamGeminiOnce(
 		}
 		if json.Unmarshal([]byte(dataStr), &pkt) != nil {
 			continue
+		}
+		if errText := sseErrorValue(pkt.Error); errText != "" {
+			return nil, promptTok, cachedTok, fmt.Errorf("Gemini 流返回错误帧: %s", errText)
 		}
 		if pkt.UsageMetadata != nil && pkt.UsageMetadata.PromptTokenCount > 0 {
 			promptTok = pkt.UsageMetadata.PromptTokenCount
@@ -2399,8 +2445,17 @@ func (e *Engine) streamOpenAIResponsesOnce(
 	)
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	eventName := ""
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			eventName = ""
+			continue
+		}
+		if strings.HasPrefix(line, "event:") {
+			eventName = strings.TrimSpace(line[6:])
+			continue
+		}
 		if !strings.HasPrefix(line, "data:") {
 			continue
 		}
@@ -2408,9 +2463,13 @@ func (e *Engine) streamOpenAIResponsesOnce(
 		if dataStr == "" || dataStr == "[DONE]" {
 			continue
 		}
+		if strings.EqualFold(eventName, "error") {
+			return nil, promptTok, cachedTok, fmt.Errorf("Responses 流返回错误帧: %s", sseErrorText(dataStr))
+		}
 		var ev struct {
-			Type  string `json:"type"`
-			Delta string `json:"delta"`
+			Type  string          `json:"type"`
+			Error json.RawMessage `json:"error"`
+			Delta string          `json:"delta"`
 			Item  *struct {
 				Type      string `json:"type"`
 				CallID    string `json:"call_id"`
@@ -2418,6 +2477,7 @@ func (e *Engine) streamOpenAIResponsesOnce(
 				Arguments string `json:"arguments"`
 			} `json:"item"`
 			Response *struct {
+				Error json.RawMessage `json:"error"`
 				Usage *struct {
 					InputTokens        int `json:"input_tokens"`
 					InputTokensDetails struct {
@@ -2429,7 +2489,19 @@ func (e *Engine) streamOpenAIResponsesOnce(
 		if json.Unmarshal([]byte(dataStr), &ev) != nil {
 			continue
 		}
+		if errText := sseErrorValue(ev.Error); errText != "" {
+			return nil, promptTok, cachedTok, fmt.Errorf("Responses 流返回错误帧: %s", errText)
+		}
 		switch ev.Type {
+		case "error", "response.failed":
+			msg := sseErrorValue(ev.Error)
+			if msg == "" && ev.Response != nil {
+				msg = sseErrorValue(ev.Response.Error)
+			}
+			if msg == "" {
+				msg = strings.TrimSpace(dataStr)
+			}
+			return nil, promptTok, cachedTok, fmt.Errorf("Responses 流返回错误帧: %s", msg)
 		case "response.output_text.delta":
 			if ev.Delta != "" {
 				onDelta(ev.Delta)
@@ -2457,6 +2529,47 @@ func (e *Engine) streamOpenAIResponsesOnce(
 		}
 	}
 	return outCalls, promptTok, cachedTok, scanner.Err()
+}
+
+func sseErrorValue(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return strings.TrimSpace(s)
+	}
+	var obj struct {
+		Message string `json:"message"`
+		Type    string `json:"type"`
+		Code    any    `json:"code"`
+	}
+	if json.Unmarshal(raw, &obj) == nil {
+		if msg := strings.TrimSpace(obj.Message); msg != "" {
+			return msg
+		}
+		if obj.Type != "" {
+			return obj.Type
+		}
+	}
+	return trimmed
+}
+
+func sseErrorText(data string) string {
+	var payload struct {
+		Error   json.RawMessage `json:"error"`
+		Message string          `json:"message"`
+	}
+	if json.Unmarshal([]byte(data), &payload) == nil {
+		if msg := sseErrorValue(payload.Error); msg != "" {
+			return msg
+		}
+		if strings.TrimSpace(payload.Message) != "" {
+			return strings.TrimSpace(payload.Message)
+		}
+	}
+	return strings.TrimSpace(data)
 }
 
 func isToolUnsupportedErr(err error) bool {
