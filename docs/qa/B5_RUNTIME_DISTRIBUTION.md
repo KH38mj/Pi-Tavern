@@ -34,3 +34,12 @@
 - 用最新 `dist/pi-tavern-dev.exe` 在隔离目录启动，不设运行时环境变量；`data/pi/models.json` 只写入授权的 `one` 提供方与 `deepseek-flash【神秘】`（密钥仅在临时隔离目录，验证后删除）。设置 `runtimeMode:pi_rpc`、`runtimeSource:auto`、`runtimePolicyVersion:1`，`/api/settings` 回报 `effectiveRuntimeMode:pi_rpc`、`pi.source:bundled`。
 - 真实 `POST /api/chat/stream` 发送「只回复四个字：真实正常」：2.57 秒返回 2 个 delta，正文「真实正常」，会话落库 2 楼，最后一楼正文「真实正常」。说明打包 exe + 随包 Pi 的真实模型生成链路可用。
 - 该样本只覆盖真实模型短回复与落库；多张真实重卡重启复核、桌面 WebView 手工走查、2 小时桌面 soak 与真机高刷复测仍未完成，仍不签 G5 全过。无独立复核。
+
+## G5 重卡/桌面/高刷补测（2026-12-20）
+
+- 五张授权真实卡（`蔚蓝星区的观星者们`、`繁星物语`、`咒术回战`、`【pjsk】初音未来 缤纷舞台`、`赤岭 炼`）用最新打包 exe + 随包 Pi + 授权真实模型 `one/deepseek-flash【神秘】`，隔离目录、不设运行时环境变量：逐卡真实发送均返回「收到。」，会话记录 3 楼（开场白+用户+回复），vars 可读；停止并重启服务后逐卡复查楼层数与最后回复不变，5/5 通过。
+- 桌面 WebView（同一隔离数据目录）实际打开：窗口列出 5 张卡与 5 个会话，底部徽章显示「随包 Pi · 在线」，模型显示 `deepseek-flash【神秘】`；在 `蔚蓝星区的观星者们` 会话通过真实输入框发送「只回复两个字：桌好」，收到并落库「桌好」，楼层从 3 增到 5，状态栏出现 `缓存 2.2% (41.0k)`。
+- 桌面 WebView 观察到的未解项：该卡的默认目录开场白内嵌 `S.A.M.` iframe 显示红色 `Error: Cannot read properties of undefined (reading 'location')`；同一页无头日志显示它请求的 `three.js`（cdnjs / unpkg）被边缘追踪防护拦截，原因尚未最终确认，记为 G5 未签项（第三方 CDN 边界）。
+- 真机高刷：显示器 2560×1440@240Hz；非无头 Edge 1440×900，601 楼会话，虚拟列表活跃行 6、DOM 节点 543、iframe 2、JS 堆 5,997,162 字节；4 秒 956 帧，rAF 240.0fps，帧间隔 p50 4.2ms / p95 4.3ms / max 4.4ms，超过 8.33ms 为 0%。
+- 2 小时桌面 soak 已启动后台自动化（`scripts/desktop_soak.py`，真实桌面 WebView + 本地夹具 SSE，重复切换会话/发送/停止/重生成，记录 JS 堆、DOM、进程树 RSS 与孤儿进程），输出 `dist/soak-2h/`；本次记录时尚未满 2 小时，结果待跑完后核对，不能预签。
+- 独立复核仍未进行。
