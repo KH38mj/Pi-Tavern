@@ -334,19 +334,20 @@ func (e *Engine) runTurnViaPiRPC(
 		OnRecallHistoryCall: handleRecallHistory,
 	}
 	res, err := e.piClient.RunTurn(ctx, pirpc.TurnRequest{
-		Model:           model,
-		ThinkingLevel:   cfg.ThinkingLevel,
-		UserMessage:     userPrompt,
-		UserImages:      userImages,
-		SystemPrompt:    sysForPi,
-		HistoryMessages: history,
-		TailContext:     tailForPi,
-		HasCardLore:     len(parsedCard.LoreEntries) > 0,
-		HasMVU:          !isScratch,
-		HasRecall:       coldCutIdx > 0,
-		HasPresetTools:  len(presetToolRuntimes) > 0,
-		ProviderParams:  piProviderParamsFromConfig(cfg),
-		Handlers:        handlers,
+		Model:            model,
+		ThinkingLevel:    cfg.ThinkingLevel,
+		UserMessage:      userPrompt,
+		UserImages:       userImages,
+		SystemPrompt:     sysForPi,
+		HistoryMessages:  history,
+		TailContext:      tailForPi,
+		HasCardLore:      len(parsedCard.LoreEntries) > 0,
+		HasMVU:           !isScratch,
+		HasRecall:        coldCutIdx > 0,
+		HasPresetTools:   len(presetToolRuntimes) > 0,
+		ProviderParams:   piProviderParamsFromConfig(cfg),
+		ResourceApproval: turnResourceApprovalFromContext(ctx),
+		Handlers:         handlers,
 		Callbacks: pirpc.StreamCallbacks{
 			OnTextDelta: func(rawDelta string) {
 				if ctx.Err() != nil {

@@ -560,6 +560,7 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 		}
 		if approval != nil {
 			txCtx = withTurnApprovalCheck(txCtx, approval.Revoked)
+			txCtx = withTurnResourceApproval(txCtx, approval)
 		}
 	}
 	dynamicContextBlock, dynamicTitles := renderDynamicWorldInfoTail(parsedCard, wiRes, macroEnv, evalCtx)
@@ -932,6 +933,12 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 		}
 	}
 
+	if err := checkTurnApproval(txCtx); err != nil {
+		_ = e.store.RevokeTurnTransaction(context.Background(), turnTx.RunID, "runtime resource approval revoked: "+err.Error())
+		txActive = false
+		return fmt.Errorf("运行时资源批准已撤销: %w", err)
+	}
+
 	finalText := strings.TrimSpace(finalBuilder.String())
 	if finalText == "" && len(traces) > 0 {
 		finalText = "（已完成世界书与状态更新）"
@@ -983,11 +990,6 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 			PostWIStateJSON: nextWIStateJSON,
 		})
 		stateJSON = string(stateBytes)
-	}
-	if err := checkTurnApproval(txCtx); err != nil {
-		_ = e.store.RevokeTurnTransaction(context.Background(), turnTx.RunID, "runtime resource approval revoked: "+err.Error())
-		txActive = false
-		return fmt.Errorf("运行时资源批准已撤销: %w", err)
 	}
 	payload := store.TurnCommitPayload{
 		Content:         finalText,

@@ -7,10 +7,26 @@ import (
 	"strings"
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
+	"github.com/pi-tavern/pi-tavern/internal/pirpc"
 	"github.com/pi-tavern/pi-tavern/internal/store"
 )
 
 type turnApprovalCheckKey struct{}
+type turnResourceApprovalKey struct{}
+
+// withTurnResourceApproval attaches the turn's resource approval snapshot so
+// the bundled Pi bridge can re-check it before executing any tool.
+func withTurnResourceApproval(ctx context.Context, approval *pirpc.ResourceApproval) context.Context {
+	if approval == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, turnResourceApprovalKey{}, approval)
+}
+
+func turnResourceApprovalFromContext(ctx context.Context) *pirpc.ResourceApproval {
+	approval, _ := ctx.Value(turnResourceApprovalKey{}).(*pirpc.ResourceApproval)
+	return approval
+}
 
 // withTurnApprovalCheck attaches a live approval check shared by every tool
 // execution path and the final commit of one turn.

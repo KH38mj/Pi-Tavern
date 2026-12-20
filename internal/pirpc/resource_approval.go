@@ -3,12 +3,13 @@ package pirpc
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"fmt"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // ResourceApproval is a snapshot of the host-approved runtime resources that
@@ -17,9 +18,12 @@ import (
 // on disk. Empty approvals are represented by a nil value so ordinary turns
 // without approved resources never depend on this check.
 type ResourceApproval struct {
-	agentDir  string
-	resources RuntimeResources
-	digests   map[string]string
+	mu            sync.Mutex
+	agentDir      string
+	resources     RuntimeResources
+	digests       map[string]string
+	revoked       bool
+	revokedReason string
 }
 
 // CaptureResourceApproval snapshots the approved resources for an isolated
@@ -35,7 +39,7 @@ func (c *Client) CaptureResourceApproval() (*ResourceApproval, error) {
 	agentDir := resolvePiAgentDir(c.dataDir, src)
 	res, err := loadRuntimeResources(agentDir)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("runtime resource approval unreadable")
 	}
 	if len(res.Extensions) == 0 && len(res.Skills) == 0 && len(res.PromptTemplates) == 0 && res.MCPConfig == "" {
 		return nil, nil
@@ -59,35 +63,50 @@ func (c *Client) CaptureResourceApproval() (*ResourceApproval, error) {
 // Revoked returns nil while every resource approved at capture time is still
 // present, unchanged and still named by the host manifest. Adding a new
 // unrelated resource does not revoke the turn; removing or modifying an
-// approved one does.
+// approved one does. Revocation is sticky for the lifetime of this turn
+// snapshot: re-approving the same resources later cannot resurrect an old turn.
 func (a *ResourceApproval) Revoked() error {
 	if a == nil {
 		return nil
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.revoked {
+		return errors.New(a.revokedReason)
+	}
+	if reason := a.checkLocked(); reason != "" {
+		a.revoked = true
+		a.revokedReason = reason
+		return errors.New(reason)
+	}
+	return nil
+}
+
+func (a *ResourceApproval) checkLocked() string {
 	current, err := loadRuntimeResources(a.agentDir)
 	if err != nil {
-		return fmt.Errorf("runtime resource approval unreadable: %w", err)
+		return "runtime resource approval unreadable"
 	}
-	if err := requireApprovedPaths("extension", a.resources.Extensions, current.Extensions); err != nil {
-		return err
+	if reason := requireApprovedPaths("extension", a.resources.Extensions, current.Extensions); reason != "" {
+		return reason
 	}
-	if err := requireApprovedPaths("skill", a.resources.Skills, current.Skills); err != nil {
-		return err
+	if reason := requireApprovedPaths("skill", a.resources.Skills, current.Skills); reason != "" {
+		return reason
 	}
-	if err := requireApprovedPaths("prompt template", a.resources.PromptTemplates, current.PromptTemplates); err != nil {
-		return err
+	if reason := requireApprovedPaths("prompt template", a.resources.PromptTemplates, current.PromptTemplates); reason != "" {
+		return reason
 	}
 	if a.resources.MCPConfig != "" {
-		if err := requireApprovedPaths("mcp config", []string{a.resources.MCPConfig}, sliceIfNotEmpty(current.MCPConfig)); err != nil {
-			return err
+		if reason := requireApprovedPaths("mcp config", []string{a.resources.MCPConfig}, sliceIfNotEmpty(current.MCPConfig)); reason != "" {
+			return reason
 		}
 	}
 	for path, want := range a.digests {
 		if got := approvalPathDigest(path); got != want {
-			return fmt.Errorf("approved runtime resource changed: %s", path)
+			return "runtime resource approval revoked: approved resource changed"
 		}
 	}
-	return nil
+	return ""
 }
 
 func sliceIfNotEmpty(s string) []string {
@@ -97,17 +116,17 @@ func sliceIfNotEmpty(s string) []string {
 	return []string{s}
 }
 
-func requireApprovedPaths(label string, approved, current []string) error {
+func requireApprovedPaths(label string, approved, current []string) string {
 	currentSet := make(map[string]bool, len(current))
 	for _, p := range current {
 		currentSet[p] = true
 	}
 	for _, p := range approved {
 		if !currentSet[p] {
-			return fmt.Errorf("%s approval revoked: %s", label, p)
+			return "runtime resource approval revoked: " + label
 		}
 	}
-	return nil
+	return ""
 }
 
 func approvalPathDigest(path string) string {

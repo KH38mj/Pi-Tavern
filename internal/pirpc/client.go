@@ -302,20 +302,21 @@ type ExtensionUIResponse struct {
 }
 
 type TurnRequest struct {
-	Model           string
-	ThinkingLevel   string
-	UserMessage     string
-	UserImages      []ImageContent
-	SystemPrompt    string
-	HistoryMessages []HistoryMsg
-	TailContext     string
-	HasCardLore     bool
-	HasMVU          bool
-	HasRecall       bool
-	HasPresetTools  bool
-	ProviderParams  *ProviderParams
-	Handlers        ToolHandlers
-	Callbacks       StreamCallbacks
+	Model            string
+	ThinkingLevel    string
+	UserMessage      string
+	UserImages       []ImageContent
+	SystemPrompt     string
+	HistoryMessages  []HistoryMsg
+	TailContext      string
+	HasCardLore      bool
+	HasMVU           bool
+	HasRecall        bool
+	HasPresetTools   bool
+	ProviderParams   *ProviderParams
+	ResourceApproval *ResourceApproval
+	Handlers         ToolHandlers
+	Callbacks        StreamCallbacks
 }
 
 type TurnResult struct {
@@ -339,15 +340,16 @@ type Client struct {
 	bridgeURL   string
 	bridgeToken string
 
-	turnMu       sync.RWMutex
-	activeTurn   TurnContext
-	activeTools  ToolHandlers
-	streamActive bool
-	streamCB     StreamCallbacks
-	streamState  *runStreamState
-	settledCh    chan struct{}
-	turnGen      uint64
-	uiPending    map[string]uint64
+	turnMu         sync.RWMutex
+	activeTurn     TurnContext
+	activeApproval *ResourceApproval
+	activeTools    ToolHandlers
+	streamActive   bool
+	streamCB       StreamCallbacks
+	streamState    *runStreamState
+	settledCh      chan struct{}
+	turnGen        uint64
+	uiPending      map[string]uint64
 
 	policyMu     sync.RWMutex
 	sourcePolicy SourcePolicy
@@ -471,6 +473,27 @@ func (c *Client) startBridgeHTTP() error {
 		tc := c.activeTurn
 		c.turnMu.RUnlock()
 		_ = json.NewEncoder(w).Encode(tc)
+	}))
+
+	// Pre-execution approval gate for every Pi tool call (native MCP, skills,
+	// host tools and proxy tools). Revocation is sticky for the turn snapshot.
+	mux.HandleFunc("/tool/approval", authWrap(func(w http.ResponseWriter, _ *http.Request) {
+		c.turnMu.RLock()
+		approval := c.activeApproval
+		active := c.activeTurn.Active
+		c.turnMu.RUnlock()
+		allowed := true
+		reason := ""
+		if approval != nil {
+			if err := approval.Revoked(); err != nil {
+				allowed = false
+				reason = err.Error()
+			}
+		} else if !active {
+			allowed = false
+			reason = "runtime resource approval unavailable"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"allowed": allowed, "reason": reason})
 	}))
 
 	mux.HandleFunc("/tool/card_lore", authWrap(func(w http.ResponseWriter, r *http.Request) {
@@ -1729,6 +1752,7 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 		HasPresetTools:  req.HasPresetTools,
 		ProviderParams:  providerParams,
 	}
+	c.activeApproval = req.ResourceApproval
 	c.activeTools = req.Handlers
 	c.streamCB = req.Callbacks
 	c.streamState = st
@@ -1746,6 +1770,7 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 			}
 		}
 		c.activeTurn = TurnContext{}
+		c.activeApproval = nil
 		c.activeTools = ToolHandlers{}
 		c.streamCB = StreamCallbacks{}
 		c.streamActive = false

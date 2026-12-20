@@ -148,6 +148,28 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 		return undefined;
 	});
 
+	// 1a. Re-check the turn's approved resource snapshot before Pi executes ANY
+	// tool (native MCP, skills, host tools, proxy tools). Checks fail closed and
+	// revocation is sticky for this turn. Tool results stay path-free.
+	pi.on("tool_call", async (event: any) => {
+		let decision: { allowed?: boolean; reason?: string } | null = null;
+		try {
+			decision = await callBridge<{ allowed?: boolean; reason?: string }>("/tool/approval", {
+				toolName: String(event?.toolName ?? ""),
+				toolCallId: String(event?.toolCallId ?? ""),
+			});
+		} catch (_err) {
+			return { block: true, reason: "杩愯�屾椂璧勬簮鎵瑰噯妫�鏌ュけ璐ワ紝宸ュ叿璋冪敤宸叉嫆缁�", terminate: true };
+		}
+		if (!decision || decision.allowed !== true) {
+			const reason = decision && typeof decision.reason === "string" && decision.reason.length > 0
+				? decision.reason
+				: "杩愯�屾椂璧勬簮鎵瑰噯宸叉挙閿�锛屽伐鍏疯皟鐢ㄥ凡鎷掔粷";
+			return { block: true, reason, terminate: true };
+		}
+		return undefined;
+	});
+
 	// 1b. Apply the active preset/settings sampling controls to the real provider
 	// request (including tool-continuation rounds). Values are resolved per turn
 	// from the tavern turn context, never cached across turns or written to Pi config.
