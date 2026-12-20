@@ -1,9 +1,11 @@
 # Pi-Tavern Architecture & Roadmap
 
+> **Current engineering direction: [B → C](docs/ARCHITECTURE.md)** — bundle an isolated Pi runtime over RPC first; consider the SDK only under [D05](docs/DECISIONS.md). See [implementation stages](docs/IMPLEMENTATION_PLAN.md) and [acceptance gates](docs/ACCEPTANCE.md). The original phases below describe historical milestones, not proof of current parity or security.
+
 ## Core Invariants
 
-1. **100% Physical Storage Isolation**:
-   All runtime databases (`pi-tavern.db` in SQLite WAL mode), sessions, character state trees (`stat_data`), and long-term FTS5 memories live exclusively inside `./data` (or `--data-dir`), with zero coupling to external agent installations or card source folders. Card directories are mounted **read-only**.
+1. **Tavern storage boundary**:
+   All runtime databases (`pi-tavern.db` in SQLite WAL mode), sessions, character state trees (`stat_data`), and long-term FTS5 memories live exclusively inside `./data` (or `--data-dir`), independent of card source folders. Treat source cards as **read-only**. This is not OS sandboxing: the existing external RPC mode can use personal Pi configuration.
 2. **Prefix-Cache Supremacy**:
    - Token-0 (`systemInstruction` + tool declarations + constant `constant=true` worldbook entries) is byte-identical across turns.
    - Dynamic timestamps are stripped from system headers.
@@ -15,7 +17,7 @@
 
 ---
 
-## Phased Delivery Plan
+## Historical Delivery Plan
 
 - **Phase 1 — Foundation & Ultra-Fast Shelf (Completed)**
   - [x] Repository scaffold (`go.mod` with `egoist/mygo v0.10.0` + `modernc.org/sqlite`, `CGO_ENABLED=0`)

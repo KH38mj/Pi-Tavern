@@ -8,12 +8,14 @@ web
 
 ## Stack
 
-Go 1.27 single-binary (`egoist/mygo` system WebView2 desktop shell + `--web` LAN browser mode) + pure-Go SQLite (`modernc.org/sqlite`) + embedded native JavaScript ES modules in `internal/webui/static` (`message-renderer.js`, `message-virtual-list.js`, `sandbox-bridge.js`). `web/package.json` currently contains unused React/Vite/TanStack Virtual scaffolding; the shipped UI does not use that toolchain today.
+Current distribution: Go 1.27 single-binary (`egoist/mygo` system WebView2 desktop shell + `--web` LAN browser mode) + pure-Go SQLite (`modernc.org/sqlite`) + embedded native JavaScript ES modules in `internal/webui/static` (`message-renderer.js`, `message-virtual-list.js`, `sandbox-bridge.js`). `web/package.json` currently contains unused React/Vite/TanStack Virtual scaffolding; the shipped UI does not use that toolchain today.
+
+The [approved runtime direction](docs/DECISIONS.md) keeps the lightweight direct path and adds a full distribution with its own versioned Node + Pi runtime. No user-installed Node or Pi should be required for the full distribution.
 
 ## Users
 
 - Primary: Roleplay & interactive fiction enthusiasts running SillyTavern character cards (`PNG ccv3/chara`, V1/V2/V3 JSON, worldbooks, MVU/EJS game cards) primarily in dark/low-light late-night desktop sessions for long-form immersive reading and campaigning, with occasional LAN mobile continuation.
-- Secondary: Open-source contributors and GitHub visitors evaluating a fast, zero-Node-bloat single-binary replacement for legacy SillyTavern.
+- Secondary: Open-source contributors and GitHub visitors evaluating a fast, self-contained alternative to legacy SillyTavern without global setup.
 
 ## Product Purpose
 
@@ -32,7 +34,7 @@ Deliver an instant-launch, Agent-native Tavern that imports any era of SillyTave
 
 ## Capabilities and Constraints
 
-- Single self-contained executable (`CGO_ENABLED=0`), zero personal paths or secrets hardcoded; GitHub open-source ready.
+- Single Go host executable (`CGO_ENABLED=0`), with separate runtime assets for the planned full distribution; zero personal paths or secrets hardcoded; GitHub open-source ready.
 - Must render character card portraits crisp and uncropped/art-respecting, support multi-greeting switching, inspect active lore/variables without cluttering the story column, and host card-authored HTML panels safely inside isolated iframes.
 
 ## Brand Commitments

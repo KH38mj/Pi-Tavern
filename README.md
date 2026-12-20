@@ -1,7 +1,9 @@
 # Pi-Tavern
 
+> **开发入口**：[接手规则](AGENTS.md) · [架构决策](docs/DECISIONS.md) · [任务与验收](docs/IMPLEMENTATION_PLAN.md)。下面介绍当前运行方式；**随包内置 Node + Pi 是下一阶段目标，尚未交付**。
+
 **Pi-Tavern** 是一个专为角色扮演与交互叙事特化的现代工作台（Go + 系统原生 WebView + 纯 Go SQLite），支持 **「🧠 原装本机 Pi (`pi --mode rpc`) 直通内核」** 与 **「⚡ 内置零依赖轻量直连内核」** 双模式无缝切换：
-- 在装有 `Pi` (`@earendil-works/pi-coding-agent`) 的机器上，自动挂载本机原装 `Pi` 运行时作为大脑，零手动配置同步全部供应商分组模型，原生继承 `web_explore / web_search` 角色考据扩展与多模态能力，同时物理隔离 `bash / edit / write` 代码修改工具；
+- 在装有 `Pi` (`@earendil-works/pi-coding-agent`) 的机器上，自动挂载本机原装 `Pi` 运行时作为大脑，支持同步供应商分组模型与图片输入；联网工具取决于已安装且获准的扩展。启动参数排除 `bash / edit / write` 等工具，**不等于操作系统沙箱**；
 - 在未安装 `Pi` 的机器上，单个可执行文件开箱即用，无需安装 Node.js，双击即可毫秒级加载数百张 SillyTavern 全时代角色卡。
 
 ---
@@ -9,7 +11,7 @@
 ## 核心特性
 
 - **双推理内核无缝切换（`internal/pirpc` + `internal/agent`）**：
-  - **🧠 原装本机 Pi (RPC) 模式（默认自动发现）**：后台静默拉起 `pi --mode rpc`，通过临时 `-e` 桥接扩展挂载酒馆 `card_lore`、`update_vars`、`recall_history` 工具，零侵入复用本机 `~/.pi/agent` 模型分组与检索生态。
+  - **🧠 原装本机 Pi (RPC) 模式（默认自动发现）**：后台静默拉起 `pi --mode rpc`，通过临时 `-e` 桥接扩展挂载酒馆 `card_lore`、`update_vars`、`memory_store`、`recall_history` 和预设代理 `preset_tool`，可复用本机 Pi 的模型分组与扩展。
   - **⚡ 内置轻量直连模式**：原生支持 **OpenAI `/v1/chat/completions`**、**OpenAI `/v1/responses`** 与 **Google Gemini `/v1beta`** 流式接口，单文件独立运行。
 - **⚡ 灵感模式 & 角色卡无痕试玩（`internal/store/ephemeral.go`）**：
   - **无卡灵感随手聊（`Alt+N`）**：无需选卡即可开启纯内存临时对话（支持可折叠本局临时设定），随口点名原作角色即可联网考据开演，满意可一键 **「📌 保存转正」** 归档。
@@ -29,7 +31,7 @@
 - **桌面模式（Windows）**：双击 `bin/pi-tavern.exe`（`-H=windowsgui` 无控制台黑框）直接启动；
 - **服务端 / 浏览器模式**：`./bin/pi-tavern-server -web 127.0.0.1:4329 -data-dir ./data`。
 
-### 2. 从源码构建（仅需 Go 1.24+，零 CGO）
+### 2. 从源码构建（Go 版本见 `go.mod`，零 CGO；JS 语法检查另需 Node.js）
 ```bash
 # 校验前端脚本语法与全量 Go 单元测试
 node --check internal/webui/static/app.js
@@ -45,4 +47,4 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/pi-tavern ./cmd/pi-tave
 ---
 
 ## 数据与隐私隔离说明
-所有运行时 SQLite 数据库（`pi-tavern.db`）、API 密钥配置（前端只写不回显）、`Pi RPC` 临时工作目录与导入的角色卡均严格隔离在本地 `data/` 目录内，已被 `.gitignore` 排除，绝不随代码提交上传。
+酒馆 SQLite 数据库（`pi-tavern.db`）、RPC 工作目录等使用酒馆数据目录，可由 `--data-dir` 指定。外部 Pi 仍可能使用个人配置、凭证和扩展；不要把独立数据目录当作对外部进程的隔离。仓库已忽略 `data/`，自定义数据目录需自行排除。
