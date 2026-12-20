@@ -112,7 +112,12 @@ function decodeStyleTags(text, prefix = '.msg-prose ') {
       rule.selectors = rule.selectors.map(selector => selector ? prefix + sanitizeSelector(selector) : selector);
     }
     if (!mediaAllowed && Array.isArray(rule.declarations)) {
-      rule.declarations = rule.declarations.filter(declaration => !declaration.value.includes('://'));
+      // css-tools keeps CSS comments in the declarations array (type: 'comment',
+      // no `value`) and some at-rule entries omit it; only inspect string values.
+      rule.declarations = rule.declarations.filter(declaration => {
+        if (typeof declaration?.value !== 'string') return true;
+        return !declaration.value.includes('://');
+      });
     }
   }
   function sanitizeRuleSet(ruleSet) {
