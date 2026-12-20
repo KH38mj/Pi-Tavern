@@ -32,6 +32,23 @@ type HistoryMsg struct {
 	Model      string         `json:"model,omitempty"`
 	StopReason string         `json:"stopReason,omitempty"`
 	Usage      map[string]any `json:"usage,omitempty"`
+	// Tool-result message fields (role="toolResult") for replayed preset/tool history.
+	ToolCallID string `json:"toolCallId,omitempty"`
+	ToolName   string `json:"toolName,omitempty"`
+	IsError    bool   `json:"isError,omitempty"`
+}
+
+// ProviderParams carries the tavern preset/settings sampling controls that
+// must reach the actual upstream request made by an isolated Pi runtime.
+// Pointers preserve whether a field was explicitly configured.
+type ProviderParams struct {
+	Temperature      *float64 `json:"temperature,omitempty"`
+	TopP             *float64 `json:"top_p,omitempty"`
+	FrequencyPenalty *float64 `json:"frequency_penalty,omitempty"`
+	PresencePenalty  *float64 `json:"presence_penalty,omitempty"`
+	MaxTokens        *int     `json:"max_tokens,omitempty"`
+	Stop             []string `json:"stop,omitempty"`
+	Seed             *int64   `json:"seed,omitempty"`
 }
 
 // ImageContent matches `@earendil-works/pi-ai` ImageContent wire format for multimodal prompts & history.
@@ -83,6 +100,13 @@ func NewUserHistoryMsgWithImages(text string, images []ImageContent, tsMillis in
 	}
 }
 
+func historyAssistantUsage() map[string]any {
+	return map[string]any{
+		"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0,
+		"cost": map[string]any{"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0},
+	}
+}
+
 func NewAssistantHistoryMsg(text string, tsMillis int64) HistoryMsg {
 	if tsMillis <= 0 {
 		tsMillis = time.Now().UnixMilli()
@@ -95,22 +119,72 @@ func NewAssistantHistoryMsg(text string, tsMillis int64) HistoryMsg {
 		Model:      "history",
 		StopReason: "stop",
 		Timestamp:  tsMillis,
-		Usage: map[string]any{
-			"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0,
-			"cost": map[string]any{"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0},
-		},
+		Usage:      historyAssistantUsage(),
+	}
+}
+
+// HistoryToolCall is one assistant tool invocation replayed from preset message
+// injections. Arguments stays a decoded JSON value so Pi serializes the same
+// OpenAI tool call arguments as the direct kernel.
+type HistoryToolCall struct {
+	ID        string
+	Name      string
+	Arguments any
+}
+
+func NewAssistantHistoryToolCallsMsg(calls []HistoryToolCall, tsMillis int64) HistoryMsg {
+	if tsMillis <= 0 {
+		tsMillis = time.Now().UnixMilli()
+	}
+	blocks := make([]map[string]any, 0, len(calls))
+	for _, call := range calls {
+		args := call.Arguments
+		if args == nil {
+			args = map[string]any{}
+		}
+		blocks = append(blocks, map[string]any{
+			"type":      "toolCall",
+			"id":        call.ID,
+			"name":      call.Name,
+			"arguments": args,
+		})
+	}
+	return HistoryMsg{
+		Role:       "assistant",
+		Content:    blocks,
+		API:        "openai-completions",
+		Provider:   "tavern",
+		Model:      "history",
+		StopReason: "toolUse",
+		Timestamp:  tsMillis,
+		Usage:      historyAssistantUsage(),
+	}
+}
+
+func NewToolResultHistoryMsg(callID, toolName, text string, isError bool, tsMillis int64) HistoryMsg {
+	if tsMillis <= 0 {
+		tsMillis = time.Now().UnixMilli()
+	}
+	return HistoryMsg{
+		Role:       "toolResult",
+		Content:    []map[string]any{{"type": "text", "text": text}},
+		Timestamp:  tsMillis,
+		ToolCallID: callID,
+		ToolName:   toolName,
+		IsError:    isError,
 	}
 }
 
 type TurnContext struct {
-	Active          bool         `json:"active"`
-	SystemPrompt    string       `json:"systemPrompt"`
-	HistoryMessages []HistoryMsg `json:"historyMessages"`
-	TailContext     string       `json:"tailContext"`
-	HasCardLore     bool         `json:"hasCardLore"`
-	HasMVU          bool         `json:"hasMVU"`
-	HasRecall       bool         `json:"hasRecall"`
-	HasPresetTools  bool         `json:"hasPresetTools"`
+	Active          bool            `json:"active"`
+	SystemPrompt    string          `json:"systemPrompt"`
+	HistoryMessages []HistoryMsg    `json:"historyMessages"`
+	TailContext     string          `json:"tailContext"`
+	HasCardLore     bool            `json:"hasCardLore"`
+	HasMVU          bool            `json:"hasMVU"`
+	HasRecall       bool            `json:"hasRecall"`
+	HasPresetTools  bool            `json:"hasPresetTools"`
+	ProviderParams  *ProviderParams `json:"providerParams,omitempty"`
 }
 
 type ToolHandlers struct {
@@ -239,6 +313,7 @@ type TurnRequest struct {
 	HasMVU          bool
 	HasRecall       bool
 	HasPresetTools  bool
+	ProviderParams  *ProviderParams
 	Handlers        ToolHandlers
 	Callbacks       StreamCallbacks
 }
@@ -1623,6 +1698,15 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 	// 3. Arm bridge turn context & streaming listeners
 	settledCh := make(chan struct{})
 	st := &runStreamState{}
+	// Sampling controls are only injected into the isolated bundled runtime;
+	// an explicit external Pi keeps whatever configuration its owner chose.
+	providerParams := req.ProviderParams
+	if providerParams != nil {
+		src, sErr := c.resolveSource()
+		if sErr != nil || !src.Isolated {
+			providerParams = nil
+		}
+	}
 
 	c.turnMu.Lock()
 	c.turnGen++
@@ -1643,6 +1727,7 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 		HasMVU:          req.HasMVU,
 		HasRecall:       req.HasRecall,
 		HasPresetTools:  req.HasPresetTools,
+		ProviderParams:  providerParams,
 	}
 	c.activeTools = req.Handlers
 	c.streamCB = req.Callbacks

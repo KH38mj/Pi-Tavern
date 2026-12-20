@@ -18,11 +18,9 @@ import (
 )
 
 func TestRealPiFinalModelPayloadMatchesFrozenDirectContext(t *testing.T) {
-	if strings.TrimSpace(os.Getenv(pirpc.EnvPiRuntimeDir)) != "" {
-		t.Skip("bundled runtime currently passes --no-extensions; run this payload comparison against external Pi via PI_TAVERN_PI_BIN")
-	}
-	if strings.TrimSpace(os.Getenv(pirpc.EnvPiBin)) == "" {
-		t.Skip("PI_TAVERN_PI_BIN not set")
+	bundled := strings.TrimSpace(os.Getenv(pirpc.EnvPiRuntimeDir)) != ""
+	if !bundled && strings.TrimSpace(os.Getenv(pirpc.EnvPiBin)) == "" {
+		t.Skip("neither PI_TAVERN_PI_RUNTIME nor PI_TAVERN_PI_BIN set")
 	}
 	ctx := context.Background()
 	tmp := t.TempDir()
@@ -123,18 +121,25 @@ func TestRealPiFinalModelPayloadMatchesFrozenDirectContext(t *testing.T) {
 	directToolResultBody := bodies[1]
 	bodies = nil
 
+	piClientDir := filepath.Join(tmp, "pirpc-data")
 	agentDir := filepath.Join(tmp, "pi-agent")
+	if bundled {
+		agentDir = filepath.Join(piClientDir, "pi")
+	} else {
+		t.Setenv("PI_CODING_AGENT_DIR", agentDir)
+	}
 	if err := os.MkdirAll(agentDir, 0o755); err != nil {
 		t.Fatalf("mkdir agentDir: %v", err)
 	}
-	t.Setenv("PI_CODING_AGENT_DIR", agentDir)
+	// No samplingParams here: the real request temperature must come from the
+	// tavern settings/preset injected into the isolated Pi turn.
 	models := map[string]any{
 		"providers": map[string]any{
 			"qa": map[string]any{
 				"baseUrl": upstream.URL + "/v1",
 				"api":     "openai-completions",
 				"apiKey":  "sk-fixture",
-				"models":  []map[string]any{{"id": "qa-model", "name": "QA Model", "input": []string{"text", "image"}, "samplingParams": map[string]any{"temperature": 0.7}}},
+				"models":  []map[string]any{{"id": "qa-model", "name": "QA Model", "input": []string{"text", "image"}}},
 			},
 		},
 	}
@@ -147,7 +152,7 @@ func TestRealPiFinalModelPayloadMatchesFrozenDirectContext(t *testing.T) {
 	if _, err := st.SaveSettings(ctx, settings); err != nil {
 		t.Fatalf("SaveSettings pi: %v", err)
 	}
-	cli, err := pirpc.NewClient(filepath.Join(tmp, "pirpc-data"))
+	cli, err := pirpc.NewClient(piClientDir)
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}

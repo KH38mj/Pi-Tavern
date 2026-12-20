@@ -18,6 +18,15 @@ interface BridgeTurnContext {
 	hasMVU: boolean;
 	hasRecall: boolean;
 	hasPresetTools: boolean;
+	providerParams?: {
+		temperature?: number;
+		top_p?: number;
+		frequency_penalty?: number;
+		presence_penalty?: number;
+		max_tokens?: number;
+		stop?: string[];
+		seed?: number;
+	};
 }
 
 const TAVERN_TOOL_SPECS: any[] = __TAVERN_TOOL_SPECS_JSON__;
@@ -135,6 +144,36 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 			cachedTurnCtx = null;
 		}
 		return undefined;
+	});
+
+	// 1b. Apply the active preset/settings sampling controls to the real provider
+	// request (including tool-continuation rounds). Values are resolved per turn
+	// from the tavern turn context, never cached across turns or written to Pi config.
+	pi.on("before_provider_request", async (event: any) => {
+		const payload = event?.payload;
+		if (!payload || typeof payload !== "object") return payload;
+		const ctx = cachedTurnCtx ?? (await callBridge<BridgeTurnContext>("/turn-context").catch(() => null));
+		const params = ctx?.providerParams;
+		if (!params) return payload;
+		const isNum = (v: any) => typeof v === "number" && Number.isFinite(v);
+		if (isNum(params.temperature)) payload.temperature = params.temperature;
+		if (isNum(params.top_p)) payload.top_p = params.top_p;
+		if (isNum(params.frequency_penalty)) payload.frequency_penalty = params.frequency_penalty;
+		if (isNum(params.presence_penalty)) payload.presence_penalty = params.presence_penalty;
+		if (isNum(params.max_tokens) && params.max_tokens > 0) {
+			if (Array.isArray(payload.input) || "max_output_tokens" in payload) {
+				delete payload.max_tokens;
+				delete payload.max_completion_tokens;
+				payload.max_output_tokens = params.max_tokens;
+			} else {
+				delete payload.max_completion_tokens;
+				delete payload.max_output_tokens;
+				payload.max_tokens = params.max_tokens;
+			}
+		}
+		if (Array.isArray(params.stop) && params.stop.length > 0) payload.stop = params.stop.slice();
+		if (isNum(params.seed) && params.seed >= 0) payload.seed = params.seed;
+		return payload;
 	});
 
 	// 2. Prepend authoritative Pi-Tavern turn/swipe history and append dynamic tail

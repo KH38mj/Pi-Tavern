@@ -122,7 +122,26 @@ func (e *Engine) runTurnViaPiRPC(
 		case "user":
 			history = append(history, pirpc.NewUserHistoryMsgWithImages(m.Content, toPiImages(m.Images), 0))
 		case "assistant":
-			history = append(history, pirpc.NewAssistantHistoryMsg(m.Content, 0))
+			if len(m.ToolCalls) > 0 {
+				calls := make([]pirpc.HistoryToolCall, 0, len(m.ToolCalls))
+				for _, tc := range m.ToolCalls {
+					var args any
+					if raw := strings.TrimSpace(tc.Function.Arguments); raw != "" {
+						if err := json.Unmarshal([]byte(raw), &args); err != nil {
+							args = map[string]any{}
+						}
+					}
+					if args == nil {
+						args = map[string]any{}
+					}
+					calls = append(calls, pirpc.HistoryToolCall{ID: tc.ID, Name: tc.Function.Name, Arguments: args})
+				}
+				history = append(history, pirpc.NewAssistantHistoryToolCallsMsg(calls, 0))
+			} else {
+				history = append(history, pirpc.NewAssistantHistoryMsg(m.Content, 0))
+			}
+		case "tool":
+			history = append(history, pirpc.NewToolResultHistoryMsg(m.ToolCallID, m.Name, m.Content, false, 0))
 		case "system":
 			if strings.TrimSpace(m.Content) != "" {
 				history = append(history, pirpc.NewUserHistoryMsg("[场景世界书设定]\n"+m.Content, 0))
@@ -326,6 +345,7 @@ func (e *Engine) runTurnViaPiRPC(
 		HasMVU:          !isScratch,
 		HasRecall:       coldCutIdx > 0,
 		HasPresetTools:  len(presetToolRuntimes) > 0,
+		ProviderParams:  piProviderParamsFromConfig(cfg),
 		Handlers:        handlers,
 		Callbacks: pirpc.StreamCallbacks{
 			OnTextDelta: func(rawDelta string) {
@@ -509,6 +529,39 @@ func (e *Engine) runTurnViaPiRPC(
 	stateMu.Unlock()
 
 	return false, nil
+}
+
+func piProviderParamsFromConfig(cfg store.AppSettings) *pirpc.ProviderParams {
+	temp := cfg.Temperature
+	params := &pirpc.ProviderParams{Temperature: &temp}
+	if cfg.Sampling == nil {
+		return params
+	}
+	s := cfg.Sampling
+	if s.TopP != nil {
+		v := *s.TopP
+		params.TopP = &v
+	}
+	if s.FrequencyPenalty != nil {
+		v := *s.FrequencyPenalty
+		params.FrequencyPenalty = &v
+	}
+	if s.PresencePenalty != nil {
+		v := *s.PresencePenalty
+		params.PresencePenalty = &v
+	}
+	if s.MaxTokens != nil {
+		v := *s.MaxTokens
+		params.MaxTokens = &v
+	}
+	if s.Seed != nil {
+		v := *s.Seed
+		params.Seed = &v
+	}
+	if len(s.Stop) > 0 {
+		params.Stop = append([]string(nil), s.Stop...)
+	}
+	return params
 }
 
 func summarizePiToolArgs(name string, args map[string]any) string {
