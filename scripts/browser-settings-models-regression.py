@@ -48,7 +48,7 @@ def wait(fn, description, timeout=20):
 
 class Upstream(http.server.BaseHTTPRequestHandler):
     lock = threading.Lock()
-    records = {'a_models': [], 'b_models': [], 'a_chat': [], 'b_chat': []}
+    records = {'a_models': [], 'b_models': [], 'a_chat': [], 'b_chat': [], 'a_chat_models': [], 'b_chat_models': []}
 
     def log_message(self, *_):
         pass
@@ -74,6 +74,8 @@ class Upstream(http.server.BaseHTTPRequestHandler):
                 request_json = json.loads(payload or b'{}')
             except json.JSONDecodeError:
                 request_json = {}
+            with self.lock:
+                Upstream.records.setdefault(endpoint + '_chat_models', []).append(request_json.get('model'))
             if request_json.get('stream'):
                 self.send_response(200)
                 self.send_header('Content-Type', 'text/event-stream')
@@ -105,8 +107,8 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         if self.path.endswith('/models'):
             with self.lock:
                 Upstream.records.setdefault(endpoint + '_models', []).append(auth)
-            model = 'model-a' if endpoint == 'a' else 'model-b'
-            self._json(200, {'object': 'list', 'data': [{'id': model, 'object': 'model'}]})
+            models = ['team-qa/model-a', 'z-other/ns/model-b'] if endpoint == 'a' else ['model-b']
+            self._json(200, {'object': 'list', 'data': [{'id': m, 'object': 'model'} for m in models]})
             return
         self._json(404, {'error': 'not found'})
 
@@ -226,12 +228,13 @@ def run_direct(app, browser, upstream_url):
     set_value(browser, '#cfgBaseUrl', upstream_url + '/a/v1')
     set_value(browser, '#cfgApiKey', 'SYNTH-A')
     browser.js("document.querySelector('#btnFetchModels').click()")
-    browser.until("document.querySelector('#settingsStatusText').textContent.includes('已拉取 1 个模型')", 'A fetched')
-    assert options(browser, '#cfgDefaultModel') == ['model-a'], options(browser, '#cfgDefaultModel')
+    browser.until("document.querySelector('#settingsStatusText').textContent.includes('已拉取 2 个模型')", 'A fetched')
+    assert options(browser, '#cfgDefaultModel') == ['team-qa/model-a', 'z-other/ns/model-b'], options(browser, '#cfgDefaultModel')
     assert Upstream.records['a_models'][-1] == 'Bearer SYNTH-A', Upstream.records
     save_settings(browser)
     send_message(browser, 'direct A', 'A_REPLY_OK')
     assert Upstream.records['a_chat'][-1] == 'Bearer SYNTH-A'
+    assert Upstream.records['a_chat_models'][-1] == 'team-qa/model-a', Upstream.records['a_chat_models']
     open_settings(browser)
     time.sleep(.3)
     assert browser.js("document.querySelector('#cfgApiKey').value") == ''
@@ -251,6 +254,7 @@ def run_direct(app, browser, upstream_url):
         browser.until("document.querySelector('#messageList') && document.querySelector('#composerInput')", 'restarted UI ready')
         send_message(browser, 'direct B after restart', 'B_REPLY_OK')
         assert Upstream.records['b_chat'][-1] == 'Bearer SYNTH-B'
+        assert Upstream.records['b_chat_models'][-1] == 'model-b', Upstream.records['b_chat_models']
         saved = restarted.api('settings')['settings']
         assert saved['baseUrl'].endswith('/b/v1') and saved['models'] == ['model-b'] and saved['defaultModel'] == 'model-b', saved
     finally:
@@ -268,13 +272,27 @@ def run_pi(app, browser, upstream_url):
     set_value(browser, '#cfgBaseUrl', upstream_url + '/a/v1')
     set_value(browser, '#cfgApiKey', 'SYNTH-A')
     browser.js("document.querySelector('#btnFetchModels').click()")
-    browser.until("document.querySelector('#settingsStatusText').textContent.includes('已拉取 1 个模型')", 'pi A fetched')
-    assert options(browser, '#cfgDefaultModel') == ['model-a'], options(browser, '#cfgDefaultModel')
+    browser.until("document.querySelector('#settingsStatusText').textContent.includes('已拉取 2 个模型')", 'pi A fetched')
+    assert options(browser, '#cfgDefaultModel') == ['team-qa/model-a', 'z-other/ns/model-b'], options(browser, '#cfgDefaultModel')
     save_settings(browser)
+    assert browser.js("document.querySelector('#modelSelect').value") == 'team-qa/model-a'
     send_message(browser, 'pi A', 'A_REPLY_OK')
     assert Upstream.records['a_chat'][-1] == 'Bearer SYNTH-A'
+    assert Upstream.records['a_chat_models'][-1] == 'team-qa/model-a', Upstream.records['a_chat_models']
+    managed_a = (app.root / 'data' / 'pi' / 'models.json').read_text(encoding='utf-8')
+    assert 'SYNTH-A' in managed_a and 'team-qa/model-a' in managed_a and 'z-other/ns/model-b' in managed_a, managed_a
+    assert 'tavern/team-qa' not in managed_a and 'tavern/z-other/ns' not in managed_a, managed_a
+    # Re-save from the settings UI must preserve opaque namespace IDs and full IDs.
     open_settings(browser)
     time.sleep(.3)
+    save_settings(browser)
+    send_message(browser, 'pi A resave', 'A_REPLY_OK')
+    assert Upstream.records['a_chat_models'][-1] == 'team-qa/model-a', Upstream.records['a_chat_models']
+    managed_resave = (app.root / 'data' / 'pi' / 'models.json').read_text(encoding='utf-8')
+    assert 'tavern/team-qa' not in managed_resave and 'tavern/z-other/ns' not in managed_resave, managed_resave
+    open_settings(browser)
+    time.sleep(.3)
+    assert browser.js("document.querySelector('#cfgBaseUrl').value").endswith('/a/v1')
     set_value(browser, '#cfgBaseUrl', upstream_url + '/b/v1')
     assert browser.js("document.querySelector('#cfgApiKey').value") == ''
     browser.js("document.querySelector('#btnFetchModels').click()")
@@ -287,6 +305,7 @@ def run_pi(app, browser, upstream_url):
     assert 'SYNTH-B' in managed and 'SYNTH-A' not in managed and '/b/v1' in managed and 'model-b' in managed, managed
     send_message(browser, 'pi B', 'B_REPLY_OK')
     assert Upstream.records['b_chat'][-1] == 'Bearer SYNTH-B'
+    assert Upstream.records['b_chat_models'][-1] == 'model-b', Upstream.records['b_chat_models']
     app.close()
     restarted = App(app.binary, app.root, app.env)
     try:
@@ -294,6 +313,7 @@ def run_pi(app, browser, upstream_url):
         browser.until("document.querySelector('#messageList') && document.querySelector('#composerInput')", 'restarted Pi UI ready')
         send_message(browser, 'pi B after restart', 'B_REPLY_OK')
         assert Upstream.records['b_chat'][-1] == 'Bearer SYNTH-B'
+        assert Upstream.records['b_chat_models'][-1] == 'model-b', Upstream.records['b_chat_models']
     finally:
         restarted.close()
 

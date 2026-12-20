@@ -94,9 +94,13 @@ func buildPiModelsJSON(cfg store.AppSettings) ([]byte, bool) {
 		}
 		return "", spec
 	}
-	defaultProvider, defaultID := split(defaultModel)
-	if defaultProvider == "" {
-		defaultProvider = "tavern"
+	opaqueIDs := cfg.ModelsSource == "upstream"
+	defaultProvider, defaultID := "tavern", defaultModel
+	if !opaqueIDs {
+		defaultProvider, defaultID = split(defaultModel)
+		if defaultProvider == "" {
+			defaultProvider = "tavern"
+		}
 	}
 	type providerDef struct {
 		BaseURL string           `json:"baseUrl"`
@@ -128,6 +132,12 @@ func buildPiModelsJSON(cfg store.AppSettings) ([]byte, bool) {
 	}
 	addModel(defaultProvider, defaultID)
 	for _, m := range cfg.Models {
+		if opaqueIDs {
+			// Live-fetched upstream IDs are opaque strings: keep embedded slashes
+			// inside the model id instead of reinterpreting them as provider prefixes.
+			addModel("tavern", m)
+			continue
+		}
 		pr, id := split(m)
 		if pr == "" {
 			pr = defaultProvider

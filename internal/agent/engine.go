@@ -151,6 +151,24 @@ func (e *Engine) waitExtensionUI(ctx context.Context, sessionID string, req pirp
 	}
 }
 
+// resolveManagedPiModel maps an opaque upstream model id to the managed Pi
+// provider key (`tavern/<opaque id>`) that buildPiModelsJSON writes.
+func resolveManagedPiModel(cfg store.AppSettings, model string) string {
+	model = strings.TrimSpace(model)
+	if model == "" || cfg.ModelsSource != "upstream" {
+		return model
+	}
+	if model == strings.TrimSpace(cfg.DefaultModel) {
+		return "tavern/" + model
+	}
+	for _, m := range cfg.Models {
+		if strings.TrimSpace(m) == model {
+			return "tavern/" + model
+		}
+	}
+	return model
+}
+
 func (e *Engine) UsePiRPC(cfg store.AppSettings) bool {
 	if e.piClient == nil {
 		return false
@@ -330,9 +348,12 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 	if !usePi && model == "" {
 		model = "gemini-4-carbon"
 	}
-	if usePi && model == "gemini-4-carbon" && !strings.Contains(model, "/") {
+	if usePi && cfg.ModelsSource != "upstream" && model == "gemini-4-carbon" && !strings.Contains(model, "/") {
 		// Default factory placeholder without provider prefix -> let native Pi use its active model unless explicitly chosen
 		model = ""
+	}
+	if usePi {
+		model = resolveManagedPiModel(cfg, model)
 	}
 	if !usePi && strings.TrimSpace(cfg.BaseURL) == "" {
 		return errors.New("尚未配置模型接口地址，请点击左下角「设置」选择预设或填入接口")
@@ -1473,8 +1494,11 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 	if !usePi && model == "" {
 		model = "gemini-4-carbon"
 	}
-	if usePi && model == "gemini-4-carbon" && !strings.Contains(model, "/") {
+	if usePi && cfg.ModelsSource != "upstream" && model == "gemini-4-carbon" && !strings.Contains(model, "/") {
 		model = ""
+	}
+	if usePi {
+		model = resolveManagedPiModel(cfg, model)
 	}
 
 	var msgs []chatMsg

@@ -382,3 +382,101 @@ func TestReviewManagedPiModelsSyncScopeAndManualBoundary(t *testing.T) {
 		t.Fatalf("expected manual notice boundary: %v", out)
 	}
 }
+
+func TestReviewManagedPiOpaqueModelNamespace(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "opaque-models.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	srv := httptest.NewServer(NewHandlerWithOptions(st, Options{DataDir: tmp}))
+	defer srv.Close()
+	postSettings := func(cfg map[string]any) map[string]any {
+		body, _ := json.Marshal(cfg)
+		res, err := http.Post(srv.URL+"/api/settings", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(res.Body).Decode(&out)
+		if res.StatusCode != 200 {
+			t.Fatalf("save status=%d out=%v", res.StatusCode, out)
+		}
+		return out
+	}
+	modelsPath := filepath.Join(tmp, "pi", "models.json")
+	type providerDoc struct {
+		BaseURL string `json:"baseUrl"`
+		APIKey  string `json:"apiKey"`
+		Models  []struct {
+			ID string `json:"id"`
+		} `json:"models"`
+	}
+	readProviders := func() map[string]providerDoc {
+		raw, err := os.ReadFile(modelsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc struct {
+			Providers map[string]providerDoc `json:"providers"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc.Providers
+	}
+
+	postSettings(map[string]any{
+		"runtimeMode": "pi_rpc", "providerType": "openai", "baseUrl": "https://ns.example/v1",
+		"apiKey": "SYNTH-NS", "defaultModel": "team-qa/model-a",
+		"models": []string{"team-qa/model-a", "other/ns/model-b"}, "modelsSource": "upstream",
+	})
+	providers := readProviders()
+	if len(providers) != 1 || providers["tavern"].APIKey != "SYNTH-NS" {
+		t.Fatalf("opaque models must stay under managed tavern provider: %+v", providers)
+	}
+	ids := make([]string, 0, len(providers["tavern"].Models))
+	for _, m := range providers["tavern"].Models {
+		ids = append(ids, m.ID)
+	}
+	if strings.Join(ids, ",") != "team-qa/model-a,other/ns/model-b" {
+		t.Fatalf("opaque model IDs changed: %v", ids)
+	}
+	if _, split := providers["team-qa"]; split {
+		t.Fatalf("opaque namespace was split into a separate provider: %+v", providers)
+	}
+	saved, err := st.GetSettings(context.Background(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.ModelsSource != "upstream" || saved.DefaultModel != "team-qa/model-a" {
+		t.Fatalf("opaque source not persisted: %+v", saved)
+	}
+	postSettings(map[string]any{
+		"runtimeMode": "pi_rpc", "providerType": "openai", "baseUrl": "https://ns.example/v1",
+		"apiKey": "SYNTH-NS", "defaultModel": "other/ns/model-b",
+		"models": []string{"team-qa/model-a", "other/ns/model-b"}, "modelsSource": "upstream",
+	})
+	providers = readProviders()
+	if _, split := providers["other"]; split {
+		t.Fatalf("multi-namespace opaque ID was split on re-save: %+v", providers)
+	}
+	gotIDs := map[string]bool{}
+	for _, m := range providers["tavern"].Models {
+		gotIDs[m.ID] = true
+	}
+	if len(providers["tavern"].Models) != 2 || !gotIDs["team-qa/model-a"] || !gotIDs["other/ns/model-b"] {
+		t.Fatalf("opaque IDs after re-save: %+v", providers)
+	}
+
+	postSettings(map[string]any{
+		"runtimeMode": "pi_rpc", "providerType": "openai", "baseUrl": "https://legacy.example/v1",
+		"apiKey": "SYNTH-LEGACY", "defaultModel": "qa/sample", "models": []string{"qa/sample"},
+	})
+	legacy := readProviders()
+	if len(legacy["qa"].Models) != 1 || legacy["qa"].Models[0].ID != "sample" {
+		t.Fatalf("legacy explicit provider/model format broke: %+v", legacy)
+	}
+}

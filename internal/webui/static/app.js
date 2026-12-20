@@ -36,6 +36,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
     let sessionChapters = [], expandedChapterIds = new Set(), rollupBusy = false;
     let longTermMemories = [], varsLedger = [], ledgerRefreshSeq = 0;
     let piModels = [], piStatus = null, piModelsConfig = 'missing', effectiveRuntimeMode = 'direct', selectedRuntimeMode = '';
+    let settingsDraftModelsSource = '';
     let personas = [], editingPersonaId = '', editingPersonaAvatar = '', effectivePersona = null;
     let worldbooks = [], externalEntries = [], pendingImages = [];
 
@@ -2309,10 +2310,15 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         for (const m of gList) {
           const fullKey = m?.fullId || m?.id;
           if (!fullKey) continue;
-          allIds.push(fullKey);
           const p = m.provider || 'default';
+          // Live-fetched upstream IDs are opaque strings saved under the managed
+          // tavern provider; expose the original id as the option value so both
+          // chat and re-save never persist Pi's internal `tavern/<id>` key.
+          const opaqueTavern = settings?.modelsSource === 'upstream' && p === 'tavern';
+          const optionKey = opaqueTavern ? (m.modelId || fullKey) : fullKey;
+          allIds.push(optionKey);
           if (!groups.has(p)) groups.set(p, []);
-          groups.get(p).push({ ...m, _key: fullKey, _short: m.modelId || m.id });
+          groups.get(p).push({ ...m, _key: optionKey, _short: m.modelId || m.id });
         }
         const fallback = piStatus?.activeModel && allIds.includes(piStatus.activeModel) ? piStatus.activeModel : allIds[0];
         for (const sel of [$('modelSelect'), $('cfgDefaultModel')]) {
@@ -2413,10 +2419,8 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         piModels = Array.isArray(res.piModels) ? res.piModels : [];
         if (res.pi) piStatus = res.pi;
         if (res.piModelsConfig) piModelsConfig = res.piModelsConfig;
-        const profileIds = new Set(piModels.filter(m => m.source === 'profile').map(m => m.id));
         const savedModel = settings?.defaultModel || '';
-        const savedIsProfile = !profileIds.size || profileIds.has(savedModel);
-        const pref = savedModel && savedIsProfile ? savedModel : (res.activeModel || (savedModel.includes('/') ? savedModel : res.activeModel));
+        const pref = savedModel || res.activeModel || '';
         populateModelSelects(res.models, pref, piModels);
         syncPiRuntimeUI();
         if (!silent && $('settingsStatusText')) {
@@ -2604,6 +2608,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       renderExternalWorldbooks();
       effectiveRuntimeMode = res.effectiveRuntimeMode || settings.runtimeMode || 'direct';
       selectedRuntimeMode = effectiveRuntimeMode;
+      settingsDraftModelsSource = settings.modelsSource || '';
       if (res.pi) piStatus = res.pi;
       if (res.piModelsConfig) piModelsConfig = res.piModelsConfig;
       presets = pres.presets || [];
@@ -2662,6 +2667,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       }
       // The live probe list is authoritative; do not merge stale defaults or Pi groups.
       piModels = [];
+      settingsDraftModelsSource = 'upstream';
       populateModelSelects(models, null, null, true);
       syncPiRuntimeUI();
       $('settingsStatusText').textContent = `已拉取 ${models.length} 个模型`;
@@ -2677,6 +2683,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         apiKey: $('cfgApiKey').value.trim(),
         defaultModel: $('cfgDefaultModel').value,
         models: currentModels,
+        modelsSource: settingsDraftModelsSource,
         temperature: Number($('cfgTemperature').value) || 0.85,
         userName: $('cfgUserName').value.trim() || 'Player',
         thinkingLevel: $('cfgThinkingLevel')?.value || '',
@@ -2694,6 +2701,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       settings = res.settings;
       effectiveRuntimeMode = res.effectiveRuntimeMode || payload.runtimeMode;
       selectedRuntimeMode = effectiveRuntimeMode;
+      settingsDraftModelsSource = settings.modelsSource || '';
       if (res.pi) piStatus = res.pi;
       if (res.piModelsConfig) piModelsConfig = res.piModelsConfig;
       if (effectiveRuntimeMode === 'pi_rpc') {
@@ -3476,6 +3484,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       const keyEl = $('cfgApiKey');
       if (keyEl) keyEl.value = '';
       if ($('cfgKeyHint')) $('cfgKeyHint').textContent = '（地址或协议已变更，请重新输入密钥）';
+      settingsDraftModelsSource = '';
       piModels = [];
     }
     on('cfgBaseUrl', 'input', markCredentialScopeChanged);

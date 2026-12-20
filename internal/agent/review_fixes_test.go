@@ -2,12 +2,17 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/pi-tavern/pi-tavern/internal/card"
+	"github.com/pi-tavern/pi-tavern/internal/pirpc"
 	"github.com/pi-tavern/pi-tavern/internal/store"
 )
 
@@ -331,5 +336,80 @@ func TestReviewChatCompletionsFinishReasonTerminal(t *testing.T) {
 				t.Fatalf("calls=%d want %d", len(calls), tc.wantCalls)
 			}
 		})
+	}
+}
+
+func TestReviewManagedPiResolvesOpaqueModelKey(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "pi-opaque.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cardBytes, _ := json.Marshal(map[string]any{
+		"spec": "chara_card_v3", "spec_version": "3.0",
+		"data": map[string]any{"name": "命名空间验收卡", "description": "合成角色", "first_mes": "你好"},
+	})
+	cardPath := filepath.Join(tmp, "pi-opaque-card.json")
+	if err := os.WriteFile(cardPath, cardBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+	summaries, _, err := card.ScanDirectory(ctx, tmp, 2)
+	if err != nil || len(summaries) != 1 {
+		t.Fatalf("scan card: %v count=%d", err, len(summaries))
+	}
+	if err := st.UpsertCardSummaries(ctx, summaries); err != nil {
+		t.Fatal(err)
+	}
+	eng := NewEngine(st)
+	fake := pirpc.NewFakeRuntime()
+	var gotModels []string
+	fake.RunTurnFn = func(turnCtx context.Context, req pirpc.TurnRequest) (pirpc.TurnResult, error) {
+		gotModels = append(gotModels, req.Model)
+		return pirpc.TurnResult{FinalText: "ok", ActiveModel: req.Model}, nil
+	}
+	eng.SetRuntime(fake)
+	makeSession := func(id string) {
+		s, err := st.CreateSession(ctx, id, summaries[0].ID, "命名空间", "你好", `{"credits":1}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.AppendTurn(ctx, s.ID, "user", "发消息", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := st.SaveSettings(ctx, store.AppSettings{
+		RuntimeMode: "pi_rpc", ProviderType: "openai", BaseURL: "https://ns.example/v1", APIKey: "SYNTH",
+		DefaultModel: "team-qa/model-a", Models: []string{"team-qa/model-a", "other/ns/model-b"},
+		ModelsSource: "upstream", UserName: "玩家", Temperature: 0.7,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	makeSession("s_opaque_default")
+	if err := eng.RunTurn(ctx, "s_opaque_default", "", false, func(StreamEvent) {}); err != nil {
+		t.Fatalf("opaque default run: %v", err)
+	}
+	if err := eng.RunTurn(ctx, "s_opaque_default", "other/ns/model-b", false, func(StreamEvent) {}); err != nil {
+		t.Fatalf("opaque override run: %v", err)
+	}
+	if len(gotModels) != 2 || gotModels[0] != "tavern/team-qa/model-a" || gotModels[1] != "tavern/other/ns/model-b" {
+		t.Fatalf("managed Pi model keys = %v", gotModels)
+	}
+
+	if _, err := st.SaveSettings(ctx, store.AppSettings{
+		RuntimeMode: "pi_rpc", ProviderType: "openai", BaseURL: "https://legacy.example/v1", APIKey: "SYNTH",
+		DefaultModel: "qa/sample", Models: []string{"qa/sample"},
+		UserName: "玩家", Temperature: 0.7,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	makeSession("s_legacy_model")
+	if err := eng.RunTurn(ctx, "s_legacy_model", "", false, func(StreamEvent) {}); err != nil {
+		t.Fatalf("legacy model run: %v", err)
+	}
+	if gotModels[len(gotModels)-1] != "qa/sample" {
+		t.Fatalf("legacy explicit provider/model changed: %v", gotModels)
 	}
 }

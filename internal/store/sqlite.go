@@ -670,6 +670,7 @@ type AppSettings struct {
 	HasAPIKey            bool                 `json:"hasApiKey"`
 	DefaultModel         string               `json:"defaultModel"`
 	Models               []string             `json:"models"`
+	ModelsSource         string               `json:"modelsSource,omitempty"` // "upstream" = live-fetched opaque model IDs
 	UserName             string               `json:"userName"`
 	UserPersona          string               `json:"userPersona"`
 	StylePrompt          string               `json:"stylePrompt"`
@@ -833,6 +834,11 @@ func (s *Store) SaveSettings(ctx context.Context, next AppSettings) (AppSettings
 	}
 	if next.ProviderType == "" {
 		next.ProviderType = "openai"
+	}
+	if strings.EqualFold(strings.TrimSpace(next.ModelsSource), "upstream") {
+		next.ModelsSource = "upstream"
+	} else {
+		next.ModelsSource = ""
 	}
 	if next.CardScriptPolicy != "trusted" {
 		next.CardScriptPolicy = "sandboxed"
