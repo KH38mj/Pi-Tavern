@@ -131,15 +131,21 @@ func TestRealPiFinalModelPayloadMatchesFrozenDirectContext(t *testing.T) {
 	if err := os.MkdirAll(agentDir, 0o755); err != nil {
 		t.Fatalf("mkdir agentDir: %v", err)
 	}
-	// No samplingParams here: the real request temperature must come from the
-	// tavern settings/preset injected into the isolated Pi turn.
+	// Bundled runtime fixture stays free of samplingParams so the real request
+	// sampling must come from tavern settings/preset. The explicit external owner
+	// fixture restores its original model sampling setting: external Pi keeps
+	// owner sampling and never receives tavern providerParams injection.
+	qaModel := map[string]any{"id": "qa-model", "name": "QA Model", "input": []string{"text", "image"}}
+	if !bundled {
+		qaModel["samplingParams"] = map[string]any{"temperature": 0.7}
+	}
 	models := map[string]any{
 		"providers": map[string]any{
 			"qa": map[string]any{
 				"baseUrl": upstream.URL + "/v1",
 				"api":     "openai-completions",
 				"apiKey":  "sk-fixture",
-				"models":  []map[string]any{{"id": "qa-model", "name": "QA Model", "input": []string{"text", "image"}}},
+				"models":  []any{qaModel},
 			},
 		},
 	}
@@ -253,6 +259,9 @@ func TestRealPiFinalModelPayloadMatchesFrozenDirectContext(t *testing.T) {
 		if mustJSON(t, directBody[field]) != mustJSON(t, piBody[field]) {
 			t.Fatalf("payload field %q differs: direct=%v pi=%v", field, directBody[field], piBody[field])
 		}
+	}
+	if !bundled && piBody["temperature"] != 0.7 {
+		t.Fatalf("external Pi must retain owner samplingParams temperature=0.7, got %v", piBody["temperature"])
 	}
 	// Multi-step tool result payloads: compare the tool use assistant message and
 	// the tool result message produced after update_vars executed in each kernel.

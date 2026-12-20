@@ -21,6 +21,7 @@ interface BridgeTurnContext {
 	providerParams?: {
 		temperature?: number;
 		top_p?: number;
+		top_k?: number;
 		frequency_penalty?: number;
 		presence_penalty?: number;
 		max_tokens?: number;
@@ -159,12 +160,12 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 				toolCallId: String(event?.toolCallId ?? ""),
 			});
 		} catch (_err) {
-			return { block: true, reason: "杩愯�屾椂璧勬簮鎵瑰噯妫�鏌ュけ璐ワ紝宸ュ叿璋冪敤宸叉嫆缁�", terminate: true };
+			return { block: true, reason: "运行时资源批准检查失败，工具调用已拒绝", terminate: true };
 		}
 		if (!decision || decision.allowed !== true) {
 			const reason = decision && typeof decision.reason === "string" && decision.reason.length > 0
 				? decision.reason
-				: "杩愯�屾椂璧勬簮鎵瑰噯宸叉挙閿�锛屽伐鍏疯皟鐢ㄥ凡鎷掔粷";
+				: "运行时资源批准已撤销，工具调用已拒绝";
 			return { block: true, reason, terminate: true };
 		}
 		return undefined;
@@ -180,6 +181,23 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 		const params = ctx?.providerParams;
 		if (!params) return payload;
 		const isNum = (v: any) => typeof v === "number" && Number.isFinite(v);
+		// Google Generative AI (Pi's google-generative-ai payload shape): sampling
+		// belongs in config with the SDK's camelCase fields; top-level Chat
+		// Completions keys are ignored during HTTP serialization.
+		if (Array.isArray(payload.contents)) {
+			let cfg = payload.config && typeof payload.config === "object" ? payload.config : null;
+			if (!cfg && payload.generationConfig && typeof payload.generationConfig === "object") cfg = payload.generationConfig;
+			if (!cfg) return payload;
+			if (isNum(params.temperature)) cfg.temperature = params.temperature;
+			if (isNum(params.top_p)) cfg.topP = params.top_p;
+			if (isNum(params.top_k) && params.top_k > 0) cfg.topK = params.top_k;
+			if (isNum(params.frequency_penalty)) cfg.frequencyPenalty = params.frequency_penalty;
+			if (isNum(params.presence_penalty)) cfg.presencePenalty = params.presence_penalty;
+			if (isNum(params.max_tokens) && params.max_tokens > 0) cfg.maxOutputTokens = params.max_tokens;
+			if (Array.isArray(params.stop) && params.stop.length > 0) cfg.stopSequences = params.stop.slice();
+			if (isNum(params.seed) && params.seed >= 0) cfg.seed = params.seed;
+			return payload;
+		}
 		if (isNum(params.temperature)) payload.temperature = params.temperature;
 		if (isNum(params.top_p)) payload.top_p = params.top_p;
 		if (isNum(params.frequency_penalty)) payload.frequency_penalty = params.frequency_penalty;

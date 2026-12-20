@@ -58,11 +58,15 @@ func writeFixtureSSE(w http.ResponseWriter, calls []fixtureToolCall, finalText s
 				"function": map[string]any{"name": c.name, "arguments": c.args},
 			})
 		}
+		delta := map[string]any{"role": "assistant", "tool_calls": deltaCalls}
+		if finalText != "" {
+			delta["content"] = finalText
+		}
 		chunk := map[string]any{
 			"id": "chatcmpl-fixture", "object": "chat.completion.chunk", "created": 1, "model": "qa-model",
 			"choices": []any{map[string]any{
 				"index":         0,
-				"delta":         map[string]any{"role": "assistant", "tool_calls": deltaCalls},
+				"delta":         delta,
 				"finish_reason": nil,
 			}},
 		}

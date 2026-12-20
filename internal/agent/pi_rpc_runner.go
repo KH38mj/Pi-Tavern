@@ -543,6 +543,10 @@ func piProviderParamsFromConfig(cfg store.AppSettings) *pirpc.ProviderParams {
 		v := *s.TopP
 		params.TopP = &v
 	}
+	if s.TopK != nil && *s.TopK > 0 {
+		v := *s.TopK
+		params.TopK = &v
+	}
 	if s.FrequencyPenalty != nil {
 		v := *s.FrequencyPenalty
 		params.FrequencyPenalty = &v
