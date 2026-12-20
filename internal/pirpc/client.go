@@ -1198,12 +1198,28 @@ func (c *Client) dispatchLine(raw []byte) {
 				}
 				st.finalAssistant += txt
 			}
-			if ev.Message.StopReason == "error" && ev.Message.ErrorMessage != "" {
-				st.errMsg = ev.Message.ErrorMessage
-			} else if ev.Message.StopReason != "aborted" && ev.Message.StopReason != "error" {
+			stopReason := strings.TrimSpace(ev.Message.StopReason)
+			switch strings.ToLower(stopReason) {
+			case "", "stop", "tooluse", "tool_calls", "function_call":
 				// A successful assistant message supersedes an earlier failed
 				// attempt (for example after Pi's automatic retry).
 				st.errMsg = ""
+			case "error":
+				msg := strings.TrimSpace(ev.Message.ErrorMessage)
+				if msg == "" {
+					msg = "pi assistant message failed (stopReason=error)"
+				}
+				st.errMsg = msg
+			case "aborted":
+				msg := strings.TrimSpace(ev.Message.ErrorMessage)
+				if msg == "" {
+					msg = "pi assistant message aborted (stopReason=aborted)"
+				}
+				st.errMsg = msg
+			case "length":
+				st.errMsg = "pi assistant response truncated (stopReason=length)"
+			default:
+				st.errMsg = fmt.Sprintf("pi assistant stopped unexpectedly (stopReason=%s)", stopReason)
 			}
 			pTok, cTok, oTok := st.promptTokens, st.cachedTokens, st.completionTokens
 			st.mu.Unlock()

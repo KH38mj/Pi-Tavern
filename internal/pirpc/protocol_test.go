@@ -268,3 +268,67 @@ func TestFakeRuntimeImplementsContract(t *testing.T) {
 		t.Fatalf("close state = %v calls=%d", f.Closed, f.CloseCalls)
 	}
 }
+
+func TestMessageEndStopReasonTerminalStates(t *testing.T) {
+	cases := []struct {
+		name       string
+		stopReason string
+		errMessage string
+		wantErr    string
+	}{
+		{name: "length", stopReason: "length", wantErr: "length"},
+		{name: "error", stopReason: "error", errMessage: "upstream 500", wantErr: "upstream 500"},
+		{name: "aborted", stopReason: "aborted", wantErr: "aborted"},
+		{name: "unknown", stopReason: "weird_stop", wantErr: "weird_stop"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &Client{}
+			st, _, _, _ := armTestStream(c)
+			raw, _ := json.Marshal(map[string]any{
+				"type": "message_end",
+				"message": map[string]any{
+					"role":         "assistant",
+					"stopReason":   tc.stopReason,
+					"errorMessage": tc.errMessage,
+					"content":      []map[string]any{{"type": "text", "text": "partial"}},
+				},
+			})
+			c.dispatchLine(raw)
+			_, err := finalizeRunResult(st, "m")
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("stopReason %q error = %v, want substring %q", tc.stopReason, err, tc.wantErr)
+			}
+		})
+	}
+
+	t.Run("length-retry-success-clears-failure", func(t *testing.T) {
+		c := &Client{}
+		st, _, _, _ := armTestStream(c)
+		c.dispatchLine([]byte(`{"type":"message_end","message":{"role":"assistant","stopReason":"length","content":[{"type":"text","text":"partial"}]}}`))
+		c.dispatchLine([]byte(`{"type":"auto_retry_start","attempt":1,"maxAttempts":2,"delayMs":1,"errorMessage":"length"}`))
+		c.dispatchLine([]byte(`{"type":"message_start","message":{"role":"assistant"}}`))
+		c.dispatchLine([]byte(`{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"final"}]}}`))
+		res, err := finalizeRunResult(st, "m")
+		if err != nil {
+			t.Fatalf("successful retry rejected: %v", err)
+		}
+		if res.FinalText != "final" {
+			t.Fatalf("retry final text = %q", res.FinalText)
+		}
+	})
+
+	t.Run("multistep-toolUse-and-stop-succeed", func(t *testing.T) {
+		c := &Client{}
+		st, _, _, _ := armTestStream(c)
+		c.dispatchLine([]byte(`{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"text","text":"checking"}]}}`))
+		c.dispatchLine([]byte(`{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"final"}]}}`))
+		res, err := finalizeRunResult(st, "m")
+		if err != nil {
+			t.Fatalf("multi-step turn rejected: %v", err)
+		}
+		if !strings.Contains(res.FinalText, "final") {
+			t.Fatalf("multi-step final missing: %q", res.FinalText)
+		}
+	})
+}

@@ -43,6 +43,15 @@ func TestReviewChatStreamRejectsTruncatedProtocolsWithoutCommit(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		switch mode {
+		case "chat-length":
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"半截\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n")
+		case "chat-content-filter":
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"半截\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n")
+		case "chat-length-tool":
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"update_vars\",\"arguments\":\"{\\\"patch\\\":{\\\"credits\\\":999}}\"}}]},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n")
+		case "chat-nonstream-length":
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"半截非流"},"finish_reason":"length"}]}`)
 		case "gemini-stop":
 			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"完整成功\"}]},\"finishReason\":\"STOP\"}]}\n\n")
 		case "gemini-truncated":
@@ -143,5 +152,21 @@ func TestReviewChatStreamRejectsTruncatedProtocolsWithoutCommit(t *testing.T) {
 	t.Run("responses-truncated", func(t *testing.T) {
 		mode = "responses-truncated"
 		runCase(t, "openai", upstream.URL+"/v1", "提前截断", false, "response.completed")
+	})
+	t.Run("chat-completions-length", func(t *testing.T) {
+		mode = "chat-length"
+		runCase(t, "openai", upstream.URL+"/v1", "聊天截断", false, "length")
+	})
+	t.Run("chat-completions-content-filter", func(t *testing.T) {
+		mode = "chat-content-filter"
+		runCase(t, "openai", upstream.URL+"/v1", "聊天过滤", false, "content_filter")
+	})
+	t.Run("chat-completions-length-tool", func(t *testing.T) {
+		mode = "chat-length-tool"
+		runCase(t, "openai", upstream.URL+"/v1", "聊天工具截断", false, "length")
+	})
+	t.Run("chat-completions-nonstream-length", func(t *testing.T) {
+		mode = "chat-nonstream-length"
+		runCase(t, "openai", upstream.URL+"/v1", "非流截断", false, "length")
 	})
 }

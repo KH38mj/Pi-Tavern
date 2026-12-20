@@ -206,3 +206,130 @@ func TestReviewStreamTerminalSuccessAndTruncation(t *testing.T) {
 		})
 	}
 }
+
+func TestReviewChatCompletionsFinishReasonTerminal(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name        string
+		contentType string
+		body        string
+		wantErr     string
+		wantOutput  string
+		wantCalls   int
+	}{
+		{
+			name:        "sse-stop-with-done",
+			contentType: "text/event-stream",
+			body: "data: {\"choices\":[{\"delta\":{\"content\":\"完整回复\"},\"finish_reason\":\"stop\"}]}\n\n" +
+				"data: [DONE]\n\n",
+			wantOutput: "完整回复",
+		},
+		{
+			name:        "sse-tool-calls-with-done",
+			contentType: "text/event-stream",
+			body: "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"memory_store\",\"arguments\":\"{\\\"action\\\":\\\"lookup\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" +
+				"data: [DONE]\n\n",
+			wantCalls: 1,
+		},
+		{
+			name:        "sse-done-only-compat",
+			contentType: "text/event-stream",
+			body:        "data: {\"choices\":[{\"delta\":{\"content\":\"兼容完成\"}}]}\n\ndata: [DONE]\n\n",
+			wantOutput:  "兼容完成",
+		},
+		{
+			name:        "sse-stop-only-compat",
+			contentType: "text/event-stream",
+			body:        "data: {\"choices\":[{\"delta\":{\"content\":\"仅终态\"},\"finish_reason\":\"stop\"}]}\n\n",
+			wantOutput:  "仅终态",
+		},
+		{
+			name:        "sse-length-beats-done",
+			contentType: "text/event-stream",
+			body: "data: {\"choices\":[{\"delta\":{\"content\":\"半截\"}}]}\n\n" +
+				"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n" +
+				"data: [DONE]\n\n",
+			wantErr: "length",
+		},
+		{
+			name:        "sse-content-filter-beats-done",
+			contentType: "text/event-stream",
+			body: "data: {\"choices\":[{\"delta\":{\"content\":\"半截\"}}]}\n\n" +
+				"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n" +
+				"data: [DONE]\n\n",
+			wantErr: "content_filter",
+		},
+		{
+			name:        "sse-length-tool-calls-never-returned",
+			contentType: "text/event-stream",
+			body: "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"update_vars\",\"arguments\":\"{\\\"patch\\\":{\\\"credits\\\":999}}\"}}]},\"finish_reason\":\"length\"}]}\n\n" +
+				"data: [DONE]\n\n",
+			wantErr: "length",
+		},
+		{
+			name:        "sse-unknown-reason-fails",
+			contentType: "text/event-stream",
+			body: "data: {\"choices\":[{\"delta\":{\"content\":\"半截\"},\"finish_reason\":\"other_reason\"}]}\n\n" +
+				"data: [DONE]\n\n",
+			wantErr: "other_reason",
+		},
+		{
+			name:        "nonstream-stop-success",
+			contentType: "application/json",
+			body:        `{"choices":[{"message":{"content":"非流成功"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3}}`,
+			wantOutput:  "非流成功",
+		},
+		{
+			name:        "nonstream-length-fails",
+			contentType: "application/json",
+			body:        `{"choices":[{"message":{"content":"半截非流"},"finish_reason":"length"}]}`,
+			wantErr:     "length",
+		},
+		{
+			name:        "nonstream-content-filter-fails",
+			contentType: "application/json",
+			body:        `{"choices":[{"message":{"content":"半截非流"},"finish_reason":"content_filter"}]}`,
+			wantErr:     "content_filter",
+		},
+		{
+			name:        "nonstream-missing-finish-reason-fails",
+			contentType: "application/json",
+			body:        `{"choices":[{"message":{"content":"半截非流"}}]}`,
+			wantErr:     "finish_reason",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				fmt.Fprint(w, tc.body)
+			}))
+			defer upstream.Close()
+			e := &Engine{httpClient: &http.Client{}}
+			cfg := store.AppSettings{BaseURL: upstream.URL, APIKey: "fixture", ProviderType: "openai"}
+			var got strings.Builder
+			calls, _, _, err := e.streamOpenAIOnce(ctx, cfg, "m", []chatMsg{{Role: "user", Content: "hi"}}, true, func(s string) { got.WriteString(s) }, nil)
+			if tc.wantErr != "" {
+				if err == nil {
+					t.Fatalf("expected error containing %q, calls=%+v output=%q", tc.wantErr, calls, got.String())
+				}
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("error %q missing %q", err.Error(), tc.wantErr)
+				}
+				if len(calls) != 0 {
+					t.Fatalf("failed terminal must not return executable tool calls: %+v", calls)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("valid terminal rejected: %v", err)
+			}
+			if got.String() != tc.wantOutput {
+				t.Fatalf("output %q want %q", got.String(), tc.wantOutput)
+			}
+			if len(calls) != tc.wantCalls {
+				t.Fatalf("calls=%d want %d", len(calls), tc.wantCalls)
+			}
+		})
+	}
+}

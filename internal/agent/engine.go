@@ -1915,6 +1915,18 @@ func applyPresetSamplingGemini(genCfg map[string]any, sampling *card.PresetSampl
 	}
 }
 
+// validateChatCompletionFinishReason treats only explicit successful Chat
+// Completions terminal reasons as success; missing reason is handled by callers
+// (legacy SSE streams may end with [DONE] alone).
+func validateChatCompletionFinishReason(reason string) error {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "", "stop", "tool_calls", "function_call":
+		return nil
+	default:
+		return fmt.Errorf("上游 Chat Completions 以失败或截断终态结束: finish_reason=%s", strings.TrimSpace(reason))
+	}
+}
+
 func (e *Engine) streamOpenAIOnce(
 	ctx context.Context,
 	cfg store.AppSettings,
@@ -1969,6 +1981,7 @@ func (e *Engine) streamOpenAIOnce(
 					Content   string     `json:"content"`
 					ToolCalls []toolCall `json:"tool_calls"`
 				} `json:"message"`
+				FinishReason *string `json:"finish_reason"`
 			} `json:"choices"`
 			Usage struct {
 				PromptTokens        int `json:"prompt_tokens"`
@@ -1981,6 +1994,16 @@ func (e *Engine) streamOpenAIOnce(
 			return nil, 0, 0, err
 		}
 		if len(single.Choices) > 0 {
+			finishReason := ""
+			if single.Choices[0].FinishReason != nil {
+				finishReason = strings.TrimSpace(*single.Choices[0].FinishReason)
+			}
+			if finishReason == "" {
+				return nil, 0, 0, fmt.Errorf("上游非流式响应缺少 finish_reason，无法确认完成终态")
+			}
+			if err := validateChatCompletionFinishReason(finishReason); err != nil {
+				return nil, single.Usage.PromptTokens, single.Usage.PromptTokensDetails.CachedTokens, err
+			}
 			if single.Choices[0].Message.Content != "" {
 				onDelta(single.Choices[0].Message.Content)
 			}
@@ -2092,6 +2115,11 @@ func (e *Engine) streamOpenAIOnce(
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, promptTok, cachedTok, err
+	}
+	if finishReason != "" {
+		if err := validateChatCompletionFinishReason(finishReason); err != nil {
+			return nil, promptTok, cachedTok, err
+		}
 	}
 	if !sawDone && finishReason == "" {
 		return nil, promptTok, cachedTok, fmt.Errorf("上游流意外结束：未收到 [DONE] 或 finish_reason（连接提前关闭）")
