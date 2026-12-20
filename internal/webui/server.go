@@ -42,6 +42,86 @@ type Options struct {
 	PiRuntime pirpc.Runtime
 }
 
+// provisionPiModelsFromSettings bootstraps the isolated bundled Pi models.json
+// from the provider settings entered in the tavern. Existing files are never
+// overwritten, so advanced users can keep hand-authored provider profiles.
+func provisionPiModelsFromSettings(dataDir string, cfg store.AppSettings) error {
+	if strings.TrimSpace(dataDir) == "" {
+		return nil
+	}
+	piDir := filepath.Join(dataDir, "pi")
+	modelsPath := filepath.Join(piDir, "models.json")
+	if _, err := os.Stat(modelsPath); err == nil {
+		return nil // preserve existing user/advanced config
+	}
+	baseURL := strings.TrimSpace(cfg.BaseURL)
+	defaultModel := strings.TrimSpace(cfg.DefaultModel)
+	if baseURL == "" || defaultModel == "" {
+		return nil
+	}
+	api := "openai-completions"
+	if strings.EqualFold(strings.TrimSpace(cfg.ProviderType), "gemini") {
+		api = "google-generative-ai"
+	}
+	split := func(spec string) (string, string) {
+		spec = strings.TrimSpace(spec)
+		if i := strings.IndexByte(spec, '/'); i > 0 && i < len(spec)-1 {
+			return spec[:i], spec[i+1:]
+		}
+		return "", spec
+	}
+	defaultProvider, defaultID := split(defaultModel)
+	if defaultProvider == "" {
+		defaultProvider = "tavern"
+	}
+	type providerDef struct {
+		BaseURL string           `json:"baseUrl"`
+		API     string           `json:"api"`
+		APIKey  string           `json:"apiKey,omitempty"`
+		Models  []map[string]any `json:"models"`
+	}
+	providers := map[string]*providerDef{}
+	seen := map[string]bool{}
+	addModel := func(provider, id string) {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return
+		}
+		if provider == "" {
+			provider = defaultProvider
+		}
+		key := provider + "/" + id
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		pd := providers[provider]
+		if pd == nil {
+			pd = &providerDef{BaseURL: baseURL, API: api, APIKey: strings.TrimSpace(cfg.APIKey)}
+			providers[provider] = pd
+		}
+		pd.Models = append(pd.Models, map[string]any{"id": id, "name": id})
+	}
+	addModel(defaultProvider, defaultID)
+	for _, m := range cfg.Models {
+		pr, id := split(m)
+		if pr == "" {
+			pr = defaultProvider
+		}
+		if pr == defaultProvider {
+			addModel(pr, id)
+		}
+	}
+	if err := os.MkdirAll(piDir, 0o755); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(map[string]any{"providers": providers})
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(modelsPath, raw, 0o600)
+}
+
 func newShortID() string {
 	var b [6]byte
 	_, _ = rand.Read(b[:])
@@ -438,6 +518,9 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "本机 Pi RPC 未初始化"})
 			return
 		}
+		if cfg, err := st.GetSettings(r.Context(), true); err == nil && eng.UsePiRPC(cfg) && piCli.GetStatus(r.Context()).Available {
+			_ = provisionPiModelsFromSettings(opts.DataDir, cfg)
+		}
 		models, activeModel, err := piCli.ListModels(r.Context())
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
@@ -498,6 +581,13 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		eff := "direct"
 		if eng.UsePiRPC(saved) {
 			eff = "pi_rpc"
+			if piCli != nil && piCli.GetStatus(r.Context()).Available {
+				full, _ := st.GetSettings(r.Context(), true)
+				if pErr := provisionPiModelsFromSettings(opts.DataDir, full); pErr != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "写入隔离 Pi 配置失败: " + pErr.Error()})
+					return
+				}
+			}
 		}
 		var status any
 		if piCli != nil {
