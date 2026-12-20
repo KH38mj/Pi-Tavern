@@ -1103,6 +1103,42 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"events": events})
 	})
 
+	mux.HandleFunc("GET /api/turn/transactions", func(w http.ResponseWriter, r *http.Request) {
+		sessionID := strings.TrimSpace(r.URL.Query().Get("sessionId"))
+		if sessionID == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing sessionId"})
+			return
+		}
+		limit := 50
+		if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+			if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 && parsed <= 200 {
+				limit = parsed
+			}
+		}
+		txs, err := st.ListTurnTransactions(r.Context(), sessionID, limit)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"transactions": txs})
+	})
+
+	mux.HandleFunc("GET /api/turn/audit", func(w http.ResponseWriter, r *http.Request) {
+		sessionID := strings.TrimSpace(r.URL.Query().Get("sessionId"))
+		limit := 100
+		if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+			if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 && parsed <= 500 {
+				limit = parsed
+			}
+		}
+		audits, err := st.ListTurnAudit(r.Context(), sessionID, limit)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"audit": audits})
+	})
+
 	mux.HandleFunc("POST /api/sessions/vars/rollback", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			SessionID string `json:"sessionId"`

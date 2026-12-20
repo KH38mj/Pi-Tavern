@@ -33,6 +33,9 @@ type ephemeralEntry struct {
 	turns       []Turn
 	chapters    []SessionChapter
 	varEvents   []VariableEvent
+	revision    int64
+	turnTxs     map[string]*ephemeralTurnTx
+	turnAudit   []TurnAudit
 }
 
 func (s *Store) ensureEphemeralLocked() {
@@ -183,6 +186,7 @@ func (s *Store) appendEphemeralTurn(sessionID, role, content, stateJSON string) 
 	}
 	entry.turns = append(entry.turns, t)
 	entry.session.UpdatedAt = now
+	entry.revision++
 	cp := t
 	return &cp, nil
 }
@@ -196,6 +200,7 @@ func (s *Store) updateEphemeralVars(sessionID, varsJSON string) error {
 	}
 	entry.session.VarsJSON = varsJSON
 	entry.session.UpdatedAt = time.Now().UnixMilli()
+	entry.revision++
 	return nil
 }
 
@@ -217,6 +222,7 @@ func (s *Store) updateEphemeralWIState(sessionID, wiStateJSON string) error {
 		return sql.ErrNoRows
 	}
 	entry.wiStateJSON = wiStateJSON
+	entry.revision++
 	return nil
 }
 
@@ -245,6 +251,7 @@ func (s *Store) deleteLastEphemeralAssistantTurn(sessionID string) error {
 		if entry.turns[i].Role == "assistant" {
 			delete(s.ephTurnToSess, entry.turns[i].ID)
 			entry.turns = append(entry.turns[:i], entry.turns[i+1:]...)
+			entry.revision++
 			pruneEphemeralChaptersLocked(entry)
 			break
 		}
@@ -296,6 +303,7 @@ func (s *Store) updateEphemeralTurnContent(turnID int64, content string) (*Turn,
 				}
 			}
 			entry.turns[i].Content = content
+			entry.revision++
 			cp := entry.turns[i]
 			return &cp, nil
 		}
@@ -359,6 +367,7 @@ func (s *Store) deleteEphemeralTurn(turnID int64, truncateAfter bool) error {
 	if varsSet || wiSet {
 		entry.session.UpdatedAt = time.Now().UnixMilli()
 	}
+	entry.revision++
 	pruneEphemeralChaptersLocked(entry)
 	return nil
 }
@@ -422,6 +431,7 @@ func (s *Store) commitEphemeralAssistantTurn(sessionID, content, stateJSON, vars
 		entry.wiStateJSON = wiStateJSON
 	}
 	entry.session.UpdatedAt = now
+	entry.revision++
 	cp := t
 	return &cp, nil
 }
@@ -459,6 +469,7 @@ func (s *Store) appendEphemeralTurnSwipe(sessionID, content string, tracesRaw js
 			entry.wiStateJSON = postWI
 		}
 		entry.session.UpdatedAt = now
+		entry.revision++
 		cp := t
 		return &cp, nil
 	}
@@ -514,6 +525,7 @@ func (s *Store) appendEphemeralTurnSwipe(sessionID, content string, tracesRaw js
 		entry.wiStateJSON = postWI
 	}
 	entry.session.UpdatedAt = now
+	entry.revision++
 	cp := *last
 	return &cp, nil
 }
@@ -563,6 +575,7 @@ func (s *Store) switchEphemeralTurnSwipe(turnID int64, targetIdx int) (*Turn, *S
 		}
 		appendEphemeralVariableEventLocked(entry, sid, turnID, "swipe_switch", fmt.Sprintf("swipe %d", idx), beforeVars, entry.session.VarsJSON)
 		entry.session.UpdatedAt = time.Now().UnixMilli()
+		entry.revision++
 		cp := *t
 		return &cp, cloneSession(entry.session), nil
 	}

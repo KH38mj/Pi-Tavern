@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
 	"github.com/pi-tavern/pi-tavern/internal/gateway"
@@ -150,6 +151,11 @@ func (e *Engine) runTurnViaPiRPC(
 		}
 	}
 
+	var piToolSeq int64
+	nextCallID := func(prefix string) string {
+		return fmt.Sprintf("%s_%d", prefix, atomic.AddInt64(&piToolSeq, 1))
+	}
+
 	res, err := e.piClient.RunTurn(ctx, pirpc.TurnRequest{
 		Model:           model,
 		ThinkingLevel:   cfg.ThinkingLevel,
@@ -171,7 +177,7 @@ func (e *Engine) runTurnViaPiRPC(
 				stateMu.Unlock()
 				rawArgs, _ := json.Marshal(map[string]any{"query": query})
 				out, tr, _ := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, varsSnap, lastUserMsg, cfg.UserName, toolCall{
-					ID:       "pi_lore",
+					ID:       nextCallID("pi_lore"),
 					Type:     "function",
 					Function: toolFunction{Name: "card_lore", Arguments: string(rawArgs)},
 				})
@@ -193,7 +199,7 @@ func (e *Engine) runTurnViaPiRPC(
 				stateMu.Unlock()
 				rawArgs, _ := json.Marshal(map[string]any{"patch": updates})
 				out, tr, nextVars := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, varsSnap, lastUserMsg, cfg.UserName, toolCall{
-					ID:       "pi_vars",
+					ID:       nextCallID("pi_vars"),
 					Type:     "function",
 					Function: toolFunction{Name: "update_vars", Arguments: string(rawArgs)},
 				})
@@ -223,7 +229,7 @@ func (e *Engine) runTurnViaPiRPC(
 				varsSnap := *currVarsJSON
 				stateMu.Unlock()
 				out, tr, _ := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, varsSnap, lastUserMsg, cfg.UserName, toolCall{
-					ID:       "pi_memory",
+					ID:       nextCallID("pi_memory"),
 					Type:     "function",
 					Function: toolFunction{Name: "memory_store", Arguments: string(rawArgs)},
 				})
@@ -250,24 +256,38 @@ func (e *Engine) runTurnViaPiRPC(
 				if rt == nil {
 					return "", fmt.Errorf("未知的预设工具: %s", name)
 				}
+				_ = rt
 				rawArgs, _ := json.Marshal(args)
-				out, err := rt.invoke(string(rawArgs))
-				tr := TraceRecord{ToolName: "preset_tool_" + name, Title: "调用预设工具（Pi RPC）· " + name, Detail: string(rawArgs)}
-				if err != nil {
-					tr.Title = "调用预设工具失败（Pi RPC）· " + name
-					tr.Detail = err.Error()
-				}
+				stateMu.Lock()
+				varsSnap := *currVarsJSON
+				stateMu.Unlock()
+				out, tr, _ := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, varsSnap, lastUserMsg, cfg.UserName, toolCall{
+					ID:       nextCallID("pi_preset"),
+					Type:     "function",
+					Function: toolFunction{Name: name, Arguments: string(rawArgs)},
+				}, presetToolRuntimeMap(presetToolRuntimes))
 				stateMu.Lock()
 				*traces = append(*traces, tr)
 				stateMu.Unlock()
 				emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
-				return out, err
+				if strings.HasPrefix(out, "工具调用被拒绝") {
+					return "", fmt.Errorf("%s", out)
+				}
+				return out, nil
 			},
 			OnRecallHistory: func(startFloor, endFloor int, query string) (string, error) {
 				if ctx.Err() != nil {
 					return "", ctx.Err()
 				}
-				out, tr := executeRecallHistoryTool(promptTurns, coldCutIdx, startFloor, endFloor, query)
+				rawArgs, _ := json.Marshal(map[string]any{"start_floor": startFloor, "end_floor": endFloor, "query": query})
+				stateMu.Lock()
+				varsSnap := *currVarsJSON
+				stateMu.Unlock()
+				out, tr, _ := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, varsSnap, lastUserMsg, cfg.UserName, toolCall{
+					ID:       nextCallID("pi_recall"),
+					Type:     "function",
+					Function: toolFunction{Name: "recall_history", Arguments: string(rawArgs)},
+				})
 				stateMu.Lock()
 				*traces = append(*traces, tr)
 				stateMu.Unlock()

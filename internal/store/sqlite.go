@@ -98,6 +98,7 @@ func (s *Store) migrate() error {
 		card_id TEXT NOT NULL,
 		title TEXT NOT NULL,
 		vars_json TEXT NOT NULL DEFAULT '{}',
+		state_revision INTEGER NOT NULL DEFAULT 0,
 		created_at INTEGER NOT NULL,
 		updated_at INTEGER NOT NULL
 	);
@@ -196,6 +197,59 @@ func (s *Store) migrate() error {
 		created_at INTEGER NOT NULL,
 		updated_at INTEGER NOT NULL
 	);
+
+	CREATE TABLE IF NOT EXISTS turn_transactions (
+		run_id TEXT PRIMARY KEY,
+		session_id TEXT NOT NULL,
+		kind TEXT NOT NULL,
+		status TEXT NOT NULL,
+		base_revision INTEGER NOT NULL DEFAULT 0,
+		base_vars_json TEXT NOT NULL DEFAULT '{}',
+		base_wi_state_json TEXT NOT NULL DEFAULT '{}',
+		allowed_tools_json TEXT NOT NULL DEFAULT '[]',
+		turn_id INTEGER NOT NULL DEFAULT 0,
+		reason TEXT NOT NULL DEFAULT '',
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL,
+		revoked_at INTEGER NOT NULL DEFAULT 0
+	);
+	CREATE INDEX IF NOT EXISTS idx_turn_tx_session ON turn_transactions(session_id, created_at);
+
+	CREATE TABLE IF NOT EXISTS turn_transaction_ops (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		run_id TEXT NOT NULL,
+		call_id TEXT NOT NULL,
+		op_type TEXT NOT NULL,
+		payload_json TEXT NOT NULL DEFAULT '{}',
+		created_at INTEGER NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_turn_ops_run ON turn_transaction_ops(run_id, id);
+
+	CREATE TABLE IF NOT EXISTS turn_tool_calls (
+		run_id TEXT NOT NULL,
+		call_id TEXT NOT NULL,
+		tool_name TEXT NOT NULL,
+		args_hash TEXT NOT NULL,
+		args_json TEXT NOT NULL DEFAULT '',
+		status TEXT NOT NULL DEFAULT 'running',
+		result_json TEXT NOT NULL DEFAULT '',
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL,
+		PRIMARY KEY(run_id, call_id)
+	);
+
+	CREATE TABLE IF NOT EXISTS turn_audit (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		run_id TEXT NOT NULL,
+		session_id TEXT NOT NULL,
+		call_id TEXT NOT NULL DEFAULT '',
+		tool_name TEXT NOT NULL DEFAULT '',
+		action TEXT NOT NULL,
+		allowed INTEGER NOT NULL DEFAULT 1,
+		detail TEXT NOT NULL DEFAULT '',
+		created_at INTEGER NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_turn_audit_session ON turn_audit(session_id, id);
 	`
 	_, err := s.db.Exec(schema)
 	if err != nil {
@@ -207,6 +261,7 @@ func (s *Store) migrate() error {
 	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN lore_overrides_json TEXT NOT NULL DEFAULT '{}'`)
 	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN persona_id TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN worldbook_ids_json TEXT NOT NULL DEFAULT '[]'`)
+	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN state_revision INTEGER NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE presets ADD COLUMN entries_json TEXT NOT NULL DEFAULT '[]'`)
 	_, _ = s.db.Exec(`ALTER TABLE presets ADD COLUMN regex_json TEXT NOT NULL DEFAULT '[]'`)
 	_, _ = s.db.Exec(`ALTER TABLE presets ADD COLUMN has_script INTEGER NOT NULL DEFAULT 0`)
@@ -444,7 +499,7 @@ func (s *Store) AppendTurn(ctx context.Context, sessionID, role, content, stateJ
 	if err != nil {
 		return nil, err
 	}
-	_, _ = s.db.ExecContext(ctx, `UPDATE sessions SET updated_at = ? WHERE id = ?`, now, sessionID)
+	_, _ = s.db.ExecContext(ctx, `UPDATE sessions SET updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, now, sessionID)
 	id, _ := res.LastInsertId()
 	return &Turn{
 		ID:        id,
@@ -461,7 +516,7 @@ func (s *Store) UpdateSessionVars(ctx context.Context, sessionID, varsJSON strin
 		return s.updateEphemeralVars(sessionID, varsJSON)
 	}
 	now := time.Now().UnixMilli()
-	_, err := s.db.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, updated_at = ? WHERE id = ?`, varsJSON, now, sessionID)
+	_, err := s.db.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, varsJSON, now, sessionID)
 	return err
 }
 
@@ -481,7 +536,7 @@ func (s *Store) UpdateSessionWIState(ctx context.Context, sessionID, wiStateJSON
 	if IsEphemeralSession(sessionID) {
 		return s.updateEphemeralWIState(sessionID, wiStateJSON)
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE sessions SET wi_state_json = ? WHERE id = ?`, wiStateJSON, sessionID)
+	_, err := s.db.ExecContext(ctx, `UPDATE sessions SET wi_state_json = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, wiStateJSON, sessionID)
 	return err
 }
 
@@ -1031,7 +1086,7 @@ func (s *Store) DeleteTurn(ctx context.Context, turnID int64, truncateAfter bool
 	}
 	now := time.Now().UnixMilli()
 	if varsSet || wiSet {
-		_, err = tx.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, wi_state_json = ?, updated_at = ? WHERE id = ?`, nextVars, nextWI, now, t.SessionID)
+		_, err = tx.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, wi_state_json = ?, updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, nextVars, nextWI, now, t.SessionID)
 		if err != nil {
 			return err
 		}
@@ -1075,13 +1130,13 @@ func (s *Store) CommitAssistantTurnState(ctx context.Context, sessionID, content
 	id, _ := res.LastInsertId()
 
 	if varsJSON != "" && wiStateJSON != "" {
-		_, err = tx.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, wi_state_json = ?, updated_at = ? WHERE id = ?`, varsJSON, wiStateJSON, now, sessionID)
+		_, err = tx.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, wi_state_json = ?, updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, varsJSON, wiStateJSON, now, sessionID)
 	} else if varsJSON != "" {
-		_, err = tx.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, updated_at = ? WHERE id = ?`, varsJSON, now, sessionID)
+		_, err = tx.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, varsJSON, now, sessionID)
 	} else if wiStateJSON != "" {
-		_, err = tx.ExecContext(ctx, `UPDATE sessions SET wi_state_json = ?, updated_at = ? WHERE id = ?`, wiStateJSON, now, sessionID)
+		_, err = tx.ExecContext(ctx, `UPDATE sessions SET wi_state_json = ?, updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, wiStateJSON, now, sessionID)
 	} else {
-		_, err = tx.ExecContext(ctx, `UPDATE sessions SET updated_at = ? WHERE id = ?`, now, sessionID)
+		_, err = tx.ExecContext(ctx, `UPDATE sessions SET updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, now, sessionID)
 	}
 	if err != nil {
 		return nil, err
@@ -1179,13 +1234,13 @@ func (s *Store) AppendTurnSwipeWithState(ctx context.Context, sessionID, content
 		return nil, err
 	}
 	if postVars != "" && postWI != "" {
-		_, err = tx.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, wi_state_json = ?, updated_at = ? WHERE id = ?`, postVars, postWI, now, sessionID)
+		_, err = tx.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, wi_state_json = ?, updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, postVars, postWI, now, sessionID)
 	} else if postVars != "" {
-		_, err = tx.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, updated_at = ? WHERE id = ?`, postVars, now, sessionID)
+		_, err = tx.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, postVars, now, sessionID)
 	} else if postWI != "" {
-		_, err = tx.ExecContext(ctx, `UPDATE sessions SET wi_state_json = ?, updated_at = ? WHERE id = ?`, postWI, now, sessionID)
+		_, err = tx.ExecContext(ctx, `UPDATE sessions SET wi_state_json = ?, updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, postWI, now, sessionID)
 	} else {
-		_, err = tx.ExecContext(ctx, `UPDATE sessions SET updated_at = ? WHERE id = ?`, now, sessionID)
+		_, err = tx.ExecContext(ctx, `UPDATE sessions SET updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, now, sessionID)
 	}
 	if err != nil {
 		return nil, err
@@ -1247,11 +1302,13 @@ func (s *Store) SwitchTurnSwipeWithSession(ctx context.Context, turnID int64, ta
 	_ = tx.QueryRowContext(ctx, `SELECT COALESCE(vars_json, '{}') FROM sessions WHERE id = ?`, t.SessionID).Scan(&beforeVars)
 	now := time.Now().UnixMilli()
 	if cand.PostVarsJSON != "" && cand.PostWIStateJSON != "" {
-		_, err = tx.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, wi_state_json = ?, updated_at = ? WHERE id = ?`, cand.PostVarsJSON, cand.PostWIStateJSON, now, t.SessionID)
+		_, err = tx.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, wi_state_json = ?, updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, cand.PostVarsJSON, cand.PostWIStateJSON, now, t.SessionID)
 	} else if cand.PostVarsJSON != "" {
-		_, err = tx.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, updated_at = ? WHERE id = ?`, cand.PostVarsJSON, now, t.SessionID)
+		_, err = tx.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, cand.PostVarsJSON, now, t.SessionID)
 	} else if cand.PostWIStateJSON != "" {
-		_, err = tx.ExecContext(ctx, `UPDATE sessions SET wi_state_json = ?, updated_at = ? WHERE id = ?`, cand.PostWIStateJSON, now, t.SessionID)
+		_, err = tx.ExecContext(ctx, `UPDATE sessions SET wi_state_json = ?, updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, cand.PostWIStateJSON, now, t.SessionID)
+	} else {
+		_, err = tx.ExecContext(ctx, `UPDATE sessions SET updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, now, t.SessionID)
 	}
 	if err != nil {
 		return nil, nil, err
@@ -1329,11 +1386,13 @@ func (s *Store) ReplaceTurnSwipes(ctx context.Context, turnID int64, swipes []st
 	beforeVars := "{}"
 	_ = tx.QueryRowContext(ctx, `SELECT COALESCE(vars_json, '{}') FROM sessions WHERE id = ?`, t.SessionID).Scan(&beforeVars)
 	if cand.PostVarsJSON != "" && cand.PostWIStateJSON != "" {
-		_, err = tx.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, wi_state_json = ?, updated_at = ? WHERE id = ?`, cand.PostVarsJSON, cand.PostWIStateJSON, now, t.SessionID)
+		_, err = tx.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, wi_state_json = ?, updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, cand.PostVarsJSON, cand.PostWIStateJSON, now, t.SessionID)
 	} else if cand.PostVarsJSON != "" {
-		_, err = tx.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, updated_at = ? WHERE id = ?`, cand.PostVarsJSON, now, t.SessionID)
+		_, err = tx.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, cand.PostVarsJSON, now, t.SessionID)
 	} else if cand.PostWIStateJSON != "" {
-		_, err = tx.ExecContext(ctx, `UPDATE sessions SET wi_state_json = ?, updated_at = ? WHERE id = ?`, cand.PostWIStateJSON, now, t.SessionID)
+		_, err = tx.ExecContext(ctx, `UPDATE sessions SET wi_state_json = ?, updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, cand.PostWIStateJSON, now, t.SessionID)
+	} else {
+		_, err = tx.ExecContext(ctx, `UPDATE sessions SET updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, now, t.SessionID)
 	}
 	if err != nil {
 		return nil, nil, err

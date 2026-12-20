@@ -1,0 +1,124 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/pi-tavern/pi-tavern/internal/card"
+	"github.com/pi-tavern/pi-tavern/internal/store"
+)
+
+// executeTool wraps the legacy tool implementation with per-turn authorization,
+// durable call idempotency (runId+callId) and audit completion.
+func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *card.ParsedCard, allTurns []store.Turn, coldCutIdx int, currVarsJSON, lastUserMsg, userName string, tc toolCall, extraTools ...map[string]*presetToolRuntime) (string, TraceRecord, string) {
+	tx := store.TurnTransactionFromContext(ctx)
+	if tx == nil {
+		return e.executeToolInner(ctx, sessionID, cardID, pc, allTurns, coldCutIdx, currVarsJSON, lastUserMsg, userName, tc, extraTools...)
+	}
+	name := tc.Function.Name
+	auth, err := e.store.AuthorizeTurnToolCall(ctx, tx, tc.ID, name, tc.Function.Arguments)
+	if err != nil {
+		out := "工具调用被拒绝: " + err.Error()
+		return out, TraceRecord{ToolName: name, Title: "工具调用被拒绝 · " + name, Detail: err.Error()}, ""
+	}
+	if auth.Replayed {
+		return auth.Result, TraceRecord{ToolName: name, Title: "重复工具调用（幂等重放） · " + name, Detail: "同一 runId+callId 不再重复执行"}, ""
+	}
+	out, trace, nextVars := e.executeToolInner(ctx, sessionID, cardID, pc, allTurns, coldCutIdx, currVarsJSON, lastUserMsg, userName, tc, extraTools...)
+	status := "completed"
+	if strings.HasPrefix(out, "工具调用被拒绝") || strings.Contains(out, "失败") || strings.Contains(out, "未找到属于当前角色卡") {
+		status = "failed"
+	}
+	_ = e.store.CompleteTurnToolCall(context.Background(), tx, tc.ID, out, status)
+	return out, trace, nextVars
+}
+
+// searchMemoriesForTurn overlays staged memory operations onto committed
+// findings so the model sees its own not-yet-committed intent within the turn,
+// without exposing it to other sessions before commit.
+func (e *Engine) searchMemoriesForTurn(ctx context.Context, tx *store.TurnTransaction, cardID, query string, limit int) ([]store.MemoryItem, error) {
+	if tx == nil {
+		return e.store.SearchMemories(ctx, cardID, query, limit)
+	}
+	ops, err := e.store.ListTurnOperations(ctx, tx.RunID)
+	if err != nil {
+		return e.store.SearchMemories(ctx, cardID, query, limit)
+	}
+	forgotten := map[int64]bool{}
+	staged := map[string]bool{}
+	var stagedItems []store.MemoryItem
+	q := strings.ToLower(strings.TrimSpace(query))
+	for _, op := range ops {
+		var p struct {
+			Content  string `json:"content"`
+			Category string `json:"category"`
+			MemoryID int64  `json:"memoryId"`
+		}
+		if json.Unmarshal([]byte(op.PayloadJSON), &p) != nil {
+			continue
+		}
+		switch op.OpType {
+		case "memory_forget":
+			if p.MemoryID > 0 {
+				forgotten[p.MemoryID] = true
+			}
+		case "memory_save":
+			c := strings.TrimSpace(p.Content)
+			if c == "" {
+				continue
+			}
+			staged[c] = true
+			if q == "" || strings.Contains(strings.ToLower(c), q) {
+				cat := p.Category
+				if cat == "" {
+					cat = "story"
+				}
+				stagedItems = append(stagedItems, store.MemoryItem{Category: cat, Content: c})
+			}
+		}
+	}
+	committed, err := e.store.SearchMemories(ctx, cardID, query, limit+len(forgotten)+len(staged))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]store.MemoryItem, 0, limit)
+	for _, m := range committed {
+		if forgotten[m.ID] || staged[m.Content] {
+			continue
+		}
+		out = append(out, m)
+		if len(out) >= limit {
+			return out, nil
+		}
+	}
+	for _, m := range stagedItems {
+		if len(out) >= limit {
+			break
+		}
+		out = append(out, m)
+	}
+	return out, nil
+}
+
+func turnTxAllowedTools(presetTools []*presetToolRuntime) []string {
+	allowed := []string{"card_lore", "update_vars", "memory_store", "recall_history"}
+	for _, rt := range presetTools {
+		if rt != nil && rt.name != "" {
+			allowed = append(allowed, rt.name)
+		}
+	}
+	for _, d := range presetToolDefs(presetTools) {
+		if fn, ok := d["function"].(map[string]any); ok {
+			if name, ok := fn["name"].(string); ok && name != "" {
+				allowed = append(allowed, name)
+			}
+		}
+	}
+	return allowed
+}
+
+func formatStagedStageError(err error) string {
+	return fmt.Sprintf("暂存状态变更失败: %v", err)
+}

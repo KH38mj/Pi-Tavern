@@ -448,6 +448,21 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 	if len(extraToolDefs) > 0 {
 		useTools = true
 	}
+	txKind := "send"
+	if regenerate {
+		txKind = "regenerate"
+	}
+	turnTx, txErr := e.store.BeginTurnTransaction(ctx, sessionID, txKind, turnTxAllowedTools(presetToolRuntimes))
+	if txErr != nil {
+		return fmt.Errorf("创建回合事务失败: %w", txErr)
+	}
+	txActive := true
+	defer func() {
+		if txActive {
+			_ = e.store.RevokeTurnTransaction(context.Background(), turnTx.RunID, "turn aborted before commit")
+		}
+	}()
+	txCtx := store.WithTurnTransaction(ctx, turnTx)
 	dynamicContextBlock, dynamicTitles := renderDynamicWorldInfoTail(parsedCard, wiRes, macroEnv, evalCtx)
 	if len(dynamicTitles) > 0 {
 		tr := TraceRecord{
@@ -638,13 +653,15 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 		}
 	}
 	if usePi {
-		handled, err := e.runTurnViaPiRPC(ctx, cfg, model, sess, isScratch, parsedCard, promptTurns, coldCutIdx, sysPrompt, dynamicContextBlock, msgs, &currVarsJSON, &varsDirty, &traces, &finalBuilder, lastUserMsg, outputScript, presetToolRuntimes, emit)
+		handled, err := e.runTurnViaPiRPC(txCtx, cfg, model, sess, isScratch, parsedCard, promptTurns, coldCutIdx, sysPrompt, dynamicContextBlock, msgs, &currVarsJSON, &varsDirty, &traces, &finalBuilder, lastUserMsg, outputScript, presetToolRuntimes, emit)
 		if err != nil {
 			return err
 		}
 		if handled {
 			// Synchronous Pi commands (for example /switch) did not start an
 			// agent run: finish without synthesizing an assistant reply.
+			_ = e.store.RevokeTurnTransaction(context.Background(), turnTx.RunID, "synchronous command")
+			txActive = false
 			emit(StreamEvent{Type: "done"})
 			return nil
 		}
@@ -790,7 +807,7 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 				ToolCalls: calls,
 			})
 			for _, tc := range calls {
-				resText, trace, nextVars := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, currVarsJSON, lastUserMsg, cfg.UserName, tc, extraToolRuntime)
+				resText, trace, nextVars := e.executeTool(txCtx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, currVarsJSON, lastUserMsg, cfg.UserName, tc, extraToolRuntime)
 				if nextVars != "" && nextVars != currVarsJSON {
 					currVarsJSON = nextVars
 					varsDirty = true
@@ -857,15 +874,8 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 	if varsDirty || currVarsJSON != preVarsJSON {
 		commitVars = currVarsJSON
 	}
-	commitWI := ""
-	if wiRes.TimedChanged || nextWIStateJSON != preWIStateJSON {
-		commitWI = nextWIStateJSON
-	}
-
-	var saved *store.Turn
-	if regenerate {
-		saved, err = e.store.AppendTurnSwipeWithState(ctx, sessionID, finalText, tracesRaw, preVarsJSON, preWIStateJSON, currVarsJSON, nextWIStateJSON)
-	} else {
+	stateJSON := ""
+	if !regenerate {
 		stateBytes, _ := json.Marshal(store.TurnState{
 			Traces:          tracesRaw,
 			PreVarsJSON:     preVarsJSON,
@@ -873,20 +883,29 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 			PostVarsJSON:    currVarsJSON,
 			PostWIStateJSON: nextWIStateJSON,
 		})
-		saved, err = e.store.CommitAssistantTurnState(ctx, sessionID, finalText, string(stateBytes), commitVars, commitWI)
+		stateJSON = string(stateBytes)
 	}
+	payload := store.TurnCommitPayload{
+		Content:         finalText,
+		StateJSON:       stateJSON,
+		Regenerate:      regenerate,
+		TracesRaw:       tracesRaw,
+		PreVarsJSON:     preVarsJSON,
+		PreWIStateJSON:  preWIStateJSON,
+		PostVarsJSON:    currVarsJSON,
+		PostWIStateJSON: nextWIStateJSON,
+		VarsJSON:        currVarsJSON,
+		WIStateJSON:     nextWIStateJSON,
+		VarsSource:      inferVariableChangeSource(traces),
+		VarsReason:      "turn commit",
+	}
+	saved, err := e.store.CommitTurnTransaction(ctx, turnTx, payload)
 	if err != nil {
+		_ = e.store.RevokeTurnTransaction(context.Background(), turnTx.RunID, err.Error())
+		txActive = false
 		return err
 	}
-	if currVarsJSON != preVarsJSON {
-		_, _ = e.store.RecordVariableEvent(ctx, store.VariableEvent{
-			SessionID:  sessionID,
-			TurnID:     saved.ID,
-			Source:     inferVariableChangeSource(traces),
-			BeforeJSON: preVarsJSON,
-			AfterJSON:  currVarsJSON,
-		})
-	}
+	txActive = false
 	if commitVars != "" {
 		emit(StreamEvent{Type: "vars_updated", VarsJSON: currVarsJSON})
 	}
@@ -1489,7 +1508,7 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 	return strings.TrimSpace(out.String()), nil
 }
 
-func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *card.ParsedCard, allTurns []store.Turn, coldCutIdx int, currVarsJSON, lastUserMsg, userName string, tc toolCall, extraTools ...map[string]*presetToolRuntime) (string, TraceRecord, string) {
+func (e *Engine) executeToolInner(ctx context.Context, sessionID, cardID string, pc *card.ParsedCard, allTurns []store.Turn, coldCutIdx int, currVarsJSON, lastUserMsg, userName string, tc toolCall, extraTools ...map[string]*presetToolRuntime) (string, TraceRecord, string) {
 	name := tc.Function.Name
 	if len(extraTools) > 0 && extraTools[0] != nil {
 		if rt, ok := extraTools[0][name]; ok {
@@ -1618,6 +1637,11 @@ func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *
 		deepMerge(base, args.Patch)
 		nextBytes, _ := json.Marshal(base)
 		nextStr := string(nextBytes)
+		if tx := store.TurnTransactionFromContext(ctx); tx != nil {
+			if err := e.store.StageTurnOperation(ctx, tx, tc.ID, "vars_patch", map[string]any{"before": currVarsJSON, "after": nextStr, "patch": args.Patch}); err != nil {
+				return formatStagedStageError(err), TraceRecord{ToolName: name, Title: "暂存变量更新失败", Detail: err.Error()}, ""
+			}
+		}
 		patchPretty, _ := json.MarshalIndent(args.Patch, "", "  ")
 		keys := make([]string, 0, len(args.Patch))
 		for k := range args.Patch {
@@ -1653,6 +1677,13 @@ func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *
 			if len(allTurns) > 0 {
 				sourceTurnID = allTurns[len(allTurns)-1].ID
 			}
+			if tx := store.TurnTransactionFromContext(ctx); tx != nil {
+				payload := store.StagedMemoryPayload{Category: args.Category, Content: strings.TrimSpace(args.Content), Importance: args.Importance, Confidence: args.Confidence, SourceSessionID: sessionID, SourceTurnID: sourceTurnID}
+				if err := e.store.StageTurnOperation(ctx, tx, tc.ID, "memory_save", payload); err != nil {
+					return "暂存长期记忆失败: " + err.Error(), TraceRecord{ToolName: "memory_store", Title: "暂存长期记忆失败", Detail: err.Error()}, ""
+				}
+				return "已暂存长期记忆，将在本回合提交后生效。", TraceRecord{ToolName: "memory_store", Title: "暂存长期记忆（待提交）", Detail: payload.Content}, ""
+			}
 			item, err := e.store.AddMemoryWithMeta(ctx, cardID, args.Category, strings.TrimSpace(args.Content), sessionID, sourceTurnID, args.Importance, args.Confidence)
 			if err != nil {
 				return "保存记忆失败: " + err.Error(), TraceRecord{ToolName: "memory_store", Title: "保存记忆失败", Detail: err.Error()}, ""
@@ -1674,6 +1705,20 @@ func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *
 			if args.ID <= 0 {
 				return "forget 需要提供有效的记忆编号 id。", TraceRecord{ToolName: "memory_store", Title: "遗忘长期记忆失败", Detail: "缺少有效 id"}, ""
 			}
+			if tx := store.TurnTransactionFromContext(ctx); tx != nil {
+				ok, err := e.store.MemoryBelongsToCard(ctx, cardID, args.ID)
+				if err != nil {
+					return "删除记忆失败: " + err.Error(), TraceRecord{ToolName: "memory_store", Title: "删除记忆失败", Detail: err.Error()}, ""
+				}
+				if !ok {
+					return fmt.Sprintf("未找到属于当前角色卡的长期记忆 #%d。", args.ID), TraceRecord{ToolName: "memory_store", Title: fmt.Sprintf("遗忘长期记忆 #%d（未找到）", args.ID)}, ""
+				}
+				payload := store.StagedMemoryPayload{MemoryID: args.ID, SourceSessionID: sessionID}
+				if err := e.store.StageTurnOperation(ctx, tx, tc.ID, "memory_forget", payload); err != nil {
+					return "暂存遗忘失败: " + err.Error(), TraceRecord{ToolName: "memory_store", Title: "暂存遗忘长期记忆失败", Detail: err.Error()}, ""
+				}
+				return fmt.Sprintf("已暂存遗忘长期记忆 #%d，将在本回合提交后生效。", args.ID), TraceRecord{ToolName: "memory_store", Title: fmt.Sprintf("暂存遗忘长期记忆 #%d（待提交）", args.ID)}, ""
+			}
 			ok, err := e.store.DeleteMemory(ctx, cardID, args.ID)
 			if err != nil {
 				return "删除记忆失败: " + err.Error(), TraceRecord{ToolName: "memory_store", Title: "删除记忆失败", Detail: err.Error()}, ""
@@ -1689,7 +1734,12 @@ func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *
 				Title:    fmt.Sprintf("遗忘长期记忆 #%d", args.ID),
 			}, ""
 		}
-		items, _ := e.store.SearchMemories(ctx, cardID, args.Query, 8)
+		var items []store.MemoryItem
+		if tx := store.TurnTransactionFromContext(ctx); tx != nil {
+			items, _ = e.searchMemoriesForTurn(ctx, tx, cardID, args.Query, 8)
+		} else {
+			items, _ = e.store.SearchMemories(ctx, cardID, args.Query, 8)
+		}
 		if len(items) == 0 {
 			return "暂无匹配的长期记忆。", TraceRecord{
 				ToolName: "memory_store",

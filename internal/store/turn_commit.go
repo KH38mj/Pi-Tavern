@@ -1,0 +1,393 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// CommitTurnTransaction atomically applies all staged memory/variable/turn facts.
+// If the session revision moved since Begin, it rejects the commit with ErrTurnConflict.
+func (s *Store) CommitTurnTransaction(ctx context.Context, tx *TurnTransaction, payload TurnCommitPayload) (*Turn, error) {
+	if tx == nil {
+		return nil, ErrTurnRevoked
+	}
+	if IsEphemeralSession(tx.SessionID) {
+		return s.commitEphemeralTurnTransaction(tx, payload)
+	}
+
+	sqlTx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = sqlTx.Rollback()
+		}
+	}()
+
+	var sessionID, status string
+	err = sqlTx.QueryRowContext(ctx, `SELECT session_id, status FROM turn_transactions WHERE run_id=?`, tx.RunID).Scan(&sessionID, &status)
+	if err != nil || sessionID != tx.SessionID || status != "staging" {
+		return nil, ErrTurnRevoked
+	}
+	var curVars, curWI string
+	var curRevision int64
+	var cardID string
+	err = sqlTx.QueryRowContext(ctx, `SELECT COALESCE(vars_json,'{}'), COALESCE(wi_state_json,'{}'), COALESCE(state_revision,0), card_id FROM sessions WHERE id=?`, tx.SessionID).Scan(&curVars, &curWI, &curRevision, &cardID)
+	if err != nil {
+		return nil, err
+	}
+	if curRevision != tx.BaseRevision {
+		_ = sqlTx.Rollback()
+		committed = true
+		_ = s.recordTurnAudit(context.Background(), tx.SessionID, tx.RunID, "", "", "commit_rejected", false, "version conflict")
+		return nil, ErrTurnConflict
+	}
+
+	now := time.Now().UnixMilli()
+	var saved *Turn
+	if payload.Regenerate {
+		saved, err = applyRegenerateTurnTx(ctx, sqlTx, tx.SessionID, payload, now)
+	} else {
+		saved, err = insertAssistantTurnTx(ctx, sqlTx, tx.SessionID, payload.Content, payload.StateJSON, now)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	ops, err := loadTurnOpsTx(ctx, sqlTx, tx.RunID)
+	if err != nil {
+		return nil, err
+	}
+	for _, op := range ops {
+		switch op.OpType {
+		case "memory_save":
+			var mp StagedMemoryPayload
+			if err := json.Unmarshal([]byte(op.PayloadJSON), &mp); err != nil {
+				continue
+			}
+			if strings.TrimSpace(mp.Content) == "" || cardID == "" || cardID == ScratchCardID {
+				continue
+			}
+			imp := mp.Importance
+			if imp <= 0 {
+				imp = 50
+			}
+			if imp > 100 {
+				imp = 100
+			}
+			conf := mp.Confidence
+			if conf < 0 {
+				conf = 0
+			}
+			if conf > 1 {
+				conf = 1
+			}
+			if conf == 0 {
+				conf = 0.8
+			}
+			if _, err := addMemoryTx(ctx, sqlTx, cardID, mp.Category, mp.Content, mp.SourceSessionID, mp.SourceTurnID, imp, conf, true, now); err != nil {
+				return nil, err
+			}
+		case "memory_forget":
+			var mp StagedMemoryPayload
+			if err := json.Unmarshal([]byte(op.PayloadJSON), &mp); err != nil {
+				continue
+			}
+			if mp.MemoryID > 0 && cardID != "" {
+				if _, err := sqlTx.ExecContext(ctx, `DELETE FROM memories WHERE id=? AND card_id=?`, mp.MemoryID, cardID); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+
+	finalVars := payload.VarsJSON
+	if finalVars == "" {
+		finalVars = curVars
+	}
+	finalWI := payload.WIStateJSON
+	if finalWI == "" {
+		finalWI = curWI
+	}
+	if _, err := sqlTx.ExecContext(ctx, `UPDATE sessions SET vars_json=?, wi_state_json=?, updated_at=?, state_revision=COALESCE(state_revision,0)+1 WHERE id=?`, finalVars, finalWI, now, tx.SessionID); err != nil {
+		return nil, err
+	}
+	if finalVars != curVars {
+		source := payload.VarsSource
+		if source == "" {
+			source = "runtime"
+		}
+		reason := payload.VarsReason
+		if reason == "" {
+			reason = "turn commit"
+		}
+		patch := BuildVariablePatch(curVars, finalVars)
+		if _, err := sqlTx.ExecContext(ctx, `INSERT INTO session_var_events(session_id,turn_id,source,reason,patch_json,before_json,after_json,created_at) VALUES(?,?,?,?,?,?,?,?)`,
+			tx.SessionID, saved.ID, source, reason, patch, curVars, finalVars, now); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := sqlTx.ExecContext(ctx, `UPDATE turn_transactions SET status='committed', turn_id=?, updated_at=? WHERE run_id=?`, saved.ID, now, tx.RunID); err != nil {
+		return nil, err
+	}
+	if _, err := sqlTx.ExecContext(ctx, `INSERT INTO turn_audit(run_id,session_id,call_id,tool_name,action,allowed,detail,created_at) VALUES(?,?,?,?,?,?,?,?)`,
+		tx.RunID, tx.SessionID, "", "", "commit", 1, fmt.Sprintf("turn_id=%d ops=%d", saved.ID, len(ops)), now); err != nil {
+		return nil, err
+	}
+	if err := sqlTx.Commit(); err != nil {
+		return nil, err
+	}
+	committed = true
+	tx.Status = "committed"
+	tx.TurnID = saved.ID
+	tx.UpdatedAt = now
+	return saved, nil
+}
+
+func loadTurnOpsTx(ctx context.Context, tx *sql.Tx, runID string) ([]TurnOperation, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id,run_id,call_id,op_type,payload_json,created_at FROM turn_transaction_ops WHERE run_id=? ORDER BY id ASC`, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TurnOperation
+	for rows.Next() {
+		var op TurnOperation
+		if err := rows.Scan(&op.ID, &op.RunID, &op.CallID, &op.OpType, &op.PayloadJSON, &op.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, op)
+	}
+	return out, rows.Err()
+}
+
+func insertAssistantTurnTx(ctx context.Context, tx *sql.Tx, sessionID, content, stateJSON string, now int64) (*Turn, error) {
+	res, err := tx.ExecContext(ctx, `INSERT INTO turns(session_id,role,content,state_json,created_at) VALUES(?, 'assistant', ?, ?, ?)`, sessionID, content, stateJSON, now)
+	if err != nil {
+		return nil, err
+	}
+	id, _ := res.LastInsertId()
+	return &Turn{ID: id, SessionID: sessionID, Role: "assistant", Content: content, StateJSON: stateJSON, CreatedAt: now}, nil
+}
+
+func applyRegenerateTurnTx(ctx context.Context, tx *sql.Tx, sessionID string, payload TurnCommitPayload, now int64) (*Turn, error) {
+	var last Turn
+	err := tx.QueryRowContext(ctx, `SELECT id, session_id, role, content, state_json, created_at FROM turns WHERE session_id=? ORDER BY id DESC LIMIT 1`, sessionID).Scan(&last.ID, &last.SessionID, &last.Role, &last.Content, &last.StateJSON, &last.CreatedAt)
+	if err != nil || last.Role != "assistant" {
+		stBytes, _ := json.Marshal(TurnState{
+			Traces:          payload.TracesRaw,
+			PreVarsJSON:     payload.PreVarsJSON,
+			PreWIStateJSON:  payload.PreWIStateJSON,
+			PostVarsJSON:    payload.PostVarsJSON,
+			PostWIStateJSON: payload.PostWIStateJSON,
+		})
+		return insertAssistantTurnTx(ctx, tx, sessionID, payload.Content, string(stBytes), now)
+	}
+	var st TurnState
+	if last.StateJSON != "" {
+		_ = json.Unmarshal([]byte(last.StateJSON), &st)
+	}
+	if len(st.Swipes) == 0 {
+		origPreVars := st.PreVarsJSON
+		if origPreVars == "" {
+			origPreVars = payload.PreVarsJSON
+		}
+		origPreWI := st.PreWIStateJSON
+		if origPreWI == "" {
+			origPreWI = payload.PreWIStateJSON
+		}
+		st.Swipes = append(st.Swipes, SwipeCandidate{
+			Content: last.Content, Traces: st.Traces,
+			PreVarsJSON: origPreVars, PreWIStateJSON: origPreWI,
+			PostVarsJSON: st.PostVarsJSON, PostWIStateJSON: st.PostWIStateJSON,
+			CreatedAt: last.CreatedAt,
+		})
+	}
+	st.Swipes = append(st.Swipes, SwipeCandidate{
+		Content: payload.Content, Traces: payload.TracesRaw,
+		PreVarsJSON: payload.PreVarsJSON, PreWIStateJSON: payload.PreWIStateJSON,
+		PostVarsJSON: payload.PostVarsJSON, PostWIStateJSON: payload.PostWIStateJSON,
+		CreatedAt: now,
+	})
+	st.SwipeIndex = len(st.Swipes) - 1
+	st.Traces = payload.TracesRaw
+	st.PreVarsJSON = payload.PreVarsJSON
+	st.PreWIStateJSON = payload.PreWIStateJSON
+	st.PostVarsJSON = payload.PostVarsJSON
+	st.PostWIStateJSON = payload.PostWIStateJSON
+	stateBytes, _ := json.Marshal(st)
+	if _, err := tx.ExecContext(ctx, `UPDATE turns SET content=?, state_json=? WHERE id=?`, payload.Content, string(stateBytes), last.ID); err != nil {
+		return nil, err
+	}
+	last.Content = payload.Content
+	last.StateJSON = string(stateBytes)
+	return &last, nil
+}
+
+func addMemoryTx(ctx context.Context, tx *sql.Tx, cardID, category, content, sourceSessionID string, sourceTurnID int64, importance int, confidence float64, setMeta bool, now int64) (*MemoryItem, error) {
+	content = strings.TrimSpace(content)
+	if category == "" {
+		category = "story"
+	}
+	var existing MemoryItem
+	err := tx.QueryRowContext(ctx, `SELECT id, card_id, category, content, source_session_id, source_turn_id, importance, confidence, created_at, updated_at FROM memories WHERE card_id=? AND content=? ORDER BY id ASC LIMIT 1`, cardID, content).
+		Scan(&existing.ID, &existing.CardID, &existing.Category, &existing.Content, &existing.SourceSessionID, &existing.SourceTurnID, &existing.Importance, &existing.Confidence, &existing.CreatedAt, &existing.UpdatedAt)
+	if err == nil {
+		if setMeta {
+			existing.Importance = importance
+			existing.Confidence = confidence
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE memories SET category=?, source_session_id=?, source_turn_id=?, importance=?, confidence=?, updated_at=? WHERE id=?`, category, sourceSessionID, sourceTurnID, existing.Importance, existing.Confidence, now, existing.ID); err != nil {
+			return nil, err
+		}
+		existing.Category = category
+		existing.SourceSessionID = sourceSessionID
+		existing.SourceTurnID = sourceTurnID
+		existing.UpdatedAt = now
+		return &existing, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	res, err := tx.ExecContext(ctx, `INSERT INTO memories(card_id,category,content,source_session_id,source_turn_id,importance,confidence,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)`, cardID, category, content, sourceSessionID, sourceTurnID, importance, confidence, now, now)
+	if err != nil {
+		return nil, err
+	}
+	id, _ := res.LastInsertId()
+	return &MemoryItem{ID: id, CardID: cardID, Category: category, Content: content, SourceSessionID: sourceSessionID, SourceTurnID: sourceTurnID, Importance: importance, Confidence: confidence, CreatedAt: now, UpdatedAt: now}, nil
+}
+
+func (s *Store) commitEphemeralTurnTransaction(tx *TurnTransaction, payload TurnCommitPayload) (*Turn, error) {
+	s.ephMu.Lock()
+	defer s.ephMu.Unlock()
+	entry, ok := s.ephSessions[tx.SessionID]
+	if !ok {
+		return nil, sql.ErrNoRows
+	}
+	st, ok := entry.turnTxs[tx.RunID]
+	if !ok || st.tx.Status != "staging" {
+		return nil, ErrTurnRevoked
+	}
+	if entry.revision != tx.BaseRevision {
+		entry.turnAudit = append(entry.turnAudit, TurnAudit{RunID: tx.RunID, SessionID: tx.SessionID, Action: "commit_rejected", Allowed: false, Detail: "version conflict", CreatedAt: time.Now().UnixMilli()})
+		return nil, ErrTurnConflict
+	}
+	// Snapshot for rollback on any error.
+	oldTurns := cloneTurns(entry.turns)
+	oldSession := entry.session
+	oldWI := entry.wiStateJSON
+	oldEvLen := len(entry.varEvents)
+	oldRev := entry.revision
+	oldAuditLen := len(entry.turnAudit)
+	restore := func() {
+		entry.turns = oldTurns
+		entry.session = oldSession
+		entry.wiStateJSON = oldWI
+		entry.varEvents = entry.varEvents[:oldEvLen]
+		entry.revision = oldRev
+		entry.turnAudit = entry.turnAudit[:oldAuditLen]
+	}
+
+	now := time.Now().UnixMilli()
+	var saved *Turn
+	if payload.Regenerate {
+		if len(entry.turns) > 0 && entry.turns[len(entry.turns)-1].Role == "assistant" {
+			last := &entry.turns[len(entry.turns)-1]
+			var ts TurnState
+			if last.StateJSON != "" {
+				_ = json.Unmarshal([]byte(last.StateJSON), &ts)
+			}
+			if len(ts.Swipes) == 0 {
+				origPreVars := ts.PreVarsJSON
+				if origPreVars == "" {
+					origPreVars = payload.PreVarsJSON
+				}
+				origPreWI := ts.PreWIStateJSON
+				if origPreWI == "" {
+					origPreWI = payload.PreWIStateJSON
+				}
+				ts.Swipes = append(ts.Swipes, SwipeCandidate{Content: last.Content, Traces: ts.Traces, PreVarsJSON: origPreVars, PreWIStateJSON: origPreWI, PostVarsJSON: ts.PostVarsJSON, PostWIStateJSON: ts.PostWIStateJSON, CreatedAt: last.CreatedAt})
+			}
+			ts.Swipes = append(ts.Swipes, SwipeCandidate{Content: payload.Content, Traces: payload.TracesRaw, PreVarsJSON: payload.PreVarsJSON, PreWIStateJSON: payload.PreWIStateJSON, PostVarsJSON: payload.PostVarsJSON, PostWIStateJSON: payload.PostWIStateJSON, CreatedAt: now})
+			ts.SwipeIndex = len(ts.Swipes) - 1
+			ts.Traces = payload.TracesRaw
+			ts.PreVarsJSON = payload.PreVarsJSON
+			ts.PreWIStateJSON = payload.PreWIStateJSON
+			ts.PostVarsJSON = payload.PostVarsJSON
+			ts.PostWIStateJSON = payload.PostWIStateJSON
+			stateBytes, _ := json.Marshal(ts)
+			last.Content = payload.Content
+			last.StateJSON = string(stateBytes)
+			cp := *last
+			saved = &cp
+		} else {
+			stBytes, _ := json.Marshal(TurnState{Traces: payload.TracesRaw, PreVarsJSON: payload.PreVarsJSON, PreWIStateJSON: payload.PreWIStateJSON, PostVarsJSON: payload.PostVarsJSON, PostWIStateJSON: payload.PostWIStateJSON})
+			tid := s.allocEphemeralTurnIDLocked(tx.SessionID)
+			saved = &Turn{ID: tid, SessionID: tx.SessionID, Role: "assistant", Content: payload.Content, StateJSON: string(stBytes), CreatedAt: now}
+			entry.turns = append(entry.turns, *saved)
+		}
+	} else {
+		tid := s.allocEphemeralTurnIDLocked(tx.SessionID)
+		saved = &Turn{ID: tid, SessionID: tx.SessionID, Role: "assistant", Content: payload.Content, StateJSON: payload.StateJSON, CreatedAt: now}
+		entry.turns = append(entry.turns, *saved)
+	}
+	finalVars := payload.VarsJSON
+	if finalVars == "" {
+		finalVars = entry.session.VarsJSON
+	}
+	finalWI := payload.WIStateJSON
+	if finalWI == "" {
+		finalWI = entry.wiStateJSON
+	}
+	beforeVars := entry.session.VarsJSON
+	entry.session.VarsJSON = finalVars
+	entry.wiStateJSON = finalWI
+	entry.session.UpdatedAt = now
+	entry.revision++
+	if finalVars != beforeVars {
+		source := payload.VarsSource
+		if source == "" {
+			source = "runtime"
+		}
+		reason := payload.VarsReason
+		if reason == "" {
+			reason = "turn commit"
+		}
+		appendEphemeralVariableEventLocked(entry, tx.SessionID, saved.ID, source, reason, beforeVars, finalVars)
+	}
+	st.tx.Status = "committed"
+	st.tx.TurnID = saved.ID
+	st.tx.UpdatedAt = now
+	st.audits = append(st.audits, TurnAudit{RunID: tx.RunID, SessionID: tx.SessionID, Action: "commit", Allowed: true, CreatedAt: now})
+	tx.Status = "committed"
+	tx.TurnID = saved.ID
+	tx.UpdatedAt = now
+	if len(entry.turns) < len(oldTurns) {
+		restore()
+		return nil, fmt.Errorf("ephemeral commit invariant failed")
+	}
+	return saved, nil
+}
+
+// MemoryBelongsToCard reports whether a persisted memory id exists for the card.
+func (s *Store) MemoryBelongsToCard(ctx context.Context, cardID string, id int64) (bool, error) {
+	if id <= 0 || cardID == "" || cardID == ScratchCardID {
+		return false, nil
+	}
+	var one int
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM memories WHERE id=? AND card_id=? LIMIT 1`, id, cardID).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
