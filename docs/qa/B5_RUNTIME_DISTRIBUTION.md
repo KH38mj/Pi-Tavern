@@ -22,3 +22,9 @@
 - 未用两份真实运行时完成升级/回退与断电中断演练（目前仅有版本指针/损坏 fail-closed 的合成测试）。
 - 未完成 G5 要求的真实模型固定样本 Web+桌面 WebView 验收、多张授权重卡重启复核、2 小时桌面 soak 与真机高刷复测；无独立复核结论。
 - 发布矩阵/构建脚本与最终说明仍待补齐；未经确认不切发行默认、不推 tag、不发包。
+
+## 补充验证（2026-12-20 16:xx）
+
+- 干净 Windows Sandbox（`WDAGUtilityAccount`、无全局 Node/Pi、PATH 仅系统目录、断网、无 `PI_TAVERN_PI_RUNTIME`/`PI_TAVERN_PI_BIN`/`PI_CODING_AGENT_DIR` 环境变量）：把 `pi-tavern-dev.exe` 与 `runtime/windows-x64/pi-1.3.0-node-22.21.0` 放到映射输入目录解压后的 `C:\ptb5`，独立数据目录 `C:\ptb5data` 启动 Web 入口。`/api/pi/status` 返回 `available:true, source:"bundled", version:"1.3.0", nodeVersion:"22.21.0", effectiveRuntimeMode:"pi_rpc"`；`/api/settings` 返回 `runtimeSource:"auto", runtimePolicyVersion:1`；`nodeOnPath:false, piOnPath:false, envRuntimePresent:false, envBinPresent:false`。能力计数为 0 扩展/0 Skills/0 模板/未配置 MCP，宿主工具列表为 `card_lore/update_vars/recall_history/memory_store/preset_tool`。
+- 升级/回退/损坏演练（`python scripts/runtime/rollback_drill.py`，真实构建 exe + 两份硬链接运行时 v1/v2，无环境变量覆盖）：`active.txt` 指向 v1、v2 均 `source:"bundled"`；删除 v2 的 `node/node.exe` 后重启解析 fail-closed（`available:false`，错误为 Node 校验失败，不回退个人 Pi）；指针切回 v1 后恢复 `available:true, source:"bundled"`，输出 `ROLLBACK_DRILL_PASS`。
+- 发布矩阵与构建入口草稿见 [发布矩阵](../RELEASE_MATRIX.md)；仍未签真实模型/多卡重启/2 小时 soak/真机高刷与独立复核。

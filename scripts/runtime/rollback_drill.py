@@ -1,0 +1,102 @@
+"""Packaged-runtime upgrade/rollback/damage drill against a real built exe.
+
+Uses hardlinks in a temporary directory under dist/ so no runtime bytes are copied.
+Run after building dist/pi-tavern-dev.exe and assembling the Windows runtime.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+EXE = ROOT / "dist/pi-tavern-dev.exe"
+RUNTIME = ROOT / "dist/runtime/windows-x64/pi-1.3.0-node-22.21.0"
+DRILL = ROOT / "dist/tmp-rollback-drill"
+
+
+def link_tree(src: Path, dst: Path) -> None:
+    for path in src.rglob("*"):
+        target = dst / path.relative_to(src)
+        if path.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.link(path, target)
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def probe_status() -> dict:
+    port = free_port()
+    env = {k: v for k, v in os.environ.items() if k not in ("PI_TAVERN_PI_RUNTIME", "PI_TAVERN_PI_BIN", "PI_CODING_AGENT_DIR")}
+    proc = subprocess.Popen(
+        [str(DRILL / "pi-tavern-dev.exe"), "--data-dir", str(DRILL / "data"), "--web", f"127.0.0.1:{port}"],
+        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        end = time.time() + 10
+        while time.time() < end:
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/pi/status", timeout=2) as res:
+                    return json.load(res)["pi"]
+            except Exception:
+                time.sleep(0.2)
+        raise RuntimeError("packaged exe did not answer /api/pi/status")
+    finally:
+        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(0.5)
+
+
+def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    for required in (EXE, RUNTIME / "manifest.json"):
+        if not required.is_file():
+            print(f"missing prerequisite: {required}", file=sys.stderr)
+            return 2
+    if DRILL.exists():
+        shutil.rmtree(DRILL)
+    DRILL.mkdir(parents=True)
+    try:
+        os.link(EXE, DRILL / "pi-tavern-dev.exe")
+        platform = DRILL / "runtime" / "windows-x64"
+        for name in ("v1", "v2"):
+            link_tree(RUNTIME, platform / name)
+        pointer = DRILL / "runtime" / "active.txt"
+        pointer.write_text("windows-x64/v1\n", encoding="utf-8")
+        s1 = probe_status()
+        assert s1["available"] and s1["source"] == "bundled", s1
+        sample = lambda s: {k: s.get(k) for k in ("available", "source", "version", "nodeVersion")}
+        print("v1_active", json.dumps(sample(s1), ensure_ascii=False))
+        pointer.write_text("windows-x64/v2\n", encoding="utf-8")
+        s2 = probe_status()
+        assert s2["available"] and s2["source"] == "bundled", s2
+        print("v2_active", json.dumps(sample(s2), ensure_ascii=False))
+        # Simulate a damaged update, then roll back to the preserved previous version.
+        os.unlink(platform / "v2" / "node" / "node.exe")
+        s3 = probe_status()
+        assert not s3["available"] and "内置 Pi 运行时" in s3.get("error", ""), s3
+        print("damaged_v2_fail_closed", json.dumps(sample(s3) | {"error": s3.get("error", "")[:80]}, ensure_ascii=False))
+        pointer.write_text("windows-x64/v1\n", encoding="utf-8")
+        s4 = probe_status()
+        assert s4["available"] and s4["source"] == "bundled", s4
+        print("rollback_v1", json.dumps(sample(s4), ensure_ascii=False))
+    finally:
+        shutil.rmtree(DRILL, ignore_errors=True)
+    print("ROLLBACK_DRILL_PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
