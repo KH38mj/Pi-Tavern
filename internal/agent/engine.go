@@ -28,7 +28,7 @@ import (
 
 // StreamEvent represents an incremental SSE packet emitted to the workbench UI.
 type StreamEvent struct {
-	Type        string                    `json:"type"`                 // "delta" | "tool_trace" | "vars_updated" | "chapter_rollup" | "usage" | "done" | "error"
+	Type        string                    `json:"type"`                 // "delta" | "reset" | "tool_trace" | "vars_updated" | "chapter_rollup" | "usage" | "done" | "error"
 	Delta       string                    `json:"delta,omitempty"`      // streamed text chunk
 	ToolName    string                    `json:"toolName,omitempty"`   // "card_lore" | "update_vars" | "memory_store" | "recall_history"
 	ToolTitle   string                    `json:"toolTitle,omitempty"`  // concise 1-line CC-Desktop pill label

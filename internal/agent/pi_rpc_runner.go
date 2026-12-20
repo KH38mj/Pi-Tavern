@@ -131,9 +131,10 @@ func (e *Engine) runTurnViaPiRPC(
 	}
 
 	var (
-		stateMu     sync.Mutex
-		pendingArgs = make(map[string]map[string]any)
-		decoder     *gateway.StreamDecoder
+		stateMu        sync.Mutex
+		pendingArgs    = make(map[string]map[string]any)
+		decoder        *gateway.StreamDecoder
+		committedFinal string
 	)
 	if cfg.EnableZhuyinCodec {
 		decoder = gateway.NewStreamDecoder()
@@ -403,10 +404,41 @@ func (e *Engine) runTurnViaPiRPC(
 				}
 				return e.waitExtensionUI(ctx, sess.ID, req, emit)
 			},
-			OnReset: func() {
+			OnCommitted: func() {
+				if ctx.Err() != nil {
+					return
+				}
 				stateMu.Lock()
-				finalBuilder.Reset()
+				committedFinal = finalBuilder.String()
 				stateMu.Unlock()
+			},
+			OnRollback: func() {
+				if ctx.Err() != nil {
+					return
+				}
+				stateMu.Lock()
+				kept := committedFinal
+				changed := finalBuilder.String() != kept
+				finalBuilder.Reset()
+				finalBuilder.WriteString(kept)
+				stateMu.Unlock()
+				if changed {
+					emit(StreamEvent{Type: "reset", Delta: kept})
+				}
+			},
+			OnReset: func() {
+				if ctx.Err() != nil {
+					return
+				}
+				stateMu.Lock()
+				kept := committedFinal
+				changed := finalBuilder.String() != kept
+				finalBuilder.Reset()
+				finalBuilder.WriteString(kept)
+				stateMu.Unlock()
+				if changed {
+					emit(StreamEvent{Type: "reset", Delta: kept})
+				}
 			},
 			OnUsage: func(promptTok, cachedTok, _ int) {
 				if ctx.Err() != nil {

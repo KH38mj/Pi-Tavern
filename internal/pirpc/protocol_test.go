@@ -269,6 +269,87 @@ func TestFakeRuntimeImplementsContract(t *testing.T) {
 	}
 }
 
+func TestFailedAssistantTextExcludedFromTruncatedToolRecovery(t *testing.T) {
+	c := &Client{}
+	st, _, _, _ := armTestStream(c)
+	c.dispatchLine([]byte(`{"type":"message_start","message":{"role":"assistant"}}`))
+	c.dispatchLine([]byte(`{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"unfinished fragment"}}`))
+	c.dispatchLine([]byte(`{"type":"message_end","message":{"role":"assistant","stopReason":"length","content":[{"type":"text","text":"unfinished fragment"},{"type":"toolCall","name":"update_vars"}]}}`))
+	c.dispatchLine([]byte(`{"type":"message_end","message":{"role":"toolResult","content":[{"type":"text","text":"tool call truncated and not executed; retry"}]}}`))
+	c.dispatchLine([]byte(`{"type":"message_start","message":{"role":"assistant"}}`))
+	c.dispatchLine([]byte(`{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"after tool"}}`))
+	c.dispatchLine([]byte(`{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"after tool"}]}}`))
+	c.dispatchLine([]byte(`{"type":"agent_settled","aborted":false}`))
+	res, err := finalizeRunResult(st, "m")
+	if err != nil {
+		t.Fatalf("successful recovery rejected: %v", err)
+	}
+	if res.FinalText != "after tool" {
+		t.Fatalf("final text = %q, want only successful recovery content", res.FinalText)
+	}
+}
+
+func TestFailedAssistantWithoutRecoveryStaysErrorDespiteLaterSuccess(t *testing.T) {
+	c := &Client{}
+	st, _, _, _ := armTestStream(c)
+	c.dispatchLine([]byte(`{"type":"message_start","message":{"role":"assistant"}}`))
+	c.dispatchLine([]byte(`{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"failed partial"}}`))
+	c.dispatchLine([]byte(`{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"upstream 500","content":[{"type":"text","text":"failed partial"}]}}`))
+	c.dispatchLine([]byte(`{"type":"message_start","message":{"role":"assistant"}}`))
+	c.dispatchLine([]byte(`{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"unrelated success"}}`))
+	c.dispatchLine([]byte(`{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"unrelated success"}]}}`))
+	c.dispatchLine([]byte(`{"type":"agent_settled","aborted":false}`))
+	res, err := finalizeRunResult(st, "m")
+	if err == nil || !strings.Contains(err.Error(), "upstream 500") {
+		t.Fatalf("unrelated success erased ordinary error: err=%v", err)
+	}
+	if strings.Contains(res.FinalText, "unrelated success") || strings.Contains(res.FinalText, "failed partial") {
+		t.Fatalf("failed/unrelated text leaked into final text: %q", res.FinalText)
+	}
+}
+
+func TestTruncatedToolRecoveryPreservesPriorCommittedStep(t *testing.T) {
+	c := &Client{}
+	st, _, _, _ := armTestStream(c)
+	c.dispatchLine([]byte(`{"type":"message_start","message":{"role":"assistant"}}`))
+	c.dispatchLine([]byte(`{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"text","text":"step one"}]}}`))
+	c.dispatchLine([]byte(`{"type":"message_start","message":{"role":"assistant"}}`))
+	c.dispatchLine([]byte(`{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"bad fragment"}}`))
+	c.dispatchLine([]byte(`{"type":"message_end","message":{"role":"assistant","stopReason":"length","content":[{"type":"text","text":"bad fragment"},{"type":"toolCall","name":"update_vars"}]}}`))
+	c.dispatchLine([]byte(`{"type":"message_end","message":{"role":"toolResult","content":[{"type":"text","text":"not executed"}]}}`))
+	c.dispatchLine([]byte(`{"type":"message_start","message":{"role":"assistant"}}`))
+	c.dispatchLine([]byte(`{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"step two"}]}}`))
+	c.dispatchLine([]byte(`{"type":"agent_settled","aborted":false}`))
+	res, err := finalizeRunResult(st, "m")
+	if err != nil {
+		t.Fatalf("recovery rejected: %v", err)
+	}
+	if !strings.Contains(res.FinalText, "step one") || !strings.Contains(res.FinalText, "step two") {
+		t.Fatalf("successful steps lost: %q", res.FinalText)
+	}
+	if strings.Contains(res.FinalText, "bad fragment") {
+		t.Fatalf("failed fragment leaked: %q", res.FinalText)
+	}
+}
+
+func TestAutoRetryAfterPriorStepKeepsCommittedPrefix(t *testing.T) {
+	c := &Client{}
+	st, _, _, _ := armTestStream(c)
+	c.dispatchLine([]byte(`{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"text","text":"kept step"}]}}`))
+	c.dispatchLine([]byte(`{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"retry me","content":[{"type":"text","text":"failed partial"}]}}`))
+	c.dispatchLine([]byte(`{"type":"auto_retry_start","attempt":1,"maxAttempts":2,"delayMs":1,"errorMessage":"retry me"}`))
+	c.dispatchLine([]byte(`{"type":"message_start","message":{"role":"assistant"}}`))
+	c.dispatchLine([]byte(`{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"retry ok"}]}}`))
+	c.dispatchLine([]byte(`{"type":"agent_settled","aborted":false}`))
+	res, err := finalizeRunResult(st, "m")
+	if err != nil {
+		t.Fatalf("retry rejected: %v", err)
+	}
+	if !strings.Contains(res.FinalText, "kept step") || !strings.Contains(res.FinalText, "retry ok") || strings.Contains(res.FinalText, "failed partial") {
+		t.Fatalf("retry content wrong: %q", res.FinalText)
+	}
+}
+
 func TestMessageEndStopReasonTerminalStates(t *testing.T) {
 	cases := []struct {
 		name       string

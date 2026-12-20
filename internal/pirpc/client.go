@@ -175,9 +175,16 @@ type StreamCallbacks struct {
 	// block waiting for a user answer or context cancellation.
 	OnExtensionUIRequest func(req ExtensionUIRequest) (resp ExtensionUIResponse, ok bool)
 	// OnReset tells the host that Pi started an automatic retry and any
-	// uncommitted preview accumulated from the previous attempt should be
-	// discarded before the retry's events arrive.
+	// uncommitted preview should be discarded back to the last committed
+	// assistant step before the retry's events arrive.
 	OnReset func()
+	// OnRollback tells the host that the latest assistant message ended as an
+	// error/truncation (or was an unrelated success after an ordinary error)
+	// and its streamed preview must be discarded back to the last committed step.
+	OnRollback func()
+	// OnCommitted tells the host that a successful assistant message was
+	// accepted, so the current preview becomes the new committed checkpoint.
+	OnCommitted func()
 }
 
 const (
@@ -300,6 +307,8 @@ type runStreamState struct {
 	cachedTokens     int
 	completionTokens int
 	errMsg           string
+	recoveryArmed    bool
+	recoveryReady    bool
 }
 
 func NewClient(dataDir string) (*Client, error) {
@@ -1174,57 +1183,94 @@ func (c *Client) dispatchLine(raw []byte) {
 				} `json:"content"`
 			} `json:"message"`
 		}
-		if json.Unmarshal(raw, &ev) == nil && ev.Message.Role == "assistant" {
-			var authoritative strings.Builder
-			for _, part := range ev.Message.Content {
-				if part.Type == "text" {
-					authoritative.WriteString(part.Text)
+		if json.Unmarshal(raw, &ev) == nil {
+			switch ev.Message.Role {
+			case "toolResult":
+				// Pi's native safety bridge emits a synthetic tool result when a
+				// truncated completion contained tool calls it refused to execute.
+				// Only that bridge (or a real retry) may supersede the failure.
+				st.mu.Lock()
+				if st.recoveryArmed && st.errMsg != "" {
+					st.recoveryReady = true
+					st.recoveryArmed = false
 				}
-			}
-			st.mu.Lock()
-			if ev.Message.Usage != nil && (ev.Message.Usage.Input > 0 || ev.Message.Usage.Output > 0 || ev.Message.Usage.CacheRead > 0) {
-				st.promptTokens = ev.Message.Usage.Input + ev.Message.Usage.CacheRead
-				st.cachedTokens = ev.Message.Usage.CacheRead
-				st.completionTokens = ev.Message.Usage.Output
-			}
-			txt := authoritative.String()
-			if txt == "" {
-				txt = st.currentMsgText.String()
-			}
-			if txt != "" {
-				// Keep latest assistant response text (or concatenate cleanly across tool steps)
-				if st.finalAssistant != "" && !strings.HasSuffix(st.finalAssistant, "\n") {
-					st.finalAssistant += "\n"
+				st.mu.Unlock()
+			case "assistant":
+				var authoritative strings.Builder
+				hasToolCalls := false
+				for _, part := range ev.Message.Content {
+					switch part.Type {
+					case "text":
+						authoritative.WriteString(part.Text)
+					case "toolCall", "tool_call", "toolUse":
+						hasToolCalls = true
+					}
 				}
-				st.finalAssistant += txt
-			}
-			stopReason := strings.TrimSpace(ev.Message.StopReason)
-			switch strings.ToLower(stopReason) {
-			case "", "stop", "tooluse", "tool_calls", "function_call":
-				// A successful assistant message supersedes an earlier failed
-				// attempt (for example after Pi's automatic retry).
-				st.errMsg = ""
-			case "error":
-				msg := strings.TrimSpace(ev.Message.ErrorMessage)
-				if msg == "" {
-					msg = "pi assistant message failed (stopReason=error)"
+				stopReason := strings.TrimSpace(ev.Message.StopReason)
+				success := false
+				switch strings.ToLower(stopReason) {
+				case "", "stop", "tooluse", "tool_calls", "function_call":
+					success = true
 				}
-				st.errMsg = msg
-			case "aborted":
-				msg := strings.TrimSpace(ev.Message.ErrorMessage)
-				if msg == "" {
-					msg = "pi assistant message aborted (stopReason=aborted)"
+				st.mu.Lock()
+				if ev.Message.Usage != nil && (ev.Message.Usage.Input > 0 || ev.Message.Usage.Output > 0 || ev.Message.Usage.CacheRead > 0) {
+					st.promptTokens = ev.Message.Usage.Input + ev.Message.Usage.CacheRead
+					st.cachedTokens = ev.Message.Usage.CacheRead
+					st.completionTokens = ev.Message.Usage.Output
 				}
-				st.errMsg = msg
-			case "length":
-				st.errMsg = "pi assistant response truncated (stopReason=length)"
-			default:
-				st.errMsg = fmt.Sprintf("pi assistant stopped unexpectedly (stopReason=%s)", stopReason)
-			}
-			pTok, cTok, oTok := st.promptTokens, st.cachedTokens, st.completionTokens
-			st.mu.Unlock()
-			if cb.OnUsage != nil && (pTok > 0 || oTok > 0) {
-				cb.OnUsage(pTok, cTok, oTok)
+				txt := authoritative.String()
+				if txt == "" {
+					txt = st.currentMsgText.String()
+				}
+				committed := false
+				if success {
+					canCommit := st.errMsg == "" || st.recoveryReady
+					if canCommit {
+						if txt != "" {
+							if st.finalAssistant != "" && !strings.HasSuffix(st.finalAssistant, "\n") {
+								st.finalAssistant += "\n"
+							}
+							st.finalAssistant += txt
+						}
+						st.errMsg = ""
+						st.recoveryArmed = false
+						st.recoveryReady = false
+						committed = true
+					}
+				} else {
+					msg := ""
+					switch strings.ToLower(stopReason) {
+					case "error":
+						msg = strings.TrimSpace(ev.Message.ErrorMessage)
+						if msg == "" {
+							msg = "pi assistant message failed (stopReason=error)"
+						}
+					case "aborted":
+						msg = strings.TrimSpace(ev.Message.ErrorMessage)
+						if msg == "" {
+							msg = "pi assistant message aborted (stopReason=aborted)"
+						}
+					case "length":
+						msg = "pi assistant response truncated (stopReason=length)"
+					default:
+						msg = fmt.Sprintf("pi assistant stopped unexpectedly (stopReason=%s)", stopReason)
+					}
+					st.errMsg = msg
+					st.recoveryArmed = hasToolCalls
+					st.recoveryReady = false
+				}
+				pTok, cTok, oTok := st.promptTokens, st.cachedTokens, st.completionTokens
+				st.mu.Unlock()
+				if cb.OnUsage != nil && (pTok > 0 || oTok > 0) {
+					cb.OnUsage(pTok, cTok, oTok)
+				}
+				if committed {
+					if cb.OnCommitted != nil {
+						cb.OnCommitted()
+					}
+				} else if cb.OnRollback != nil {
+					cb.OnRollback()
+				}
 			}
 		}
 
@@ -1265,11 +1311,12 @@ func (c *Client) dispatchLine(raw []byte) {
 
 	case "auto_retry_start":
 		// agent_end is not the commit point: Pi may retry after an upstream
-		// failure. Discard the failed attempt's uncommitted accumulator so a
-		// retry cannot duplicate or keep partial prose.
+		// failure. Clear the failed attempt's error/uncommitted state while
+		// preserving already committed assistant steps from earlier tool loops.
 		st.mu.Lock()
 		st.errMsg = ""
-		st.finalAssistant = ""
+		st.recoveryArmed = false
+		st.recoveryReady = false
 		st.currentMsgText.Reset()
 		st.thinkingBuf.Reset()
 		st.mu.Unlock()

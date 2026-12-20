@@ -2949,6 +2949,16 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
               else sessionChapters.push(ev.chapter);
               renderMemoryPanel();
               showToast(`📖 已自动冰封归档第 ${ev.chapter.chapterIndex} 章：「${ev.chapter.title}」`);
+            } else if (ev.type === 'reset') {
+              if (flushTimer) clearTimeout(flushTimer);
+              if (rafPending) cancelAnimationFrame(rafPending);
+              rafPending = flushTimer = 0;
+              streamedRaw = typeof ev.delta === 'string' ? ev.delta : '';
+              pendingText = '';
+              if (streamedRaw && !proseNode) ensureAssistantRow();
+              if (proseNode) proseNode.textContent = streamedRaw;
+              messageVirtual.updateExtent();
+              if (messageVirtual.stickToBottom) bottom();
             } else if (ev.type === 'delta' && ev.delta) {
               ensureAssistantRow();
               streamedRaw += ev.delta;
