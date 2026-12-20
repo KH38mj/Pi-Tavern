@@ -594,7 +594,9 @@ func (s *Store) RemoveWatchedDir(ctx context.Context, dirPath string) error {
 
 // AppSettings holds LLM endpoint, persona, and prompt-cache guard parameters in isolated SQLite.
 type AppSettings struct {
-	RuntimeMode          string               `json:"runtimeMode"`  // "pi_rpc" | "direct" (empty = auto)
+	RuntimeMode          string               `json:"runtimeMode"`             // "pi_rpc" | "direct" (empty = auto)
+	RuntimeSource        string               `json:"runtimeSource,omitempty"` // "auto" | "bundled" | "external" (empty = legacy)
+	RuntimePolicyVersion int                  `json:"runtimePolicyVersion,omitempty"`
 	ProviderType         string               `json:"providerType"` // "openai" | "gemini"
 	BaseURL              string               `json:"baseUrl"`
 	APIKey               string               `json:"apiKey,omitempty"`
@@ -620,6 +622,8 @@ type AppSettings struct {
 
 func DefaultAppSettings() AppSettings {
 	return AppSettings{
+		RuntimeSource:        "auto",
+		RuntimePolicyVersion: 1,
 		ProviderType:         "openai",
 		BaseURL:              "http://127.0.0.1:8790/v1",
 		DefaultModel:         "gemini-4-carbon",
@@ -648,6 +652,12 @@ func (s *Store) GetSettings(ctx context.Context, includeSecret bool) (AppSetting
 		_ = json.Unmarshal([]byte(raw), &cfg)
 		if !strings.Contains(raw, `"magicContextEnabled"`) {
 			cfg.MagicContextEnabled = true
+		}
+		// Pre-B5 rows have no policy marker: preserve the old source resolution
+		// (personal/external Pi) instead of silently switching to a packaged runtime.
+		if !strings.Contains(raw, `"runtimePolicyVersion"`) {
+			cfg.RuntimePolicyVersion = 0
+			cfg.RuntimeSource = ""
 		}
 	}
 	if cfg.ConstantLoreMaxChars <= 0 {
@@ -684,6 +694,24 @@ func (s *Store) SaveSettings(ctx context.Context, next AppSettings) (AppSettings
 	}
 	if next.RuntimeMode != "" && next.RuntimeMode != "pi_rpc" && next.RuntimeMode != "direct" {
 		next.RuntimeMode = ""
+	}
+	if next.RuntimePolicyVersion == 0 && curr.RuntimePolicyVersion > 0 {
+		next.RuntimePolicyVersion = curr.RuntimePolicyVersion
+		if next.RuntimeSource == "" {
+			next.RuntimeSource = curr.RuntimeSource
+		}
+	}
+	if next.RuntimePolicyVersion > 0 {
+		switch next.RuntimeSource {
+		case "auto", "bundled", "external":
+		case "":
+			next.RuntimeSource = "auto"
+		default:
+			next.RuntimeSource = "auto"
+		}
+	} else {
+		next.RuntimeSource = ""
+		next.RuntimePolicyVersion = 0
 	}
 	switch strings.ToLower(strings.TrimSpace(next.ThinkingLevel)) {
 	case "off", "minimal", "low", "medium", "high":

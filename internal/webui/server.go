@@ -74,6 +74,16 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			eng.SetPiClient(piCli)
 		}
 	}
+	applyRuntimePolicy := func(cfg store.AppSettings) {
+		if piCli != nil {
+			piCli.SetSourcePolicy(pirpc.SourcePolicy{AllowPackaged: cfg.RuntimePolicyVersion > 0, Preference: cfg.RuntimeSource})
+		}
+	}
+	if piCli != nil {
+		if cfg, err := st.GetSettings(context.Background(), false); err == nil {
+			applyRuntimePolicy(cfg)
+		}
+	}
 
 	// Auto-sync managed cards dir + previously added watched_dirs in background on boot
 	go func() {
@@ -403,6 +413,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 
 	mux.HandleFunc("GET /api/pi/status", func(w http.ResponseWriter, r *http.Request) {
 		cfg, _ := st.GetSettings(r.Context(), false)
+		applyRuntimePolicy(cfg)
 		eff := "direct"
 		if eng.UsePiRPC(cfg) {
 			eff = "pi_rpc"
@@ -420,6 +431,9 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 	})
 
 	mux.HandleFunc("GET /api/pi/models", func(w http.ResponseWriter, r *http.Request) {
+		if cfg, err := st.GetSettings(r.Context(), false); err == nil {
+			applyRuntimePolicy(cfg)
+		}
 		if piCli == nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "本机 Pi RPC 未初始化"})
 			return
@@ -447,6 +461,9 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 
 	mux.HandleFunc("GET /api/settings", func(w http.ResponseWriter, r *http.Request) {
 		cfg, err := st.GetSettings(r.Context(), false)
+		if err == nil {
+			applyRuntimePolicy(cfg)
+		}
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
@@ -477,6 +494,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
+		applyRuntimePolicy(saved)
 		eff := "direct"
 		if eng.UsePiRPC(saved) {
 			eff = "pi_rpc"

@@ -132,16 +132,26 @@ type ModelInfo struct {
 	Source        string   `json:"source,omitempty"` // "profile" (provider-profiles.json group) or "pi" (live Pi registry)
 }
 
+type RuntimeCapabilities struct {
+	Extensions      int      `json:"extensions"`
+	Skills          int      `json:"skills"`
+	PromptTemplates int      `json:"promptTemplates"`
+	MCPConfigured   bool     `json:"mcpConfigured"`
+	BridgeTools     []string `json:"bridgeTools"`
+	Error           string   `json:"error,omitempty"`
+}
+
 type Status struct {
-	Available    bool   `json:"available"`
-	Running      bool   `json:"running"`
-	AgentDir     string `json:"agentDir"`
-	Launcher     string `json:"launcher"`
-	Source       string `json:"source,omitempty"`
-	Version      string `json:"version,omitempty"`
-	NodeVersion  string `json:"nodeVersion,omitempty"`
-	ActiveModel  string `json:"activeModel,omitempty"`
-	ErrorMessage string `json:"error,omitempty"`
+	Available    bool                 `json:"available"`
+	Running      bool                 `json:"running"`
+	AgentDir     string               `json:"agentDir"`
+	Launcher     string               `json:"launcher"`
+	Source       string               `json:"source,omitempty"`
+	Version      string               `json:"version,omitempty"`
+	NodeVersion  string               `json:"nodeVersion,omitempty"`
+	ActiveModel  string               `json:"activeModel,omitempty"`
+	Capabilities *RuntimeCapabilities `json:"capabilities,omitempty"`
+	ErrorMessage string               `json:"error,omitempty"`
 }
 
 type StreamCallbacks struct {
@@ -249,6 +259,9 @@ type Client struct {
 	turnGen      uint64
 	uiPending    map[string]uint64
 
+	policyMu     sync.RWMutex
+	sourcePolicy SourcePolicy
+
 	procMu      sync.Mutex
 	runMu       sync.Mutex // serializes full turns on the shared RPC process
 	cmd         *exec.Cmd
@@ -293,11 +306,12 @@ func NewClient(dataDir string) (*Client, error) {
 	_, _ = rand.Read(tokBytes)
 	source, _ := ResolvePiSource()
 	c := &Client{
-		dataDir:     dataDir,
-		extPath:     extPath,
-		agentDir:    resolvePiAgentDir(dataDir, source),
-		bridgeToken: hex.EncodeToString(tokBytes),
-		pendingResp: make(map[string]chan rpcResponse),
+		dataDir:      dataDir,
+		extPath:      extPath,
+		agentDir:     resolvePiAgentDir(dataDir, source),
+		sourcePolicy: DefaultSourcePolicy(),
+		bridgeToken:  hex.EncodeToString(tokBytes),
+		pendingResp:  make(map[string]chan rpcResponse),
 	}
 	if err := c.startBridgeHTTP(); err != nil {
 		return nil, err
@@ -505,8 +519,58 @@ func (c *Client) Close() {
 	}
 }
 
+func (c *Client) resolveSource() (PiSource, error) {
+	c.policyMu.RLock()
+	policy := c.sourcePolicy
+	c.policyMu.RUnlock()
+	return ResolvePiSourceWithPolicy(policy)
+}
+
+// SetSourcePolicy switches the explicit runtime source. If the policy changes
+// while an instance is running, the old process tree is stopped first so the
+// next request cannot keep using the previous source.
+func (c *Client) SetSourcePolicy(policy SourcePolicy) {
+	c.policyMu.Lock()
+	prev := c.sourcePolicy
+	c.sourcePolicy = policy
+	c.policyMu.Unlock()
+	if prev == policy {
+		return
+	}
+	c.procMu.Lock()
+	stdin := c.stdin
+	cmd := c.cmd
+	done := c.procDone
+	if stdin != nil {
+		_ = stdin.Close()
+	}
+	c.procMu.Unlock()
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			if cmd != nil {
+				_ = terminateProcessTree(cmd)
+			}
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+			}
+		}
+	} else if cmd != nil {
+		_ = terminateProcessTree(cmd)
+	}
+	c.procMu.Lock()
+	if c.cmd == cmd {
+		c.cmd = nil
+		c.stdin = nil
+		c.procDone = nil
+	}
+	c.procMu.Unlock()
+}
+
 func (c *Client) GetStatus(ctx context.Context) Status {
-	src, err := ResolvePiSource()
+	src, err := c.resolveSource()
 	st := Status{
 		Available:   err == nil,
 		AgentDir:    c.agentDir,
@@ -527,6 +591,16 @@ func (c *Client) GetStatus(ctx context.Context) Status {
 	if lastErr != "" {
 		st.ErrorMessage = lastErr
 	}
+	caps := &RuntimeCapabilities{BridgeTools: []string{"card_lore", "update_vars", "recall_history", "memory_store", "preset_tool"}}
+	if res, rErr := loadRuntimeResources(c.agentDir); rErr != nil {
+		caps.Error = rErr.Error()
+	} else {
+		caps.Extensions = len(res.Extensions)
+		caps.Skills = len(res.Skills)
+		caps.PromptTemplates = len(res.PromptTemplates)
+		caps.MCPConfigured = res.MCPConfig != ""
+	}
+	st.Capabilities = caps
 	if running {
 		statusCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
@@ -549,7 +623,7 @@ func (c *Client) ensureProcessLocked() error {
 	if c.cmd != nil && c.stdin != nil {
 		return nil
 	}
-	src, err := ResolvePiSource()
+	src, err := c.resolveSource()
 	if err != nil {
 		c.lastErr = err.Error()
 		return err

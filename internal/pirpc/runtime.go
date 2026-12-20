@@ -118,9 +118,80 @@ func ResetRuntimeValidationCache() {
 	})
 }
 
+// SourcePolicy separates runtime selection from provider/model settings.
+// AllowPackaged is false for legacy pre-B5 configurations so an old personal-Pi
+// setup does not silently switch to a newly added bundled runtime.
+type SourcePolicy struct {
+	AllowPackaged bool
+	Preference    string // "auto" | "bundled" | "external"
+}
+
+func DefaultSourcePolicy() SourcePolicy {
+	return SourcePolicy{AllowPackaged: true, Preference: "auto"}
+}
+
+func runtimeArchTag() string {
+	switch runtime.GOARCH {
+	case "amd64":
+		return "x64"
+	case "386":
+		return "ia32"
+	default:
+		return runtime.GOARCH
+	}
+}
+
+// discoverPackagedRuntimeRoot finds runtime/<os>-<arch>/<version> next to the
+// application executable. runtime/active.txt (relative path) selects a version
+// during upgrade/rollback; without it exactly one version directory is required.
+func discoverPackagedRuntimeRoot(exeDir string) (string, bool, error) {
+	base := filepath.Join(exeDir, "runtime")
+	if st, err := os.Stat(base); err != nil || !st.IsDir() {
+		return "", false, nil
+	}
+	if raw, err := os.ReadFile(filepath.Join(base, "active.txt")); err == nil {
+		rel := strings.TrimSpace(string(raw))
+		if rel == "" || filepath.IsAbs(rel) || strings.Contains(rel, "..") {
+			return "", true, errors.New("随包 Pi 运行时 active.txt 版本指针无效")
+		}
+		root := filepath.Join(base, filepath.FromSlash(rel))
+		if st, err := os.Stat(root); err != nil || !st.IsDir() {
+			return "", true, fmt.Errorf("随包 Pi 运行时版本指针指向不存在的目录: %s", rel)
+		}
+		return root, true, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", true, fmt.Errorf("随包 Pi 运行时 active.txt 不可读: %w", err)
+	}
+	platform := filepath.Join(base, runtime.GOOS+"-"+runtimeArchTag())
+	entries, err := os.ReadDir(platform)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", true, fmt.Errorf("随包 Pi 运行时目录不可读: %w", err)
+	}
+	var roots []string
+	for _, e := range entries {
+		if e.IsDir() {
+			roots = append(roots, filepath.Join(platform, e.Name()))
+		}
+	}
+	if len(roots) == 0 {
+		return "", false, nil
+	}
+	if len(roots) > 1 {
+		return "", true, errors.New("发现多个随包 Pi 运行时版本，请用 runtime/active.txt 指定当前版本")
+	}
+	return roots[0], true, nil
+}
+
 // ResolvePiSource selects exactly one runtime source. An explicitly configured
 // bundled runtime fails closed and never falls back to personal Pi discovery.
 func ResolvePiSource() (PiSource, error) {
+	return ResolvePiSourceWithPolicy(DefaultSourcePolicy())
+}
+
+func ResolvePiSourceWithPolicy(policy SourcePolicy) (PiSource, error) {
 	if root := strings.TrimSpace(os.Getenv(EnvPiRuntimeDir)); root != "" {
 		return resolveBundledSource(root)
 	}
@@ -133,6 +204,29 @@ func ResolvePiSource() (PiSource, error) {
 			return PiSource{}, fmt.Errorf("PI_TAVERN_PI_BIN points to a directory: %s", envBin)
 		}
 		return PiSource{Kind: "external", Bin: envBin, Display: "外部 Pi (" + filepath.Base(envBin) + ")", Isolated: false}, nil
+	}
+	pref := strings.ToLower(strings.TrimSpace(policy.Preference))
+	if pref == "" {
+		pref = "auto"
+	}
+	if pref == "bundled" || (pref == "auto" && policy.AllowPackaged) {
+		exe, err := os.Executable()
+		if err != nil {
+			return PiSource{}, fmt.Errorf("无法定位应用目录以查找随包 Pi 运行时: %w", err)
+		}
+		root, found, err := discoverPackagedRuntimeRoot(filepath.Dir(exe))
+		if err != nil {
+			return PiSource{}, err
+		}
+		if found {
+			return resolveBundledSource(root)
+		}
+		if pref == "bundled" {
+			return PiSource{}, errors.New("未找到随包 Pi 运行时：请确认 runtime/<平台>/<版本>/manifest.json 存在")
+		}
+	}
+	if pref == "bundled" {
+		return PiSource{}, errors.New("未找到随包 Pi 运行时")
 	}
 	nodePath, nErr := exec.LookPath("node")
 	var candidates []string

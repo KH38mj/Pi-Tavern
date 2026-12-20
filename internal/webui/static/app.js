@@ -2336,9 +2336,11 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
     function syncPiRuntimeUI() {
       const mode = selectedRuntimeMode || effectiveRuntimeMode || 'direct';
       const badge = $('piRuntimeBadge');
+      const sourceKind = piStatus?.source || '';
+      const sourceLabel = sourceKind === 'bundled' ? '随包 Pi' : sourceKind === 'external' ? '外部 Pi' : 'Pi';
       if (badge) {
         if (effectiveRuntimeMode === 'pi_rpc') {
-          badge.textContent = piStatus?.running ? '原装 Pi · 在线' : '原装 Pi';
+          badge.textContent = `${sourceLabel}${piStatus?.running ? ' · 在线' : ''}`;
           badge.classList.remove('is-direct');
         } else {
           badge.textContent = '内置直连';
@@ -2354,20 +2356,26 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       const detailEl = $('piRpcDetailText');
       if (dot) {
         if (piStatus?.available) {
-          dot.textContent = piStatus.running ? '已在线常驻' : '本机可用';
+          dot.textContent = piStatus.running ? '已在线常驻' : '可用';
           dot.classList.remove('is-off');
         } else {
-          dot.textContent = '未检测到 Pi';
+          dot.textContent = '不可用';
           dot.classList.add('is-off');
         }
       }
       if (detailEl) {
         if (!piStatus?.available) {
-          detailEl.textContent = `未检测到本机 Pi CLI：${piStatus?.error || '请切换为内置轻量直连'}`;
+          detailEl.textContent = `Pi 运行时不可用：${piStatus?.error || '请检查随包运行时或切换为内置直连'}`;
         } else {
-          const parts = ['已物理隔离 bash/edit/write 代码工具，保留全部扩展与联网考据'];
-          if (piStatus.activeModel) parts.push(`当前默认：${piStatus.activeModel}`);
+          const parts = [sourceLabel + (piStatus.version ? ' ' + piStatus.version : '') + (piStatus.nodeVersion ? ' · Node ' + piStatus.nodeVersion : '')];
+          const caps = piStatus.capabilities;
+          if (caps) {
+            parts.push(`扩展 ${caps.extensions || 0} · Skills ${caps.skills || 0} · 模板 ${caps.promptTemplates || 0} · MCP ${caps.mcpConfigured ? '已配置' : '未配置'}`);
+            if (caps.error) parts.push('资源清单错误：' + caps.error);
+          }
+          if (piStatus.activeModel) parts.push('当前默认：' + piStatus.activeModel);
           if (piModels.length) parts.push(`共 ${piModels.length} 个模型`);
+          parts.push('宿主工具：' + ((caps?.bridgeTools || ['card_lore','update_vars','recall_history','memory_store','preset_tool']).join(' / ')));
           detailEl.textContent = parts.join(' · ');
         }
       }
@@ -2577,6 +2585,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         syncPiModelsNow(true);
       }
       renderPresetSelect(settings.activePresetName || '');
+      if ($('cfgRuntimeSource')) $('cfgRuntimeSource').value = settings.runtimeSource || (settings.runtimePolicyVersion ? 'auto' : 'external');
       $('cfgProviderType').value = settings.providerType || 'openai';
       $('cfgBaseUrl').value = settings.baseUrl || '';
       $('cfgApiKey').value = '';
@@ -2616,6 +2625,8 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       const currentModels = [...$('cfgDefaultModel').options].map(o => o.value);
       const payload = {
         runtimeMode: selectedRuntimeMode || effectiveRuntimeMode || 'direct',
+        runtimeSource: $('cfgRuntimeSource')?.value || 'auto',
+        runtimePolicyVersion: 1,
         providerType: $('cfgProviderType').value,
         baseUrl: $('cfgBaseUrl').value.trim(),
         apiKey: $('cfgApiKey').value.trim(),

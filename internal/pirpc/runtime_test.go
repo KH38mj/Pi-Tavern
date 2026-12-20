@@ -307,3 +307,45 @@ func TestBoundedBufferKeepsTail(t *testing.T) {
 		t.Fatalf("unexpected bounded buffer: %q", got)
 	}
 }
+
+func TestDiscoverPackagedRuntimeRootAndVersionPointer(t *testing.T) {
+	exeDir := t.TempDir()
+	if _, found, err := discoverPackagedRuntimeRoot(exeDir); err != nil || found {
+		t.Fatalf("expected no packaged runtime, found=%v err=%v", found, err)
+	}
+	base := filepath.Join(exeDir, "runtime")
+	platform := filepath.Join(base, runtime.GOOS+"-"+runtimeArchTag())
+	if err := os.MkdirAll(platform, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	v1 := writeSyntheticRuntime(t)
+	target1 := filepath.Join(platform, "pi-1.3.0")
+	if err := os.Rename(v1.root, target1); err != nil {
+		t.Fatal(err)
+	}
+	root, found, err := discoverPackagedRuntimeRoot(exeDir)
+	if err != nil || !found || filepath.Clean(root) != filepath.Clean(target1) {
+		t.Fatalf("single version discovery: root=%q found=%v err=%v", root, found, err)
+	}
+	// Multiple versions without a pointer must fail closed instead of guessing.
+	if err := os.MkdirAll(filepath.Join(platform, "pi-1.4.0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := discoverPackagedRuntimeRoot(exeDir); err == nil {
+		t.Fatal("expected ambiguous packaged runtime error")
+	}
+	if err := os.WriteFile(filepath.Join(base, "active.txt"), []byte(runtime.GOOS+"-"+runtimeArchTag()+"/pi-1.3.0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root, found, err = discoverPackagedRuntimeRoot(exeDir)
+	if err != nil || !found || filepath.Clean(root) != filepath.Clean(target1) {
+		t.Fatalf("pointer discovery: root=%q found=%v err=%v", root, found, err)
+	}
+	// A pointer to a missing version also fails closed.
+	if err := os.WriteFile(filepath.Join(base, "active.txt"), []byte("windows-x64/missing\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := discoverPackagedRuntimeRoot(exeDir); err == nil {
+		t.Fatal("expected missing pointer target error")
+	}
+}

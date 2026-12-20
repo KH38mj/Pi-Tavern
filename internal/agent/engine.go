@@ -167,7 +167,8 @@ func (e *Engine) UsePiRPC(cfg store.AppSettings) bool {
 		if strings.TrimSpace(os.Getenv(pirpc.EnvPiRuntimeDir)) != "" {
 			return true
 		}
-		_, _, _, err := pirpc.DiscoverPiCommand()
+		policy := pirpc.SourcePolicy{AllowPackaged: cfg.RuntimePolicyVersion > 0, Preference: cfg.RuntimeSource}
+		_, err := pirpc.ResolvePiSourceWithPolicy(policy)
 		return err == nil
 	}
 }
