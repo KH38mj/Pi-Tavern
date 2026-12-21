@@ -687,6 +687,28 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		})
 	})
 
+	mux.HandleFunc("GET /api/settings/reading", func(w http.ResponseWriter, r *http.Request) {
+		prefs, err := st.ReadingSettings(r.Context())
+		if err != nil {
+			http.Error(w, "reading settings unavailable", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, prefs)
+	})
+	mux.HandleFunc("POST /api/settings/reading", func(w http.ResponseWriter, r *http.Request) {
+		var prefs store.ReadingSettings
+		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1024))
+		if err != nil || json.Unmarshal(data, &prefs) != nil || !prefs.Valid() {
+			http.Error(w, "invalid reading settings", http.StatusBadRequest)
+			return
+		}
+		if err := st.SaveReadingSettings(r.Context(), prefs); err != nil {
+			http.Error(w, "reading settings unavailable", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, prefs)
+	})
+
 	mux.HandleFunc("GET /api/settings", func(w http.ResponseWriter, r *http.Request) {
 		cfg, err := st.GetSettings(r.Context(), false)
 		if err == nil {

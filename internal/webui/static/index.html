@@ -123,12 +123,49 @@
               <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-prev" transform="rotate(180 12 12)"/></svg>
             </button>
           </div>
-          <button type="button" id="btnToggleRight" class="story-context-toggle" aria-label="打开故事上下文" title="打开记忆、设定、变量与画布" aria-controls="rightPane" aria-expanded="false">
-            <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-panel" transform="rotate(180 12 12)"/></svg>
-            <span>故事上下文</span>
-          </button>
+          <div class="story-tools">
+            <button type="button" id="btnReading" class="story-context-toggle" title="阅读设置" aria-label="阅读设置" popovertarget="readingPanel">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7V4h12v3M9 4v16m-3 0h6m3-7v-2h7v2m-3.5-2v9m-2 0h4"/></svg>
+              <span>排版</span>
+            </button>
+            <button type="button" id="btnToggleRight" class="story-context-toggle" aria-label="打开故事上下文" title="打开记忆、设定、变量与画布" aria-controls="rightPane" aria-expanded="false">
+              <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-panel" transform="rotate(180 12 12)"/></svg>
+              <span>故事上下文</span>
+            </button>
+          </div>
         </div>
       </header>
+      <section id="readingPanel" popover aria-labelledby="readingTitle">
+        <header>
+          <h2 id="readingTitle">阅读设置</h2>
+          <button type="button" popovertarget="readingPanel" popovertargetaction="hide" aria-label="关闭阅读设置">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="m5 5 14 14M19 5 5 19"/></svg>
+          </button>
+        </header>
+        <div class="reading-field">
+          <label for="readWidth">正文宽度</label>
+          <button id="readAuto" type="button" aria-pressed="true">自动</button>
+          <output for="readWidth"></output>
+          <input type="range" id="readWidth" name="width" min="40" max="100" value="80">
+        </div>
+        <div class="reading-field">
+          <label for="readSize">正文字号</label><output for="readSize"></output>
+          <input type="range" id="readSize" name="fontSize" min="12" max="28" value="16">
+        </div>
+        <div class="reading-field">
+          <label for="readLine">行距</label><output for="readLine"></output>
+          <input type="range" id="readLine" name="lineHeight" min="1.2" max="2.4" step="0.01" value="1.78">
+        </div>
+        <div class="reading-field">
+          <label for="readGap">段落间距</label><output for="readGap"></output>
+          <input type="range" id="readGap" name="paragraphGap" min="0" max="40" value="16">
+        </div>
+        <div class="reading-field reading-panel-width">
+          <label for="readPanelWidth">内嵌面板宽度</label><output for="readPanelWidth"></output>
+          <input type="range" id="readPanelWidth" name="panelWidth" min="40" max="100" value="100">
+        </div>
+        <footer><span id="readingStatus" role="status">所有角色共用</span><button id="readReset" type="button">恢复默认</button></footer>
+      </section>
       <section id="personaDrawer" class="persona-drawer" aria-label="多主控人设库与本局绑定" hidden>
         <div class="persona-drawer-head">
           <div class="persona-bind-row">

@@ -1,3 +1,4 @@
+import { setupReading } from './reading.js';
 import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
 import { makeBridge } from './sandbox-bridge.js';
 import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list.js';
@@ -3664,6 +3665,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       $('btnToggleRight').setAttribute('aria-expanded', 'false');
     });
     try { shell.dataset.theme = localStorage.getItem('pi-tavern-theme') === 'light' ? 'light' : 'dark'; } catch { shell.dataset.theme = 'dark'; }
+    setupReading(api);
     // Start on the conversation rather than an empty canvas; explicit panels open it on demand.
     if (!artifact) shell.classList.add('right-collapsed');
     on('btnThemeToggle', 'click', () => {
@@ -3692,7 +3694,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       });
     }, { passive: true, capture: true });
     document.addEventListener('keydown', e => {
-      if (e.isComposing) return;
+      if (e.isComposing || (e.key === 'Escape' && $('readingPanel').matches(':popover-open'))) return;
       if (e.key === 'Escape') { closeModal(); closeSettings(); }
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
       if (lower(e.key) === 'k') { e.preventDefault(); openModal(); }

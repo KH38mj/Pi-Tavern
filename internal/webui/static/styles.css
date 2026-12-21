@@ -63,7 +63,7 @@ body {
   --role-ribbon: #d9822b;
   --left-width: 308px;
   --right-width: 316px;
-  --thread-width: 68ch;
+  --thread-width: 960px;
   --bar-height: 54px;
 
   position: relative;
@@ -262,6 +262,7 @@ body {
 .center-pane {
   flex: 1 1 0;
   background: var(--bg);
+  container: story / inline-size;
 }
 
 .right-pane {
@@ -601,13 +602,7 @@ body {
 
 .msg-prose {
   min-width: 0;
-  font-size: 15px;
-  line-height: 1.65;
   overflow-wrap: anywhere;
-}
-
-@supports (font-size: 1cqw) {
-  .msg-prose { font-size: clamp(14px, calc(12px + 0.75cqw), 18px); }
 }
 
 .msg-prose :where(h1, h2, h3, h4, h5, h6) { font-size: 1.12em; }
@@ -616,12 +611,13 @@ body {
 .msg-prose h3 { font-size: 1.2em; }
 .msg-prose :where(pre, code, kbd, samp) { font-size: 0.86em; }
 
+/* Showdown separates blocks with newlines. Only preserve them for raw text. */
 .msg-prose:not(:has(> :is(p, pre, ul, ol, blockquote, table, h1, h2, h3, h4, h5, h6))) {
   white-space: pre-wrap;
 }
 
 .msg-prose > * + * {
-  margin-block-start: 10px;
+  margin-block-start: var(--read-gap, 16px);
 }
 
 .msg-prose :where(ul, ol) {
@@ -2034,10 +2030,6 @@ body {
   resize: vertical;
 }
 
-.msg-prose {
-  white-space: pre-wrap;
-}
-
 .lib-info {
   flex: 1 1 auto;
   min-width: 0;
@@ -3269,7 +3261,7 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 18px;
-  width: min(100%, var(--thread-width));
+  width: min(100%, 960px);
   min-height: 112px;
   margin: 0 auto;
   padding: 16px clamp(12px, 2.2vw, 24px) 14px;
@@ -3347,6 +3339,11 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
+.story-tools {
+  display: flex;
+  gap: 6px;
+}
+
 .story-masthead-actions {
   display: flex;
   flex: 0 0 auto;
@@ -3400,22 +3397,24 @@ body {
   gap: 28px;
 }
 
-.msg-row.msg-assistant {
+.message-list > .msg-row.msg-assistant {
   width: 100%;
-  max-width: 68ch;
+}
+
+/* Give live card panels their own centered column without remounting the iframe. */
+.msg-assistant .msg-prose > .inline-iframe-wrap {
+  margin-inline: calc((100% - var(--panel-width, 100%)) / 2);
 }
 
 .msg-prose {
   font-family: var(--font-script);
-  font-size: 16px;
-  line-height: 1.78;
+  font-size: var(--read-size, 16px);
+  line-height: var(--read-line, 1.78);
   letter-spacing: 0.005em;
 }
 
 .msg-user .msg-prose {
   font-family: var(--font-ui);
-  font-size: 0.9375rem;
-  line-height: 1.6;
 }
 
 .msg-meta {
@@ -3489,7 +3488,6 @@ body {
   #greetingSwitcher { max-width: 145px; gap: 0; }
   #greetingLabel { max-width: 78px; font-size: 0.6875rem; }
   .message-viewport { padding-block-start: 8px; }
-  .msg-row.msg-assistant { max-width: 72ch; }
 }
 
 @media (width < 480px) {
@@ -3636,4 +3634,64 @@ body {
   background: transparent;
   color: inherit;
   cursor: pointer;
+}
+
+/* Reading controls use the native top layer, above interactive card overlays. */
+@container story (width < 620px) {
+  .story-tools .story-context-toggle span { display: none; }
+  .story-tools button { min-width: 36px; padding-inline: 6px; }
+  .story-masthead { gap: 8px; padding-inline: 12px; }
+  .story-masthead-main { gap: 8px; }
+  .story-masthead-copy h1 { font-size: 1.25rem; }
+  .story-progress { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #greetingSwitcher { max-width: 128px; }
+}
+
+#readingPanel {
+  position: fixed;
+  inset: auto;
+  width: min(312px, 100vw - 16px);
+  max-height: calc(100dvh - 16px);
+  overflow: auto;
+  margin: 0;
+  padding: 12px 18px 14px;
+  border: 1px solid var(--hairline);
+  border-radius: 12px;
+  background: var(--sheet-elevated);
+  color: var(--text);
+  font: 0.875rem/1.5 var(--font-ui);
+  box-shadow: var(--shadow);
+}
+
+#readingPanel :is(header, footer),
+.reading-field {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+#readingPanel :is(header, footer) { justify-content: space-between; }
+#readingPanel h2 { font-size: 1rem; font-weight: 600; }
+#readingPanel header button { width: 32px; padding: 0; border-color: transparent; }
+#readingPanel footer { margin-top: 8px; gap: 4px; }
+#readingPanel footer, #readAuto { font-size: 0.8125rem; color: var(--secondary); }
+.reading-field { margin-top: 8px; column-gap: 8px; }
+.reading-field output { margin-inline-start: auto; color: var(--secondary); font-variant-numeric: tabular-nums; }
+.reading-field input[type="range"] {
+  width: 100%;
+  min-height: 30px;
+  padding: 0;
+  border: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+#readAuto { min-height: 28px; padding: 2px 8px; }
+#readAuto[aria-pressed="true"], .center-pane:has(> #readingPanel:popover-open) #btnReading {
+  color: var(--text);
+  background: var(--accent-fill);
+  border-color: var(--accent);
+}
+.reading-panel-width { padding-top: 12px; border-top: 1px solid var(--hairline); }
+@media (pointer: coarse) {
+  .story-tools button, #readingPanel button, .reading-field input[type="range"] { min-height: 40px; }
 }

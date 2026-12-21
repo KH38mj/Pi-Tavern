@@ -29,7 +29,7 @@ Deliver an instant-launch, Agent-native Tavern that imports any era of SillyTave
 
 ## Operating Context
 
-- Used predominantly at night on desktop monitors in low ambient light: glare-free surfaces, comfortable long-reading typography (65–75ch measure), and strong character portrait presence matter most.
+- Used predominantly at night on desktop monitors in low ambient light: glare-free surfaces, comfortable long-reading typography (adaptive measure with manual reading controls), and strong character portrait presence matter most.
 - Users curate hundreds of heterogeneous character cards (`.png` / `.json`), standalone worldbooks, alternate greetings (`first_mes` / `alternate_greetings`), and custom `{{user}}` personas.
 
 ## Capabilities and Constraints

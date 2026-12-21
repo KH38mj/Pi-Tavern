@@ -118,6 +118,54 @@ def check_theme_through_host(browser, target):
     print(f'PASS script host stays transparent switching to {target} without reload')
 
 
+def check_reading(browser, api, append):
+    sid = api('sessions', {'cardId': '__scratch__', 'title': 'Reading', 'ephemeral': False})['session']['id']
+    append(sid, 'assistant', '海上的灯火亮了。' * 56 + '\n\n第二段。\n\n```html\n<html><head><title>Map</title></head><body>Map</body></html>\n```')
+    browser.call('Page.reload')
+    browser.until("!!document.querySelector('.msg-prose>p+p') && !!document.querySelector('iframe[title=Map]')", 'reading fixture')
+    browser.js('''window.readFrame = document.querySelector('iframe[title=Map]');
+        window.measure = el => el.getBoundingClientRect().width;
+        window.fit = () => messageViewport.scrollWidth <= messageViewport.clientWidth + 1 &&
+            Math.abs(measure(messageList) - measure(composerForm)) < 2;
+        window.adjust = (slider, n) => {
+            slider.value = n;
+            slider.dispatchEvent(new Event('input', {bubbles:true}));
+            slider.dispatchEvent(new Event('change', {bubbles:true}));
+        }; btnReading.click()''')
+    browser.until("readingPanel.matches(':popover-open') && readAuto.ariaPressed === 'true' && fit() && measure(messageList)>720", 'auto width')
+    previous = browser.js('measure(messageList)')
+    browser.js('btnToggleRight.click()')
+    browser.until(f'fit() && measure(messageList)<{previous}', 'adaptive sidebar resize')
+    browser.js('btnToggleRight.click()')
+    browser.until(f'fit() && measure(messageList)==={previous}', 'restore auto width')
+    browser.js('''window.beforeX = readingPanel.getBoundingClientRect().x;
+        adjust(readWidth, 40); adjust(readSize, 20); adjust(readLine, 2); adjust(readGap, 26); adjust(readPanelWidth, 100)''')
+    browser.until('''fit() && readAuto.ariaPressed === 'false' && readFrame.isConnected &&
+        measure(readFrame) > 2.4 * measure(messageList) &&
+        getComputedStyle(document.querySelector('.msg-prose p')).lineHeight === '40px' &&
+        Math.abs(document.querySelector('.msg-prose>p+p').getBoundingClientRect().top -
+            document.querySelector('.msg-prose>p').getBoundingClientRect().bottom - 26) < 1 &&
+        readingStatus.textContent.includes('已保存')''', 'live reading controls')
+    assert browser.js('readingPanel.getBoundingClientRect().x === beforeX'), 'popover moved while dragging'
+    assert api('settings/reading') == dict(width=40, fontSize=20, lineHeight=2, paragraphGap=26, panelWidth=100)
+    browser.js('adjust(readWidth, 100); adjust(readPanelWidth, 50)')
+    browser.until('fit() && readFrame.isConnected && Math.abs(measure(readFrame) * 2 - measure(messageList)) < 6', 'narrow panel, wide text')
+    browser.js('readAuto.click()')
+    browser.until(f'measure(messageList)==={previous} && readSize.value==="20"', 'auto retains typography')
+    for w, h in [(1024, 768), (390, 844), (320, 480)]:
+        browser.call('Emulation.setDeviceMetricsOverride', width=w, height=h, deviceScaleFactor=1, mobile=w < 500)
+        browser.until('''fit() && readingPanel.matches(':popover-open') && readingPanel.getBoundingClientRect().left >= 0 &&
+            readingPanel.getBoundingClientRect().right <= innerWidth && readingPanel.getBoundingClientRect().bottom <= innerHeight &&
+            readingPanel.scrollWidth <= readingPanel.clientWidth && btnReading.getBoundingClientRect().right <= innerWidth''', f'reading layout {w}px')
+    browser.js('readReset.click()')
+    browser.until("readAuto.ariaPressed === 'true' && readingStatus.textContent.includes('已保存')", 'reading reset')
+    assert api('settings/reading') == dict(width=0, fontSize=16, lineHeight=1.78, paragraphGap=16, panelWidth=100)
+    for kind in ['keyDown', 'keyUp']:
+        browser.call('Input.dispatchKeyEvent', type=kind, key='Escape', code='Escape', windowsVirtualKeyCode=27)
+    browser.until("!readingPanel.matches(':popover-open')", 'close reading preferences')
+    print('PASS auto/manual reading layout, typography, independent iframe, mobile and reset')
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--binary', required=True, type=Path)
@@ -398,6 +446,7 @@ poll();
                 assert [c['content'] for c in json.loads(sw_target_after['stateJson'])['swipes']] == sw_swipes_before, 'turns/swipes rejection persisted swipe changes'
                 print('PASS turns/swipes rejection rejected with branch hint and preserves story')
                 check_theme_through_host(browser, 'dark')
+                check_reading(browser, api, append)
             finally:
                 Upstream.release.set()
                 if browser:
