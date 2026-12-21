@@ -877,8 +877,9 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         ...cardMeta.meta
       };
       const origin = window.location.origin;
-      const isDark = shell?.dataset?.theme !== 'light';
-      const vendorHead = `<base href="${origin}/"><meta name="color-scheme" content="${isDark ? 'dark' : 'light'}"><style>*,*::before,*::after{box-sizing:border-box;}html{--TH-viewport-height:${window.innerHeight || 800}px;color-scheme:${isDark ? 'dark' : 'light'};}html,body{margin:0;max-width:100%;background:transparent;}</style><script src="${origin}/vendor/lodash.min.js"><\/script><script src="${origin}/vendor/jquery-3.5.1.min.js"><\/script><script src="${origin}/vendor/showdown.min.js"><\/script><script src="${origin}/vendor/vue.global.prod.min.js"><\/script><script src="${origin}/vendor/vue-router.global.prod.min.js"><\/script><script src="${origin}/vendor/zod-yaml.min.js"><\/script>`;
+      // Follow the embedding theme live. Chromium paints an opaque canvas when
+      // a transparent frame and its parent disagree, hiding the UI under the script host.
+      const vendorHead = `<base href="${origin}/"><meta name="color-scheme" content="light dark"><style>*,*::before,*::after{box-sizing:border-box;}html{--TH-viewport-height:${window.innerHeight || 800}px;color-scheme:light dark;}html,body{margin:0;max-width:100%;background:transparent;}</style><script src="${origin}/vendor/lodash.min.js"><\/script><script src="${origin}/vendor/jquery-3.5.1.min.js"><\/script><script src="${origin}/vendor/showdown.min.js"><\/script><script src="${origin}/vendor/vue.global.prod.min.js"><\/script><script src="${origin}/vendor/vue-router.global.prod.min.js"><\/script><script src="${origin}/vendor/zod-yaml.min.js"><\/script>`;
       const b = vendorHead + makeBridge(currVars, storeSeed, turns.length, meta, {
         turns,
         worldbookEntries: cardMeta.normalizedLore,

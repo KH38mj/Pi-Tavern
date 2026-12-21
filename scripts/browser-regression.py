@@ -93,6 +93,31 @@ class Browser:
         return wait(lambda: self.js(code), description, timeout)
 
 
+def check_theme_through_host(browser, target):
+    # A mismatched iframe color-scheme paints an opaque canvas even though
+    # computed backgrounds are transparent and the buttons remain clickable.
+    browser.js("""window.themeHost = document.querySelector('#scriptHostFrame');
+        window.themeHost.addEventListener('load', () => window.themeHostReloaded = true);
+        document.querySelector('#btnThemeToggle').click()""")
+    browser.until(f"document.querySelector('#appShell').dataset.theme === '{target}'", 'toggle theme')
+    browser.js('new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))')
+    # The left padding of the sidebar is unobstructed in the desktop fixture.
+    clip = dict(x=5, y=440, width=4, height=4, scale=1)
+    png = browser.call('Page.captureScreenshot', format='png', clip=clip)['data']
+    visible = browser.js("""(async () => {
+        const image = new Image(); image.src = 'data:image/png;base64,' + %s;
+        await image.decode();
+        const ctx = document.createElement('canvas').getContext('2d');
+        ctx.drawImage(image, 0, 0);
+        ctx.fillStyle = getComputedStyle(document.querySelector('#leftSidebar')).backgroundColor;
+        ctx.fillRect(5, 0, 1, 1);
+        return [1, 5].map(x => [...ctx.getImageData(x, 0, 1, 1).data]);
+    })()""" % json.dumps(png))
+    assert visible[0] == visible[1], f'{target} theme obscured: painted vs sidebar {visible}'
+    assert browser.js("themeHost === document.querySelector('#scriptHostFrame') && themeHost.srcdoc.length > 0 && !window.themeHostReloaded"), 'theme switch reloaded card scripts'
+    print(f'PASS script host stays transparent switching to {target} without reload')
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--binary', required=True, type=Path)
@@ -301,6 +326,7 @@ const probeChat = (tries = 0) => {
                 assert sd.get('removeListenerOk') and sd.get('removeListenerApi'), sd
                 print('PASS script host parent facade, VueRouter global, async variables, lore override and message bridge in sandboxed policy')
                 print('PASS SillyTavern.chat / getContext().chat expose ST mes+is_user shape and eventRemoveListener works')
+                check_theme_through_host(browser, 'light')
                 # Historical stateful swipe rejection: both turns/swipe and turns/swipes must show an
                 # actionable Chinese branch hint without leaking HTTP codes or mutating the story.
                 swipe_script = """let sent = false, triggered = false;
@@ -371,6 +397,7 @@ poll();
                 sw_target_after = next(t for t in sw_after['turns'] if t['content'] == 'SWIPE_ACTIVE_B')
                 assert [c['content'] for c in json.loads(sw_target_after['stateJson'])['swipes']] == sw_swipes_before, 'turns/swipes rejection persisted swipe changes'
                 print('PASS turns/swipes rejection rejected with branch hint and preserves story')
+                check_theme_through_host(browser, 'dark')
             finally:
                 Upstream.release.set()
                 if browser:
