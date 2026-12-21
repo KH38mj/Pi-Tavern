@@ -556,6 +556,13 @@ func (s *Store) switchEphemeralTurnSwipe(turnID int64, targetIdx int) (*Turn, *S
 		}
 		n := len(st.Swipes)
 		idx := ((targetIdx % n) + n) % n
+		if st.SwipeIndex >= 0 && st.SwipeIndex < n && st.SwipeIndex == idx {
+			cp := *t
+			return &cp, cloneSession(entry.session), nil
+		}
+		if i < len(entry.turns)-1 && swipeCandidatesHaveState(&st, st.Swipes) {
+			return nil, nil, ErrHistoricalSwipeNeedsFork
+		}
 		st.SwipeIndex = idx
 		cand := st.Swipes[idx]
 		st.Traces = cand.Traces
@@ -752,6 +759,9 @@ func (s *Store) replaceEphemeralTurnSwipes(turnID int64, swipes []string, swipeI
 				cands[j] = SwipeCandidate{CreatedAt: now}
 			}
 			cands[j].Content = content
+		}
+		if i < len(entry.turns)-1 && swipeCandidatesHaveState(&st, cands) {
+			return nil, nil, ErrHistoricalSwipeNeedsFork
 		}
 		st.Swipes = cands
 		st.SwipeIndex = idx

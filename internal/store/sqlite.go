@@ -1325,11 +1325,39 @@ func (s *Store) DeleteTurn(ctx context.Context, turnID int64, truncateAfter bool
 	if IsEphemeralTurn(turnID) {
 		return s.deleteEphemeralTurn(turnID, truncateAfter)
 	}
-	t, err := s.GetTurn(ctx, turnID)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	turns, _ := s.ListTurns(ctx, t.SessionID)
+	defer func() { _ = tx.Rollback() }()
+
+	var t Turn
+	if err := tx.QueryRowContext(ctx, `
+		SELECT id, session_id, role, content, state_json, created_at FROM turns WHERE id = ?
+	`, turnID).Scan(&t.ID, &t.SessionID, &t.Role, &t.Content, &t.StateJSON, &t.CreatedAt); err != nil {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, session_id, role, content, state_json, created_at FROM turns WHERE session_id = ? ORDER BY id ASC
+	`, t.SessionID)
+	if err != nil {
+		return err
+	}
+	var turns []Turn
+	for rows.Next() {
+		var item Turn
+		if err := rows.Scan(&item.ID, &item.SessionID, &item.Role, &item.Content, &item.StateJSON, &item.CreatedAt); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		turns = append(turns, item)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
 	var remaining, removed []Turn
 	for _, turn := range turns {
 		isRemoved := turn.ID == turnID || (truncateAfter && turn.ID >= turnID)
@@ -1339,8 +1367,14 @@ func (s *Store) DeleteTurn(ctx context.Context, turnID int64, truncateAfter bool
 			remaining = append(remaining, turn)
 		}
 	}
-	var currentVars, currentWI, nextVars, nextWI string
-	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(vars_json, '{}'), COALESCE(wi_state_json, '{}') FROM sessions WHERE id = ?`, t.SessionID).Scan(&currentVars, &currentWI)
+	if len(removed) == 0 {
+		return sql.ErrNoRows
+	}
+	var currentVars, currentWI string
+	var currentRevision int64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(vars_json, '{}'), COALESCE(wi_state_json, '{}'), COALESCE(state_revision,0) FROM sessions WHERE id = ?`, t.SessionID).Scan(&currentVars, &currentWI, &currentRevision); err != nil {
+		return err
+	}
 	nextVars, nextWI, varsSet, wiSet := rollbackSnapshotTarget(remaining, removed, currentVars, currentWI)
 	if varsSet && strings.TrimSpace(nextVars) == "" {
 		nextVars = "{}"
@@ -1349,49 +1383,49 @@ func (s *Store) DeleteTurn(ctx context.Context, turnID int64, truncateAfter bool
 		nextWI = "{}"
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
+	var delRes sql.Result
 	if truncateAfter {
-		_, err = tx.ExecContext(ctx, `DELETE FROM turns WHERE session_id = ? AND id >= ?`, t.SessionID, turnID)
+		delRes, err = tx.ExecContext(ctx, `DELETE FROM turns WHERE session_id = ? AND id >= ?`, t.SessionID, turnID)
 	} else {
-		_, err = tx.ExecContext(ctx, `DELETE FROM turns WHERE id = ?`, turnID)
+		delRes, err = tx.ExecContext(ctx, `DELETE FROM turns WHERE id = ?`, turnID)
 	}
 	if err != nil {
 		return err
+	}
+	if n, err := delRes.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return sql.ErrNoRows
 	}
 	if err := deleteMemoriesForTurnTx(ctx, tx, t.SessionID, turnIDsOf(removed)); err != nil {
 		return err
 	}
 	now := time.Now().UnixMilli()
+	var updRes sql.Result
 	if varsSet || wiSet {
-		_, err = tx.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, wi_state_json = ?, updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, nextVars, nextWI, now, t.SessionID)
+		updRes, err = tx.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, wi_state_json = ?, updated_at = ?, state_revision = ? WHERE id = ? AND COALESCE(state_revision,0) = ?`, nextVars, nextWI, now, currentRevision+1, t.SessionID, currentRevision)
 	} else {
 		// Deleting a floor is an explicit state mutation even when no snapshot
 		// exists: always advance the revision so in-flight transactions fail.
-		_, err = tx.ExecContext(ctx, `UPDATE sessions SET updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, now, t.SessionID)
+		updRes, err = tx.ExecContext(ctx, `UPDATE sessions SET updated_at = ?, state_revision = ? WHERE id = ? AND COALESCE(state_revision,0) = ?`, now, currentRevision+1, t.SessionID, currentRevision)
 	}
 	if err != nil {
 		return err
 	}
-	varsChanged := varsSet && nextVars != currentVars
-	if varsChanged {
-		patch := BuildVariablePatch(currentVars, nextVars)
-		_, err = tx.ExecContext(ctx, `
-			INSERT INTO session_var_events (session_id, turn_id, source, reason, patch_json, before_json, after_json, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		`, t.SessionID, 0, "turn_delete", deleteReason(turnID), patch, currentVars, nextVars, now)
-		if err != nil {
+	if n, err := updRes.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return ErrTurnConflict
+	}
+	if varsSet && nextVars != currentVars {
+		if err := insertVariableEventTx(ctx, tx, t.SessionID, 0, "turn_delete", deleteReason(turnID), currentVars, nextVars, now); err != nil {
 			return err
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	_ = s.SyncChaptersWithTurns(ctx, t.SessionID)
-	return nil
+	return s.SyncChaptersWithTurns(ctx, t.SessionID)
 }
 
 // CommitAssistantTurnState atomically appends an assistant turn and persists session vars + WI timed state in one transaction.
@@ -1559,6 +1593,70 @@ func syncMemoryForgetsActiveForTurnTx(ctx context.Context, tx *sql.Tx, sessionID
 	return err
 }
 
+func swipeCandidatesHaveState(st *TurnState, cands []SwipeCandidate) bool {
+	if st != nil && (strings.TrimSpace(st.PostVarsJSON) != "" || strings.TrimSpace(st.PostWIStateJSON) != "") {
+		return true
+	}
+	for _, c := range cands {
+		if strings.TrimSpace(c.PostVarsJSON) != "" || strings.TrimSpace(c.PostWIStateJSON) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func turnSwipeSideStateTx(ctx context.Context, tx *sql.Tx, sessionID string, turnID int64, st *TurnState, cands []SwipeCandidate) (bool, error) {
+	if swipeCandidatesHaveState(st, cands) {
+		return true, nil
+	}
+	var n int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM memories WHERE source_session_id = ? AND source_turn_id = ?`, sessionID, turnID).Scan(&n); err != nil {
+		return false, err
+	}
+	if n > 0 {
+		return true, nil
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM memory_forgets WHERE source_session_id = ? AND source_turn_id = ?`, sessionID, turnID).Scan(&n); err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+func guardHistoricalSwipeTx(ctx context.Context, tx *sql.Tx, turnID int64, sessionID string, st *TurnState, cands []SwipeCandidate) error {
+	var later int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM turns WHERE session_id = ? AND id > ?`, sessionID, turnID).Scan(&later); err != nil {
+		return err
+	}
+	if later == 0 {
+		return nil
+	}
+	side, err := turnSwipeSideStateTx(ctx, tx, sessionID, turnID, st, cands)
+	if err != nil {
+		return err
+	}
+	if side {
+		return ErrHistoricalSwipeNeedsFork
+	}
+	return nil
+}
+
+func insertVariableEventTx(ctx context.Context, tx *sql.Tx, sessionID string, turnID int64, source, reason, beforeJSON, afterJSON string, now int64) error {
+	if strings.TrimSpace(beforeJSON) == "" {
+		beforeJSON = "{}"
+	}
+	if strings.TrimSpace(afterJSON) == "" {
+		afterJSON = "{}"
+	}
+	if beforeJSON == afterJSON {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO session_var_events (session_id, turn_id, source, reason, patch_json, before_json, after_json, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	`, sessionID, turnID, source, reason, BuildVariablePatch(beforeJSON, afterJSON), beforeJSON, afterJSON, now)
+	return err
+}
+
 // SwitchTurnSwipeWithSession switches active swipe candidate and restores its post-turn vars/WI state in one transaction.
 func (s *Store) SwitchTurnSwipeWithSession(ctx context.Context, turnID int64, targetIdx int) (*Turn, *Session, error) {
 	if IsEphemeralTurn(turnID) {
@@ -1583,11 +1681,21 @@ func (s *Store) SwitchTurnSwipeWithSession(ctx context.Context, turnID int64, ta
 	}
 	if len(st.Swipes) == 0 {
 		_ = tx.Rollback()
-		sess, _ := s.GetSession(ctx, t.SessionID)
-		return &t, sess, nil
+		sess, gErr := s.GetSession(ctx, t.SessionID)
+		return &t, sess, gErr
 	}
 	n := len(st.Swipes)
 	idx := ((targetIdx % n) + n) % n
+	// Re-selecting the already-active candidate is a pure no-op, including on
+	// historical floors: no content/snapshot mutation, revision bump or ledger event.
+	if st.SwipeIndex >= 0 && st.SwipeIndex < n && st.SwipeIndex == idx {
+		_ = tx.Rollback()
+		sess, gErr := s.GetSession(ctx, t.SessionID)
+		return &t, sess, gErr
+	}
+	if err := guardHistoricalSwipeTx(ctx, tx, t.ID, t.SessionID, &st, st.Swipes); err != nil {
+		return nil, nil, err
+	}
 	st.SwipeIndex = idx
 	cand := st.Swipes[idx]
 	st.Traces = cand.Traces
@@ -1600,7 +1708,9 @@ func (s *Store) SwitchTurnSwipeWithSession(ctx context.Context, turnID int64, ta
 		return nil, nil, err
 	}
 	beforeVars := "{}"
-	_ = tx.QueryRowContext(ctx, `SELECT COALESCE(vars_json, '{}') FROM sessions WHERE id = ?`, t.SessionID).Scan(&beforeVars)
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(vars_json, '{}') FROM sessions WHERE id = ?`, t.SessionID).Scan(&beforeVars); err != nil {
+		return nil, nil, err
+	}
 	now := time.Now().UnixMilli()
 	if cand.PostVarsJSON != "" && cand.PostWIStateJSON != "" {
 		_, err = tx.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, wi_state_json = ?, updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, cand.PostVarsJSON, cand.PostWIStateJSON, now, t.SessionID)
@@ -1620,24 +1730,22 @@ func (s *Store) SwitchTurnSwipeWithSession(ctx context.Context, turnID int64, ta
 	if err := syncMemoryForgetsActiveForTurnTx(ctx, tx, t.SessionID, t.ID, idx); err != nil {
 		return nil, nil, err
 	}
-	if err := tx.Commit(); err != nil {
-		return nil, nil, err
-	}
 	afterVars := beforeVars
 	if cand.PostVarsJSON != "" {
 		afterVars = cand.PostVarsJSON
 	}
-	_, _ = s.RecordVariableEvent(ctx, VariableEvent{
-		SessionID:  t.SessionID,
-		TurnID:     t.ID,
-		Source:     "swipe_switch",
-		Reason:     fmt.Sprintf("swipe %d", idx),
-		BeforeJSON: beforeVars,
-		AfterJSON:  afterVars,
-	})
+	if err := insertVariableEventTx(ctx, tx, t.SessionID, t.ID, "swipe_switch", fmt.Sprintf("swipe %d", idx), beforeVars, afterVars, now); err != nil {
+		return nil, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
 	t.Content = cand.Content
 	t.StateJSON = string(stateBytes)
-	sess, _ := s.GetSession(ctx, t.SessionID)
+	sess, err := s.GetSession(ctx, t.SessionID)
+	if err != nil {
+		return nil, nil, err
+	}
 	return &t, sess, nil
 }
 
@@ -1678,6 +1786,9 @@ func (s *Store) ReplaceTurnSwipes(ctx context.Context, turnID int64, swipes []st
 		}
 		cands[i].Content = content
 	}
+	if err := guardHistoricalSwipeTx(ctx, tx, t.ID, t.SessionID, &st, cands); err != nil {
+		return nil, nil, err
+	}
 	st.Swipes = cands
 	st.SwipeIndex = idx
 	cand := cands[idx]
@@ -1691,7 +1802,9 @@ func (s *Store) ReplaceTurnSwipes(ctx context.Context, turnID int64, swipes []st
 		return nil, nil, err
 	}
 	beforeVars := "{}"
-	_ = tx.QueryRowContext(ctx, `SELECT COALESCE(vars_json, '{}') FROM sessions WHERE id = ?`, t.SessionID).Scan(&beforeVars)
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(vars_json, '{}') FROM sessions WHERE id = ?`, t.SessionID).Scan(&beforeVars); err != nil {
+		return nil, nil, err
+	}
 	if cand.PostVarsJSON != "" && cand.PostWIStateJSON != "" {
 		_, err = tx.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, wi_state_json = ?, updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, cand.PostVarsJSON, cand.PostWIStateJSON, now, t.SessionID)
 	} else if cand.PostVarsJSON != "" {
@@ -1718,24 +1831,22 @@ func (s *Store) ReplaceTurnSwipes(ctx context.Context, turnID int64, swipes []st
 	if err := syncMemoryForgetsActiveForTurnTx(ctx, tx, t.SessionID, t.ID, idx); err != nil {
 		return nil, nil, err
 	}
-	if err := tx.Commit(); err != nil {
-		return nil, nil, err
-	}
 	afterVars := beforeVars
 	if cand.PostVarsJSON != "" {
 		afterVars = cand.PostVarsJSON
 	}
-	_, _ = s.RecordVariableEvent(ctx, VariableEvent{
-		SessionID:  t.SessionID,
-		TurnID:     t.ID,
-		Source:     "swipe_replace",
-		Reason:     fmt.Sprintf("swipe %d", idx),
-		BeforeJSON: beforeVars,
-		AfterJSON:  afterVars,
-	})
+	if err := insertVariableEventTx(ctx, tx, t.SessionID, t.ID, "swipe_replace", fmt.Sprintf("swipe %d", idx), beforeVars, afterVars, now); err != nil {
+		return nil, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
 	t.Content = cand.Content
 	t.StateJSON = string(stateBytes)
-	sess, _ := s.GetSession(ctx, t.SessionID)
+	sess, err := s.GetSession(ctx, t.SessionID)
+	if err != nil {
+		return nil, nil, err
+	}
 	return &t, sess, nil
 }
 

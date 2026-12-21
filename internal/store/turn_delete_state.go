@@ -4,9 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 )
+
+// ErrHistoricalSwipeNeedsFork is returned when a swipe operation on a floor with
+// later floors would overwrite later snapshots or resync floor memories.
+var ErrHistoricalSwipeNeedsFork = errors.New("该楼之后还有后续楼，切换或替换历史候选会覆盖后续变量快照与记忆，请先分支后再操作")
 
 // rollbackSnapshotTarget selects the variable/WI snapshot that should become
 // active after removing turns. Prefer the earliest removed turn's pre-state

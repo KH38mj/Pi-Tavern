@@ -30,6 +30,14 @@ import (
 //go:embed static/*
 var embeddedStatic embed.FS
 
+func writeStateMutationError(w http.ResponseWriter, err error) {
+	status := http.StatusInternalServerError
+	if errors.Is(err, store.ErrHistoricalSwipeNeedsFork) || errors.Is(err, store.ErrTurnConflict) {
+		status = http.StatusConflict
+	}
+	writeJSON(w, status, map[string]any{"error": err.Error()})
+}
+
 // ErrDialogUnavailable signals headless browser mode to fall back to HTML5 file/folder picker.
 var ErrDialogUnavailable = errors.New("native dialog unavailable in headless mode")
 
@@ -1447,7 +1455,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		}
 		trunc := r.URL.Query().Get("truncate") == "1"
 		if err := st.DeleteTurn(r.Context(), id, trunc); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			writeStateMutationError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -1465,7 +1473,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		}
 		turn, sess, err := st.ReplaceTurnSwipes(r.Context(), req.ID, req.Swipes, req.SwipeIndex)
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			writeStateMutationError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"turn": turn, "session": sess})
@@ -1482,7 +1490,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		}
 		turn, sess, err := st.SwitchTurnSwipeWithSession(r.Context(), req.ID, req.Index)
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			writeStateMutationError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"turn": turn, "session": sess})
