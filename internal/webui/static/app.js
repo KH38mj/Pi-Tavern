@@ -84,7 +84,13 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
         body: body === undefined ? undefined : JSON.stringify(body)
       });
-      if (!res.ok) throw new Error(`${path.split('?')[0]}：HTTP ${res.status}`);
+      const route = path.split('?')[0];
+      if (!res.ok) {
+        if (res.status === 409 && (route === 'turns/swipe' || route === 'turns/swipes')) {
+          throw new Error('该楼之后还有剧情，请先从该楼分支后再切换或替换候选');
+        }
+        throw new Error(`${route}：HTTP ${res.status}`);
+      }
       return res.json();
     }
     const query = id => `?id=${encodeURIComponent(id)}`;

@@ -122,6 +122,11 @@ def main():
                 a = api('sessions', {'cardId': '__scratch__', 'title': 'Regression A', 'ephemeral': False})['session']['id']
                 def append(sid, role, content):
                     api('sessions/turn', {'sessionId': sid, 'role': role, 'content': content})
+                def stream_chat(sid, content='', regenerate=False):
+                    payload = json.dumps({'sessionId': sid, 'content': content, 'regenerate': regenerate}).encode()
+                    req = urllib.request.Request(base + '/api/chat/stream', payload, headers={'Content-Type': 'application/json'})
+                    with urllib.request.urlopen(req, timeout=20) as res:
+                        return res.read().decode('utf-8')
                 append(b, 'assistant', 'SESSION_B_ONLY')
                 three_block = '''```html
 <html><head><title>Three 探针</title>
@@ -296,6 +301,76 @@ const probeChat = (tries = 0) => {
                 assert sd.get('removeListenerOk') and sd.get('removeListenerApi'), sd
                 print('PASS script host parent facade, VueRouter global, async variables, lore override and message bridge in sandboxed policy')
                 print('PASS SillyTavern.chat / getContext().chat expose ST mes+is_user shape and eventRemoveListener works')
+                # Historical stateful swipe rejection: both turns/swipe and turns/swipes must show an
+                # actionable Chinese branch hint without leaking HTTP codes or mutating the story.
+                swipe_script = """let sent = false, triggered = false;
+window.addEventListener('message', e => {
+  if (e.data && e.data.type === 'swipe-probe-run') triggered = true;
+  if (e.data && e.data.type === 'swipe-probe-stop') triggered = false;
+});
+const poll = () => {
+  try {
+    const chat = typeof SillyTavern !== 'undefined' && Array.isArray(SillyTavern.chat) ? SillyTavern.chat : [];
+    if (triggered && !sent && chat.some(m => String(m.mes || '').includes('SWIPE_ACTIVE_B'))) {
+      sent = true;
+      const idx = chat.findIndex(m => String(m.mes || '').includes('SWIPE_ACTIVE_B'));
+      setChatMessages([{message_id: idx, swipes: ['SWIPE_CURRENT_B', 'SWIPE_ACTIVE_B_REPLACED'], swipe_id: 0}]).catch(() => {});
+    }
+  } catch (e) {}
+  setTimeout(poll, 100);
+};
+poll();
+"""
+                swipe_card = {
+                    'spec': 'chara_card_v3', 'spec_version': '3.0',
+                    'data': {
+                        'name': 'Swipe Probe Card', 'description': 'fixture', 'first_mes': 'Swipe probe opening',
+                        'extensions': {'tavern_helper': [['scripts', [{
+                            'type': 'script', 'enabled': True, 'name': 'Swipe Probe', 'id': 'swipe_probe',
+                            'content': swipe_script, 'button': {'enabled': False, 'buttons': []}, 'data': {}
+                        }]]]}
+                    }
+                }
+                (fixture_dir / 'swipe-probe.json').write_text(json.dumps(swipe_card, ensure_ascii=False), encoding='utf-8')
+                api('cards/scan', {'dir': str(fixture_dir)})
+                swipe_cards = [c for c in api('cards')['cards'] if c.get('name') == 'Swipe Probe Card']
+                assert swipe_cards, 'swipe probe card not indexed'
+                sw = api('sessions', {'cardId': swipe_cards[0]['id'], 'title': 'Swipe Probe Session'})['session']['id']
+                Upstream.mode = 'success'
+                Upstream.release.set()
+                Upstream.response = 'SWIPE_CURRENT_B'
+                stream_chat(sw, 'swipe first')
+                Upstream.response = 'SWIPE_ACTIVE_B'
+                stream_chat(sw, regenerate=True)
+                Upstream.response = 'SWIPE_LATER_C'
+                stream_chat(sw, 'swipe later')
+                sw_detail = api(f'sessions/detail?id={sw}')
+                sw_contents = [t['content'] for t in sw_detail['turns']]
+                assert 'SWIPE_ACTIVE_B' in sw_contents and 'SWIPE_LATER_C' in sw_contents, sw_contents
+                sw_target = next(t for t in sw_detail['turns'] if t['content'] == 'SWIPE_ACTIVE_B')
+                sw_swipes_before = [c['content'] for c in json.loads(sw_target['stateJson'])['swipes']]
+                browser.call('Page.navigate', url=base)
+                browser.until("document.querySelector('#messageList')?.textContent.includes('SWIPE_ACTIVE_B') && document.querySelector('#messageList').textContent.includes('SWIPE_LATER_C') && document.querySelector('#cacheStatusBadge').textContent === '已就绪'", 'swipe probe session loaded')
+                browser.js("document.querySelector('#cacheStatusBadge').textContent=''")
+                clicked = browser.js("(()=>{const row=[...document.querySelectorAll('#messageList .msg-row')].find(r=>r.textContent.includes('SWIPE_ACTIVE_B'));if(!row)return 'NO_ROW';const btn=[...row.querySelectorAll('button')].find(b=>b.textContent==='‹');if(!btn)return 'NO_BTN';btn.click();return 'CLICKED'})()")
+                assert clicked == 'CLICKED', clicked
+                browser.until("document.querySelector('#cacheStatusBadge').textContent.includes('先从该楼分支')", 'historical swipe branch hint')
+                hint = browser.js("document.querySelector('#cacheStatusBadge').textContent")
+                assert 'HTTP 409' not in hint and 'turns/swipe' not in hint, hint
+                assert browser.js("document.querySelector('#messageList').textContent.includes('SWIPE_ACTIVE_B') && !document.querySelector('#messageList').textContent.includes('SWIPE_CURRENT_B') && document.querySelector('#messageList').textContent.includes('SWIPE_LATER_C')"), 'historical swipe rejection changed story'
+                assert [t['content'] for t in api(f'sessions/detail?id={sw}')['turns']] == sw_contents, 'historical swipe rejection persisted changes'
+                print('PASS historical swipe click rejected with branch hint and preserves story')
+                browser.js("document.querySelector('#cacheStatusBadge').textContent='';true")
+                browser.until("(()=>{const b=document.querySelector('#cacheStatusBadge').textContent;if(b.includes('先从该楼分支'))return true;document.querySelector('#scriptHostFrame')?.contentWindow?.postMessage({type:'swipe-probe-run'},'*');return false})()", 'turns/swipes rejection branch hint', 15)
+                hint = browser.js("document.querySelector('#cacheStatusBadge').textContent")
+                assert 'HTTP 409' not in hint and 'turns/swipes' not in hint, hint
+                browser.js("document.querySelector('#scriptHostFrame')?.contentWindow?.postMessage({type:'swipe-probe-stop'},'*')")
+                assert browser.js("document.querySelector('#messageList').textContent.includes('SWIPE_ACTIVE_B') && !document.querySelector('#messageList').textContent.includes('SWIPE_ACTIVE_B_REPLACED')"), 'turns/swipes rejection changed story'
+                sw_after = api(f'sessions/detail?id={sw}')
+                assert [t['content'] for t in sw_after['turns']] == sw_contents, 'turns/swipes rejection persisted content changes'
+                sw_target_after = next(t for t in sw_after['turns'] if t['content'] == 'SWIPE_ACTIVE_B')
+                assert [c['content'] for c in json.loads(sw_target_after['stateJson'])['swipes']] == sw_swipes_before, 'turns/swipes rejection persisted swipe changes'
+                print('PASS turns/swipes rejection rejected with branch hint and preserves story')
             finally:
                 Upstream.release.set()
                 if browser:
