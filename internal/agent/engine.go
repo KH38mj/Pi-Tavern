@@ -169,6 +169,33 @@ func resolveManagedPiModel(cfg store.AppSettings, model string) string {
 	return model
 }
 
+// resolveRequestedModel applies the factory placeholder policy consistently for
+// chat turns and raw generations. The placeholder only stands in for an
+// unselected model: when it is the stored default (legacy settings or the UI
+// auto-sending the default select value) managed Pi uses its active model; when
+// a caller explicitly requests it over another configured default it must reach
+// Pi's resolver instead of being silently rewritten to the active model.
+func resolveRequestedModel(cfg store.AppSettings, override string, usePi bool) string {
+	raw := strings.TrimSpace(override)
+	explicit := raw != "" && raw != "default"
+	model := raw
+	if !explicit {
+		model = strings.TrimSpace(cfg.DefaultModel)
+	}
+	if !usePi && model == "" {
+		model = "gemini-4-carbon"
+	}
+	if usePi && cfg.ModelsSource != "upstream" && model == "gemini-4-carbon" && !strings.Contains(model, "/") {
+		if !explicit || strings.TrimSpace(cfg.DefaultModel) == model {
+			model = ""
+		}
+	}
+	if usePi {
+		model = resolveManagedPiModel(cfg, model)
+	}
+	return model
+}
+
 func (e *Engine) UsePiRPC(cfg store.AppSettings) bool {
 	if e.piClient == nil {
 		return false
@@ -341,20 +368,7 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 		}
 	}
 	usePi := e.UsePiRPC(cfg)
-	model := strings.TrimSpace(modelOverride)
-	if model == "" || model == "default" {
-		model = strings.TrimSpace(cfg.DefaultModel)
-	}
-	if !usePi && model == "" {
-		model = "gemini-4-carbon"
-	}
-	if usePi && cfg.ModelsSource != "upstream" && model == "gemini-4-carbon" && !strings.Contains(model, "/") {
-		// Default factory placeholder without provider prefix -> let native Pi use its active model unless explicitly chosen
-		model = ""
-	}
-	if usePi {
-		model = resolveManagedPiModel(cfg, model)
-	}
+	model := resolveRequestedModel(cfg, modelOverride, usePi)
 	if !usePi && strings.TrimSpace(cfg.BaseURL) == "" {
 		return errors.New("尚未配置模型接口地址，请点击左下角「设置」选择预设或填入接口")
 	}
@@ -1503,19 +1517,7 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 	if req.Temperature != nil && *req.Temperature >= 0 {
 		cfg.Temperature = *req.Temperature
 	}
-	model := strings.TrimSpace(req.Model)
-	if model == "" || model == "default" {
-		model = strings.TrimSpace(cfg.DefaultModel)
-	}
-	if !usePi && model == "" {
-		model = "gemini-4-carbon"
-	}
-	if usePi && cfg.ModelsSource != "upstream" && model == "gemini-4-carbon" && !strings.Contains(model, "/") {
-		model = ""
-	}
-	if usePi {
-		model = resolveManagedPiModel(cfg, model)
-	}
+	model := resolveRequestedModel(cfg, req.Model, usePi)
 
 	var msgs []chatMsg
 	if strings.TrimSpace(req.SystemPrompt) != "" {
