@@ -1,50 +1,65 @@
 # Pi-Tavern
 
-> **开发入口**：[接手规则](AGENTS.md) · [架构决策](docs/DECISIONS.md) · [任务与验收](docs/IMPLEMENTATION_PLAN.md)。下面介绍当前运行方式；**随包内置 Node + Pi 是下一阶段目标，尚未交付**。
+**一个让角色扮演有存档、有分支、也能调用工具的本地酒馆。**
 
-**Pi-Tavern** 是一个专为角色扮演与交互叙事特化的现代工作台（Go + 系统原生 WebView + 纯 Go SQLite），支持 **「🧠 原装本机 Pi (`pi --mode rpc`) 直通内核」** 与 **「⚡ 内置零依赖轻量直连内核」** 双模式无缝切换：
-- 在装有 `Pi` (`@earendil-works/pi-coding-agent`) 的机器上，自动挂载本机原装 `Pi` 运行时作为大脑，支持同步供应商分组模型与图片输入；联网工具取决于已安装且获准的扩展。启动参数排除 `bash / edit / write` 等工具，**不等于操作系统沙箱**；
-- 在未安装 `Pi` 的机器上，单个可执行文件开箱即用，无需安装 Node.js，双击即可毫秒级加载数百张 SillyTavern 全时代角色卡。
+带着角色卡和世界书开始一段故事。想换一种走法，就从某一楼分支；想知道金币为什么少了，就去看那一轮的变量变更。Pi 负责调用工具，酒馆负责把正文和世界状态一起存下来。
 
----
+[从源码运行](#从源码运行) · [Windows 候选版实测](docs/qa/B5_WINDOWS_CANDIDATE.md) · [架构](docs/ARCHITECTURE.md) · [安全边界](docs/SECURITY_MODEL.md)
 
-## 核心特性
+![Pi-Tavern 实机界面：左侧选择会话，中间阅读灯塔来信，右侧查看角色卡生成的归潮岛航图](docs/workbench.svg)
 
-- **双推理内核无缝切换（`internal/pirpc` + `internal/agent`）**：
-  - **🧠 原装本机 Pi (RPC) 模式（默认自动发现）**：后台静默拉起 `pi --mode rpc`，通过临时 `-e` 桥接扩展挂载酒馆 `card_lore`、`update_vars`、`memory_store`、`recall_history` 和预设代理 `preset_tool`，可复用本机 Pi 的模型分组与扩展。
-  - **⚡ 内置轻量直连模式**：原生支持 **OpenAI `/v1/chat/completions`**、**OpenAI `/v1/responses`** 与 **Google Gemini `/v1beta`** 流式接口，单文件独立运行。
-- **⚡ 灵感模式 & 角色卡无痕试玩（`internal/store/ephemeral.go`）**：
-  - **无卡灵感随手聊（`Alt+N`）**：无需选卡即可开启纯内存临时对话（支持可折叠本局临时设定），随口点名原作角色即可联网考据开演，满意可一键 **「📌 保存转正」** 归档。
-  - **角色卡无痕试玩**：对任意角色卡开启内存态试玩局（完整加载世界书、EJS 与状态栏，自动锁定长期记忆只读防串味），关闭即焚不留垃圾存档。
-- **📖 记忆长卷 · 酒馆版 Magic Context（`internal/store/chapters.go`）**：
-  - **满步长整章冰封归档**：保留最近热窗口原文保文风，旧楼层按步长提炼为 `<archived_story_chapters>` 钉死在固定前缀，连续 20 轮不破坏上游 KV 前缀缓存，随删楼/分支自动裁剪对齐。
-  - **毫秒级远古原文闪回**：内置纯 Go CJK 双字 N-gram + BM25 检索器与 `recall_history` 工具，动态捞取百楼前关键原话挂入请求末尾。
-- **🌍 全时代酒馆资产与在线世界书工作台（`internal/card` + `internal/lorevm`）**：
-  - 并发秒扫 CCv3 (`ccv3`)、CCv2 (`chara`)、V1 JSON、`.charx` 及外置世界书；右侧「设定与世界书」支持蓝灯/绿灯/禁用一键切换与会话级词条无损编辑（不改动磁盘原 `.png` 卡文件）。
-  - 内置 `goja` ES6 沙盒与 `Vue + Zod + YAML + SillyTavern/TavernHelper` 完整前端桥，原生驱动 `[InitVar]`、EJS 模板、`<UpdateVariable>` 及右侧独立 HTML 状态栏画布实时双向同步。
+*Windows · Edge 实机截图。角色、对话与航图均为演示内容，右侧是角色卡的 HTML 面板。*
 
----
+> **开发中 · Windows x64 RC4**　目前公开的是源码，尚未发布签名安装包或便携包。GitHub 的 **Download ZIP** 是源码，不是可执行程序。
 
-## 快速开始
+## 能怎么玩
 
-### 1. 直接运行
-- **桌面模式（Windows）**：双击 `bin/pi-tavern.exe`（`-H=windowsgui` 无控制台黑框）直接启动；
-- **服务端 / 浏览器模式**：`./bin/pi-tavern-server -web 127.0.0.1:4329 -data-dir ./data`。
+- **接着旧故事玩。** 导入 SillyTavern 角色卡（PNG、JSON、CHARX）和 JSONL 聊天记录。支持世界书、预设、正则、宏、EJS 和部分 TavernHelper / MVU 接口。脚本卡的兼容程度取决于所用接口，部分外部资源需要联网。
+- **试另一条时间线。** 重新生成可以保留多个候选。若后面已有剧情，先点「从此处分支」，再切换有状态的历史候选，避免覆盖后续进度。只想试试设定时，可以开无痕局，满意再转为正式存档。
+- **让模型参与结算。** 例如跑一间商店：用 Skill 说明结算规则，让模型调用工具查询设定、更新库存、记录欠款。回复失败或取消，本轮暂存的变量和记忆不会写入存档。外部工具已经产生的操作不在回滚范围内。
+- **回看依据。** 打开「故事上下文」，查看记忆长卷、变量 Diff、世界书和交互画布。长对话可以检索早期原文，不必把整段历史逐楼翻一遍。
 
-### 2. 从源码构建（Go 版本见 `go.mod`，零 CGO；JS 语法检查另需 Node.js）
-```bash
-# 校验前端脚本语法与全量 Go 单元测试
-node --check internal/webui/static/app.js
-CGO_ENABLED=0 go test -count=1 ./...
+## 从源码运行
 
-# 构建 Windows 桌面版与无头服务端双二进制
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-windows-gui.ps1
+以下命令用于 **Windows x64 · PowerShell**，需要 Git 和 [Go](https://go.dev/dl/)（版本见 [go.mod](go.mod)）。浏览器模式不需要单独构建前端，也不需要先装 Node 或 Pi。
 
-# Linux / macOS 构建
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/pi-tavern ./cmd/pi-tavern
+```powershell
+git clone https://github.com/KH38mj/Pi-Tavern.git
+cd Pi-Tavern
+$env:CGO_ENABLED = '0'
+go build -trimpath -o dist/Pi-Tavern.exe ./cmd/pi-tavern
+.\dist\Pi-Tavern.exe --web 127.0.0.1:4329 --data-dir .\data
 ```
 
----
+1. 浏览器打开 <http://127.0.0.1:4329>，进入「模型与人设设置」。
+2. 初次尝试可选「内置轻量直连」，填写模型服务的协议、地址和密钥，点「自动拉取模型列表」，选择模型并保存。切换服务地址或协议后需要重新填写密钥。
+3. 导入角色卡，或点「灵感」直接开始。程序不附带模型或 API 额度。
 
-## 数据与隐私隔离说明
-酒馆 SQLite 数据库（`pi-tavern.db`）、RPC 工作目录等使用酒馆数据目录，可由 `--data-dir` 指定。外部 Pi 仍可能使用个人配置、凭证和扩展；不要把独立数据目录当作对外部进程的隔离。仓库已忽略 `data/`，自定义数据目录需自行排除。
+想用桌面窗口？先在终端按 `Ctrl+C` 停掉上面的服务，确认已安装 [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)，在同一目录运行：
+
+```powershell
+.\dist\Pi-Tavern.exe --data-dir .\data
+```
+
+## 选择运行方式
+
+| 方式 | 适合什么场景 | 需要什么 |
+|---|---|---|
+| 内置轻量直连 | 读卡、聊天、使用酒馆内置工具 | OpenAI 兼容或 Gemini 服务，不加载 Pi 扩展 |
+| 随包 Pi（RPC） | 需要 Skills、MCP 和受信任的扩展 | 单独装配的 Node 22.21.0 + Pi 1.3.0，见[运行时构建说明](docs/RELEASE_MATRIX.md) |
+| 外部 Pi（RPC） | 已有自己的 Pi 环境，愿意复用其配置 | 本机安装的 Pi；可能使用个人凭证和扩展 |
+
+上面的 `go build` **只构建酒馆应用**。自动发现优先使用随包运行时，没有随包运行时则可能发现本机 Pi。只想使用独立环境时，请确认来源为「仅随包 Pi」，或使用轻量直连。
+
+## 数据与安全
+
+- 上述命令将数据保存在仓库下的 `data/`。备份前先退出程序，复制整个数据目录。不要让两个实例共用同一目录，也不要上传其中的数据库、配置或密钥。
+- **本地保存不等于离线生成。** 使用远程模型时，相关角色设定、聊天上下文和附件会发送给所选服务。无痕局也不会阻止服务端留存。
+- 卡片面板与宿主扩展的权限不同。Pi 扩展和 MCP 服务可能直接访问本机资源，只安装可信来源的代码。独立配置目录不是系统沙箱。
+- Web 模式建议只监听 `127.0.0.1`，不要直接暴露到公网或不可信局域网。反馈问题时请使用合成示例或脱敏截图。
+
+## 验证与许可
+
+RC4 已通过 13 项浏览器回归、3 项设置回归和 2 小时桌面长稳（340 轮）。真实模型、重卡和断网沙箱的部分证据来自旧版 RC2，不代表 RC4 已完成全部验收。其他平台尚未验证。详见[候选版记录](docs/qa/B5_WINDOWS_CANDIDATE.md)与[验收标准](docs/ACCEPTANCE.md)。
+
+本仓库公开供查阅，项目自有代码暂未采用开源许可证。公开可见不代表授予通用的修改、再分发或商业使用许可。第三方组件遵循各自的许可，见[第三方声明](docs/THIRD_PARTY.md)。
