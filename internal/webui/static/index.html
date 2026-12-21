@@ -216,7 +216,11 @@
       </section>
       <div id="messageViewport" class="message-viewport">
         <div id="messageList" class="message-list" role="log" aria-label="会话消息"></div>
-        <section id="emptyWorkspace" class="empty-workspace">
+        <section id="startupStatus" class="empty-workspace" role="status">
+          <h1>正在打开酒馆…</h1>
+          <p>正在读取设置和会话，首次检查本地文件可能需要一点时间。</p>
+        </section>
+        <section id="emptyWorkspace" class="empty-workspace" hidden>
           <h1>新建会话</h1>
           <p>选择一张卡片，开启灵感模式随手试车，或直接将 .png / .json 卡片拖入窗口任意位置。</p>
           <div class="empty-actions">

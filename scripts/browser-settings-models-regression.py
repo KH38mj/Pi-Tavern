@@ -199,6 +199,7 @@ def save_settings(browser):
 
 
 def send_message(browser, text, expected):
+    browser.until("document.querySelector('#btnSend')?.disabled === false && !document.querySelector('#composerInput').disabled", 'session restored and composer ready')
     set_value(browser, '#composerInput', text)
     browser.js("document.querySelector('#btnSend').click()")
     browser.until(f"document.querySelector('#messageList').textContent.includes({json.dumps(expected)})", f'reply {expected}', 45)
@@ -311,6 +312,19 @@ def run_direct(app, browser, upstream_url):
         assert saved['baseUrl'].endswith('/b/v1') and saved['models'] == ['model-b'] and saved['defaultModel'] == 'model-b', saved
     finally:
         restarted.close()
+        remove_delivery_gate(browser, gate_id)
+
+
+def run_slow_start(app, browser):
+    gate_id = install_delivery_gate(browser, '/api/settings?startup=1')
+    try:
+        browser.call('Page.navigate', url=app.base)
+        browser.until("window.__deliveryGate && __deliveryGate.pending('/api/settings')", 'startup settings held')
+        assert browser.js("!!document.querySelector('#startupStatus')?.getClientRects().length"), 'no startup feedback'
+        assert browser.js("document.querySelector('#emptyWorkspace').hidden && document.querySelector('#composerInput').disabled"), 'premature empty state or editable composer'
+        browser.js('__deliveryGate.release()')
+        browser.until("document.querySelector('#startupStatus').hidden && !document.querySelector('#emptyWorkspace').hidden", 'startup recovered')
+    finally:
         remove_delivery_gate(browser, gate_id)
 
 
@@ -446,6 +460,8 @@ def main():
         print('PASS direct endpoint credential/model scope + restart send')
         late_load = App(args.binary, root / 'late-load')
         try:
+            run_slow_start(late_load, browser)
+            print('PASS slow startup shows progress before empty workspace')
             run_late_load_settings(late_load, browser, upstream_url)
         finally:
             late_load.close()

@@ -20,6 +20,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
     const collapsed = new Set();
     const greetingIndices = new Map();
     let cards = [], sessions = [], presets = [], filtered = [], filter = 'all';
+    let starting = true;
     let active = null, detail = null, worldbookEntries = [], greetings = [], turns = [], greeting = 0;
     let prevVars = {}, currVars = {}, rules = [], settings = null;
     let generation = 0, activeGeneration = -1, sending = false, abortCtrl = null, inline = false, inlineFrame = null;
@@ -1717,7 +1718,8 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         : (detail?.summary.name || 'Pi-Tavern');
       $('breadcrumbThread').textContent = active?.title || '工作台';
       $('btnToggleRight').setAttribute('aria-expanded', String(!shell.classList.contains('right-collapsed')));
-      $('emptyWorkspace').hidden = !!active;
+      $('startupStatus').hidden = !starting || !!active;
+      $('emptyWorkspace').hidden = starting || !!active;
       $('greetingSwitcher').hidden = !greetings.length;
       $('greetingLabel').textContent = `开场白 ${greetings.length ? greeting + 1 : 0} / ${greetings.length}`;
       $('btnPrevGreeting').disabled = $('btnNextGreeting').disabled = greetings.length < 2;
@@ -1735,6 +1737,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         $('btnToggleScratchPrompt')?.setAttribute('aria-expanded', 'false');
       }
       const btnSend = $('btnSend');
+      $('composerInput').disabled = starting && !active;
       btnSend.disabled = !active;
       btnSend.textContent = sending ? '■ 停止' : '↑ 发送';
     }
@@ -2601,10 +2604,10 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         return row;
       }));
     }
-    async function loadSettings() {
+    async function loadSettings(startup = false) {
       const reqSeq = ++settingsFetchSeq;
       const [res, pres, pRes, wbRes] = await Promise.all([
-        api('settings'),
+        api(startup ? 'settings?startup=1' : 'settings'),
         api('presets').catch(() => ({ presets: [] })),
         api('personas').catch(() => ({ personas: [] })),
         api('worldbooks').catch(() => ({ worldbooks: [] }))
@@ -3718,14 +3721,22 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
     });
     clear();
     run(async () => {
-      await loadSettings().catch(() => {});
-      const [library, history] = await Promise.all([api('cards'), api('sessions')]);
-      cards = library.cards || [];
-      sessions = history.sessions || [];
-      applyFilter();
-      tree();
-      if (sessions.length) await select(recent()[0].id);
-      else if (cards.length) await create((cards.find(c => c.hasRegexHtml) || cards[0]).id);
+      const initialGeneration = generation;
+      try {
+        await loadSettings(true).catch(() => {});
+        const [library, history] = await Promise.all([api('cards'), api('sessions')]);
+        cards = library.cards || [];
+        sessions = history.sessions || [];
+        applyFilter();
+        tree();
+        // Don't switch away from a story the player opened while Pi was being checked.
+        if (generation !== initialGeneration || active) return;
+        if (sessions.length) await select(recent()[0].id);
+        else if (cards.length) await create((cards.find(c => c.hasRegexHtml) || cards[0]).id);
+      } finally {
+        starting = false;
+        chrome();
+      }
     });
   }
 

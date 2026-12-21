@@ -723,7 +723,9 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			eff = "pi_rpc"
 		}
 		var status any
-		if piCli != nil {
+		// Restoring a story needs the selected mode and local preferences, not
+		// a runtime health probe. Pi still validates before discovery or use.
+		if piCli != nil && r.URL.Query().Get("startup") != "1" {
 			status = piCli.GetStatus(r.Context())
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
