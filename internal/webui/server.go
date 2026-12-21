@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/pi-tavern/pi-tavern/internal/agent"
 	"github.com/pi-tavern/pi-tavern/internal/card"
@@ -29,6 +30,38 @@ import (
 
 //go:embed static/*
 var embeddedStatic embed.FS
+
+// sseStream serializes whole SSE frames plus Flush calls because tool callbacks
+// (notably Pi RPC parallel tool calls) may emit on multiple goroutines at once.
+// Without a shared lock, net/http can interleave JSON frames or flush mid-frame.
+type sseStream struct {
+	mu      sync.Mutex
+	w       io.Writer
+	flusher http.Flusher
+}
+
+func newSSEStream(w io.Writer, flusher http.Flusher) *sseStream {
+	return &sseStream{w: w, flusher: flusher}
+}
+
+func (s *sseStream) send(v any) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return
+	}
+	s.writeFrame("data: " + string(b) + "\n\n")
+}
+
+func (s *sseStream) done() {
+	s.writeFrame("data: [DONE]\n\n")
+}
+
+func (s *sseStream) writeFrame(frame string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, _ = io.WriteString(s.w, frame)
+	s.flusher.Flush()
+}
 
 func writeStateMutationError(w http.ResponseWriter, err error) {
 	status := http.StatusInternalServerError
@@ -818,27 +851,18 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		w.Header().Set("Connection", "keep-alive")
 		w.Header().Set("X-Accel-Buffering", "no")
 
-		sendSSE := func(v any) {
-			b, err := json.Marshal(v)
-			if err != nil {
-				return
-			}
-			_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
-			flusher.Flush()
-		}
-
+		stream := newSSEStream(w, flusher)
 		if userTurn != nil {
-			sendSSE(map[string]any{"type": "user_turn", "turn": userTurn})
+			stream.send(map[string]any{"type": "user_turn", "turn": userTurn})
 		}
 
 		err := eng.RunTurn(r.Context(), req.SessionID, req.Model, req.Regenerate, func(ev agent.StreamEvent) {
-			sendSSE(ev)
+			stream.send(ev)
 		})
 		if err != nil {
-			sendSSE(agent.StreamEvent{Type: "error", Error: err.Error()})
+			stream.send(agent.StreamEvent{Type: "error", Error: err.Error()})
 		}
-		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
-		flusher.Flush()
+		stream.done()
 	})
 
 	mux.HandleFunc("GET /api/sessions", func(w http.ResponseWriter, r *http.Request) {
