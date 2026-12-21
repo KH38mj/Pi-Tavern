@@ -108,6 +108,9 @@ type cachedRuntime struct {
 	source      PiSource
 }
 
+// Model discovery and the first message may arrive together after the window
+// opens. Only one cold scan should read the runtime tree at a time.
+var runtimeValidationMu sync.Mutex
 var runtimeValidationCache sync.Map // absolute root -> cachedRuntime (successful validations only)
 
 // ResetRuntimeValidationCache is for tests that intentionally mutate a runtime.
@@ -286,6 +289,8 @@ func ExpectedPiRuntime(policy SourcePolicy) bool {
 }
 
 func resolveBundledSource(root string) (PiSource, error) {
+	runtimeValidationMu.Lock()
+	defer runtimeValidationMu.Unlock()
 	absRoot, err := filepath.Abs(filepath.Clean(root))
 	if err != nil {
 		return PiSource{}, fmt.Errorf("内置 Pi 运行时路径无效: %w", err)
@@ -469,13 +474,16 @@ func verifyRuntimeFile(path string, wantSize int64, wantSHA string) error {
 }
 
 func sha256File(path string) (string, error) {
+	return hashFileWithBuffer(path, make([]byte, 256*1024))
+}
+
+func hashFileWithBuffer(path string, buf []byte) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
 	h := sha256.New()
-	buf := make([]byte, 256*1024)
 	for {
 		n, rErr := f.Read(buf)
 		if n > 0 {
@@ -500,6 +508,9 @@ type treeEntry struct {
 }
 
 func verifyRuntimeTree(root, wantSHA string, wantCount int, wantBytes int64) error {
+	// Reuse one buffer across the many small files instead of allocating
+	// 256 KiB for every entry. Keep the manifest order and all file checks.
+	buf := make([]byte, 256*1024)
 	var entries []treeEntry
 	var total int64
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
@@ -530,7 +541,7 @@ func verifyRuntimeTree(root, wantSHA string, wantCount int, wantBytes int64) err
 		if err != nil {
 			return err
 		}
-		hash, err := sha256File(path)
+		hash, err := hashFileWithBuffer(path, buf)
 		if err != nil {
 			return err
 		}

@@ -1,6 +1,7 @@
 package pirpc
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -140,6 +141,30 @@ func writeSyntheticRuntime(t *testing.T) syntheticRuntime {
 		t.Fatal(err)
 	}
 	return syntheticRuntime{root: root, manifest: m, raw: raw}
+}
+
+func TestClientDefersRuntimeValidationUntilFirstUse(t *testing.T) {
+	rt := writeSyntheticRuntime(t)
+	t.Setenv(EnvPiRuntimeDir, rt.root)
+	cli, err := NewClient(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	if _, ok := runtimeValidationCache.Load(rt.root); ok {
+		t.Fatal("creating the desktop handler must not scan the bundled runtime")
+	}
+	// Damage after constructor and before first use must not be masked by
+	// a successful validation cached while creating the desktop window.
+	if err := os.Remove(filepath.Join(rt.root, "extensions", "probe.ts")); err != nil {
+		t.Fatal(err)
+	}
+	if status := cli.GetStatus(context.Background()); status.Available || status.Running || status.ErrorMessage == "" {
+		t.Fatalf("invalid runtime reported ready: %+v", status)
+	}
+	if _, _, err := cli.ListModels(context.Background()); err == nil {
+		t.Fatal("invalid runtime must be rejected before model discovery")
+	}
 }
 
 func TestResolveBundledRuntimeValidAndFailClosed(t *testing.T) {

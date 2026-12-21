@@ -333,9 +333,8 @@ type TurnResult struct {
 }
 
 type Client struct {
-	dataDir  string
-	extPath  string
-	agentDir string
+	dataDir string
+	extPath string
 
 	bridgeSrv   *http.Server
 	bridgeURL   string
@@ -400,11 +399,11 @@ func NewClient(dataDir string) (*Client, error) {
 
 	tokBytes := make([]byte, 16)
 	_, _ = rand.Read(tokBytes)
-	source, _ := ResolvePiSource()
+	// The desktop constructs the bridge before opening its window. Resolve
+	// and validate the selected runtime only on use, after policy is set.
 	c := &Client{
 		dataDir:      dataDir,
 		extPath:      extPath,
-		agentDir:     resolvePiAgentDir(dataDir, source),
 		sourcePolicy: DefaultSourcePolicy(),
 		bridgeToken:  hex.EncodeToString(tokBytes),
 		pendingResp:  make(map[string]chan rpcResponse),
@@ -429,14 +428,6 @@ func resolvePiAgentDir(dataDir string, source PiSource) string {
 		return filepath.Join(home, ".pi", "agent")
 	}
 	return ""
-}
-
-// refreshAgentDir recomputes the effective agent directory from the latest
-// runtime source/policy. Bundled selection always ignores ambient overrides.
-func (c *Client) refreshAgentDir(src PiSource) string {
-	dir := resolvePiAgentDir(c.dataDir, src)
-	c.agentDir = dir
-	return dir
 }
 
 // DiscoverPiCommand finds the selected Pi launcher without spawning an extra
@@ -751,7 +742,7 @@ func (c *Client) ensureFreshProcess() {
 	if err != nil {
 		return
 	}
-	agentDir := c.refreshAgentDir(src)
+	agentDir := resolvePiAgentDir(c.dataDir, src)
 	fp := runtimeFingerprint(agentDir, src, c.extPath)
 	c.procMu.Lock()
 	if c.cmd == nil || c.stdin == nil || c.procFingerprint == fp {
@@ -788,7 +779,7 @@ func (c *Client) ensureFreshProcess() {
 func (c *Client) GetStatus(ctx context.Context) Status {
 	c.ensureFreshProcess()
 	src, err := c.resolveSource()
-	agentDir := c.refreshAgentDir(src)
+	agentDir := resolvePiAgentDir(c.dataDir, src)
 	st := Status{
 		Available:   err == nil,
 		AgentDir:    agentDir,
@@ -857,7 +848,7 @@ func (c *Client) ensureProcessLocked() error {
 		c.lastErr = err.Error()
 		return err
 	}
-	agentDir := c.refreshAgentDir(src)
+	agentDir := resolvePiAgentDir(c.dataDir, src)
 	resources, err := loadRuntimeResources(agentDir)
 	if err != nil {
 		c.lastErr = err.Error()
@@ -1521,14 +1512,13 @@ func (c *Client) ListModels(ctx context.Context) ([]ModelInfo, string, error) {
 	}
 
 	// 1. Read the selected agent directory's provider-profiles.json.
-	if src, sErr := c.resolveSource(); sErr == nil {
-		c.refreshAgentDir(src)
-	} else {
-		c.refreshAgentDir(src)
+	src, sourceErr := c.resolveSource()
+	if sourceErr != nil {
+		return nil, "", sourceErr
 	}
 	activeFromFile := ""
-	if c.agentDir != "" {
-		profPath := filepath.Join(c.agentDir, "provider-profiles.json")
+	if agentDir := resolvePiAgentDir(c.dataDir, src); agentDir != "" {
+		profPath := filepath.Join(agentDir, "provider-profiles.json")
 		if raw, err := os.ReadFile(profPath); err == nil {
 			var store struct {
 				Active   string `json:"active"`
