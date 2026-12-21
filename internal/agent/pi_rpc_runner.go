@@ -151,6 +151,7 @@ func (e *Engine) runTurnViaPiRPC(
 
 	var (
 		stateMu        sync.Mutex
+		varsUpdateMu   sync.Mutex
 		pendingArgs    = make(map[string]map[string]any)
 		decoder        *gateway.StreamDecoder
 		committedFinal string
@@ -207,6 +208,11 @@ func (e *Engine) runTurnViaPiRPC(
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
+		// Snapshot -> executeTool (stage) -> writeback must be atomic per update:
+		// parallel Pi tool calls otherwise read the same stale vars snapshot and
+		// the last writer silently drops the other call's fields.
+		varsUpdateMu.Lock()
+		defer varsUpdateMu.Unlock()
 		stateMu.Lock()
 		varsSnap := *currVarsJSON
 		stateMu.Unlock()
