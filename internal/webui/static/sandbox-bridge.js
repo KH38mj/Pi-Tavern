@@ -1,3 +1,52 @@
+// Keep the preview in the originating sandbox. Never hand card URLs or HTML
+// to the trusted parent, or reload the panel to change its size.
+function installPanelPreview(resize) {
+  let preview = null;
+  window.addEventListener('click', event => {
+    const target = event.target;
+    if (preview || event.defaultPrevented || !(target instanceof Element)) return;
+    const img = target.closest('img');
+    const interactive = target.closest('a,button,label,summary,[onclick],[role=button],input,[contenteditable]');
+    if (!event.altKey && (interactive || !img || img.onclick || getComputedStyle(img).cursor === 'pointer')) return;
+    let content;
+    if (img?.naturalWidth && (event.altKey || Math.max(img.clientWidth, img.clientHeight) >= 100)) {
+      content = document.createElement('img');
+      content.alt = img.alt;
+      content.referrerPolicy = img.referrerPolicy;
+      content.src = img.currentSrc;
+    } else if (event.altKey) {
+      // Some status bars use a cropped CSS backdrop instead of an img.
+      for (let el = target; el; el = el.parentElement) {
+        const background = getComputedStyle(el).backgroundImage;
+        if (!background.includes('url(')) continue;
+        content = document.createElement('div');
+        content.style.background = `${background} center / contain no-repeat`;
+        break;
+      }
+    }
+    if (!content) return;
+    const dialog = document.createElement('dialog');
+    dialog.setAttribute('aria-label', '查看完整图片');
+    dialog.style.cssText = 'position:fixed;inset:0;width:100%;max-width:none;height:100%;max-height:none;margin:0;padding:0;border:0;background:#131315;color:white;cursor:zoom-out';
+    content.style.cssText += ';display:block;width:100%;height:100%;object-fit:contain;max-height:none;border-radius:0;margin:0';
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.textContent = '收起图片';
+    close.style.cssText = 'position:absolute;top:10px;right:10px; padding:6px 12px;background:#29292d;color:white;border:1px solid #777;border-radius:6px;cursor:pointer';
+    dialog.append(content, close);
+    dialog.addEventListener('click', () => dialog.close());
+    dialog.addEventListener('close', () => {
+      dialog.remove();
+      preview = null;
+      resize(false);
+    });
+    document.body.append(dialog);
+    preview = dialog;
+    dialog.showModal();
+    resize(true);
+  });
+}
+
 // This runs inside srcdoc. Only expand rendered text: the stored value, code,
 // input controls and templates must stay literal even on a subsequent write.
 function watchPanelText(meta) {
@@ -512,11 +561,16 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
           document.documentElement?.style?.setProperty('--TH-viewport-height',e.data.height+'px');
         }
       });
+      if(cfg.roleName!=='script-host'){
+        const mediaStyle=document.createElement('style');
+        mediaStyle.textContent=':where(img){object-fit:contain}';
+        (document.head||document.documentElement).appendChild(mediaStyle);
+      }
       if(cfg.isInline){
         const st=document.createElement('style');
         st.textContent='html{font-size:clamp(14px,calc(12px + 0.75vw),18px)}html,body{height:auto!important;min-height:0!important;width:100%!important;max-width:100%!important;min-width:0!important;background:transparent!important;overflow:hidden!important}body>:not(script):not(style){max-width:100%!important;min-width:0!important}:where(img,video,canvas,svg,iframe){max-width:100%;height:auto}';
         (document.head||document.documentElement).appendChild(st);
-        let lastH=0;
+        let lastH=0,expanded=false;
         const reportH=()=>{
           const body=document.body;
           let h=0;
@@ -533,17 +587,23 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
             if(!h)h=body.scrollHeight||48;
           }
           if(!h)h=36;
+          if(expanded)h=Math.max(h,Math.round((parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--TH-viewport-height'))||640)*0.68));
           h=Math.max(32,Math.min(h,1400));
+          // Don't clip content taller than the bounded inline viewport.
+          document.documentElement.style.setProperty('overflow-y',h===1400?'auto':'hidden','important');
           if(Math.abs(h-lastH)<=1)return;
           lastH=h;
           __ptNativeParent.postMessage({type:'pi-tavern-inline-height',frameKey:cfg.frameKey,blockIdx:cfg.blockIdx,height:h},'*');
         };
+        (${installPanelPreview.toString()})(open=>{expanded=open;reportH()});
         window.addEventListener('load',reportH);
         if(typeof ResizeObserver!=='undefined'){
           const ro=new ResizeObserver(reportH);
           if(document.body)ro.observe(document.body);
           else window.addEventListener('DOMContentLoaded',()=>{if(document.body)ro.observe(document.body);reportH()});
         }
+      }else if(cfg.roleName==='canvas-frame'){
+        (${installPanelPreview.toString()})(()=>{});
       }
       window.addEventListener('message',e=>{
         if(e.source!==__ptNativeParent)return;

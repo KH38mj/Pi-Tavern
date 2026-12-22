@@ -185,11 +185,20 @@ function show() {
 show(); eventOn(Mvu.events.VARIABLE_UPDATE_ENDED,show);
 window.addEventListener('message',e=>{
   if(e.data?.cmd==='write')document.querySelector('#write').click();
+  if(e.data?.cmd==='cover') document.querySelector('#portrait').style.objectFit='cover';
+  if(e.data?.cmd==='background') {
+    const el=document.querySelector('#place');
+    el.style.backgroundImage='url("'+document.querySelector('#portrait').src+'")';
+    el.dispatchEvent(new MouseEvent('click',{altKey:true,bubbles:true}));
+  }
+  if(e.data?.cmd==='zoom') document.querySelector('#portrait').click();
+  if(e.data?.cmd==='close') document.querySelector('dialog[open]')?.close();
   if(e.data?.cmd!=='read')return;
   const img=document.querySelector('#portrait');
   parent.postMessage({hud:{place:document.querySelector('#place').textContent,name:SillyTavern.name1,
     raw:document.querySelector('#raw').textContent, fit:getComputedStyle(img).objectFit,
-    width:img.clientWidth,height:img.clientHeight,natural:img.naturalWidth}},'*');
+    width:img.clientWidth,height:img.clientHeight,natural:img.naturalWidth,
+    preview:document.querySelector('dialog[open] img')?.clientHeight||0}},'*');
 });
 document.querySelector('#write').onclick=()=>replaceVariables({stat_data:{place:'Harbor'}});
 </script></body></html>
@@ -215,6 +224,20 @@ document.querySelector('#write').onclick=()=>replaceVariables({stat_data:{place:
     browser.until("(hudCommand('read'), hud.place==='Harbor')", 'writing widget got its own update', 3)
     wait(lambda: json.loads(api('sessions/detail?id=' + sid)['session']['varsJson'])['stat_data']['place'] == 'Harbor', 'widget persisted')
     print('PASS live HUD: flat, MVU, literal source, display macros and self-write')
+    assert browser.js("hud.natural===180 && hud.fit==='contain'"), browser.js('hud')
+    height = browser.js('hudFrame.clientHeight')
+    browser.js("hudCommand('zoom')")
+    browser.until("(hudCommand('read'), hud.preview>hud.height && hudFrame.clientHeight>"+str(height)+")", 'expanded image')
+    browser.js("hudCommand('close')")
+    browser.until("(hudCommand('read'), !hud.preview && hudFrame.clientHeight==="+str(height)+")", 'restore panel height')
+    assert browser.js("hud.place==='Harbor'")
+    browser.js("hudCommand('cover')")
+    browser.until("(hudCommand('read'), hud.fit==='cover')", 'explicit card fit still wins')
+    browser.js("hudCommand('background')")
+    browser.until("hudFrame.clientHeight>"+str(height), 'background preview')
+    browser.js("hudCommand('close')")
+    browser.until("hudFrame.clientHeight==="+str(height), 'restore after background preview')
+    print('PASS portrait aspect, image preview and panel restoration')
 
 
 def main():
