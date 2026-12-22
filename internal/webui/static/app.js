@@ -1,4 +1,5 @@
 import { setupReading } from './reading.js';
+import { setupPalettes } from './palettes.js';
 import { setupUIHost } from './ui-host.js';
 import { createWorkspaceUI } from './ui-actions.js';
 import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
@@ -1308,8 +1309,9 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
     const uiHost = setupUIHost(shell, {
       history: messageVirtual, jumpToFloor: floor => ui.run('history.jump', floor), ui
     });
+    const palettes = setupPalettes(shell, { api, notify: showToast });
     window.addEventListener('pagehide', e => {
-      if (!e.persisted) { uiHost.dispose(); workspace.dispose(); }
+      if (!e.persisted) { palettes.dispose(); uiHost.dispose(); workspace.dispose(); }
     });
     const messageHeights = messageVirtual.heights;
     const rebuildMessagePrefix = () => messageVirtual.rebuildPrefix();

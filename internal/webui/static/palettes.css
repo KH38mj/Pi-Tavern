@@ -1,0 +1,117 @@
+#btnPalettes svg { color: var(--secondary); }
+#btnPalettes:hover svg { color: var(--accent); }
+
+.palette-dialog {
+  width: min(520px, 100vw - 24px);
+  max-width: none;
+  max-height: min(90dvh, 720px);
+  margin: auto;
+  padding: 16px;
+  overflow: auto;
+  background: var(--sheet-elevated);
+  color: var(--text);
+  border: 1px solid var(--hairline);
+  border-radius: 14px;
+  box-shadow: var(--shadow);
+}
+.palette-dialog::backdrop { background: var(--scrim); }
+.palette-dialog[open] { display: grid; gap: 12px; align-content: start; }
+.palette-dialog button { min-height: 36px; font-size: .8125rem; }
+
+.palette-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--hairline);
+}
+.palette-head h2 { margin: 0; font-size: .9375rem; }
+.palette-note { margin: 0; color: var(--secondary); font-size: .8125rem; line-height: 1.55; }
+.palette-import { display: grid; gap: 6px; font-size: .875rem; }
+.palette-import small { color: var(--secondary); margin-inline-start: 6px; }
+.palette-dialog > * { min-width: 0; }
+.palette-dialog h3 { overflow-wrap: anywhere; }
+#paletteFile::file-selector-button { background: var(--active); color: var(--accent); border: none; padding: 7px 10px; cursor: pointer; border-radius: 5px; margin-right: 10px; }
+#paletteFile {
+  width: 100%;
+  min-width: 0;
+  padding: 6px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  font-size: .8125rem;
+}
+.palette-status { margin: 0; min-height: 1.4em; font-size: .8125rem; color: var(--secondary); overflow-wrap: anywhere; }
+.palette-status[data-kind=ok] { color: var(--add-text); }
+.palette-status[data-kind=error] { color: var(--del-text); }
+
+.palette-preview {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+}
+.palette-preview h3,
+.palette-installed h3 { margin: 0; font-size: .875rem; }
+.palette-meta { margin: 0; color: var(--secondary); font-family: var(--mono); font-size: .75rem; overflow-wrap: anywhere; }
+.palette-preview-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.palette-swatch {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  font-size: .8125rem;
+}
+.palette-swatch-dark { background: #1f1c19; color: #ece3d4; }
+.palette-swatch-light { background: #faf7f0; color: #2c271f; }
+.palette-swatch strong { font-size: .75rem; opacity: .82; }
+.palette-swatch code { font-family: var(--mono); font-size: .75rem; }
+.palette-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: var(--palette-sample, #d9822b);
+  color: var(--palette-sample-ink, #121110);
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+#paletteDialog .palette-primary {
+  justify-self: start;
+  background: var(--accent);
+  color: var(--accent-ink);
+  border-color: transparent;
+  font-weight: 700;
+}
+#paletteDialog .palette-primary:hover:not(:disabled) { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+
+.palette-installed { display: grid; gap: 8px; }
+.palette-installed-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.palette-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.palette-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+}
+.palette-item-info { display: grid; gap: 2px; min-width: 0; }
+.palette-item strong { font-size: .875rem; overflow-wrap: anywhere; }
+.palette-item-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
+.palette-empty { margin: 0; color: var(--secondary); font-size: .8125rem; }
+
+@media (max-width: 420px) {
+  .palette-preview-pair { grid-template-columns: 1fr; }
+}
