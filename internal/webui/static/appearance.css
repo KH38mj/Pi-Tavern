@@ -1,0 +1,42 @@
+#btnAppearance {
+  flex: none;
+  font-size: .78rem;
+  color: var(--secondary);
+}
+#btnAppearance:hover { color: var(--text); }
+@container story (width < 740px) {
+  #btnAppearance :is(span, svg:last-child) { display: none; }
+  .app-shell #btnAppearance { padding-inline: 6px; }
+}
+#appearancePanel {
+  position: fixed;
+  inset: auto;
+  width: min(228px, 100vw - 16px);
+  max-height: calc(100dvh - 16px);
+  overflow: auto;
+  margin: 0;
+  padding: 10px;
+  background: var(--sheet-elevated);
+  color: var(--text);
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  box-shadow: var(--shadow);
+  & h2 { padding: 5px 10px 10px; font-size: .875rem; }
+  & button {
+    width: 100%;
+    min-height: 42px;
+    gap: 10px;
+    border-color: transparent;
+    justify-content: flex-start;
+    font-size: .875rem;
+  }
+  & button[aria-pressed=true] {
+    background: var(--active);
+    &::after { margin-left: auto; content: ""; width: 7px; height: 12px; border: solid currentColor; border-width: 0 2px 2px 0; transform: rotate(45deg); }
+  }
+  & i { width: 18px; height: 18px; margin: 1px; background: #1f1c19; border: 2px solid #827869; border-radius: 50%; }
+  & [data-style=light] i { background: #f2eee7; }
+  & #btnCassette svg { color: #e8772c; }
+  & #btnCrimson :is(svg, small) { color: #f02b45; font: 900 italic 14px Arial, sans-serif; }
+  & #btnSky :is(svg, small) { color: #219bdb; font: 900 italic 14px Arial, sans-serif; }
+}
