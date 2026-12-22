@@ -239,18 +239,38 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         }
         return snapshotVarsAt(numeric<0?total+numeric:numeric);
       };
-      const rejectMessageWrite=(option)=>{if(option&&option.type==='message')throw new Error('消息和候选的历史变量只读，不能直接修改剧情快照。')};
-      window.getVariables=option=>option?.type==='message'?snapshotVarsForMessage(option):structuredClone(window.__ptVars||{});
+      const messageWriteError=()=>new Error('消息和候选的历史变量只读，不能直接修改剧情快照。');
+      const invalidVarScopeError=(option)=>{let detail='';try{detail=JSON.stringify(option)}catch{detail=String(option)}return new Error('变量作用域无效或不支持（'+detail+'），不能把消息或候选作用域当作会话变量。')};
+      const resolveVarScope=(option)=>{
+        if(option===undefined||option===null)return 'chat';
+        if(typeof option!=='object'||Array.isArray(option))throw invalidVarScopeError(option);
+        const kinds=new Set();
+        const add=kind=>{
+          const normalized=typeof kind==='string'?kind.trim().toLowerCase():'';
+          if(normalized==='message')kinds.add('message');
+          else if(normalized==='chat')kinds.add('chat');
+          else throw invalidVarScopeError(option);
+        };
+        if(option.type!==undefined&&option.type!==null&&option.type!=='')add(option.type);
+        if(option.scope!==undefined&&option.scope!==null&&option.scope!=='')add(option.scope);
+        if(option.message_id!==undefined&&option.message_id!==null)kinds.add('message');
+        if(option.swipe_id!==undefined&&option.swipe_id!==null)kinds.add('message');
+        if(option.swipe_index!==undefined&&option.swipe_index!==null)kinds.add('message');
+        if(kinds.size>1)throw invalidVarScopeError(option);
+        return kinds.size===1?[...kinds][0]:'chat';
+      };
+      const rejectMessageWrite=(option)=>{if(resolveVarScope(option)==='message')throw messageWriteError()};
+      window.getVariables=option=>resolveVarScope(option)==='message'?snapshotVarsForMessage(option):structuredClone(window.__ptVars||{});
       // postVarsJson is a complete historical chat snapshot, not TH per-message
       // overrides. Merging it would resurrect deleted fields and mask live edits.
-      window.getAllVariables=()=>window.getVariables();
+      window.getAllVariables=option=>window.getVariables(option);
       window.getVariable=(k,o)=>window.getvar(k,o);
       window.replaceVariables=(next,option)=>{
         rejectMessageWrite(option);
         if(next&&typeof next==='object'){window.__ptVars=panelVars(structuredClone(next))}
         return askParent({type:'pi-tavern-vars',vars:window.__ptVars}).then(()=>window.__ptVars);
       };
-      window.getvar=(k,o)=>{const root=o?.type==='message'?snapshotVarsForMessage(o):(window.__ptVars||{});if(!k||k==='stat_data')return root.stat_data??root??o?.defaults;const parts=String(k).replace(/^stat_data\\./,'').split('.').filter(Boolean);let c=root.stat_data??root;for(const p of parts){if(c==null||typeof c!=='object')return o?.defaults;c=c[p]}return c===undefined?o?.defaults:c};
+      window.getvar=(k,o)=>{const root=resolveVarScope(o)==='message'?snapshotVarsForMessage(o):(window.__ptVars||{});if(!k||k==='stat_data')return root.stat_data??root??o?.defaults;const parts=String(k).replace(/^stat_data\\./,'').split('.').filter(Boolean);let c=root.stat_data??root;for(const p of parts){if(c==null||typeof c!=='object')return o?.defaults;c=c[p]}return c===undefined?o?.defaults:c};
       window.insertOrAssignVariables=(patch,option)=>{rejectMessageWrite(option);Object.assign(window.__ptVars.stat_data||(window.__ptVars.stat_data={}),patch||{});askParent({type:'pi-tavern-vars',vars:window.__ptVars});return window.__ptVars};
       window.insertVariables=(patch,option)=>{rejectMessageWrite(option);const target=window.__ptVars.stat_data||(window.__ptVars.stat_data={});for(const[k,v]of Object.entries(patch||{})){if(!(k in target))target[k]=v}askParent({type:'pi-tavern-vars',vars:window.__ptVars});return window.__ptVars};
       window.deleteVariable=(key,option)=>{rejectMessageWrite(option);const target=window.__ptVars.stat_data||window.__ptVars;if(target&&typeof key==='string'){const parts=key.replace(/^stat_data\\./,'').split('.').filter(Boolean);let c=target;for(let i=0;i<parts.length-1;i++){if(c==null||typeof c!=='object')return window.__ptVars;c=c[parts[i]]}if(c&&parts.length)delete c[parts[parts.length-1]];askParent({type:'pi-tavern-vars',vars:window.__ptVars})}return window.__ptVars};
@@ -329,7 +349,7 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         get data(){return window.__ptVars},
         get variables(){return window.__ptVars},
         getMvuData:(option)=>{
-          if(option&&typeof option==='object'&&option.type==='message')return window.getVariables(option);
+          if(resolveVarScope(option)==='message')return snapshotVarsForMessage(option);
           return structuredClone(window.__ptVars||{stat_data:{}});
         },
         replaceMvuData:(nextData,option)=>{
@@ -340,8 +360,9 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         getMvuVariable:(p,o)=>window.getvar(p,o),
         getVariables:(option)=>window.getVariables(option),
         getCurrentMvuData:()=>window.getVariables({type:'message',message_id:window.getCurrentMessageId()}),
-        replaceCurrentMvuData:(nextData)=>window.Mvu.replaceMvuData(nextData,{type:'message',message_id:window.getCurrentMessageId()}),
+        replaceCurrentMvuData:(nextData)=>{rejectMessageWrite({type:'message'});return window.Mvu.replaceMvuData(nextData,{type:'message',message_id:window.getCurrentMessageId()})},
         parseMessage:async(text,oldData)=>{
+          rejectMessageWrite({type:'message'});
           const src=String(text??'');
           const m=new RegExp('<UpdateVariable>([\\\\s\\\\S]*?)<\\\\/UpdateVariable>','i').exec(src);
           if(!m)return false;

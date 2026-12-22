@@ -387,10 +387,102 @@ createApp({
 refresh();
 setTimeout(refresh, 60);
 eventOn(Mvu.events.VARIABLE_UPDATE_ENDED, () => refresh());
+window.__coffeeContractState = { events: 0 };
+eventOn('mag_variable_update_ended', () => __coffeeContractState.events++);
+eventOn(Mvu.events.VARIABLE_UPDATE_ENDED, () => __coffeeContractState.events++);
+const readProbe = fn => { try { return {ok:true, value:fn()}; } catch(e) { return {ok:false, error:String(e && e.message || e)}; } };
+const attempt = async fn => { try { await fn(); return 'NO_THROW'; } catch(e) { return String(e && e.message || e); } };
+async function contractReject(oldId) {
+  const before = structuredClone(getVariables());
+  const eventsBefore = __coffeeContractState.events;
+  let fnRan = 0;
+  const rejects = {};
+  const reject = async (name, fn) => { rejects[name] = await attempt(fn); };
+  const badData = {stat_data:{金币:999, 越权:'should-not-write'}};
+  const oldMsg = (getChatMessages(oldId) || [])[0] || {};
+  const updateOnce = v => { fnRan++; v.stat_data = Object.assign({}, v.stat_data, {金币:999}); return v; };
+  await reject('replaceScopeMessage', () => replaceVariables(structuredClone(badData), {scope:'message'}));
+  await reject('replaceMessageId', () => replaceVariables(structuredClone(badData), {message_id: oldId}));
+  await reject('replaceMessageTypeId', () => replaceVariables(structuredClone(badData), {type:'message', message_id: oldId}));
+  await reject('replaceMixedTypeMessageScopeChat', () => replaceVariables(structuredClone(badData), {type:'message', scope:'chat'}));
+  await reject('replaceMixedChatMessageId', () => replaceVariables(structuredClone(badData), {type:'chat', message_id: oldId}));
+  await reject('replaceMixedChatScopeMessageId', () => replaceVariables(structuredClone(badData), {scope:'chat', message_id: oldId}));
+  await reject('replaceUnknownType', () => replaceVariables(structuredClone(badData), {type:'bogus'}));
+  await reject('replaceSwipeId', () => replaceVariables(structuredClone(badData), {swipe_id:0}));
+  await reject('replaceMixedChatSwipeId', () => replaceVariables(structuredClone(badData), {type:'chat', swipe_id:0}));
+  await reject('insertOrAssignScopeMessage', () => insertOrAssignVariables({金币:999, 越权:'insert-assign'}, {scope:'message'}));
+  await reject('insertOrAssignMessageId', () => insertOrAssignVariables({金币:999}, {message_id: oldId}));
+  await reject('insertScopeMessage', () => insertVariables({越权插入:'insert'}, {scope:'message'}));
+  await reject('insertMessageId', () => insertVariables({越权插入:'insert'}, {message_id: oldId}));
+  await reject('deleteScopeMessage', () => deleteVariable('stat_data.金币', {scope:'message'}));
+  await reject('deleteMessageId', () => deleteVariable('stat_data.金币', {message_id: oldId}));
+  await reject('updateScopeMessage', () => updateVariablesWith(updateOnce, {scope:'message'}));
+  await reject('updateMessageId', () => updateVariablesWith(updateOnce, {message_id: oldId}));
+  await reject('updateMixedChatMessageId', () => updateVariablesWith(updateOnce, {type:'chat', message_id: oldId}));
+  await reject('updateUnknownType', () => updateVariablesWith(updateOnce, {type:'bogus'}));
+  await reject('mvuReplaceScopeMessage', () => Mvu.replaceMvuData(structuredClone(badData), {scope:'message'}));
+  await reject('mvuReplaceMessageId', () => Mvu.replaceMvuData(structuredClone(badData), {message_id: oldId}));
+  await reject('mvuReplaceMixed', () => Mvu.replaceMvuData(structuredClone(badData), {type:'message', scope:'chat'}));
+  await reject('mvuReplaceUnknown', () => Mvu.replaceMvuData(structuredClone(badData), {type:'bogus'}));
+  await reject('mvuReplaceSwipeId', () => Mvu.replaceMvuData(structuredClone(badData), {swipe_id:0}));
+  await reject('mvuReplaceCurrent', () => Mvu.replaceCurrentMvuData(structuredClone(badData)));
+  const updateText = s => '<Update' + 'Variable>' + s + '</Update' + 'Variable>';
+  await reject('mvuParseOldFloor', () => Mvu.parseMessage(oldMsg.message || '', oldMsg.data));
+  await reject('mvuParseOldDataCrafted', () => Mvu.parseMessage(updateText("_.set('stat_data.金币', 777);"), oldMsg.data));
+  await reject('mvuParseChatData', () => Mvu.parseMessage(updateText("_.set('stat_data.金币', 777);"), before));
+  await new Promise(r => setTimeout(r, 250));
+  const after = structuredClone(getVariables());
+  const reads = {
+    chat: readProbe(() => getVariables().stat_data.金币),
+    defaultMessage: readProbe(() => getVariables({type:'message'}).stat_data.金币),
+    scopeMessage: readProbe(() => getVariables({scope:'message'}).stat_data.金币),
+    idMessageOld: readProbe(() => getVariables({message_id: oldId}).stat_data.金币),
+    allScopeMessage: readProbe(() => getAllVariables({scope:'message'}).stat_data.金币),
+    allIdMessageOld: readProbe(() => getAllVariables({message_id: oldId}).stat_data.金币),
+    getvarScopeMessage: readProbe(() => getvar('stat_data.金币', {scope:'message'})),
+    getvarIdMessageOld: readProbe(() => getvar('stat_data.金币', {message_id: oldId})),
+    mvuScopeMessage: readProbe(() => Mvu.getMvuData({scope:'message'}).stat_data.金币),
+    mvuIdMessageOld: readProbe(() => Mvu.getMvuData({message_id: oldId}).stat_data.金币),
+    currentMessage: readProbe(() => Mvu.getCurrentMvuData().stat_data.金币),
+    mixedTypeMessageScopeChat: readProbe(() => getVariables({type:'message', scope:'chat'})),
+    mixedChatMessageId: readProbe(() => getVariables({type:'chat', message_id: oldId})),
+    mixedChatScopeMessageId: readProbe(() => getVariables({scope:'chat', message_id: oldId})),
+    mixedGetvar: readProbe(() => getvar('stat_data.金币', {type:'chat', message_id: oldId})),
+    mixedMvu: readProbe(() => Mvu.getMvuData({type:'chat', message_id: oldId})),
+    unknownType: readProbe(() => getVariables({type:'bogus'})),
+    unknownAll: readProbe(() => getAllVariables({type:'bogus'}))
+  };
+  const snapIsolated = readProbe(() => {
+    const snap = getVariables({message_id: oldId});
+    if (snap && snap.stat_data) snap.stat_data.金币 = 999;
+    return getVariables({message_id: oldId}).stat_data?.金币;
+  });
+  return {
+    rejects, fnRan, before, after, reads, snapIsolated,
+    eventsBefore, eventsAfter: __coffeeContractState.events,
+    oldSnapshotCoins: getChatMessages(oldId)[0]?.data?.stat_data?.金币
+  };
+}
+async function contractChat(oldId) {
+  const results = {};
+  const step = async (name, fn) => { try { results[name] = await fn(); } catch(e) { results[name] = 'ERR:' + String(e && e.message || e); } };
+  await step('replaceNoArg', async () => { const v = structuredClone(getVariables()); v.stat_data.契约标记 = 'no-arg'; await replaceVariables(v); return getVariables().stat_data.契约标记; });
+  await step('replaceChatOption', async () => { const v = structuredClone(getVariables()); v.stat_data.契约标记 = 'chat-option'; await replaceVariables(v, {type:'chat'}); return getVariables().stat_data.契约标记; });
+  await step('insertOrAssignChat', async () => { insertOrAssignVariables({契约新增:'assign'}, {type:'chat'}); await new Promise(r => setTimeout(r, 220)); return getVariables().stat_data.契约新增; });
+  await step('insertChat', async () => { insertVariables({仅插入:'insert'}, {scope:'chat'}); await new Promise(r => setTimeout(r, 220)); return getVariables().stat_data.仅插入; });
+  await step('deleteChat', async () => { deleteVariable('契约新增', {type:'chat'}); await new Promise(r => setTimeout(r, 220)); return ('契约新增' in getVariables().stat_data) ? 'PRESENT' : 'DELETED'; });
+  await step('mvuReplaceNoArg', async () => { const v = structuredClone(getVariables()); v.stat_data.契约标记 = 'mvu-noarg'; await Mvu.replaceMvuData(v); return getVariables().stat_data.契约标记; });
+  await step('mvuReplaceChatOption', async () => { const v = structuredClone(getVariables()); v.stat_data.契约标记 = 'mvu-chat'; await Mvu.replaceMvuData(v, {scope:'chat'}); return getVariables().stat_data.契约标记; });
+  await step('updateChat', async () => { await updateVariablesWith(v => { v.stat_data.契约更新 = 'ok'; return v; }, {type:'chat'}); return getVariables().stat_data.契约更新; });
+  await new Promise(r => setTimeout(r, 300));
+  return {results, snapshots:{old:getChatMessages(oldId)[0]?.data?.stat_data?.金币, latest:getVariables({type:'message'}).stat_data?.金币, chat:structuredClone(getVariables())}};
+}
 window.addEventListener('message', e => {
   if (e.data?.cmd === 'report') parent.postMessage({coffee:snapshot()}, '*');
   if (e.data?.cmd === 'zoom') document.querySelector(e.data.which === 'port' ? '#zoomPort' : '#zoomLand').click();
   if (e.data?.cmd === 'closeZoom') { document.querySelector('dialog[open]')?.close(); setTimeout(refresh, 40); }
+  if (e.data?.cmd === 'contractReject') contractReject(e.data.oldId).then(r => parent.postMessage({coffeeContract:r}, '*'));
+  if (e.data?.cmd === 'contractChat') contractChat(e.data.oldId).then(r => parent.postMessage({coffeeContract:r}, '*'));
 });
 </script></body></html>'''.replace('__LAND__', land_svg).replace('__PORT__', port_svg)
 
@@ -733,6 +825,71 @@ window.addEventListener('message', async e => {
     assert reopened[0]['inspectedText'] == reopened[-1]['inspectedText'] == '迟到写入完成'
     assert reopened[0]['floorIdText'] == str(min(status_turns))
     print('PASS reopen preserves message snapshots, live variables, two views and sleeping-panel wake')
+
+    # COMP-1: message/swipe scoped writes are rejected before local optimistic writes or parent posts,
+    # explicit reads share the same scope contract, and mixed/unknown scope is consistently refused.
+    detail_before_contract = api('sessions/detail?id=' + csid)
+    target_frame = "[...document.querySelectorAll('iframe.inline-iframe-embed[title=\"咖啡店状态栏\"]')].at(-1)"
+    browser.js("window.__coffeeContract = null; window.__coffeeContractListener = e => { if (e.data?.coffeeContract) window.__coffeeContract = e.data.coffeeContract; }; window.addEventListener('message', __coffeeContractListener); true")
+    browser.js(f"(() => {{ {target_frame}.contentWindow.postMessage({{cmd:'contractReject', oldId:{min(status_turns)}}}, '*'); return true; }})()")
+    browser.until("!!window.__coffeeContract", 'message scope rejection contract', 15)
+    contract = json.loads(browser.js("JSON.stringify(window.__coffeeContract)"))
+    expected_rejects = [
+        'replaceScopeMessage', 'replaceMessageId', 'replaceMessageTypeId',
+        'replaceMixedTypeMessageScopeChat', 'replaceMixedChatMessageId', 'replaceMixedChatScopeMessageId',
+        'replaceUnknownType', 'replaceSwipeId', 'replaceMixedChatSwipeId',
+        'insertOrAssignScopeMessage', 'insertOrAssignMessageId',
+        'insertScopeMessage', 'insertMessageId', 'deleteScopeMessage', 'deleteMessageId',
+        'updateScopeMessage', 'updateMessageId', 'updateMixedChatMessageId', 'updateUnknownType',
+        'mvuReplaceScopeMessage', 'mvuReplaceMessageId', 'mvuReplaceMixed', 'mvuReplaceUnknown', 'mvuReplaceSwipeId',
+        'mvuReplaceCurrent', 'mvuParseOldFloor', 'mvuParseOldDataCrafted', 'mvuParseChatData',
+    ]
+    for name in expected_rejects:
+        outcome = contract['rejects'].get(name)
+        assert outcome and outcome != 'NO_THROW', (name, outcome)
+        assert re.search('消息|只读|不支持', outcome), (name, outcome)
+    assert contract['fnRan'] == 0, contract['fnRan']
+    assert contract['eventsBefore'] == contract['eventsAfter'], ('rejected writes emitted variable events', contract['eventsBefore'], contract['eventsAfter'])
+    assert contract['before'] == contract['after'], ('rejected write mutated local optimistic vars', contract['before'], contract['after'])
+    assert contract['snapIsolated'] == {'ok': True, 'value': 118}, contract['snapIsolated']
+    assert contract['oldSnapshotCoins'] == 118, contract['oldSnapshotCoins']
+    read_expected = {
+        'chat': 205, 'defaultMessage': 136, 'scopeMessage': 136, 'idMessageOld': 118,
+        'allScopeMessage': 136, 'allIdMessageOld': 118, 'getvarScopeMessage': 136,
+        'getvarIdMessageOld': 118, 'mvuScopeMessage': 136, 'mvuIdMessageOld': 118,
+        'currentMessage': 136,
+    }
+    for name, expected in read_expected.items():
+        got = contract['reads'].get(name)
+        assert got == {'ok': True, 'value': expected}, (name, got, expected)
+    for name in ('mixedTypeMessageScopeChat', 'mixedChatMessageId', 'mixedChatScopeMessageId', 'mixedGetvar', 'mixedMvu', 'unknownType', 'unknownAll'):
+        got = contract['reads'].get(name)
+        assert got and got.get('ok') is False and re.search('作用域|不支持', got.get('error', '')), (name, got)
+    time.sleep(.3)
+    detail_after_reject = api('sessions/detail?id=' + csid)
+    assert detail_after_reject['session']['varsJson'] == detail_before_contract['session']['varsJson'], 'rejected message writes changed persisted chat vars'
+    assert detail_after_reject['turns'] == detail_before_contract['turns'], 'rejected message writes changed persisted turns or snapshots'
+    print('PASS message-scope writes rejected before local or persisted changes; reads and mixed/unknown scope consistent')
+
+    # No-arg and explicit chat scope keep their existing write behavior without touching floor snapshots.
+    browser.js("window.__coffeeContract = null; true")
+    browser.js(f"(() => {{ {target_frame}.contentWindow.postMessage({{cmd:'contractChat', oldId:{min(status_turns)}}}, '*'); return true; }})()")
+    browser.until("!!window.__coffeeContract", 'valid chat write contract', 15)
+    chat_contract = json.loads(browser.js("JSON.stringify(window.__coffeeContract)"))
+    assert chat_contract['results'] == {
+        'replaceNoArg': 'no-arg', 'replaceChatOption': 'chat-option',
+        'insertOrAssignChat': 'assign', 'insertChat': 'insert', 'deleteChat': 'DELETED',
+        'mvuReplaceNoArg': 'mvu-noarg', 'mvuReplaceChatOption': 'mvu-chat', 'updateChat': 'ok',
+    }, chat_contract['results']
+    assert chat_contract['snapshots']['old'] == 118 and chat_contract['snapshots']['latest'] == 136, chat_contract['snapshots']
+    def chat_contract_saved():
+        st = json.loads(api('sessions/detail?id=' + csid)['session']['varsJson']).get('stat_data', {})
+        return (st.get('契约标记') == 'mvu-chat' and st.get('契约更新') == 'ok' and st.get('仅插入') == 'insert'
+                and '契约新增' not in st and st.get('金币') == 205 and st.get('巡检') == '迟到写入完成')
+    wait(chat_contract_saved, 'valid chat writes persisted')
+    detail_after_chat = api('sessions/detail?id=' + csid)
+    assert detail_after_chat['turns'] == detail_before_contract['turns'], 'valid chat writes changed historical message snapshots'
+    print('PASS no-arg and explicit chat-scope writes keep existing behavior without mutating message snapshots')
 
 
 def main():
