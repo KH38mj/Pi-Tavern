@@ -3,6 +3,7 @@ import { setupUIHost } from './ui-host.js';
 import { createWorkspaceUI } from './ui-actions.js';
 import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
 import { makeBridge } from './sandbox-bridge.js';
+import { BRIDGE_UNTRUSTED_ALLOWED, isTrustedBridgePolicy, bridgeLlmCapability, bridgeIngressAllowed } from './bridge-policy.js';
 import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list.js';
 
 (() => {
@@ -3179,10 +3180,6 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       }
     }
     let autoTriggerTimer = 0;
-    const BRIDGE_UNTRUSTED_ALLOWED = new Set([
-      'pi-tavern-vars', 'pi-tavern-stop', 'pi-tavern-toast', 'pi-tavern-storage',
-      'pi-tavern-relay-event', 'pi-tavern-inline-height', 'pi-tavern-pointermove'
-    ]);
     const bridgeDenyNotice = new Set();
     const bridgeRateState = new Map();
     window.__ptBridgeAudit = window.__ptBridgeAudit || [];
@@ -3208,9 +3205,9 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
           try { e.source.postMessage({ type: 'pi-tavern-ack', reqId: d.reqId, result: result ?? true }, '*'); } catch {}
         }
       };
-      const bridgePolicy = settings?.cardScriptPolicy === 'trusted' ? 'trusted' : 'sandboxed';
+      const bridgePolicy = isTrustedBridgePolicy(settings) ? 'trusted' : 'sandboxed';
       const frameRole = sourceFrame === hostFrame ? 'script-host' : (sourceFrame === dock ? 'canvas-frame' : 'inline-frame');
-      const denyBridge = (capability, detail = '') => {
+      const recordDeny = (capability, detail = '') => {
         const entry = { time: Date.now(), sessionId: reqSessionId, role: frameRole, type: String(d?.type || ''), capability, detail };
         window.__ptBridgeAudit.push(entry);
         if (window.__ptBridgeAudit.length > 300) window.__ptBridgeAudit.shift();
@@ -3220,6 +3217,9 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
           bridgeDenyNotice.add(noticeKey);
           showToast(`卡片脚本沙箱已拦截越权操作：${capability}`);
         }
+      };
+      const denyBridge = (capability, detail = '') => {
+        recordDeny(capability, detail);
         ack({ ok: false, blocked: true, capability });
       };
       const tooLarge = (value, maxBytes, capability) => {
@@ -3234,10 +3234,17 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         return;
       }
       if (bridgePolicy === 'sandboxed') {
-        const generationType = d?.type === 'pi-tavern-send' || d?.type === 'pi-tavern-trigger' || d?.type === 'pi-tavern-generate-raw';
-        const slashGenerates = d?.type === 'pi-tavern-slash' && /^\/(?:trigger|continue|send|sendas)(?:\s|$)/i.test(String(d.cmd || '').trim());
-        if ((generationType || slashGenerates) && !bridgeRateAllow('llm', 8, 60000)) {
-          denyBridge('llm_rate_limit', d?.type);
+        const llmCapability = bridgeLlmCapability(d?.type, d?.cmd);
+        if (llmCapability) {
+          if (!bridgeRateAllow('llm', 8, 60000)) {
+            denyBridge('llm_rate_limit', d?.type);
+            return;
+          }
+          denyBridge(llmCapability, 'policy:sandboxed');
+          return;
+        }
+        if (!bridgeIngressAllowed(bridgePolicy, frameRole, d?.type)) {
+          denyBridge('bridge.' + String(d?.type || 'unknown').replace(/^pi-tavern-/, ''), 'role:' + frameRole);
           return;
         }
       }
@@ -3350,9 +3357,20 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
           ack(true);
           if (addedUser) {
             clearTimeout(autoTriggerTimer);
-            autoTriggerTimer = setTimeout(() => {
-              if (stillCurrent() && !sending) run(() => stillCurrent() && send('', false, false, true));
-            }, 400);
+            if (!isTrustedBridgePolicy(settings)) {
+              recordDeny('llm.implicit_trigger', 'policy:sandboxed');
+            } else if (!frameIsCurrent(sourceFrame)) {
+              recordDeny('llm.implicit_trigger', 'stale-frame');
+            } else {
+              autoTriggerTimer = setTimeout(() => {
+                if (!isTrustedBridgePolicy(settings)) {
+                  recordDeny('llm.implicit_trigger', 'policy:sandboxed');
+                  return;
+                }
+                if (!stillCurrent() || !frameIsCurrent(sourceFrame)) return;
+                if (!sending) run(() => stillCurrent() && send('', false, false, true));
+              }, 400);
+            }
           }
         });
         return;
