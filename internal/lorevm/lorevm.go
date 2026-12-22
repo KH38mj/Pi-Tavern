@@ -669,11 +669,52 @@ func (ec *EvalContext) Eval(content string) string {
 				c.stat_data = c.variables.stat_data;
 			}
 
+			const MESSAGE_SCOPE_READONLY_ERROR = '消息和候选的历史变量只读，不能直接修改剧情快照。';
+			function normalizeScope(v) {
+				return typeof v === 'string' ? v.trim().toLowerCase() : '';
+			}
+			function isMessageScope(n) {
+				return n === 'message' || n === 'swipe' || n === 'candidate';
+			}
 			function resolveScopeRoot(opts) {
-				const scope = (opts && typeof opts === 'object' && opts.scope) ? opts.scope : 'local';
+				let raw = 'local';
+				if (typeof opts === 'string') {
+					raw = opts;
+				} else if (opts && typeof opts === 'object') {
+					const explicit = opts.scope !== undefined && opts.scope !== null && opts.scope !== '' ? opts.scope : opts.type;
+					if (explicit !== undefined && explicit !== null && explicit !== '') raw = explicit;
+				}
+				const scope = normalizeScope(raw);
 				if (scope === 'global') return c.global_variables;
 				if (scope === 'cache') return c.define;
 				return c.variables;
+			}
+
+			// Message/candidate variables are historical read-only snapshots until a
+			// per-message store exists. Reject unknown/message write options before any
+			// read-modify-write so array, object, addvar/insvar and alias paths cannot
+			// leak or partially mutate chat vars. Reads stay unchanged.
+			function rejectUnsupportedWriteScope(opts) {
+				if (opts === undefined || opts === null) return;
+				if (typeof opts === 'string') {
+					const n = normalizeScope(opts);
+					if (isMessageScope(n)) throw new Error(MESSAGE_SCOPE_READONLY_ERROR);
+					if (n === 'local' || n === 'chat' || n === 'global' || n === 'cache') return;
+					throw new Error('变量作用域无效或不支持: ' + opts);
+				}
+				if (typeof opts !== 'object') return;
+				for (const key of ['scope', 'type']) {
+					if (!(key in opts)) continue;
+					const v = opts[key];
+					if (v === undefined || v === null || v === '') continue;
+					const n = normalizeScope(v);
+					if (isMessageScope(n)) throw new Error(MESSAGE_SCOPE_READONLY_ERROR);
+					if (n === 'local' || n === 'chat' || n === 'global' || n === 'cache') continue;
+					throw new Error('变量作用域无效或不支持: ' + String(v));
+				}
+				for (const key of ['message_id', 'messageId', 'turn_id', 'turnId', 'swipe_id', 'swipeId', 'swipe_index', 'swipeIndex', 'candidate_id', 'candidateId']) {
+					if (opts[key] !== undefined && opts[key] !== null) throw new Error(MESSAGE_SCOPE_READONLY_ERROR);
+				}
 			}
 
 			c.getvar = function(path, opts) {
@@ -687,6 +728,7 @@ func (ec *EvalContext) Eval(content string) string {
 				return val === undefined ? def : val;
 			};
 			c.setvar = function(path, val, opts) {
+				rejectUnsupportedWriteScope(opts);
 				const root = resolveScopeRoot(opts);
 				_.set(root, path, val);
 				c.__hostMarkVarsDirty();
@@ -694,22 +736,26 @@ func (ec *EvalContext) Eval(content string) string {
 				return '';
 			};
 			c.delvar = function(path, opts) {
+				rejectUnsupportedWriteScope(opts);
 				const root = resolveScopeRoot(opts);
 				_.unset(root, path);
 				c.__hostMarkVarsDirty();
 				return '';
 			};
 			c.incvar = function(path, opts) {
+				rejectUnsupportedWriteScope(opts);
 				const cur = Number(c.getvar(path, opts) || 0) + 1;
 				c.setvar(path, cur, opts);
 				return cur;
 			};
 			c.decvar = function(path, opts) {
+				rejectUnsupportedWriteScope(opts);
 				const cur = Number(c.getvar(path, opts) || 0) - 1;
 				c.setvar(path, cur, opts);
 				return cur;
 			};
 			c.addvar = function(path, delta, opts) {
+				rejectUnsupportedWriteScope(opts);
 				const prev = c.getvar(path, opts);
 				let next;
 				if ((prev === undefined || typeof prev === 'number' || !isNaN(Number(prev))) && !isNaN(Number(delta))) {
@@ -725,6 +771,7 @@ func (ec *EvalContext) Eval(content string) string {
 				return '';
 			};
 			c.insvar = function(path, keyOrVal, val, opts) {
+				rejectUnsupportedWriteScope(opts);
 				const target = c.getvar(path, opts);
 				if (Array.isArray(target)) {
 					target.push(keyOrVal);
