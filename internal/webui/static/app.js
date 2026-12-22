@@ -2670,7 +2670,8 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       $('cfgKeyHint').textContent = settings.hasApiKey ? '（已存密钥）' : '（未设密钥）';
       $('cfgTemperature').value = settings.temperature ?? 0.85;
       $('cfgUserName').value = settings.userName || 'Player';
-      if ($('cfgThinkingLevel')) $('cfgThinkingLevel').value = settings.thinkingLevel || '';
+      $('cfgThinkingLevel').value = settings.thinkingLevel || '';
+      chatThinking.value = thinkingOverride ?? settings.thinkingLevel ?? '';
       $('cfgUserPersona').value = settings.userPersona || '';
       $('cfgStylePrompt').value = settings.stylePrompt || '';
       $('cfgZhuyinCodec').checked = !!settings.enableZhuyinCodec;
@@ -2678,6 +2679,13 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       rules = compile(mergedDisplayRegexScripts());
       renderMemoryPanel();
     }
+    const chatThinking = $('chatThinking');
+    for (const opt of $('cfgThinkingLevel').options) {
+      const label = opt.value ? opt.textContent.split(' · ')[0] : '默认';
+      chatThinking.add(new Option(`思考 · ${label}`, opt.value));
+    }
+    let thinkingOverride;
+    chatThinking.addEventListener('change', () => { thinkingOverride = chatThinking.value; });
     function snapshotChatModelSelect() {
       const sel = $('modelSelect');
       if (!sel) return;
@@ -2770,6 +2778,8 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       const res = await api('settings', payload);
       if (saveSeq !== settingsFetchSeq) return;
       settings = res.settings;
+      thinkingOverride = undefined;
+      chatThinking.value = settings.thinkingLevel || '';
       effectiveRuntimeMode = res.effectiveRuntimeMode || payload.runtimeMode;
       selectedRuntimeMode = effectiveRuntimeMode;
       settingsDraftModelsSource = settings.modelsSource || '';
@@ -2902,6 +2912,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
             sessionId: id,
             content: (regenerate || triggerExisting) ? '' : text,
             model,
+            thinkingLevel: thinkingOverride,
             regenerate,
             images: attachedImages.map(im => ({ dataUrl: im.dataUrl, mimeType: im.mimeType, name: im.name }))
           }),

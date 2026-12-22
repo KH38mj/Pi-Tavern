@@ -76,6 +76,7 @@ class Upstream(http.server.BaseHTTPRequestHandler):
                 request_json = {}
             with self.lock:
                 Upstream.records.setdefault(endpoint + '_chat_models', []).append(request_json.get('model'))
+                Upstream.records.setdefault('efforts', []).append(request_json.get('reasoning_effort', 'omitted'))
             if request_json.get('stream'):
                 self.send_response(200)
                 self.send_header('Content-Type', 'text/event-stream')
@@ -261,6 +262,28 @@ def launch_browser(edge, profile):
     return proc, browser
 
 
+def check_thinking(app, browser):
+    # Exercise a namespaced alias on the same running process, including the
+    # explicit switch back to provider defaults despite a saved preference.
+    open_settings(browser)
+    set_value(browser, '#cfgThinkingLevel', 'xhigh')
+    save_settings(browser)
+    browser.until("chatThinking.value==='xhigh'", 'saved level in composer')
+    for level, expected in [('xhigh', 'xhigh'), ('low', 'low'), ('high', 'high'), ('off', 'none'),
+                            ('minimal', 'minimal'), ('medium', 'medium'), ('max', 'max'), ('', 'omitted')]:
+        if level != 'xhigh':
+            set_value(browser, '#chatThinking', level)
+        count = len(Upstream.records['efforts'])
+        send_message(browser, 'effort ' + expected, 'A_REPLY_OK')
+        wait(lambda: len(Upstream.records['efforts']) > count, 'new request sent')
+        browser.until("btnSend.textContent.includes('发送') && !btnSend.disabled", 'thinking turn complete', 30)
+        assert Upstream.records['efforts'][count:] == [expected], Upstream.records['efforts']
+    assert app.api('settings')['settings']['thinkingLevel'] == 'xhigh'
+    browser.call('Page.reload')
+    browser.until("document.querySelector('#chatThinking')?.value==='xhigh'", 'restored saved level after reload')
+    print('PASS thinking controls, upstream effort, reset and reload')
+
+
 def run_direct(app, browser, upstream_url):
     app.api('sessions', {'cardId': '__scratch__', 'title': 'Credential Scope', 'ephemeral': False})
     gate_id = install_delivery_gate(browser, '/api/pi/models')
@@ -288,6 +311,7 @@ def run_direct(app, browser, upstream_url):
     send_message(browser, 'direct A', 'A_REPLY_OK')
     assert Upstream.records['a_chat'][-1] == 'Bearer SYNTH-A'
     assert Upstream.records['a_chat_models'][-1] == 'team-qa/model-a', Upstream.records['a_chat_models']
+    check_thinking(app, browser)
     open_settings(browser)
     time.sleep(.3)
     assert browser.js("document.querySelector('#cfgApiKey').value") == ''
@@ -384,6 +408,7 @@ def run_pi(app, browser, upstream_url):
     assert Upstream.records['a_chat_models'][-1] == 'team-qa/model-a', Upstream.records['a_chat_models']
     managed_resave = (app.root / 'data' / 'pi' / 'models.json').read_text(encoding='utf-8')
     assert 'tavern/team-qa' not in managed_resave and 'tavern/z-other/ns' not in managed_resave, managed_resave
+    check_thinking(app, browser)
     # Fetching B models is an unsaved draft: Escape/overlay close must not alter chat model/mode.
     open_settings(browser)
     time.sleep(.3)

@@ -103,7 +103,7 @@ func TestBundledPiGeminiPresetSamplingPayload(t *testing.T) {
 
 	settings := store.AppSettings{
 		RuntimeMode: "direct", ProviderType: "gemini", BaseURL: srv.URL + "/v1beta", APIKey: "fixture-key",
-		DefaultModel: "gemini-qa", UserName: "玩家", Temperature: 0.7, ActivePresetName: preset.Name,
+		DefaultModel: "gemini-qa", ThinkingLevel: "high", UserName: "玩家", Temperature: 0.7, ActivePresetName: preset.Name,
 	}
 	if _, err := st.SaveSettings(ctx, settings); err != nil {
 		t.Fatalf("SaveSettings direct: %v", err)
@@ -180,6 +180,9 @@ func TestBundledPiGeminiPresetSamplingPayload(t *testing.T) {
 			if !ok || got != want {
 				t.Fatalf("%s generationConfig.%s=%v want %v (gen=%v)", label, key, gen[key], want, gen)
 			}
+		}
+		if thinking, _ := gen["thinkingConfig"].(map[string]any); thinking["thinkingLevel"] != "HIGH" || body["reasoning_effort"] != nil {
+			t.Errorf("%s missing or misplaced thinking level: %v", label, thinking)
 		}
 		checkNum("temperature", 0.35)
 		checkNum("topP", 0.82)

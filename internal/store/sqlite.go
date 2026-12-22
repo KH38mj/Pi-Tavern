@@ -15,6 +15,7 @@ import (
 	"unicode"
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
+	"github.com/pi-tavern/pi-tavern/internal/thinking"
 	_ "modernc.org/sqlite"
 )
 
@@ -675,7 +676,7 @@ type AppSettings struct {
 	UserPersona          string               `json:"userPersona"`
 	StylePrompt          string               `json:"stylePrompt"`
 	ActivePresetName     string               `json:"activePresetName"`
-	ThinkingLevel        string               `json:"thinkingLevel,omitempty"` // "" | "off" | "minimal" | "low" | "medium" | "high"
+	ThinkingLevel        string               `json:"thinkingLevel,omitempty"` // See thinking.Valid; empty uses the provider default.
 	EnableZhuyinCodec    bool                 `json:"enableZhuyinCodec"`
 	CardScriptPolicy     string               `json:"cardScriptPolicy,omitempty"` // "sandboxed" (default) | "trusted"
 	Temperature          float64              `json:"temperature"`
@@ -826,10 +827,8 @@ func (s *Store) SaveSettings(ctx context.Context, next AppSettings) (AppSettings
 		next.RuntimeSource = ""
 		next.RuntimePolicyVersion = 0
 	}
-	switch strings.ToLower(strings.TrimSpace(next.ThinkingLevel)) {
-	case "off", "minimal", "low", "medium", "high":
-		next.ThinkingLevel = strings.ToLower(strings.TrimSpace(next.ThinkingLevel))
-	default:
+	next.ThinkingLevel = strings.ToLower(strings.TrimSpace(next.ThinkingLevel))
+	if !thinking.Valid(next.ThinkingLevel) {
 		next.ThinkingLevel = ""
 	}
 	if next.ProviderType == "" {

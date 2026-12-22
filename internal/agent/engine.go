@@ -23,6 +23,7 @@ import (
 	"github.com/pi-tavern/pi-tavern/internal/macros"
 	"github.com/pi-tavern/pi-tavern/internal/pirpc"
 	"github.com/pi-tavern/pi-tavern/internal/store"
+	"github.com/pi-tavern/pi-tavern/internal/thinking"
 	"github.com/pi-tavern/pi-tavern/internal/worldinfo"
 )
 
@@ -289,6 +290,12 @@ var statusPlaceholderPattern = regexp.MustCompile(`(?i)<StatusPlaceHolderImpl\s*
 
 // RunTurn executes a full Agent turn (up to 4 tool hops + streaming prose) and saves/swipes the final assistant Turn.
 func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride string, regenerate bool, emit func(StreamEvent)) error {
+	return e.RunTurnWithThinking(ctx, sessionID, modelOverride, regenerate, nil, emit)
+}
+
+// RunTurnWithThinking applies a window-local override without mutating settings.
+// A nil override uses the saved level; an explicit empty level uses provider defaults.
+func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, modelOverride string, regenerate bool, level *string, emit func(StreamEvent)) error {
 	sess, err := e.store.GetSession(ctx, sessionID)
 	if err != nil {
 		return fmt.Errorf("加载会话失败: %w", err)
@@ -319,6 +326,12 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 	cfg, err := e.store.GetSettings(ctx, true)
 	if err != nil {
 		return fmt.Errorf("读取设置失败: %w", err)
+	}
+	if level != nil {
+		if !thinking.Valid(*level) {
+			return errors.New("未知的思考强度")
+		}
+		cfg.ThinkingLevel = *level
 	}
 	// 1. Resolve session-bound or default User Persona (overrides cfg.UserName & cfg.UserPersona cleanly)
 	effUserName, effPersonaDesc, _, _ := e.store.ResolveEffectivePersona(ctx, sess, cfg)
@@ -1590,6 +1603,7 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 		}
 		res, pErr := e.piClient.RunTurn(ctx, pirpc.TurnRequest{
 			Model:           model,
+			ThinkingLevel:   cfg.ThinkingLevel,
 			UserMessage:     userText,
 			SystemPrompt:    sysText,
 			HistoryMessages: hist,
@@ -1990,7 +2004,9 @@ func (e *Engine) streamOpenAIOnce(
 		payload["tools"] = append(openAIToolDefs(), extraTools...)
 	}
 	applyPresetSamplingOpenAI(payload, cfg.Sampling, false)
-	applyOpenAIThinkingLevel(payload, model, cfg.ThinkingLevel)
+	if effort := thinking.Effort(model, cfg.ThinkingLevel); effort != "" {
+		payload["reasoning_effort"] = effort
+	}
 
 	rawBody, _ := json.Marshal(payload)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(rawBody))
@@ -2292,7 +2308,11 @@ func (e *Engine) streamGeminiOnce(
 		"temperature": cfg.Temperature,
 	}
 	applyPresetSamplingGemini(genCfg, cfg.Sampling)
-	applyGeminiThinkingConfig(genCfg, model, cfg.ThinkingLevel)
+	if config, err := thinking.Gemini(model, cfg.ThinkingLevel); err != nil {
+		return nil, 0, 0, err
+	} else if config != nil {
+		genCfg["thinkingConfig"] = config
+	}
 	payload := map[string]any{
 		"contents":         contents,
 		"generationConfig": genCfg,
@@ -2520,6 +2540,9 @@ func (e *Engine) streamOpenAIResponsesOnce(
 	}
 
 	applyPresetSamplingOpenAI(payload, cfg.Sampling, true)
+	if effort := thinking.Effort(model, cfg.ThinkingLevel); effort != "" {
+		payload["reasoning"] = map[string]any{"effort": effort}
+	}
 	rawBody, _ := json.Marshal(payload)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(rawBody))
 	if err != nil {
@@ -2791,68 +2814,4 @@ func applyPresetPostEntries(
 		return out
 	}
 	return append(msgs, prefillMsgs...)
-}
-
-func applyOpenAIThinkingLevel(payload map[string]any, model, level string) {
-	lv := strings.ToLower(strings.TrimSpace(level))
-	if lv == "" {
-		return
-	}
-	m := strings.ToLower(strings.TrimSpace(model))
-	isReasoning := strings.Contains(m, "gemini-3") ||
-		strings.Contains(m, "gemini-4") ||
-		strings.Contains(m, "o1") ||
-		strings.Contains(m, "o3") ||
-		strings.Contains(m, "o4") ||
-		strings.Contains(m, "gpt-5")
-	if !isReasoning {
-		return
-	}
-	switch lv {
-	case "off", "minimal", "low":
-		payload["reasoning_effort"] = "low"
-	case "medium", "high":
-		payload["reasoning_effort"] = lv
-	}
-}
-
-func applyGeminiThinkingConfig(genCfg map[string]any, model, level string) {
-	lv := strings.ToLower(strings.TrimSpace(level))
-	if lv == "" {
-		return
-	}
-	m := strings.ToLower(strings.TrimSpace(model))
-	if strings.Contains(m, "gemini-2.5") {
-		switch lv {
-		case "off", "minimal", "low":
-			genCfg["thinkingConfig"] = map[string]any{"thinkingBudget": 0}
-		case "medium":
-			genCfg["thinkingConfig"] = map[string]any{"thinkingBudget": 1024}
-		case "high":
-			genCfg["thinkingConfig"] = map[string]any{"thinkingBudget": 8192}
-		}
-		return
-	}
-	supportsMinimal := strings.Contains(m, "neon") || strings.Contains(m, "carbon") || strings.Contains(m, "argon")
-	var gLevel string
-	switch lv {
-	case "off", "minimal":
-		if supportsMinimal {
-			gLevel = "MINIMAL"
-		} else {
-			gLevel = "LOW"
-		}
-	case "low":
-		gLevel = "LOW"
-	case "medium":
-		gLevel = "MEDIUM"
-	case "high":
-		gLevel = "HIGH"
-	}
-	if gLevel != "" {
-		genCfg["thinkingConfig"] = map[string]any{
-			"thinkingLevel":   gLevel,
-			"includeThoughts": false,
-		}
-	}
 }

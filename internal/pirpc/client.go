@@ -42,14 +42,16 @@ type HistoryMsg struct {
 // must reach the actual upstream request made by an isolated Pi runtime.
 // Pointers preserve whether a field was explicitly configured.
 type ProviderParams struct {
-	Temperature      *float64 `json:"temperature,omitempty"`
-	TopP             *float64 `json:"top_p,omitempty"`
-	TopK             *int     `json:"top_k,omitempty"`
-	FrequencyPenalty *float64 `json:"frequency_penalty,omitempty"`
-	PresencePenalty  *float64 `json:"presence_penalty,omitempty"`
-	MaxTokens        *int     `json:"max_tokens,omitempty"`
-	Stop             []string `json:"stop,omitempty"`
-	Seed             *int64   `json:"seed,omitempty"`
+	ReasoningEffort  string         `json:"reasoningEffort,omitempty"`
+	ThinkingConfig   map[string]any `json:"thinkingConfig,omitempty"`
+	Temperature      *float64       `json:"temperature,omitempty"`
+	TopP             *float64       `json:"top_p,omitempty"`
+	TopK             *int           `json:"top_k,omitempty"`
+	FrequencyPenalty *float64       `json:"frequency_penalty,omitempty"`
+	PresencePenalty  *float64       `json:"presence_penalty,omitempty"`
+	MaxTokens        *int           `json:"max_tokens,omitempty"`
+	Stop             []string       `json:"stop,omitempty"`
+	Seed             *int64         `json:"seed,omitempty"`
 }
 
 // ImageContent matches `@earendil-works/pi-ai` ImageContent wire format for multimodal prompts & history.
@@ -1763,25 +1765,23 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 			activeModel = resolved
 		}
 	}
-	if tl := strings.ToLower(strings.TrimSpace(req.ThinkingLevel)); tl != "" {
-		_, _ = c.sendCmd(ctx, map[string]any{
-			"type":  "set_thinking_level",
-			"level": tl,
-		})
-	}
-
-	// 3. Arm bridge turn context & streaming listeners
-	settledCh := make(chan struct{})
-	st := &runStreamState{}
-	// Sampling controls are only injected into the isolated bundled runtime;
-	// an explicit external Pi keeps whatever configuration its owner chose.
+	// 3. Bind controls to this turn only. Never inject parameters into external Pi.
 	providerParams := req.ProviderParams
-	if providerParams != nil {
-		src, sErr := c.resolveSource()
-		if sErr != nil || !src.Isolated {
+	if providerParams != nil || req.ThinkingLevel != "" {
+		src, err := c.resolveSource()
+		if err != nil {
+			return TurnResult{}, err
+		}
+		if !src.Isolated {
 			providerParams = nil
 		}
+		providerParams, err = c.configureThinking(ctx, req.ThinkingLevel, src.Isolated, providerParams)
+		if err != nil {
+			return TurnResult{}, err
+		}
 	}
+	settledCh := make(chan struct{})
+	st := &runStreamState{}
 
 	c.turnMu.Lock()
 	c.turnGen++

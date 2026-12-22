@@ -247,6 +247,7 @@
             <option value="gpt-6.2-sol">gpt-6.2-sol</option>
             <option value="claude-fable-5.1">claude-fable-5.1</option>
           </select>
+          <select id="chatThinking" aria-label="聊天思考强度" title="思考强度只在当前窗口生效。要长期使用，请在模型设置中保存。"></select>
           <span id="cacheStatusBadge" role="status">未缓存</span>
           <button id="btnSend" type="submit">
             <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-send"/></svg>
@@ -556,14 +557,18 @@
             <input id="cfgUserName" type="text" placeholder="Player">
           </label>
           <label class="field-item">
-            <span>思考档位压制 (Thinking Level)</span>
+            <span>默认思考强度</span>
             <select id="cfgThinkingLevel">
-              <option value="">跟随模型/网关默认</option>
-              <option value="minimal">极低 Minimal（无网关直连压自审推荐）</option>
-              <option value="low">低 Low（兼容 Gemini 3.8F / 4H）</option>
-              <option value="medium">中 Medium</option>
-              <option value="high">高 High</option>
+              <option value="">模型默认</option>
+              <option value="off">关闭</option>
+              <option value="minimal">极低 · minimal</option>
+              <option value="low">低 · low</option>
+              <option value="medium">中 · medium</option>
+              <option value="high">高 · high</option>
+              <option value="xhigh">极高 · xhigh</option>
+              <option value="max">最大 · max</option>
             </select>
+            <small>支持的档位因模型而异。若请求被拒绝，请选「模型默认」。</small>
           </label>
           <label class="field-item field-checkbox field-wide">
             <input id="cfgZhuyinCodec" type="checkbox">

@@ -771,13 +771,26 @@ body {
   outline-offset: -2px;
 }
 
+#chatThinking {
+  flex: none;
+  width: auto;
+  background: var(--rail);
+  font-size: 0.75rem;
+}
+
 #modelSelect {
+  min-width: 0;
+  width: auto;
+  text-overflow: ellipsis;
   max-width: min(100%, 192px);
   background: var(--rail);
   font-size: 0.75rem;
 }
 
 #cacheStatusBadge {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
@@ -1833,6 +1846,7 @@ body {
 
 .composer-toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;

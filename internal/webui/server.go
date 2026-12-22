@@ -26,6 +26,7 @@ import (
 	"github.com/pi-tavern/pi-tavern/internal/macros"
 	"github.com/pi-tavern/pi-tavern/internal/pirpc"
 	"github.com/pi-tavern/pi-tavern/internal/store"
+	"github.com/pi-tavern/pi-tavern/internal/thinking"
 )
 
 //go:embed static/*
@@ -808,11 +809,12 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 	// Real-time SSE Agent Streaming + Tool Execution Loop (card_lore / update_vars / memory_store + Multimodal Images)
 	mux.HandleFunc("POST /api/chat/stream", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			SessionID  string `json:"sessionId"`
-			Content    string `json:"content"`
-			Model      string `json:"model"`
-			Regenerate bool   `json:"regenerate"`
-			Images     []struct {
+			SessionID     string  `json:"sessionId"`
+			Content       string  `json:"content"`
+			Model         string  `json:"model"`
+			Regenerate    bool    `json:"regenerate"`
+			ThinkingLevel *string `json:"thinkingLevel"`
+			Images        []struct {
 				DataURL  string `json:"dataUrl"`
 				Data     string `json:"data"`
 				MimeType string `json:"mimeType"`
@@ -824,6 +826,10 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			return
 		}
 
+		if req.ThinkingLevel != nil && !thinking.Valid(*req.ThinkingLevel) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "未知的思考强度"})
+			return
+		}
 		var parsedImgs []store.MediaAttachment
 		for _, rawIm := range req.Images {
 			src := strings.TrimSpace(rawIm.DataURL)
@@ -880,7 +886,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			stream.send(map[string]any{"type": "user_turn", "turn": userTurn})
 		}
 
-		err := eng.RunTurn(r.Context(), req.SessionID, req.Model, req.Regenerate, func(ev agent.StreamEvent) {
+		err := eng.RunTurnWithThinking(r.Context(), req.SessionID, req.Model, req.Regenerate, req.ThinkingLevel, func(ev agent.StreamEvent) {
 			stream.send(ev)
 		})
 		if err != nil {

@@ -19,6 +19,8 @@ interface BridgeTurnContext {
 	hasRecall: boolean;
 	hasPresetTools: boolean;
 	providerParams?: {
+        reasoningEffort?: string;
+        thinkingConfig?: Record<string, unknown>;
 		temperature?: number;
 		top_p?: number;
 		top_k?: number;
@@ -188,6 +190,7 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 			let cfg = payload.config && typeof payload.config === "object" ? payload.config : null;
 			if (!cfg && payload.generationConfig && typeof payload.generationConfig === "object") cfg = payload.generationConfig;
 			if (!cfg) return payload;
+			if (params.thinkingConfig) cfg.thinkingConfig = params.thinkingConfig;
 			if (isNum(params.temperature)) cfg.temperature = params.temperature;
 			if (isNum(params.top_p)) cfg.topP = params.top_p;
 			if (isNum(params.top_k) && params.top_k > 0) cfg.topK = params.top_k;
@@ -197,6 +200,13 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 			if (Array.isArray(params.stop) && params.stop.length > 0) cfg.stopSequences = params.stop.slice();
 			if (isNum(params.seed) && params.seed >= 0) cfg.seed = params.seed;
 			return payload;
+		}
+		if (params.reasoningEffort) {
+			if (Array.isArray(payload.input) || typeof payload.input === "string") {
+				payload.reasoning = { ...payload.reasoning, effort: params.reasoningEffort };
+			} else if (Array.isArray(payload.messages)) {
+				payload.reasoning_effort = params.reasoningEffort;
+			}
 		}
 		if (isNum(params.temperature)) payload.temperature = params.temperature;
 		if (isNum(params.top_p)) payload.top_p = params.top_p;
