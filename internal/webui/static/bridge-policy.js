@@ -2,14 +2,14 @@
 // capability gate. This module stays pure so the policy is one seam instead of
 // per-handler checks in app.js.
 
-export const BRIDGE_UNTRUSTED_ALLOWED = new Set([
+const BRIDGE_UNTRUSTED_ALLOWED = new Set([
   'pi-tavern-vars', 'pi-tavern-stop', 'pi-tavern-toast', 'pi-tavern-storage',
   'pi-tavern-relay-event', 'pi-tavern-inline-height', 'pi-tavern-pointermove'
 ]);
 
 // Sandboxed script-host keeps only local session/lore/variable/UI capabilities.
 // Paid LLM types are classified before this allowlist and never pass in sandboxed mode.
-export const BRIDGE_SCRIPT_HOST_ALLOWED = new Set([
+const BRIDGE_SCRIPT_HOST_ALLOWED = new Set([
   ...BRIDGE_UNTRUSTED_ALLOWED,
   'pi-tavern-host-active',
   'pi-tavern-script-buttons',
@@ -24,16 +24,27 @@ export function isTrustedBridgePolicy(settings) {
   return settings?.cardScriptPolicy === 'trusted';
 }
 
-export function bridgeSlashGenerates(cmd) {
-  return /^\/(?:trigger|continue|send|sendas)(?:\s|$)/i.test(String(cmd ?? '').trim());
+const generationTypes = new Map([
+  ['pi-tavern-send', 'llm.send'], ['pi-tavern-trigger', 'llm.trigger'],
+  ['pi-tavern-generate-raw', 'llm.generate_raw']
+]);
+
+// Never retain a frame-provided name in audit, toast or deduplication state.
+export function auditType(type) {
+  return BRIDGE_SCRIPT_HOST_ALLOWED.has(type) || generationTypes.has(type) ? type : 'unknown';
 }
 
-export function bridgeLlmCapability(type, cmd) {
-  if (type === 'pi-tavern-send') return 'llm.send';
-  if (type === 'pi-tavern-trigger') return 'llm.trigger';
-  if (type === 'pi-tavern-generate-raw') return 'llm.generate_raw';
-  if (type === 'pi-tavern-slash' && bridgeSlashGenerates(cmd)) return 'llm.slash';
-  return '';
+// The policy and the executor must share exactly one parser, including pipes.
+export function slashGeneration(cmd) {
+  if (typeof cmd !== 'string') return null;
+  const text = cmd.trim();
+  if (/^\/(trigger|continue)\b/i.test(text)) return { action: 'trigger' };
+  const send = /^\/(?:send|sendas\s+\S+)\s+([\s\S]+)$/i.exec(text);
+  return send ? { action: 'send', text: send[1] } : null;
+}
+
+export function bridgeLlmCapability(type, parsed) {
+  return type === 'pi-tavern-slash' && parsed ? 'llm.slash' : generationTypes.get(type);
 }
 
 export function bridgeIngressAllowed(policy, role, type) {

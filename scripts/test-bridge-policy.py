@@ -63,6 +63,7 @@ SCRIPT_JS = r"""
   const handle = async (op, arg) => {
     if (op === 'ping') return 'pong';
     if (op === 'send') return await window.sendTavernMessage(arg);
+    if (op === 'unrecognized') { parent.postMessage({type: 'pi-tavern-' + arg}, '*'); return true; }
     if (op === 'trigger') return await window.generate({});
     if (op === 'generateRaw') return await window.generateRaw({prompt: arg});
     if (op === 'slash') return await window.triggerSlash(arg);
@@ -341,6 +342,7 @@ def run_case(lab, card_id):
     attempt(fails, "panel ping", lambda: run_frame(browser, "panel", "ping", timeout=8))
 
     # --- Sandboxed (default): every paid script-host path must stay local. ---
+    run_frame(browser, "host", "unrecognized", "SYNTHETIC-TYPE-MARKER")
     baseline = lab.mock.requests
     blocked_results = {}
     for op, arg, key in (
@@ -348,6 +350,10 @@ def run_case(lab, card_id):
             ("trigger", None, "trigger"),
             ("generateRaw", "SECRET-SANDBOX-RAW", "generateRaw"),
             ("slash", "/send SECRET-SANDBOX-SLASH", "slashSend"),
+            ("slash", "/sendas Cafe hello", "slashSendAs"),
+            ("slash", "/continue", "slashContinue"),
+            ("slash", "/trigger | /echo test", "slashTrigger"),
+            ("slash", "/continue|/echo test", "slashContinueChain"),
     ):
         def call(op=op, arg=arg, key=key):
             value = run_frame(browser, "host", op, arg)
@@ -384,7 +390,7 @@ def run_case(lab, card_id):
             fails.append("bridge audit entry has non-fixed fields")
             break
     audit_dump = json.dumps(audit, ensure_ascii=False)
-    for secret in ("SECRET-SANDBOX-SEND", "SECRET-SANDBOX-RAW", "SECRET-SANDBOX-SLASH", "SANDBOX-USER-SECRET"):
+    for secret in ("SYNTHETIC-TYPE-MARKER", "SECRET-SANDBOX-SEND", "SECRET-SANDBOX-RAW", "SECRET-SANDBOX-SLASH", "SANDBOX-USER-SECRET"):
         if secret in audit_dump:
             fails.append("bridge audit leaked script content")
 

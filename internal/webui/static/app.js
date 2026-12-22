@@ -3,7 +3,7 @@ import { setupUIHost } from './ui-host.js';
 import { createWorkspaceUI } from './ui-actions.js';
 import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
 import { makeBridge } from './sandbox-bridge.js';
-import { BRIDGE_UNTRUSTED_ALLOWED, isTrustedBridgePolicy, bridgeLlmCapability, bridgeIngressAllowed } from './bridge-policy.js';
+import { auditType, slashGeneration, isTrustedBridgePolicy, bridgeLlmCapability, bridgeIngressAllowed } from './bridge-policy.js';
 import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list.js';
 
 (() => {
@@ -2833,6 +2833,12 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         rollupChunkTurns: settings?.rollupChunkTurns || 20,
         summaryModel: settings?.summaryModel || ''
       };
+      // Revoke scheduled actions immediately, including re-enable before 400ms.
+      if (!isTrustedBridgePolicy(payload)) {
+        ++policyRevision;
+        clearTimeout(autoTriggerTimer);
+        if (settings) settings.cardScriptPolicy = 'sandboxed';
+      }
       const res = await api('settings', payload);
       if (saveSeq !== settingsFetchSeq) return;
       settings = res.settings;
@@ -3179,7 +3185,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         chrome();
       }
     }
-    let autoTriggerTimer = 0;
+    let autoTriggerTimer = 0, policyRevision = 0;
     const bridgeDenyNotice = new Set();
     const bridgeRateState = new Map();
     window.__ptBridgeAudit = window.__ptBridgeAudit || [];
@@ -3205,10 +3211,13 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
           try { e.source.postMessage({ type: 'pi-tavern-ack', reqId: d.reqId, result: result ?? true }, '*'); } catch {}
         }
       };
+      if (typeof d?.type !== 'string' || !d.type.startsWith('pi-tavern-')) return;
+      const type = auditType(d.type);
+      const authorization = policyRevision;
       const bridgePolicy = isTrustedBridgePolicy(settings) ? 'trusted' : 'sandboxed';
       const frameRole = sourceFrame === hostFrame ? 'script-host' : (sourceFrame === dock ? 'canvas-frame' : 'inline-frame');
       const recordDeny = (capability, detail = '') => {
-        const entry = { time: Date.now(), sessionId: reqSessionId, role: frameRole, type: String(d?.type || ''), capability, detail };
+        const entry = { time: Date.now(), sessionId: reqSessionId, role: frameRole, type, capability, detail };
         window.__ptBridgeAudit.push(entry);
         if (window.__ptBridgeAudit.length > 300) window.__ptBridgeAudit.shift();
         console.warn('[pi-tavern] card-script sandbox blocked bridge action', entry);
@@ -3229,24 +3238,20 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         denyBridge(capability, `payload>${maxBytes}`);
         return true;
       };
-      if (bridgePolicy === 'sandboxed' && frameRole !== 'script-host' && !BRIDGE_UNTRUSTED_ALLOWED.has(d?.type)) {
-        denyBridge('bridge.' + String(d?.type || 'unknown').replace(/^pi-tavern-/, ''), 'role:' + frameRole);
+      if (type === 'pi-tavern-slash' && d.cmd?.length > 20000) {
+        denyBridge('chat.slash', 'cmd>20000');
         return;
       }
-      if (bridgePolicy === 'sandboxed') {
-        const llmCapability = bridgeLlmCapability(d?.type, d?.cmd);
-        if (llmCapability) {
-          if (!bridgeRateAllow('llm', 8, 60000)) {
-            denyBridge('llm_rate_limit', d?.type);
-            return;
-          }
-          denyBridge(llmCapability, 'policy:sandboxed');
-          return;
-        }
-        if (!bridgeIngressAllowed(bridgePolicy, frameRole, d?.type)) {
-          denyBridge('bridge.' + String(d?.type || 'unknown').replace(/^pi-tavern-/, ''), 'role:' + frameRole);
-          return;
-        }
+      const parsed = type === 'pi-tavern-slash' ? slashGeneration(d.cmd) : null;
+      const llmCapability = bridgeLlmCapability(type, parsed);
+      if (bridgePolicy === 'sandboxed' && frameRole === 'script-host' && llmCapability) {
+        if (!bridgeRateAllow('llm', 8, 60000)) denyBridge('llm_rate_limit', type);
+        else denyBridge(llmCapability, 'policy:sandboxed');
+        return;
+      }
+      if (type === 'unknown' || !bridgeIngressAllowed(bridgePolicy, frameRole, type)) {
+        denyBridge('bridge.' + type.replace(/^pi-tavern-/, ''), 'role:' + frameRole);
+        return;
       }
       if (d?.type === 'pi-tavern-inline-height' && Number.isFinite(d.height)) {
         const f = d.frameKey ? inlineLiveFrames.get(d.frameKey) : inlineLiveFrames.get(d.blockIdx);
@@ -3357,13 +3362,13 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
           ack(true);
           if (addedUser) {
             clearTimeout(autoTriggerTimer);
-            if (!isTrustedBridgePolicy(settings)) {
+            if (bridgePolicy !== 'trusted' || authorization !== policyRevision || !isTrustedBridgePolicy(settings)) {
               recordDeny('llm.implicit_trigger', 'policy:sandboxed');
             } else if (!frameIsCurrent(sourceFrame)) {
               recordDeny('llm.implicit_trigger', 'stale-frame');
             } else {
               autoTriggerTimer = setTimeout(() => {
-                if (!isTrustedBridgePolicy(settings)) {
+                if (authorization !== policyRevision || !isTrustedBridgePolicy(settings)) {
                   recordDeny('llm.implicit_trigger', 'policy:sandboxed');
                   return;
                 }
@@ -3470,19 +3475,11 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         return;
       }
       if (d?.type === 'pi-tavern-slash' && typeof d.cmd === 'string') {
-        if (d.cmd.length > 20000) { denyBridge('chat.slash', 'cmd>20000'); return; }
         const cmd = d.cmd.trim();
-        if (/^\/(trigger|continue)\b/i.test(cmd)) {
+        if (parsed) {
           clearTimeout(autoTriggerTimer);
           ack(true);
-          run(() => stillCurrent() && send('', false, false, true));
-          return;
-        }
-        const mSend = /^\/(?:send|sendas\s+\S+)\s+([\s\S]+)$/i.exec(cmd);
-        if (mSend) {
-          clearTimeout(autoTriggerTimer);
-          ack(true);
-          run(() => stillCurrent() && send(mSend[1]));
+          run(() => stillCurrent() && (parsed.action === 'send' ? send(parsed.text) : send('', false, false, true)));
           return;
         }
         const mSetInput = /^\/setinput\s+([\s\S]+)$/i.exec(cmd);
