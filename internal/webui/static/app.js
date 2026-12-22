@@ -71,9 +71,10 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
     }
 
     function reportStatus(message) {
-      $('cacheStatusBadge').textContent = message;
-      // Some layouts hide the composer and its status badge before a story starts.
-      if (!active && !$('composerForm').getClientRects().length && modal.hidden && settingsModal.hidden) showToast(message);
+      const badge = $('cacheStatusBadge');
+      badge.textContent = message;
+      // Reading layouts can hide just the toolbar, even with an active story.
+      if (!badge.getClientRects().length && modal.hidden && settingsModal.hidden) showToast(message);
     }
 
     function node(tag, cls, text) {
@@ -3107,7 +3108,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         if (err.name === 'AbortError') {
           $('cacheStatusBadge').textContent = '已手动停止';
         } else {
-          $('cacheStatusBadge').textContent = `错误：${err.message}`;
+          reportStatus(`错误：${err.message}`);
           if (proseNode && !streamedRaw) proseNode.textContent = `[请求失败] ${err.message}`;
         }
       } finally {
