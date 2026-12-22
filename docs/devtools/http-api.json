@@ -1,0 +1,2900 @@
+{
+  "schemaVersion": 1,
+  "source": "internal/webui/server.go",
+  "title": "Pi-Tavern HTTP API",
+  "global": {
+    "entrypoint": "cmd/pi-tavern --web 127.0.0.1:4329 --data-dir <隔离目录>",
+    "defaultBaseUrl": "http://127.0.0.1:4329",
+    "auth": "本地/局域网信任模型，无鉴权；不要暴露到不可信网络",
+    "isolation": "全部持久化数据写入 --data-dir；角色卡源目录按只读处理",
+    "errorShape": "除阅读偏好接口使用 text/plain、头像/NotFound 使用 text/plain 外，错误体为 {\"error\":\"...\"}",
+    "crossOriginProtection": {
+      "scope": "所有 /api/* 请求",
+      "rule": "浏览器 Origin 非空且不等于当前 scheme://Host，或 Sec-Fetch-Site 为 cross-site/same-site 时拒绝",
+      "status": 403,
+      "body": {
+        "error": "cross-origin browser API access denied"
+      }
+    },
+    "staticCatchAll": "GET /（含 /vendor/* 静态资源）由嵌入前端提供，不属于业务 API；/vendor/* 响应带 Access-Control-Allow-Origin: *",
+    "mutatingSemantics": "mutating=true 表示调用会修改服务端持久化或会话状态（包括 GET /api/sessions/detail 的变量自动回填）；false 表示只读查询、探测或纯外部生成调用"
+  },
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/api/health",
+      "group": "健康与卡片",
+      "summary": "健康检查",
+      "mutating": false,
+      "params": [],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "ok",
+          "engine",
+          "nativeDialog"
+        ]
+      },
+      "errors": [],
+      "sideEffects": []
+    },
+    {
+      "method": "GET",
+      "path": "/api/cards",
+      "group": "健康与卡片",
+      "summary": "列出已索引角色卡",
+      "mutating": false,
+      "params": [],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "cards"
+        ]
+      },
+      "errors": [
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "读取 SQLite 卡片索引失败"
+        }
+      ],
+      "sideEffects": []
+    },
+    {
+      "method": "GET",
+      "path": "/api/cards/dirs",
+      "group": "健康与卡片",
+      "summary": "列出已挂载卡目录、自动探测目录与托管目录",
+      "mutating": false,
+      "params": [],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "dirs",
+          "detected",
+          "managedDir",
+          "nativeDialog"
+        ]
+      },
+      "errors": [
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "读取 watched_dirs 失败"
+        }
+      ],
+      "sideEffects": [
+        "只读探测本机常见 SillyTavern 目录是否存在（不写入数据库）"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/cards/dirs",
+      "group": "健康与卡片",
+      "summary": "移除已挂载的卡目录（不删除源文件）",
+      "mutating": true,
+      "params": [
+        {
+          "name": "dir",
+          "in": "query",
+          "type": "string",
+          "required": true,
+          "description": "要取消挂载的目录绝对路径"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "ok"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "missing dir",
+          "when": "缺少或空白 dir 参数"
+        },
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "删除 watched_dirs 记录失败"
+        }
+      ],
+      "sideEffects": [
+        "从 SQLite watched_dirs 删除记录；不修改该目录内的卡片文件"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/cards/pick-dir",
+      "group": "健康与卡片",
+      "summary": "调用系统目录选择器、扫描并挂载目录",
+      "mutating": true,
+      "params": [],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "fallback | canceled | dir, stats, indexed"
+        ]
+      },
+      "errors": [
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "原生对话框失败或扫描/入库失败"
+        }
+      ],
+      "sideEffects": [
+        "桌面模式弹出系统目录选择器；无原生对话框时返回 fallback，由浏览器 webkitdirectory 接管",
+        "选中目录后扫描角色卡、写入卡片索引并记录 watched_dirs"
+      ],
+      "notes": "响应三种形态：{\"fallback\":\"webkitdirectory\"}、{\"canceled\":true} 或 {\"dir\":...,\"stats\":...,\"indexed\":...}。"
+    },
+    {
+      "method": "POST",
+      "path": "/api/cards/pick-files",
+      "group": "健康与卡片",
+      "summary": "调用系统多文件选择器并导入角色卡",
+      "mutating": true,
+      "params": [],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "fallback | canceled | imported, count"
+        ]
+      },
+      "errors": [
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "原生对话框失败或导入失败"
+        }
+      ],
+      "sideEffects": [
+        "桌面模式弹出系统文件选择器；无原生对话框时返回 fallback=files",
+        "把选中的 .png/.json/.charx 复制到 <data-dir>/cards/ 并写入卡片索引"
+      ],
+      "notes": "无对话框时返回 {\"fallback\":\"files\"}；取消返回 {\"canceled\":true}。"
+    },
+    {
+      "method": "POST",
+      "path": "/api/cards/upload",
+      "group": "健康与卡片",
+      "summary": "上传角色卡文件到隔离托管目录并索引",
+      "mutating": true,
+      "params": [
+        {
+          "name": "files",
+          "in": "multipart",
+          "type": "file[]",
+          "required": true,
+          "description": "表单字段 files，可多个；仅接收 .png/.json/.charx"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "imported",
+          "count"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "<multipart 解析错误>",
+          "when": "请求不是合法 multipart/form-data 或超过 64 MiB"
+        },
+        {
+          "status": 500,
+          "error": "managed cards dir unavailable",
+          "when": "未配置托管卡目录"
+        },
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "写卡片索引失败"
+        }
+      ],
+      "sideEffects": [
+        "把有效文件写入 <data-dir>/cards/（同名自动加随机后缀），解析成功才入库索引；无效文件从托管目录删除"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/cards/scan",
+      "group": "健康与卡片",
+      "summary": "扫描一个目录并刷新卡片索引",
+      "mutating": true,
+      "params": [
+        {
+          "name": "dir",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "要扫描的目录路径"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "stats",
+          "indexed"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "missing dir",
+          "when": "请求 JSON 非法或 dir 为空"
+        },
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "目录扫描或索引写入失败"
+        }
+      ],
+      "sideEffects": [
+        "递归扫描目录、Upsert 卡片摘要并把目录记录进 watched_dirs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/cards/avatar",
+      "group": "健康与卡片",
+      "summary": "读取角色卡 PNG 头像二进制",
+      "mutating": false,
+      "params": [
+        {
+          "name": "id",
+          "in": "query",
+          "type": "string",
+          "required": true,
+          "description": "卡片 ID"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "image/png"
+      },
+      "errors": [
+        {
+          "status": 404,
+          "error": "404 page not found",
+          "when": "缺少 id、卡片不存在或文件不是 .png（text/plain）"
+        }
+      ],
+      "sideEffects": [],
+      "notes": "成功响应带 Cache-Control: public, max-age=86400；失败走 http.NotFound，非 JSON。"
+    },
+    {
+      "method": "GET",
+      "path": "/api/cards/detail",
+      "group": "健康与卡片",
+      "summary": "读取角色卡详情、问候语与世界书词条摘要",
+      "mutating": false,
+      "params": [
+        {
+          "name": "id",
+          "in": "query",
+          "type": "string",
+          "required": true,
+          "description": "卡片 ID；`__scratch__` 返回内置灵感卡占位"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "card",
+          "greetings",
+          "worldbookEntries",
+          "hasAvatar",
+          "isScratch"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "missing id",
+          "when": "缺少 id 参数"
+        },
+        {
+          "status": 404,
+          "error": "card not found",
+          "when": "GetCardPath 找不到卡片"
+        },
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "解析卡片文件失败"
+        }
+      ],
+      "sideEffects": [],
+      "notes": "响应中 card.loreEntries[].content 被清空，完整词条在 worldbookEntries 中返回。"
+    },
+    {
+      "method": "POST",
+      "path": "/api/pi/extension-ui-response",
+      "group": "Pi 与设置",
+      "summary": "回应 Pi 扩展 UI 对话框（confirm/select/input/editor）",
+      "mutating": true,
+      "params": [
+        {
+          "name": "id",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "extension_ui 事件里的请求 id"
+        },
+        {
+          "name": "sessionId",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "发起请求的会话 id"
+        },
+        {
+          "name": "confirmed",
+          "in": "body",
+          "type": "boolean",
+          "required": false,
+          "description": "confirm 对话框结果"
+        },
+        {
+          "name": "value",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "select/input/editor 的返回值"
+        },
+        {
+          "name": "cancelled",
+          "in": "body",
+          "type": "boolean",
+          "required": false,
+          "description": "true 表示取消任何待决对话框"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "ok"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "missing id or sessionId",
+          "when": "请求体非法、缺少 id 或 sessionId、超过 1 MiB"
+        },
+        {
+          "status": 409,
+          "error": "dialog no longer pending",
+          "when": "对话框不存在、已超时或已回应"
+        }
+      ],
+      "sideEffects": [
+        "唤醒等待中的 Pi 扩展 UI 请求通道；不写入业务表"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/pi/status",
+      "group": "Pi 与设置",
+      "summary": "查看 Pi RPC 运行时可用性与有效运行模式",
+      "mutating": false,
+      "params": [],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "pi",
+          "effectiveRuntimeMode"
+        ]
+      },
+      "errors": [],
+      "sideEffects": [
+        "按当前设置刷新内存中的 Pi 运行时来源策略；piClient 可用时探测 Pi 状态"
+      ],
+      "notes": "即使 piClient 未初始化也返回 200，pi.available=false。"
+    },
+    {
+      "method": "GET",
+      "path": "/api/pi/models",
+      "group": "Pi 与设置",
+      "summary": "读取 Pi 可用模型与当前模型列表",
+      "mutating": false,
+      "params": [],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "piModels",
+          "models",
+          "activeModel",
+          "pi",
+          "piModelsConfig"
+        ]
+      },
+      "errors": [
+        {
+          "status": 502,
+          "error": "本机 Pi RPC 未初始化",
+          "when": "piCli 为 nil"
+        },
+        {
+          "status": 502,
+          "error": "<err.Error()>",
+          "when": "Pi RPC 模式下 ListModels 失败"
+        }
+      ],
+      "sideEffects": [
+        "Pi RPC 模式会向本地 Pi 进程发起模型列表请求；direct 模式不请求上游、不写入设置"
+      ],
+      "notes": "piModelsConfig 取值 missing/managed/manual，只读检查 <data-dir>/pi/models.json。"
+    },
+    {
+      "method": "GET",
+      "path": "/api/settings/reading",
+      "group": "Pi 与设置",
+      "summary": "读取全局阅读偏好",
+      "mutating": false,
+      "params": [],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "width",
+          "fontSize",
+          "lineHeight",
+          "paragraphGap",
+          "panelWidth"
+        ]
+      },
+      "errors": [
+        {
+          "status": 500,
+          "error": "reading settings unavailable",
+          "when": "读取 app_settings 失败（text/plain）"
+        }
+      ],
+      "sideEffects": []
+    },
+    {
+      "method": "POST",
+      "path": "/api/settings/reading",
+      "group": "Pi 与设置",
+      "summary": "保存全局阅读偏好",
+      "mutating": true,
+      "params": [
+        {
+          "name": "width",
+          "in": "body",
+          "type": "integer",
+          "required": false,
+          "description": "正文宽度百分比，0 表示自动，或 40..100"
+        },
+        {
+          "name": "fontSize",
+          "in": "body",
+          "type": "integer",
+          "required": true,
+          "description": "12..28"
+        },
+        {
+          "name": "lineHeight",
+          "in": "body",
+          "type": "number",
+          "required": true,
+          "description": "1.2..2.4"
+        },
+        {
+          "name": "paragraphGap",
+          "in": "body",
+          "type": "integer",
+          "required": true,
+          "description": "0..40"
+        },
+        {
+          "name": "panelWidth",
+          "in": "body",
+          "type": "integer",
+          "required": true,
+          "description": "40..100"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "width",
+          "fontSize",
+          "lineHeight",
+          "paragraphGap",
+          "panelWidth"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "invalid reading settings",
+          "when": "请求体超过 1024 字节、JSON 非法或字段越界（text/plain）"
+        },
+        {
+          "status": 500,
+          "error": "reading settings unavailable",
+          "when": "保存 app_settings 失败（text/plain）"
+        }
+      ],
+      "sideEffects": [
+        "写入 SQLite app_settings 的 reading 键（跨卡共享）"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/settings",
+      "group": "Pi 与设置",
+      "summary": "读取应用设置、有效运行模式与 Pi 配置状态",
+      "mutating": false,
+      "params": [
+        {
+          "name": "startup",
+          "in": "query",
+          "type": "string",
+          "required": false,
+          "description": "=1 时跳过 Pi 状态探测，仅用于启动恢复"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "settings",
+          "effectiveRuntimeMode",
+          "pi",
+          "piModelsConfig"
+        ]
+      },
+      "errors": [
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "读取设置失败"
+        }
+      ],
+      "sideEffects": [
+        "按设置刷新内存运行时策略；未带 startup=1 且 piCli 可用时探测 Pi 状态"
+      ],
+      "notes": "返回的 settings 不含明文 apiKey，只含 hasApiKey。"
+    },
+    {
+      "method": "POST",
+      "path": "/api/settings",
+      "group": "Pi 与设置",
+      "summary": "保存应用设置（运行模式、上游、采样等）",
+      "mutating": true,
+      "params": [
+        {
+          "name": "<body>",
+          "in": "body",
+          "type": "object",
+          "required": true,
+          "description": "store.AppSettings JSON：runtimeMode, runtimeSource, providerType, baseUrl, apiKey, defaultModel, models, modelsSource, userName, userPersona, stylePrompt, activePresetName, thinkingLevel, enableZhuyinCodec, cardScriptPolicy, temperature, constantLoreMaxChars, magicContextEnabled, hotWindowTurns, rollupChunkTurns, cacheTtlSeconds, summaryModel 等"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "settings",
+          "effectiveRuntimeMode",
+          "pi",
+          "piModelsConfig",
+          "piModelsUpdated",
+          "piModelsNotice"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "invalid payload",
+          "when": "请求 JSON 非法"
+        },
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "保存设置失败"
+        },
+        {
+          "status": 500,
+          "error": "写入隔离 Pi 配置失败: <err>",
+          "when": "Pi RPC 模式下同步托管 models.json 失败"
+        }
+      ],
+      "sideEffects": [
+        "保存到 SQLite app_settings；刷新内存运行时策略",
+        "当 effectiveRuntimeMode=pi_rpc 时同步 <data-dir>/pi/models.json（手工维护的文件不覆盖，返回 notice）",
+        "piCli 可用时探测 Pi 状态"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/settings/models",
+      "group": "Pi 与设置",
+      "summary": "向上游探测模型列表（不保存设置）",
+      "mutating": false,
+      "params": [
+        {
+          "name": "baseUrl",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "上游地址；留空时用已保存地址"
+        },
+        {
+          "name": "apiKey",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "上游密钥；留空仅在地址与协议匹配已存凭证时复用"
+        },
+        {
+          "name": "providerType",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "openai 或 gemini"
+        },
+        {
+          "name": "defaultModel",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "可选默认模型，用于探测上下文"
+        },
+        {
+          "name": "models",
+          "in": "body",
+          "type": "string[]",
+          "required": false,
+          "description": "可选模型名列表"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "models"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "请先填写上游地址",
+          "when": "未提供 baseUrl 且历史设置也无地址"
+        },
+        {
+          "status": 502,
+          "error": "<err.Error()>",
+          "when": "向上游拉取模型失败"
+        }
+      ],
+      "sideEffects": [
+        "向指定上游发起模型列表 HTTP 请求；不修改设置、不读取 Pi 缓存列表"
+      ],
+      "notes": "凭证复用严格限定同一 baseUrl 且同一 providerType；地址或协议变化时不复用旧 key。"
+    },
+    {
+      "method": "POST",
+      "path": "/api/chat/stream",
+      "group": "对话",
+      "summary": "发送用户消息并流式生成回复（SSE）",
+      "mutating": true,
+      "params": [
+        {
+          "name": "sessionId",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "目标会话 id"
+        },
+        {
+          "name": "content",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "用户消息正文；regenerate=true 时可空"
+        },
+        {
+          "name": "model",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "覆盖本次模型名"
+        },
+        {
+          "name": "regenerate",
+          "in": "body",
+          "type": "boolean",
+          "required": false,
+          "description": "true 为重生成最后一楼，不追加 user 楼"
+        },
+        {
+          "name": "thinkingLevel",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "思考强度枚举；非法值返回 400；省略用设置值"
+        },
+        {
+          "name": "images",
+          "in": "body",
+          "type": "array",
+          "required": false,
+          "description": "图片数组；解析为 MediaAttachment 存入 user 楼 stateJson"
+        },
+        {
+          "name": "images[].dataUrl",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "data:image/...;base64,... 形式的数据 URL"
+        },
+        {
+          "name": "images[].data",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "base64 数据或完整 data URL；省略 mimeType 默认 image/png"
+        },
+        {
+          "name": "images[].mimeType",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "图片 MIME，配合 data 使用"
+        },
+        {
+          "name": "images[].name",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "附件文件名"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "text/event-stream; charset=utf-8"
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "missing sessionId",
+          "when": "JSON 非法或 sessionId 为空"
+        },
+        {
+          "status": 400,
+          "error": "未知的思考强度",
+          "when": "thinkingLevel 非合法枚举值"
+        },
+        {
+          "status": 400,
+          "error": "<ParseDataURL 错误>",
+          "when": "images 无法解析为合法 data URL"
+        },
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "AppendTurn 追加 user 楼失败"
+        },
+        {
+          "status": 500,
+          "error": "streaming unsupported",
+          "when": "ResponseWriter 不支持 Flusher"
+        }
+      ],
+      "sideEffects": [
+        "若不 regenerate 且有正文或图片，先向会话追加 user 楼并发送 user_turn 事件",
+        "调用直连上游或 Pi RPC 完成生成；按模式可能触发 card_lore/update_vars/memory_store 等工具",
+        "成功时原子提交 assistant 楼、变量/世界书快照、记忆、变量账本事件与审计；可能触发章节合并和 chapter_rollup 事件",
+        "失败/取消/协议不完整时回滚回合事务，不落库半截回复"
+      ],
+      "notes": "流式事件字段：type, delta, toolName, toolTitle, toolDetail, varsJson, chapter, turn, promptTokens, cachedTokens, cacheRatio, error, extensionUI。客户端断开会取消 context 并中止当前回合。",
+      "sse": {
+        "contentType": "text/event-stream; charset=utf-8",
+        "frameFormat": "每帧 data: <JSON>\n\n；终结后发送 data: [DONE]\n\n",
+        "events": [
+          "user_turn",
+          "delta",
+          "reset",
+          "tool_trace",
+          "vars_updated",
+          "chapter_rollup",
+          "usage",
+          "extension_ui",
+          "done",
+          "error"
+        ],
+        "terminal": [
+          "done",
+          "error",
+          "[DONE]"
+        ],
+        "successTerminal": "正常完成：最后一条业务 JSON 事件为 type=done（通常携带 turn；Pi 同步命令可不带 turn），随后发送 data: [DONE] 并关闭连接",
+        "failureTerminal": "任何协议错误/截断/上游失败/取消：只能出现 type=error（error 字段为脱敏文本），随后 data: [DONE]；不得出现 type=done",
+        "onErrorNoDone": true,
+        "commitRules": "仅收到成功终态并提交回合事务后才会落库 assistant 楼、varsJson、世界书状态、记忆与暂存工具操作；失败/取消会回滚暂存与事务，不提交半截回复或工具调用",
+        "httpStatusNote": "SSE 头发送前校验失败返回 JSON 4xx/5xx；一旦进入流式响应 HTTP 状态固定为 200，后续失败只能通过在流内 error 事件表达"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/sessions",
+      "group": "会话",
+      "summary": "列出正式局会话（无痕局不落正式表）",
+      "mutating": false,
+      "params": [],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "sessions"
+        ]
+      },
+      "errors": [
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "读取 sessions 失败"
+        }
+      ],
+      "sideEffects": []
+    },
+    {
+      "method": "POST",
+      "path": "/api/sessions",
+      "group": "会话",
+      "summary": "建局：从角色卡开场白创建正式局或无痕局",
+      "mutating": true,
+      "params": [
+        {
+          "name": "cardId",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "卡片 id；留空时创建灵感/随手聊局（内部 `__scratch__`）"
+        },
+        {
+          "name": "title",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "自定义标题；空时按无痕/正式及 greetingIndex 自动生成"
+        },
+        {
+          "name": "greetingIndex",
+          "in": "body",
+          "type": "integer",
+          "required": false,
+          "description": "选择开场白下标，越界回退 0"
+        },
+        {
+          "name": "ephemeral",
+          "in": "body",
+          "type": "boolean",
+          "required": false,
+          "description": "是否无痕局；`__scratch__` 卡缺省为 true，普通角色卡缺省为 false"
+        },
+        {
+          "name": "scratchPrompt",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "灵感/随手聊局的系统提示词"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "session",
+          "turns"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "invalid payload",
+          "when": "请求 JSON 非法"
+        },
+        {
+          "status": 404,
+          "error": "card not found",
+          "when": "普通角色卡路径不存在"
+        },
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "解析卡片或创建会话失败"
+        }
+      ],
+      "sideEffects": [
+        "创建会话记录；普通角色卡读取初变量与问候语并做宏替换，写入开场白楼层",
+        "无痕局只存在内存表，不写正式 sessions/turns 表"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/sessions/promote",
+      "group": "会话",
+      "summary": "把无痕局转正为正式局（或幂等返回已正式局）",
+      "mutating": true,
+      "params": [
+        {
+          "name": "sessionId",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "要转正的会话 id"
+        },
+        {
+          "name": "title",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "转正后的标题；空时自动推导"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "session",
+          "turns"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "missing sessionId",
+          "when": "请求体非法或缺少 sessionId"
+        },
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "转正事务失败"
+        }
+      ],
+      "sideEffects": [
+        "在事务内把无痕快照写入正式 sessions/turns/chapters 等表并返回新 id；若本就是正式局则原样返回"
+      ],
+      "notes": "非无痕局调用无副作用，直接返回原会话与楼层。"
+    },
+    {
+      "method": "POST",
+      "path": "/api/sessions/reset",
+      "group": "会话",
+      "summary": "重置无痕局到初始开场白与初变量",
+      "mutating": true,
+      "params": [
+        {
+          "name": "sessionId",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "无痕会话 id"
+        },
+        {
+          "name": "greetingIndex",
+          "in": "body",
+          "type": "integer",
+          "required": false,
+          "description": "要重置到的开场白下标"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "session",
+          "turns"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "missing sessionId",
+          "when": "请求体非法或缺少 sessionId"
+        },
+        {
+          "status": 400,
+          "error": "only ephemeral sessions support reset",
+          "when": "目标不是无痕局"
+        },
+        {
+          "status": 404,
+          "error": "session not found",
+          "when": "会话不存在"
+        },
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "重置失败"
+        }
+      ],
+      "sideEffects": [
+        "仅重置无痕会话的楼层、变量和世界书状态到初始值；正式局拒绝"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/sessions/scratch-prompt",
+      "group": "会话",
+      "summary": "修改灵感/随手聊局的提示词与标题",
+      "mutating": true,
+      "params": [
+        {
+          "name": "sessionId",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "会话 id"
+        },
+        {
+          "name": "scratchPrompt",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "新的系统提示词"
+        },
+        {
+          "name": "title",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "新标题"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "session"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "missing sessionId",
+          "when": "请求体非法或缺少 sessionId"
+        },
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "更新失败"
+        }
+      ],
+      "sideEffects": [
+        "更新会话 scratch_prompt 与可选标题"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/sessions/lore-overrides",
+      "group": "会话",
+      "summary": "保存会话级世界书词条覆写",
+      "mutating": true,
+      "params": [
+        {
+          "name": "sessionId",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "会话 id"
+        },
+        {
+          "name": "loreOverridesJson",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "覆写规则 JSON 字符串"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "status",
+          "session"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "missing sessionId",
+          "when": "请求体非法或缺少 sessionId"
+        },
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "更新失败"
+        }
+      ],
+      "sideEffects": [
+        "更新会话 lore_overrides_json 字段"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/sessions/detail",
+      "group": "会话",
+      "summary": "读取会话详情、楼层、章节、外挂世界书与生效人设",
+      "mutating": true,
+      "params": [
+        {
+          "name": "id",
+          "in": "query",
+          "type": "string",
+          "required": true,
+          "description": "会话 id"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "session",
+          "turns",
+          "chapters",
+          "externalWorldbooks",
+          "externalEntries",
+          "effectivePersona"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "missing id",
+          "when": "缺少 id 参数"
+        },
+        {
+          "status": 404,
+          "error": "session not found",
+          "when": "会话不存在"
+        },
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "读取楼层失败"
+        }
+      ],
+      "sideEffects": [
+        "读取为主，但若 varsJson 为空或 \"{}\" 且角色卡含 [InitVar]，会自动回填并持久化会话 vars_json（写操作）",
+        "无痕局同样可读；不产生其他业务写入"
+      ],
+      "notes": "因存在自动回填写副作用，标为 mutating=true；常规场景可视为只读详情查询。"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sessions/chapters",
+      "group": "会话",
+      "summary": "读取会话章节列表与热/冷上下文窗口索引",
+      "mutating": false,
+      "params": [
+        {
+          "name": "id",
+          "in": "query",
+          "type": "string",
+          "required": true,
+          "description": "会话 id"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "chapters",
+          "totalTurns",
+          "coldCutIdx",
+          "hotTurns",
+          "magicConfig"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "missing id",
+          "when": "缺少 id 参数"
+        },
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "读取章节失败"
+        }
+      ],
+      "sideEffects": [
+        "只读查询章节、楼层数与设置中的 magicContext 配置"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/sessions/chapters/rollup",
+      "group": "会话",
+      "summary": "手动触发章节合并（调用模型总结归档）",
+      "mutating": true,
+      "params": [
+        {
+          "name": "sessionId",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "会话 id"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "chapter",
+          "chapters"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "missing sessionId",
+          "when": "缺少 sessionId"
+        },
+        {
+          "status": 400,
+          "error": "<err.Error()>",
+          "when": "合并失败（未配置模型、楼层不足或模型调用失败）"
+        }
+      ],
+      "sideEffects": [
+        "调用模型总结冷楼层并写入章节记录；可能更新章节状态与相关记忆/上下文数据"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/sessions/chapters/update",
+      "group": "会话",
+      "summary": "编辑手动章节摘要卡片",
+      "mutating": true,
+      "params": [
+        {
+          "name": "sessionId",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "会话 id"
+        },
+        {
+          "name": "chapterId",
+          "in": "body",
+          "type": "integer",
+          "required": true,
+          "description": "章节 id，>0"
+        },
+        {
+          "name": "title",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "标题"
+        },
+        {
+          "name": "summary",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "摘要"
+        },
+        {
+          "name": "stateNote",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "状态备注"
+        },
+        {
+          "name": "hooks",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "伏笔/钩子"
+        },
+        {
+          "name": "pinned",
+          "in": "body",
+          "type": "boolean",
+          "required": false,
+          "description": "是否固定"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "chapter",
+          "chapters"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "invalid payload",
+          "when": "JSON 非法、缺少 sessionId 或 chapterId<=0"
+        },
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "更新章节失败"
+        }
+      ],
+      "sideEffects": [
+        "更新会话章节记录并返回最新章节列表"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/sessions/chapters/delete",
+      "group": "会话",
+      "summary": "删除一个会话章节",
+      "mutating": true,
+      "params": [
+        {
+          "name": "sessionId",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "会话 id"
+        },
+        {
+          "name": "chapterId",
+          "in": "body",
+          "type": "integer",
+          "required": true,
+          "description": "章节 id，>0"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "status",
+          "chapters"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "invalid payload",
+          "when": "JSON 非法、缺少 sessionId 或 chapterId<=0"
+        },
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "删除章节失败"
+        }
+      ],
+      "sideEffects": [
+        "删除章节记录并返回最新章节列表"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/sessions/chapters/flashback",
+      "group": "会话",
+      "summary": "在冷楼层中做 BM25 闪回检索",
+      "mutating": false,
+      "params": [
+        {
+          "name": "sessionId",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "会话 id"
+        },
+        {
+          "name": "query",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "检索关键词/查询"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "hits",
+          "coldCutIdx"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "missing sessionId",
+          "when": "JSON 非法或缺少 sessionId"
+        },
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "读取楼层失败"
+        }
+      ],
+      "sideEffects": [
+        "只读检索；coldCutIdx<=0 时退化为在全部楼层检索，最多返回 3 条命中"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/sessions/turn",
+      "group": "会话",
+      "summary": "直接追加一条楼层（不触发生成）",
+      "mutating": true,
+      "params": [
+        {
+          "name": "sessionId",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "会话 id"
+        },
+        {
+          "name": "role",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "角色，缺省 user"
+        },
+        {
+          "name": "content",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "楼层正文，不能空白"
+        },
+        {
+          "name": "stateJson",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "该楼层 stateJson 原文"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "turn"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "invalid payload",
+          "when": "JSON 非法、sessionId 为空或 content 空白"
+        },
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "追加楼层失败"
+        }
+      ],
+      "sideEffects": [
+        "向会话追加楼层并推进会话 updated_at 与 state_revision（使在途回合事务冲突）"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/sessions/vars",
+      "group": "会话",
+      "summary": "手动写入会话变量并记录账本事件",
+      "mutating": true,
+      "params": [
+        {
+          "name": "sessionId",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "会话 id"
+        },
+        {
+          "name": "varsJson",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "新的完整变量 JSON 字符串"
+        },
+        {
+          "name": "source",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "事件来源，缺省 manual"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "ok"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "invalid payload",
+          "when": "JSON 非法或缺少 sessionId"
+        },
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "更新变量失败"
+        }
+      ],
+      "sideEffects": [
+        "更新会话 vars_json；若会话此前存在非空变量快照，追加一条 VariableEvent（before/after/source）",
+        "不对 varsJson 做 JSON 语法校验"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/sessions/vars/events",
+      "group": "会话",
+      "summary": "查询会话变量账本事件（新到旧）",
+      "mutating": false,
+      "params": [
+        {
+          "name": "sessionId",
+          "in": "query",
+          "type": "string",
+          "required": true,
+          "description": "会话 id"
+        },
+        {
+          "name": "limit",
+          "in": "query",
+          "type": "integer",
+          "required": false,
+          "description": "返回条数，1..200，缺省 50；非法值静默回退默认"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "events"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "missing sessionId",
+          "when": "缺少 sessionId"
+        },
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "读取账本失败"
+        }
+      ],
+      "sideEffects": [
+        "只读查询，支持无痕局内存账本"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/turn/transactions",
+      "group": "会话",
+      "summary": "查询回合事务记录（新到旧）",
+      "mutating": false,
+      "params": [
+        {
+          "name": "sessionId",
+          "in": "query",
+          "type": "string",
+          "required": true,
+          "description": "会话 id"
+        },
+        {
+          "name": "limit",
+          "in": "query",
+          "type": "integer",
+          "required": false,
+          "description": "返回条数，1..200，缺省 50；非法值回退默认"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "transactions"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "missing sessionId",
+          "when": "缺少 sessionId"
+        },
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "读取事务失败"
+        }
+      ],
+      "sideEffects": [
+        "只读查询"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/turn/audit",
+      "group": "会话",
+      "summary": "查询回合工具与授权审计记录（新到旧）",
+      "mutating": false,
+      "params": [
+        {
+          "name": "sessionId",
+          "in": "query",
+          "type": "string",
+          "required": false,
+          "description": "会话 id；空时查全部正式局审计，无痕局返回空数组"
+        },
+        {
+          "name": "limit",
+          "in": "query",
+          "type": "integer",
+          "required": false,
+          "description": "返回条数，1..500，缺省 100；非法值回退默认"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "audit"
+        ]
+      },
+      "errors": [
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "读取审计失败"
+        }
+      ],
+      "sideEffects": [
+        "只读查询；含无痕局内存审计"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/sessions/vars/rollback",
+      "group": "会话",
+      "summary": "按变量账本事件回滚/重做会话变量",
+      "mutating": true,
+      "params": [
+        {
+          "name": "sessionId",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "会话 id"
+        },
+        {
+          "name": "eventId",
+          "in": "body",
+          "type": "integer",
+          "required": true,
+          "description": "账本事件 id，>0"
+        },
+        {
+          "name": "useAfter",
+          "in": "body",
+          "type": "boolean",
+          "required": false,
+          "description": "false 取事件 beforeJson，true 取 afterJson"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "ok",
+          "event",
+          "varsJson",
+          "session"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "missing sessionId or eventId",
+          "when": "JSON 非法、缺少 sessionId 或 eventId<=0"
+        },
+        {
+          "status": 400,
+          "error": "<err.Error()>",
+          "when": "事件不存在、快照非合法 JSON 对象或更新失败"
+        }
+      ],
+      "sideEffects": [
+        "把会话 vars_json 设为目标快照，并追加一条 source=ledger_rollback 的新变量事件（回滚本身也记账）"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/memories",
+      "group": "记忆与楼层",
+      "summary": "查询会话/卡片可见长期记忆",
+      "mutating": false,
+      "params": [
+        {
+          "name": "sessionId",
+          "in": "query",
+          "type": "string",
+          "required": true,
+          "description": "会话 id"
+        },
+        {
+          "name": "query",
+          "in": "query",
+          "type": "string",
+          "required": false,
+          "description": "全文检索关键词，空则列可见记忆"
+        },
+        {
+          "name": "limit",
+          "in": "query",
+          "type": "integer",
+          "required": false,
+          "description": "返回条数，1..300，缺省 100；非法值回退默认"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "memories",
+          "ephemeral",
+          "cardId"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "missing sessionId",
+          "when": "缺少 sessionId"
+        },
+        {
+          "status": 404,
+          "error": "session not found",
+          "when": "会话不存在"
+        },
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "检索记忆失败"
+        }
+      ],
+      "sideEffects": [
+        "只读；无痕局或灵感卡直接返回空列表并带 ephemeral=true"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/memories",
+      "group": "记忆与楼层",
+      "summary": "删除当前会话卡片范围内的长期记忆",
+      "mutating": true,
+      "params": [
+        {
+          "name": "sessionId",
+          "in": "query",
+          "type": "string",
+          "required": true,
+          "description": "会话 id"
+        },
+        {
+          "name": "id",
+          "in": "query",
+          "type": "integer",
+          "required": true,
+          "description": "记忆 id，>0"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "ok",
+          "deleted"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "missing sessionId or id",
+          "when": "缺少 sessionId 或 id 非法"
+        },
+        {
+          "status": 404,
+          "error": "session not found",
+          "when": "会话不存在"
+        },
+        {
+          "status": 400,
+          "error": "临时无痕会话不写入长期记忆库",
+          "when": "无痕局或灵感卡禁止删除记忆"
+        },
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "删除失败"
+        }
+      ],
+      "sideEffects": [
+        "按 session 所属 cardId 与 sessionId 范围删除一条记忆；返回 deleted 表示是否实际命中"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/sessions",
+      "group": "记忆与楼层",
+      "summary": "删除正式局会话",
+      "mutating": true,
+      "params": [
+        {
+          "name": "id",
+          "in": "query",
+          "type": "string",
+          "required": true,
+          "description": "会话 id"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "ok"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "missing id",
+          "when": "缺少 id 参数"
+        },
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "删除失败"
+        }
+      ],
+      "sideEffects": [
+        "从持久化存储删除会话及其关联楼层/状态数据（无痕局不在此接口持久化路径）"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/turns",
+      "group": "记忆与楼层",
+      "summary": "编辑一个楼层正文（含当前候选）",
+      "mutating": true,
+      "params": [
+        {
+          "name": "id",
+          "in": "body",
+          "type": "integer",
+          "required": true,
+          "description": "楼层 id，>0"
+        },
+        {
+          "name": "content",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "新正文"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "turn"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "invalid turn id",
+          "when": "JSON 非法或 id<=0"
+        },
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "楼层不存在或更新失败"
+        }
+      ],
+      "sideEffects": [
+        "更新楼层正文；若有 swipes 同时更新当前 swipe 内容；推进会话 updated_at 与 state_revision，使在途事务冲突"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/turns",
+      "group": "记忆与楼层",
+      "summary": "删除单个楼层或从该楼起截断后续楼层",
+      "mutating": true,
+      "params": [
+        {
+          "name": "id",
+          "in": "query",
+          "type": "integer",
+          "required": true,
+          "description": "起始楼层 id，>0"
+        },
+        {
+          "name": "truncate",
+          "in": "query",
+          "type": "string",
+          "required": false,
+          "description": "=1 时删除 id>=该值的所有后续楼层，否则仅删该楼"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "ok"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "invalid id",
+          "when": "id 缺失或<=0"
+        },
+        {
+          "status": 409,
+          "error": "<ErrHistoricalSwipeNeedsFork|ErrTurnConflict>",
+          "when": "历史楼层有后续楼且涉及变量/记忆快照，或会话状态版本冲突"
+        },
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "楼层不存在或删除事务失败"
+        }
+      ],
+      "sideEffects": [
+        "删除楼层并回滚变量/世界书状态到剩余楼层快照，写入 source=turn_delete 变量事件，删除被移除楼层的记忆，同步章节，推进 state_revision"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/turns/swipes",
+      "group": "记忆与楼层",
+      "summary": "整体替换一个楼层的候选文本列表",
+      "mutating": true,
+      "params": [
+        {
+          "name": "id",
+          "in": "body",
+          "type": "integer",
+          "required": true,
+          "description": "楼层 id，>0"
+        },
+        {
+          "name": "swipes",
+          "in": "body",
+          "type": "string[]",
+          "required": true,
+          "description": "候选正文数组，至少一项"
+        },
+        {
+          "name": "swipeIndex",
+          "in": "body",
+          "type": "integer",
+          "required": false,
+          "description": "当前候选下标，越界由存储层校正"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "turn",
+          "session"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "invalid payload",
+          "when": "JSON 非法、id<=0 或 swipes 为空"
+        },
+        {
+          "status": 409,
+          "error": "<ErrHistoricalSwipeNeedsFork|ErrTurnConflict>",
+          "when": "历史楼层有后续楼且涉及状态快照，或事务状态冲突"
+        },
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "替换失败"
+        }
+      ],
+      "sideEffects": [
+        "替换楼层 swipes 与当前下标，并把会话变量/状态恢复到该楼对应快照；写入变化记录；历史楼受保护时 409 要求先分支"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/turns/swipe",
+      "group": "记忆与楼层",
+      "summary": "切换一个楼层到指定候选",
+      "mutating": true,
+      "params": [
+        {
+          "name": "id",
+          "in": "body",
+          "type": "integer",
+          "required": true,
+          "description": "楼层 id，>0"
+        },
+        {
+          "name": "index",
+          "in": "body",
+          "type": "integer",
+          "required": true,
+          "description": "目标候选下标"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "turn",
+          "session"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "invalid payload",
+          "when": "JSON 非法或 id<=0"
+        },
+        {
+          "status": 409,
+          "error": "<ErrHistoricalSwipeNeedsFork|ErrTurnConflict>",
+          "when": "历史楼层有后续楼且涉及状态快照，或事务状态冲突"
+        },
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "切换失败"
+        }
+      ],
+      "sideEffects": [
+        "切换楼层当前候选并恢复对应变量快照；历史楼受保护时 409"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/sessions/fork",
+      "group": "记忆与楼层",
+      "summary": "从指定楼层分支复制新会话",
+      "mutating": true,
+      "params": [
+        {
+          "name": "sessionId",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "源会话 id"
+        },
+        {
+          "name": "upToTurnId",
+          "in": "body",
+          "type": "integer",
+          "required": false,
+          "description": "分支到该楼层 id 为止；0 或省略表示到末尾"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "session",
+          "turns"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "missing sessionId",
+          "when": "JSON 非法或缺少 sessionId"
+        },
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "分支失败"
+        }
+      ],
+      "sideEffects": [
+        "新建一个会话并复制截至指定楼层的楼层、变量快照、状态等；不修改源会话"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/presets",
+      "group": "预设",
+      "summary": "列出已保存预设（含内置预设）",
+      "mutating": false,
+      "params": [],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "presets"
+        ]
+      },
+      "errors": [
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "读取预设失败"
+        }
+      ],
+      "sideEffects": []
+    },
+    {
+      "method": "POST",
+      "path": "/api/presets/upload",
+      "group": "预设",
+      "summary": "上传 SillyTavern 预设 JSON 并设为活动预设",
+      "mutating": true,
+      "params": [
+        {
+          "name": "files",
+          "in": "multipart",
+          "type": "file[]",
+          "required": true,
+          "description": "表单字段 files，可多个 .json 预设"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "imported",
+          "presets",
+          "settings"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "<multipart 解析错误>",
+          "when": "非合法 multipart 或超过 32 MiB"
+        },
+        {
+          "status": 400,
+          "error": "未识别到有效的酒馆预设 (.json) | <解析错误>",
+          "when": "所有文件均无法解析或入库"
+        }
+      ],
+      "sideEffects": [
+        "解析并 upsert 预设；把第一个成功导入的预设设为 activePresetName，并更新 settings.stylePrompt 与 temperature（若预设温度>0）",
+        "写入 SQLite 预设与设置"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/presets/entries",
+      "group": "预设",
+      "summary": "更新指定预设的条目列表",
+      "mutating": true,
+      "params": [
+        {
+          "name": "name",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "预设名称"
+        },
+        {
+          "name": "entries",
+          "in": "body",
+          "type": "PresetEntry[]",
+          "required": true,
+          "description": "完整条目数组，字段见 card.PresetEntry"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "preset",
+          "presets",
+          "settings"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "请求格式无效",
+          "when": "JSON 非法或 name 为空"
+        },
+        {
+          "status": 400,
+          "error": "<err.Error()>",
+          "when": "预设不存在或条目更新失败"
+        }
+      ],
+      "sideEffects": [
+        "更新预设条目并重算 StylePrompt；若该预设当前激活则同步保存 settings.stylePrompt"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/presets",
+      "group": "预设",
+      "summary": "删除用户预设（若为当前激活预设则恢复/清空活动名）",
+      "mutating": true,
+      "params": [
+        {
+          "name": "name",
+          "in": "query",
+          "type": "string",
+          "required": true,
+          "description": "要删除的预设名称"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "ok",
+          "presets",
+          "settings"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "missing name",
+          "when": "缺少 name 参数"
+        }
+      ],
+      "sideEffects": [
+        "删除预设；若删除的是 activePresetName，内置同名预设存在则恢复其 stylePrompt，否则清空 activePresetName，并保存设置"
+      ],
+      "notes": "删除存储错误被忽略，仍返回 200 和最新预设列表。"
+    },
+    {
+      "method": "GET",
+      "path": "/api/personas",
+      "group": "主控人设",
+      "summary": "列出主控人设库",
+      "mutating": false,
+      "params": [],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "personas"
+        ]
+      },
+      "errors": [
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "读取失败"
+        }
+      ],
+      "sideEffects": []
+    },
+    {
+      "method": "POST",
+      "path": "/api/personas",
+      "group": "主控人设",
+      "summary": "新增或更新主控人设",
+      "mutating": true,
+      "params": [
+        {
+          "name": "id",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "已有 id 时更新；空时新建"
+        },
+        {
+          "name": "name",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "人设名称"
+        },
+        {
+          "name": "avatar",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "data:image/... base64 头像"
+        },
+        {
+          "name": "description",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "人设描述"
+        },
+        {
+          "name": "isDefault",
+          "in": "body",
+          "type": "boolean",
+          "required": false,
+          "description": "是否设为默认主控"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "persona",
+          "personas",
+          "settings"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "请求格式无效",
+          "when": "JSON 非法"
+        },
+        {
+          "status": 400,
+          "error": "<err.Error()>",
+          "when": "人设校验或写入失败（如名称为空）"
+        }
+      ],
+      "sideEffects": [
+        "upsert 人设；isDefault=true 时更新默认人设标记与设置默认引用，返回最新设置"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/personas",
+      "group": "主控人设",
+      "summary": "删除主控人设",
+      "mutating": true,
+      "params": [
+        {
+          "name": "id",
+          "in": "query",
+          "type": "string",
+          "required": true,
+          "description": "人设 id"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "ok",
+          "personas"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "missing id",
+          "when": "缺少 id 参数"
+        },
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "删除失败"
+        }
+      ],
+      "sideEffects": [
+        "删除人设并返回最新列表；已绑定该人设的会话回退到默认/全局人设解析"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/sessions/persona",
+      "group": "主控人设",
+      "summary": "绑定或解绑会话级主控人设",
+      "mutating": true,
+      "params": [
+        {
+          "name": "sessionId",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "会话 id"
+        },
+        {
+          "name": "personaId",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "人设 id；空字符串表示解绑"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "session",
+          "effectivePersona"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "missing sessionId",
+          "when": "JSON 非法或缺少 sessionId"
+        },
+        {
+          "status": 400,
+          "error": "<err.Error()>",
+          "when": "会话不存在或人设绑定失败"
+        }
+      ],
+      "sideEffects": [
+        "更新会话 persona_id，并返回解析后的生效人设"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/worldbooks",
+      "group": "独立世界书",
+      "summary": "列出独立世界书",
+      "mutating": false,
+      "params": [
+        {
+          "name": "entries",
+          "in": "query",
+          "type": "string",
+          "required": false,
+          "description": "=1 时在响应中附带完整 entries 数组"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "worldbooks"
+        ]
+      },
+      "errors": [
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "读取失败"
+        }
+      ],
+      "sideEffects": []
+    },
+    {
+      "method": "POST",
+      "path": "/api/worldbooks/upload",
+      "group": "独立世界书",
+      "summary": "上传独立世界书 JSON，可全局启用或挂载到会话",
+      "mutating": true,
+      "params": [
+        {
+          "name": "files",
+          "in": "multipart",
+          "type": "file[]",
+          "required": true,
+          "description": "表单字段 files，可多个 .json 世界书"
+        },
+        {
+          "name": "global",
+          "in": "multipart",
+          "type": "string",
+          "required": false,
+          "description": "=1 或 true 时导入为全局启用"
+        },
+        {
+          "name": "sessionId",
+          "in": "multipart",
+          "type": "string",
+          "required": false,
+          "description": "非 global 且非空时把新世界书挂载到该会话"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "imported",
+          "worldbooks",
+          "session",
+          "externalEntries"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "<multipart 解析错误>",
+          "when": "非合法 multipart 或超过 64 MiB"
+        },
+        {
+          "status": 400,
+          "error": "未识别到有效的独立世界书 (.json) | <错误>",
+          "when": "所有文件均解析/入库失败"
+        }
+      ],
+      "sideEffects": [
+        "upsert 独立世界书；global=true 时设置全局启用",
+        "若提供 sessionId 且非 global，把新 id 追加到会话 worldbookIds；返回更新后的会话/生效词条"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/worldbooks/toggle",
+      "group": "独立世界书",
+      "summary": "切换独立世界书的全局启用开关",
+      "mutating": true,
+      "params": [
+        {
+          "name": "id",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "世界书 id"
+        },
+        {
+          "name": "globalEnabled",
+          "in": "body",
+          "type": "boolean",
+          "required": true,
+          "description": "是否全局启用"
+        },
+        {
+          "name": "sessionId",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "可选，返回该会话最新生效词条"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "worldbook",
+          "worldbooks",
+          "externalEntries"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "missing id",
+          "when": "JSON 非法或缺少 id"
+        },
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "更新失败"
+        }
+      ],
+      "sideEffects": [
+        "更新世界书 global_enabled；若提供 sessionId 则解析其生效词条"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/worldbooks",
+      "group": "独立世界书",
+      "summary": "删除独立世界书",
+      "mutating": true,
+      "params": [
+        {
+          "name": "id",
+          "in": "query",
+          "type": "string",
+          "required": true,
+          "description": "世界书 id"
+        },
+        {
+          "name": "sessionId",
+          "in": "query",
+          "type": "string",
+          "required": false,
+          "description": "可选，返回该会话最新生效词条"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "ok",
+          "worldbooks",
+          "externalEntries"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "missing id",
+          "when": "缺少 id 参数"
+        },
+        {
+          "status": 500,
+          "error": "<err.Error()>",
+          "when": "删除失败"
+        }
+      ],
+      "sideEffects": [
+        "删除世界书记录；提供 sessionId 时重新解析生效词条"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/sessions/worldbooks",
+      "group": "独立世界书",
+      "summary": "设置会话挂载的世界书 id 列表",
+      "mutating": true,
+      "params": [
+        {
+          "name": "sessionId",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "会话 id"
+        },
+        {
+          "name": "worldbookIds",
+          "in": "body",
+          "type": "string[]",
+          "required": false,
+          "description": "要挂载的独立世界书 id 数组"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "session",
+          "externalWorldbooks",
+          "externalEntries"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "missing sessionId",
+          "when": "JSON 非法或缺少 sessionId"
+        },
+        {
+          "status": 400,
+          "error": "<err.Error()>",
+          "when": "更新失败"
+        }
+      ],
+      "sideEffects": [
+        "覆盖会话 worldbook_ids 并解析生效世界书与词条"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/sessions/export",
+      "group": "导入导出与副脑",
+      "summary": "导出会话为 SillyTavern 兼容 JSONL",
+      "mutating": false,
+      "params": [
+        {
+          "name": "id",
+          "in": "query",
+          "type": "string",
+          "required": true,
+          "description": "会话 id"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/x-ndjson; charset=utf-8"
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "missing id",
+          "when": "缺少 id 参数"
+        },
+        {
+          "status": 400,
+          "error": "<err.Error()>",
+          "when": "会话不存在或导出失败"
+        }
+      ],
+      "sideEffects": [],
+      "notes": "成功响应带 Content-Disposition: attachment; filename=\"...\"。"
+    },
+    {
+      "method": "POST",
+      "path": "/api/sessions/import-jsonl",
+      "group": "导入导出与副脑",
+      "summary": "导入 SillyTavern 聊天记录 JSONL 为一个或多个会话",
+      "mutating": true,
+      "params": [
+        {
+          "name": "cardId",
+          "in": "multipart",
+          "type": "string",
+          "required": false,
+          "description": "绑定到的目标角色卡 id；空则为灵感卡/未绑定"
+        },
+        {
+          "name": "files",
+          "in": "multipart",
+          "type": "file[]",
+          "required": false,
+          "description": "表单字段 files；也可使用字段 file"
+        },
+        {
+          "name": "file",
+          "in": "multipart",
+          "type": "file",
+          "required": false,
+          "description": "单文件别名"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "imported",
+          "session",
+          "turns",
+          "sessions"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "<multipart 解析错误>",
+          "when": "非合法 multipart 或超过 64 MiB"
+        },
+        {
+          "status": 400,
+          "error": "请选择要导入的 .jsonl 聊天记录文件",
+          "when": "既无 files 也无 file"
+        },
+        {
+          "status": 400,
+          "error": "导入 .jsonl 存档失败 | <解析错误>",
+          "when": "所有文件导入失败"
+        }
+      ],
+      "sideEffects": [
+        "为每个成功文件创建新会话与楼层（标题取文件名）；返回全部导入会话、首个会话及首个楼层列表、最新会话列表"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/agent/generate-raw",
+      "group": "导入导出与副脑",
+      "summary": "单次副脑文本生成（TavernHelper.generate 等）",
+      "mutating": false,
+      "params": [
+        {
+          "name": "sessionId",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "可选会话上下文 id"
+        },
+        {
+          "name": "prompt",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "用户 prompt（userInput 为空时使用）"
+        },
+        {
+          "name": "userInput",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "优先于 prompt 的用户输入"
+        },
+        {
+          "name": "systemPrompt",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "系统提示词"
+        },
+        {
+          "name": "orderedPrompts",
+          "in": "body",
+          "type": "array",
+          "required": false,
+          "description": "有序提示 [{role,content}]"
+        },
+        {
+          "name": "injects",
+          "in": "body",
+          "type": "array",
+          "required": false,
+          "description": "注入片段 [{role,content}]，空 content 忽略，role 缺省 system"
+        },
+        {
+          "name": "model",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "覆盖模型名"
+        },
+        {
+          "name": "temperature",
+          "in": "body",
+          "type": "number",
+          "required": false,
+          "description": ">=0 时覆盖采样温度"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "text"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "invalid payload",
+          "when": "请求 JSON 非法"
+        },
+        {
+          "status": 502,
+          "error": "<err.Error()>",
+          "when": "模型未配置、空请求或上游生成失败"
+        }
+      ],
+      "sideEffects": [
+        "向直连上游或 Pi 发起一次文本生成请求；不追加楼层、不修改会话变量与设置"
+      ]
+    }
+  ]
+}

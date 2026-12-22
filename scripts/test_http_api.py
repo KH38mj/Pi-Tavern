@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Regression tests for scripts/check_http_api.py (stdlib unittest)."""
+from __future__ import annotations
+
+import copy
+import importlib.util
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts/check_http_api.py"
+SPEC = ROOT / "docs/devtools/http-api.json"
+DOC = ROOT / "docs/devtools/HTTP_API.md"
+SOURCE = ROOT / "internal/webui/server.go"
+
+spec_loader = importlib.util.spec_from_file_location("check_http_api", SCRIPT)
+checker = importlib.util.module_from_spec(spec_loader)
+spec_loader.loader.exec_module(checker)
+
+
+class HttpApiCheckerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.go_routes, _static, cls.parse_issues = checker.parse_go_routes(SOURCE.read_text(encoding="utf-8"))
+        cls.spec = json.loads(SPEC.read_text(encoding="utf-8"))
+        cls.doc = DOC.read_text(encoding="utf-8")
+
+    def test_real_spec_and_doc_pass(self):
+        self.assertEqual(self.parse_issues, [])
+        self.assertEqual(len(self.go_routes), 61)
+        self.assertEqual(checker.validate_spec(self.spec, self.go_routes, self.doc), [])
+
+    def test_missing_route_is_rejected(self):
+        broken = copy.deepcopy(self.spec)
+        broken["routes"] = [r for r in broken["routes"] if r["path"] != "/api/health"]
+        issues = checker.validate_spec(broken, self.go_routes, self.doc)
+        self.assertTrue(any("漏项" in i and "/api/health" in i for i in issues), issues)
+
+    def test_extra_and_duplicate_routes_are_rejected(self):
+        broken = copy.deepcopy(self.spec)
+        broken["routes"].append(copy.deepcopy(broken["routes"][0]))
+        broken["routes"].append({"method": "GET", "path": "/api/not-real"})
+        issues = checker.validate_spec(broken, self.go_routes, self.doc)
+        self.assertTrue(any("重复定义" in i for i in issues), issues)
+        self.assertTrue(any("多余项" in i and "/api/not-real" in i for i in issues), issues)
+
+    def test_illegal_method_path_and_schema_are_rejected(self):
+        broken = copy.deepcopy(self.spec)
+        broken["routes"][0]["method"] = "FETCH"
+        broken["routes"][0]["path"] = "/api/health?bad=1"
+        broken["routes"][0]["success"]["contentType"] = "application/json"
+        broken["routes"][0]["success"].pop("fields", None)
+        broken["routes"][1]["params"] = [{"name": "", "in": "headers", "type": "", "required": "yes"}]
+        broken["routes"][1]["errors"] = [{"status": 200, "error": "", "when": ""}]
+        issues = checker.validate_spec(broken, self.go_routes, None, require_doc=False)
+        joined = "\n".join(issues)
+        self.assertIn("非法 HTTP 方法", joined)
+        self.assertIn("非法路径", joined)
+        self.assertIn("缺少字段 description", joined)
+        self.assertIn("必须声明非空 success.fields", joined)
+        self.assertIn("不在", joined)
+        self.assertIn("400..599", joined)
+
+    def test_sse_terminal_requirements_are_rejected(self):
+        broken = copy.deepcopy(self.spec)
+        route = next(r for r in broken["routes"] if r["path"] == "/api/chat/stream")
+        route["sse"]["onErrorNoDone"] = False
+        route["sse"]["terminal"] = ["done"]
+        issues = checker.validate_spec(broken, self.go_routes, None, require_doc=False)
+        self.assertTrue(any("onErrorNoDone" in i for i in issues), issues)
+        self.assertTrue(any("缺少 error" in i or "缺少 [DONE]" in i for i in issues), issues)
+
+    def test_markdown_omission_is_rejected(self):
+        doc = self.doc.replace("`GET /api/health`", "`GET /api/removed`")
+        issues = checker.validate_spec(self.spec, self.go_routes, doc)
+        self.assertTrue(any("文档漏项" in i and "/api/health" in i for i in issues), issues)
+
+    def test_parse_go_routes_rejects_bad_patterns(self):
+        src = 'mux.HandleFunc("GET /api/a", h)\nmux.HandleFunc("BAD /api/b", h)\nmux.Handle("/", h)\nmux.Handle("/x", h)\n'
+        routes, static, issues = checker.parse_go_routes(src)
+        self.assertEqual(routes, [("GET", "/api/a")])
+        self.assertIn("/x", static)
+        self.assertTrue(any("非法的路由注册模式" in i for i in issues), issues)
+        self.assertTrue(any("静态兜底路由" in i for i in issues), issues)
+
+    def test_cli_exits_nonzero_for_missing_route(self):
+        broken = copy.deepcopy(self.spec)
+        broken["routes"] = [r for r in broken["routes"] if r["path"] != "/api/health"]
+        with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8", delete=False) as fh:
+            json.dump(broken, fh, ensure_ascii=False)
+            temp_spec = Path(fh.name)
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT), "--spec", str(temp_spec), "--skip-doc"],
+                cwd=str(ROOT), capture_output=True, text=True,
+            )
+        finally:
+            temp_spec.unlink(missing_ok=True)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("漏项", proc.stderr)
+        self.assertIn("/api/health", proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
