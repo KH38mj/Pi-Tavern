@@ -31,7 +31,7 @@ class HttpApiCheckerTests(unittest.TestCase):
 
     def test_real_spec_and_doc_pass(self):
         self.assertEqual(self.parse_issues, [])
-        self.assertEqual(len(self.go_routes), 61)
+        self.assertEqual(len(self.go_routes), 63)
         self.assertEqual(checker.validate_spec(self.spec, self.go_routes, self.doc), [])
 
     def test_missing_route_is_rejected(self):

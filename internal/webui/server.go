@@ -710,6 +710,13 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		writeJSON(w, http.StatusOK, prefs)
 	})
 
+	mux.HandleFunc("GET /api/settings/palettes", func(w http.ResponseWriter, r *http.Request) {
+		handleGetPalettes(w, r, st)
+	})
+	mux.HandleFunc("POST /api/settings/palettes", func(w http.ResponseWriter, r *http.Request) {
+		handlePostPalettes(w, r, st)
+	})
+
 	mux.HandleFunc("GET /api/settings", func(w http.ResponseWriter, r *http.Request) {
 		cfg, err := st.GetSettings(r.Context(), false)
 		if err == nil {

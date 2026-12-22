@@ -561,6 +561,121 @@
     },
     {
       "method": "GET",
+      "path": "/api/settings/palettes",
+      "group": "Pi 与设置",
+      "summary": "读取全局主题配色偏好与已安装配色包",
+      "mutating": false,
+      "params": [],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "revision",
+          "active",
+          "packs"
+        ]
+      },
+      "errors": [
+        {
+          "status": 500,
+          "error": "palette settings unavailable",
+          "when": "读取 app_settings 失败（JSON）"
+        }
+      ],
+      "sideEffects": [],
+      "notes": "默认返回 {\"revision\":0,\"active\":\"\",\"packs\":[]}；坏值回退默认状态；偏好独立存于 app_settings 的 palettes 键，不绑定角色卡。"
+    },
+    {
+      "method": "POST",
+      "path": "/api/settings/palettes",
+      "group": "Pi 与设置",
+      "summary": "预览、安装、选择或移除 THEME-1 v1 配色包",
+      "mutating": true,
+      "params": [
+        {
+          "name": "action",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "preview、install、select 或 remove"
+        },
+        {
+          "name": "revision",
+          "in": "body",
+          "type": "integer",
+          "required": false,
+          "description": "install/select/remove 必填；当前状态版本号，过时返回 409"
+        },
+        {
+          "name": "pack",
+          "in": "body",
+          "type": "object",
+          "required": false,
+          "description": "preview/install 必填；THEME-1 v1 严格 JSON 包，最大 4096 字节"
+        },
+        {
+          "name": "id",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "select/remove 必填；select 传空串恢复默认配色"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "pack",
+          "revision",
+          "active",
+          "packs"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "invalid palette request",
+          "when": "请求体超过 8192 字节或外层 JSON 非严格（重复/未知字段、null、大小写变体、多余数据）"
+        },
+        {
+          "status": 400,
+          "error": "invalid palette",
+          "when": "配色包不符合 THEME-1 v1 结构、字符集、长度或 WCAG AA 对比度"
+        },
+        {
+          "status": 400,
+          "error": "palette limit reached",
+          "when": "已安装 12 个配色包"
+        },
+        {
+          "status": 404,
+          "error": "palette not found",
+          "when": "select/remove 指定的 id 不存在"
+        },
+        {
+          "status": 409,
+          "error": "palette revision conflict",
+          "when": "revision 与当前状态不一致（原子 CAS 失败）"
+        },
+        {
+          "status": 409,
+          "error": "palette id already exists",
+          "when": "install 的配色包 id 已存在"
+        },
+        {
+          "status": 500,
+          "error": "palette settings unavailable",
+          "when": "读取或写入 app_settings 失败"
+        }
+      ],
+      "sideEffects": [
+        "preview 不写入；install/select/remove 在单个事务中原子写入 app_settings 的 palettes 键并自增 revision",
+        "remove 当前激活配色时恢复默认 active 空串；install 不自动激活"
+      ],
+      "notes": "错误响应不回显请求原文；配色包仅支持经典深/浅界面叠加色，偏好不绑定角色卡。"
+    },
+    {
+      "method": "GET",
       "path": "/api/settings",
       "group": "Pi 与设置",
       "summary": "读取应用设置、有效运行模式与 Pi 配置状态",
