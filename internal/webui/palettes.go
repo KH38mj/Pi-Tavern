@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -30,13 +29,8 @@ func handlePostPalettes(w http.ResponseWriter, r *http.Request, st *store.Store)
 		writePaletteError(w, http.StatusBadRequest, "invalid palette request")
 		return
 	}
-	root, err := decodeStrictPaletteRequestJSON(data)
+	request, err := decodeStrictPaletteRequestJSON(data)
 	if err != nil {
-		writePaletteError(w, http.StatusBadRequest, "invalid palette request")
-		return
-	}
-	request, ok := root.(map[string]any)
-	if !ok {
 		writePaletteError(w, http.StatusBadRequest, "invalid palette request")
 		return
 	}
@@ -114,12 +108,8 @@ func parsePaletteSelection(request map[string]any) (int64, string, bool) {
 }
 
 func parsePaletteRequestPack(value any) (store.Palette, error) {
-	object, ok := value.(map[string]any)
+	raw, ok := value.(json.RawMessage)
 	if !ok {
-		return store.Palette{}, store.ErrInvalidPalette
-	}
-	raw, err := json.Marshal(object)
-	if err != nil {
 		return store.Palette{}, store.ErrInvalidPalette
 	}
 	return store.ParsePalette(raw)
@@ -183,78 +173,48 @@ func hasExactPaletteKeys(object map[string]any, keys ...string) bool {
 	return true
 }
 
-func decodeStrictPaletteRequestJSON(raw []byte) (any, error) {
+// Decode only the envelope. Keep the original pack bytes for the size limit
+// and for duplicate-key and literal version checks in store.ParsePalette.
+func decodeStrictPaletteRequestJSON(raw []byte) (map[string]any, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
-	value, err := decodeStrictPaletteRequestValue(dec, 0)
-	if err != nil {
-		return nil, err
+	if start, err := dec.Token(); err != nil || start != json.Delim('{') {
+		return nil, store.ErrInvalidPalette
+	}
+	request := make(map[string]any)
+	for dec.More() {
+		tok, err := dec.Token()
+		key, ok := tok.(string)
+		if err != nil || !ok {
+			return nil, store.ErrInvalidPalette
+		}
+		if _, dup := request[key]; dup {
+			return nil, store.ErrInvalidPalette
+		}
+		if key == "pack" {
+			var pack json.RawMessage
+			if err := dec.Decode(&pack); err != nil {
+				return nil, err
+			}
+			request[key] = pack
+			continue
+		}
+		value, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		switch value.(type) {
+		case string, json.Number:
+			request[key] = value
+		default:
+			return nil, store.ErrInvalidPalette
+		}
+	}
+	if end, err := dec.Token(); err != nil || end != json.Delim('}') {
+		return nil, store.ErrInvalidPalette
 	}
 	if _, err := dec.Token(); err != io.EOF {
-		return nil, errors.New("trailing palette request data")
+		return nil, store.ErrInvalidPalette
 	}
-	return value, nil
-}
-
-func decodeStrictPaletteRequestValue(dec *json.Decoder, depth int) (any, error) {
-	if depth > 8 {
-		return nil, errors.New("palette request nesting")
-	}
-	token, err := dec.Token()
-	if err != nil {
-		return nil, err
-	}
-	delim, ok := token.(json.Delim)
-	if !ok {
-		return token, nil
-	}
-	switch delim {
-	case '{':
-		object := make(map[string]any)
-		for dec.More() {
-			keyToken, err := dec.Token()
-			if err != nil {
-				return nil, err
-			}
-			key, ok := keyToken.(string)
-			if !ok {
-				return nil, fmt.Errorf("palette request key")
-			}
-			if _, duplicate := object[key]; duplicate {
-				return nil, fmt.Errorf("duplicate palette request field")
-			}
-			value, err := decodeStrictPaletteRequestValue(dec, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			object[key] = value
-		}
-		end, err := dec.Token()
-		if err != nil {
-			return nil, err
-		}
-		if endDelim, ok := end.(json.Delim); !ok || endDelim != '}' {
-			return nil, fmt.Errorf("palette request object end")
-		}
-		return object, nil
-	case '[':
-		array := make([]any, 0)
-		for dec.More() {
-			value, err := decodeStrictPaletteRequestValue(dec, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			array = append(array, value)
-		}
-		end, err := dec.Token()
-		if err != nil {
-			return nil, err
-		}
-		if endDelim, ok := end.(json.Delim); !ok || endDelim != ']' {
-			return nil, fmt.Errorf("palette request array end")
-		}
-		return array, nil
-	default:
-		return nil, fmt.Errorf("palette request delimiter")
-	}
+	return request, nil
 }

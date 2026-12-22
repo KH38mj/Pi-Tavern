@@ -86,7 +86,10 @@ func TestPaletteSettingsLifecycle(t *testing.T) {
 	marker := `LEAKMARKER<script>C:\Users\secret`
 	maliciousPack := `{"apiVersion":1,"id":"harbor","name":"` + marker + `","version":"1.0.0","resources":{"dark":"#81C4EA","light":"#225785"}}`
 	oversized := `{"action":"preview","pack":` + paletteHarborJSON + `}` + strings.Repeat(" ", 8192)
+	paddedPack := strings.Replace(paletteHarborJSON, "{", "{"+strings.Repeat(" ", 4096), 1)
 	invalidBodies := []string{
+		`{"action":"preview","pack":` + paddedPack + `}`,
+		`{"action":"install","revision":0,"pack":` + paddedPack + `}`,
 		``,
 		`null`,
 		`[]`,
