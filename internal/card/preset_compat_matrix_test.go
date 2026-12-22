@@ -94,13 +94,16 @@ func TestPresetCompatMatrixExecutedVsUnexecutedScripts(t *testing.T) {
 		t.Fatalf("stop sampling not mapped: %+v", parsed.Sampling.Stop)
 	}
 
-	// Compatibility report must separate executed hooks, sandboxed request hooks,
-	// and browser-only scripts that are never executed by the backend.
+	// Compatibility report must separate executed hooks, direct-path-only request
+	// hooks, and browser-only scripts that are never executed by the backend.
 	warns := strings.Join(parsed.Compatibility.ScriptWarnings, "\n")
-	for _, want := range []string{"FinalRequestProcessing", "TavernHelper 预设脚本（1 个已启用）", "小白X", "后端不执行"} {
+	for _, want := range []string{"FinalRequestProcessing", "goja", "直连与 Pi", "TavernHelper 预设脚本（1 个已启用）", "仅在直连路径执行", "Pi 路径不执行", "小白X", "直连与 Pi 路径均不执行"} {
 		if !strings.Contains(warns, want) {
 			t.Fatalf("compatibility warnings missing %q; got %q", want, warns)
 		}
+	}
+	if !parsed.HasRequestScript || strings.TrimSpace(parsed.ScriptHint) == "" {
+		t.Fatalf("enabled request scripts must keep the badge and hint: badge=%v hint=%q", parsed.HasRequestScript, parsed.ScriptHint)
 	}
 	if strings.Contains(warns, "禁用钩子") || strings.Contains(warns, "DISABLED_TH") {
 		t.Fatalf("disabled TavernHelper script leaked into warnings: %q", warns)
@@ -155,9 +158,123 @@ func TestPresetCompatMatrixNegativeControlsNoFalseWarnings(t *testing.T) {
 			t.Fatalf("disabled/short negative control produced warning %q: %q", forbidden, warns)
 		}
 	}
-	// Documented current behavior: HasRequestScript is a raw-string badge, so a
-	// disabled FinalRequestProcessing key still flips it; compatibility/extraction stay disabled.
-	if parsed.HasRequestScript {
-		t.Logf("observed badge behavior: disabled FinalRequestProcessing sets HasRequestScript=true while Scripts.FinalRequestProcessing is empty")
+	if parsed.HasRequestScript || strings.TrimSpace(parsed.ScriptHint) != "" {
+		t.Fatalf("disabled/empty request handlers must not set the badge or hint: badge=%v hint=%q", parsed.HasRequestScript, parsed.ScriptHint)
+	}
+}
+
+func TestPresetRequestScriptBadgeBoundaries(t *testing.T) {
+	base := func(exts map[string]any) []byte {
+		raw := map[string]any{
+			"prompts": []map[string]any{
+				{"identifier": "main", "role": "system", "content": "普通酒馆助手提示", "enabled": true},
+			},
+			"prompt_order": []map[string]any{
+				{"character_id": 100001, "order": []map[string]any{{"identifier": "main", "enabled": true}}},
+			},
+			"extensions": exts,
+		}
+		b, err := json.Marshal(raw)
+		if err != nil {
+			t.Fatalf("marshal preset: %v", err)
+		}
+		return b
+	}
+
+	cases := []struct {
+		name       string
+		exts       map[string]any
+		wantBadge  bool
+		wantWarn   []string
+		forbidWarn []string
+	}{
+		{
+			name: "disabled FinalRequestProcessing",
+			exts: map[string]any{"SPreset": map[string]any{
+				"FinalRequestProcessing": map[string]any{"enabled": false, "script": "({ request }) => request"},
+			}},
+		},
+		{
+			name: "empty FinalRequestProcessing script",
+			exts: map[string]any{"SPreset": map[string]any{
+				"FinalRequestProcessing": map[string]any{"enabled": true, "script": "   "},
+			}},
+		},
+		{
+			name: "empty legacy FinalRequestProcessing string",
+			exts: map[string]any{"SPreset": map[string]any{
+				"FinalRequestProcessing": "  ",
+			}},
+		},
+		{
+			name: "disabled TavernHelper scripts with long bodies",
+			exts: map[string]any{"tavern_helper": map[string]any{"scripts": []map[string]any{
+				{"id": "off", "enabled": false, "content": strings.Repeat("x", 600)},
+			}}},
+		},
+		{
+			name:       "short LittleWhiteBox stub",
+			exts:       map[string]any{"LittleWhiteBox": map[string]any{"enabled": true, "script": "short"}},
+			forbidWarn: []string{"小白X"},
+		},
+		{
+			name: "enabled FinalRequestProcessing",
+			exts: map[string]any{"SPreset": map[string]any{
+				"FinalRequestProcessing": map[string]any{"enabled": true, "script": "({ request }) => request"},
+			}},
+			wantBadge: true,
+			wantWarn:  []string{"FinalRequestProcessing", "goja", "直连与 Pi"},
+		},
+		{
+			name: "legacy FinalRequestProcessing string is not executed",
+			exts: map[string]any{"SPreset": map[string]any{
+				"FinalRequestProcessing": "function(){}",
+			}},
+			wantBadge: true,
+			wantWarn:  []string{"FinalRequestProcessing", "未接入后端执行"},
+		},
+		{
+			name: "enabled TavernHelper script",
+			exts: map[string]any{"tavern_helper": map[string]any{"scripts": []map[string]any{
+				{"id": "on", "enabled": true, "content": "eventMakeLast('CHAT_COMPLETION_SETTINGS_READY', () => {});"},
+			}}},
+			wantBadge: true,
+			wantWarn:  []string{"TavernHelper 预设脚本（1 个已启用）", "仅在直连路径执行", "Pi 路径不执行"},
+		},
+		{
+			name:      "active LittleWhiteBox script",
+			exts:      map[string]any{"LittleWhiteBox": map[string]any{"enabled": true, "script": strings.Repeat("y", 300)}},
+			wantBadge: true,
+			wantWarn:  []string{"小白X", "直连与 Pi 路径均不执行"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed, err := ParsePresetBytes(base(tc.exts), "脚本徽标边界")
+			if err != nil {
+				t.Fatalf("ParsePresetBytes: %v", err)
+			}
+			if parsed.HasRequestScript != tc.wantBadge {
+				t.Fatalf("HasRequestScript=%v want %v (hint=%q)", parsed.HasRequestScript, tc.wantBadge, parsed.ScriptHint)
+			}
+			if !tc.wantBadge && strings.TrimSpace(parsed.ScriptHint) != "" {
+				t.Fatalf("badge hint must stay empty when no active script: %q", parsed.ScriptHint)
+			}
+			if tc.wantBadge && strings.TrimSpace(parsed.ScriptHint) == "" {
+				t.Fatalf("active script must carry a hint")
+			}
+			warns := strings.Join(parsed.Compatibility.ScriptWarnings, "\n")
+			for _, want := range tc.wantWarn {
+				if !strings.Contains(warns, want) {
+					t.Fatalf("compatibility warnings missing %q; got %q", want, warns)
+				}
+			}
+			for _, forbidden := range tc.forbidWarn {
+				if strings.Contains(warns, forbidden) {
+					t.Fatalf("compatibility warnings unexpectedly contain %q; got %q", forbidden, warns)
+				}
+			}
+		})
 	}
 }

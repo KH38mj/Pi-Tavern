@@ -46,16 +46,18 @@ CGO_ENABLED=0 go test -count=1 ./internal/agent -run PromptMatrix
 
 | 脚本/扩展 | 合成样本 | 解析结果 | 兼容报告/泄漏断言 |
 | --- | --- | --- | --- |
-| `SPreset.FinalRequestProcessing` | enabled=true | 提取脚本正文供 goja 执行 | 报告标明已由后端 goja 执行 |
+| `SPreset.FinalRequestProcessing` | enabled=true | 提取脚本正文供 goja 执行 | 报告标明由后端 goja 在直连与 Pi 路径执行；旧格式字符串标为未接入后端执行 |
 | `SPreset.OutputPreprocessing` | enabled=true，含 `toolCallFormatter`/`consumeToolCalls` | 提取脚本与两个标志 | — |
 | `SPreset.ChatSquash` | enabled=true，`stop_string="</SQUASH>"` | 提取结构 | — |
 | `SPreset.ToolBindings` | `menu_binding` enabled=true，`disabled_binding` enabled=false | 仅编译提取 `menu_lookup` 与描述 | 禁用绑定代码/标记不进入 ParsedPreset |
 | `SPreset.MessageInjections` | `inj1` enabled=true，`inj_disabled` enabled=false | 仅提取 `inj_call_1` 工具调用/结果 | 禁用注入不进入 ParsedPreset |
-| `tavern_helper.scripts` | 1 启用 + 1 禁用 | 仅提取启用脚本 | 报告：已启用数量 + 「浏览器事件钩子，后端不执行」；禁用脚本名/标记不出现 |
-| `LittleWhiteBox` | 启用且脚本体 >300 字符 | 不提取脚本体、后端不执行 | 报告给出小白X提示与「后端不执行」；解析产物不含脚本正文/标记 |
+| `tavern_helper.scripts` | 1 启用 + 1 禁用 | 仅提取启用脚本 | 报告：已启用数量 + 「`CHAT_COMPLETION_SETTINGS_READY` 设置钩子仅在直连路径执行，Pi 路径不执行」；禁用脚本名/标记不出现 |
+| `LittleWhiteBox` | 启用且脚本体 >300 字符 | 不提取脚本体、后端不执行 | 报告给出小白X提示与「直连与 Pi 路径均不执行」；解析产物不含脚本正文/标记 |
 | 采样映射 | `stop:["</END>"]` | `Sampling.Stop` 保留 | — |
 
-负对照（`TestPresetCompatMatrixNegativeControlsNoFalseWarnings`）：全部脚本/绑定/注入 disabled、小白X脚本体过短时，不提取任何脚本、不产生任何「后端执行/不执行」报告条目。**观察 3**：`HasRequestScript` 为原始 JSON 字符串包含判断，即使 `FinalRequestProcessing.enabled=false` 仍为 true（徽标层），但提取与兼容报告正确保持为空/无警告；测试只记录不断言该徽标。
+负对照（`TestPresetCompatMatrixNegativeControlsNoFalseWarnings`）：全部脚本/绑定/注入 disabled、小白X脚本体过短时，不提取任何脚本、不产生任何「后端执行/不执行」报告条目，且 `HasRequestScript=false`、`ScriptHint` 为空。
+
+**观察 3（已修）**：`HasRequestScript` / `ScriptHint` 原为原始 JSON 字符串包含与长度判断，禁用或空请求处理器也会点亮徽标（前端 `internal/webui/static/app.js` 据 `hasRequestScript && scriptHint` 渲染脚本徽标，提示语会误导）。现改为结构化识别启用且正文非空的处理器：`SPreset.FinalRequestProcessing` 需 `enabled=true` 且 `script` 非空（旧格式非空字符串保留徽标但报告明确「未接入后端执行，当前不生效」），`tavern_helper` 仅统计启用且内容非空的脚本（长正文但全禁用不再误报，短启用脚本也不再漏报），`LittleWhiteBox` 维持长度阈值。`TestPresetRequestScriptBadgeBoundaries` 覆盖禁用/空白/长禁用负对照与启用正对照，`TestPresetCompatMatrixNegativeControlsNoFalseWarnings` 断言徽标与提示均为空。
 
 ## 4. 最终请求矩阵：直连 vs Pi RPC 边界（`internal/agent/prompt_compat_matrix_test.go`）
 
@@ -76,8 +78,9 @@ CGO_ENABLED=0 go test -count=1 ./internal/agent -run PromptMatrix
 
 ### 观察 4 的边界说明
 
-- `FinalRequestProcessing` 在两条路径都执行（在运行时分支之前改写 `msgs`），故 Pi 路径也能看到 `少糖[FRP]`。
-- `tavern_helper` 的 `CHAT_COMPLETION_SETTINGS_READY` 钩子只在直连分支运行并改写 stop；Pi 分支不运行，现有 `pirpc.TurnRequest` 也不携带 stop 列表。测试断言「Pi 路径不产生 `preset_tavern_helper` trace」，不把停止词结论推广到 Pi。
+- `FinalRequestProcessing` 在两条路径都执行（在运行时分支之前改写 `msgs`），故 Pi 路径也能看到 `少糖[FRP]`；兼容报告同步标明「由后端 goja 在直连与 Pi 路径执行」。
+- `tavern_helper` 的 `CHAT_COMPLETION_SETTINGS_READY` 钩子只在直连分支运行并改写 stop；Pi 分支不运行，现有 `pirpc.TurnRequest` 也不携带 stop 列表。兼容报告与徽标提示均明确写「仅在直连路径执行，Pi 路径不执行」，不把该钩子写成 Pi 路径已支持；测试断言「Pi 路径不产生 `preset_tavern_helper` trace」，不把停止词结论推广到 Pi。
+- `LittleWhiteBox` 等浏览器脚本在两条路径都不执行，兼容报告写「直连与 Pi 路径均不执行」；本轮未扩展任何执行权限。
 - 本轮只用 `FakeRuntime` 验证宿主冻结的 `TurnRequest` 边界；随包 Pi 进程的最终 HTTP payload 由现有 `preset_payload_bundled_test.go` 等覆盖。
 
 ## 5. 未纳入本矩阵（保留在既有测试/回归）
@@ -89,4 +92,6 @@ CGO_ENABLED=0 go test -count=1 ./internal/agent -run PromptMatrix
 ## 6. 本轮结论
 
 - 基准测试提交 `06a761b`，后续修改见各项说明。
-- 观察 2（旧卡空 placement 在 prompt 清洗不生效）、观察 3（`HasRequestScript` 徽标不看 enabled）、观察 4（TavernHelper 设置钩子仅直连）均以测试/断言固定当前行为，未擅自修正，待主代理决定是否立项。
+- 观察 2（旧卡空 placement 在 prompt 清洗不生效）仍以测试固定当前行为，未修改。
+- 观察 3（`HasRequestScript` 徽标误报）已修：禁用/空请求处理器不再点亮徽标，正常正例保留；新增边界测试覆盖负向与正向对照。
+- 观察 4（TavernHelper 设置钩子仅直连）与未执行的 `LittleWhiteBox` 已在兼容报告、脚本提示与文档中明确区分：真正执行的 `FinalRequestProcessing`（直连与 Pi）、仅直连的 TavernHelper 设置钩子、两条路径均不执行的小白X脚本；未扩展执行代码的权限。

@@ -576,29 +576,64 @@ func buildPresetCompatibility(obj map[string]any, exts map[string]json.RawMessag
 			}
 		}
 	}
-	if rawSP, ok := exts["SPreset"]; ok && len(strings.TrimSpace(string(rawSP))) > 0 {
-		var sp map[string]json.RawMessage
-		if json.Unmarshal(rawSP, &sp) == nil {
-			if featureEnabled(sp["FinalRequestProcessing"]) {
-				report.ScriptWarnings = append(report.ScriptWarnings, "SPreset FinalRequestProcessing 请求改写脚本（已启用）：依赖宿主上下文的脚本可能回退原请求")
-			}
-
-		}
-		// Legacy shape: plain function source string stored directly under the feature key.
-		raw := strings.TrimSpace(string(rawSP))
-		if !strings.HasPrefix(raw, "{") && strings.Contains(raw, "FinalRequestProcessing") {
-			report.ScriptWarnings = append(report.ScriptWarnings, "SPreset FinalRequestProcessing 请求改写脚本（已启用）：依赖宿主上下文的脚本可能回退原请求")
-		}
+	frp := spResetFinalRequestState(exts)
+	if frp.Executable {
+		report.ScriptWarnings = append(report.ScriptWarnings, "SPreset FinalRequestProcessing 请求改写脚本（已启用）：由后端 goja 在直连与 Pi 路径执行，编译失败或依赖浏览器宿主时回退原请求")
+	} else if frp.Active {
+		report.ScriptWarnings = append(report.ScriptWarnings, "SPreset FinalRequestProcessing 请求改写脚本（已启用）：旧格式或非 script 字段未接入后端执行，当前不生效")
 	}
 	if rawTH, ok := exts["tavern_helper"]; ok && len(rawTH) > 0 {
 		if n, ok := activeTavernHelperScripts(rawTH); ok && n > 0 {
-			report.ScriptWarnings = append(report.ScriptWarnings, fmt.Sprintf("TavernHelper 预设脚本（%d 个已启用）：请求事件钩子在沙箱可用性运行；浏览器 DOM/UI 扩展不在后端复制", n))
+			report.ScriptWarnings = append(report.ScriptWarnings, fmt.Sprintf("TavernHelper 预设脚本（%d 个已启用）：CHAT_COMPLETION_SETTINGS_READY 设置钩子仅在直连路径执行，Pi 路径不执行；浏览器 DOM/UI 扩展不在后端执行", n))
 		}
 	}
-	if rawLWB, ok := exts["LittleWhiteBox"]; ok && len(rawLWB) > 256 {
-		report.ScriptWarnings = append(report.ScriptWarnings, "小白X 任务脚本：依赖浏览器 DOM 宿主，后端不执行")
+	if hasLittleWhiteBoxScript(exts) {
+		report.ScriptWarnings = append(report.ScriptWarnings, "小白X 任务脚本：依赖浏览器 DOM 宿主，直连与 Pi 路径均不执行")
 	}
 	return report
+}
+
+type presetFinalRequestState struct {
+	Active     bool
+	Executable bool
+}
+
+// spResetFinalRequestState reports whether SPreset.FinalRequestProcessing has an
+// enabled non-empty handler, and whether its shape is one the backend actually
+// extracts and executes ({enabled:true, script:"..."}). A non-empty legacy shape
+// still counts as active for the badge, but stays non-executable and is reported
+// as such so the workbench never implies support that is not wired up.
+func spResetFinalRequestState(exts map[string]json.RawMessage) presetFinalRequestState {
+	rawSP, ok := exts["SPreset"]
+	if !ok || len(strings.TrimSpace(string(rawSP))) == 0 {
+		return presetFinalRequestState{}
+	}
+	var sp map[string]json.RawMessage
+	if json.Unmarshal(rawSP, &sp) == nil {
+		raw := sp["FinalRequestProcessing"]
+		if !featureEnabled(raw) {
+			return presetFinalRequestState{}
+		}
+		var frp struct {
+			Enabled bool   `json:"enabled"`
+			Script  string `json:"script"`
+		}
+		if json.Unmarshal(raw, &frp) == nil && frp.Enabled && strings.TrimSpace(frp.Script) != "" {
+			return presetFinalRequestState{Active: true, Executable: true}
+		}
+		return presetFinalRequestState{Active: true}
+	}
+	// Legacy shape where SPreset itself is stored as raw JS source text.
+	raw := strings.TrimSpace(string(rawSP))
+	if strings.Contains(raw, "FinalRequestProcessing") {
+		return presetFinalRequestState{Active: true}
+	}
+	return presetFinalRequestState{}
+}
+
+func hasLittleWhiteBoxScript(exts map[string]json.RawMessage) bool {
+	rawLWB, ok := exts["LittleWhiteBox"]
+	return ok && len(rawLWB) > 256
 }
 
 func objectEnabled(raw json.RawMessage) bool {
@@ -893,19 +928,39 @@ func detectPresetRequestScripts(exts map[string]json.RawMessage) (bool, string) 
 		return false, ""
 	}
 	var kinds []string
-	if rawSP, ok := exts["SPreset"]; ok && strings.Contains(string(rawSP), "FinalRequestProcessing") {
+	frp := spResetFinalRequestState(exts)
+	if frp.Executable {
 		kinds = append(kinds, "SPreset 请求改写")
+	} else if frp.Active {
+		kinds = append(kinds, "SPreset 请求改写（旧格式未接入执行）")
 	}
-	if rawTH, ok := exts["tavern_helper"]; ok && strings.Contains(string(rawTH), "\"scripts\"") && len(rawTH) > 512 {
-		kinds = append(kinds, "TavernHelper 脚本")
+	thCount := 0
+	if rawTH, ok := exts["tavern_helper"]; ok && len(rawTH) > 0 {
+		if n, ok := activeTavernHelperScripts(rawTH); ok && n > 0 {
+			thCount = n
+			kinds = append(kinds, fmt.Sprintf("TavernHelper 设置钩子（%d 个）", n))
+		}
 	}
-	if rawLWB, ok := exts["LittleWhiteBox"]; ok && len(rawLWB) > 256 {
-		kinds = append(kinds, "小白X 任务脚本")
+	lwb := hasLittleWhiteBoxScript(exts)
+	if lwb {
+		kinds = append(kinds, "小白X 脚本（后端不执行）")
 	}
 	if len(kinds) == 0 {
 		return false, ""
 	}
-	return true, "检测到原预设附带前端脚本（" + strings.Join(kinds, " / ") + "）：已挂载提示词拓扑与清洗正则，并接入 FinalRequestProcessing / ChatSquash / ToolBindings；其余浏览器扩展脚本仅作兼容提示"
+	hint := "检测到原预设附带前端脚本（" + strings.Join(kinds, " / ") + "）：已挂载提示词拓扑与清洗正则"
+	if frp.Executable {
+		hint += "；FinalRequestProcessing 由后端 goja 在直连与 Pi 路径执行"
+	} else if frp.Active {
+		hint += "；旧格式 FinalRequestProcessing 未接入执行"
+	}
+	if thCount > 0 {
+		hint += "；TavernHelper 设置钩子仅在直连路径执行，Pi 路径不执行"
+	}
+	if lwb {
+		hint += "；小白X 等浏览器扩展脚本后端不执行"
+	}
+	return true, hint
 }
 
 // BuiltinAgentPresets provides 3 out-of-the-box pure Agent writing presets so collaborators
