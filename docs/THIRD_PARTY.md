@@ -1,6 +1,17 @@
 # 第三方声明
 
-以下声明适用于仓库内随源码提供的第三方文件，不是 Pi-Tavern 自有代码的许可证。Go 模块依赖见 [go.mod](../go.mod) 与 [go.sum](../go.sum)，依赖的许可证以各上游项目为准。另行装配的 Node 和 Pi 不包含在源码仓库内；参见[运行时说明](RELEASE_MATRIX.md)及 [Pi 许可](../scripts/runtime/licenses/pi-LICENSE.txt)。
+Pi-Tavern 的[根目录 MIT 许可证](../LICENSE)仅适用于 KH38mj 有权许可的原创部分，不替代第三方的版权声明或许可条款。
+
+Go 模块依赖见 [go.mod](../go.mod) 与 [go.sum](../go.sum)，依赖的许可证以各上游项目为准。另行装配的 Node 和 Pi 不包含在源码仓库内；参见[运行时说明](RELEASE_MATRIX.md)及 [Pi 许可](../scripts/runtime/licenses/pi-LICENSE.txt)。
+
+## SillyTavern 兼容实现
+
+Pi-Tavern 以 Go 实现角色卡、宏和世界书等兼容功能。早期代码注释将以下三个函数标作 `1:1 port`，这里单独列出对照来源：
+
+- [GetRegexedString、RunRegexScript](../internal/macros/regex.go) 对照 SillyTavern 的 [regex/engine.js](https://github.com/SillyTavern/SillyTavern/blob/591f1ebe607ef8939317be695b4c6235b98ae4fc/public/scripts/extensions/regex/engine.js#L334-L418)。
+- [MatchSingleKey](../internal/worldinfo/worldinfo.go) 对照 SillyTavern 的 [WorldInfoBuffer.matchKeys](https://github.com/SillyTavern/SillyTavern/blob/591f1ebe607ef8939317be695b4c6235b98ae4fc/public/scripts/world-info.js#L347-L376)。
+
+[SillyTavern 的许可证为 AGPL-3.0](https://github.com/SillyTavern/SillyTavern/blob/591f1ebe607ef8939317be695b4c6235b98ae4fc/LICENSE)。以上链接是复核时的对照版本，不代表最初开发时使用的版本。兼容接口本身不等于复制上游代码，但现有记录也不足以确认这几处是否涉及受保护的上游表达。MIT 不对上游作品另行授权；再分发包含这些实现的程序前，请核实适用的许可义务，不能仅凭根目录的 MIT 文件判断。
 
 ## 已附许可的组件
 
