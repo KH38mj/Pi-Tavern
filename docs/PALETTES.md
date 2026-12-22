@@ -81,3 +81,9 @@ v1 的边界是固定的：
 - 不支持任意样式表、CSS 注入、HTML 片段、JavaScript 或外部请求。
 - 不支持卡片绑定、按卡推荐或自动切换；不引入远程主题商店或在线安装。
 - 其他布局与第三方交互界面暂不纳入 THEME-1；交互界面隔离另行评审（THEME-2）。
+
+## 本地验收（`89257fb`，未发布）
+
+- `python scripts/test_palette.py` 32 项，`node scripts/test-palettes.mjs` 11 项。接口新增后 `python scripts/check_http_api.py` 识别 63 条，清单测试 8 项。全量 Go 184 项通过，跳过的 4 项外部 Pi 测试在隔离 CLI 另跑通过；浏览器 31 项。
+- `python scripts/test-palette-live.py --binary <新构建的 exe>` 和加 `--desktop` 分别在 Edge 与 WebView2 校验：预览不写入、安装不启用、手动选择、换布局时挂起、草稿与 iframe 保留、进程重启、恢复默认、删除生效中的包。双端均拒绝非法路径、错误版本、外部 URL、额外样式和重复字段，确认失败不改已生效配置。
+- 360×800 和 1440×900 确认预览不溢出。集成时另复现并修复了超限包被规范化缩小后获准、迟到初始读取覆盖新选择、安装按钮背景被全局样式清空三个问题。运行时 `pack` 限制按 JSON 对象本身字节数，导入文件按全文件字节数。
