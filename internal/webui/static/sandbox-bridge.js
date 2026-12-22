@@ -93,6 +93,8 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         isInline: !!opts.isInline,
         blockIdx: Number.isFinite(opts.blockIdx) ? opts.blockIdx : -1,
         frameKey: opts.frameKey || '',
+        messageId: typeof opts.messageId === 'number' && Number.isFinite(opts.messageId) ? opts.messageId : -1,
+        iframeName: typeof opts.iframeName === 'string' ? opts.iframeName : '',
         roleName: opts.isHost ? 'script-host' : (opts.isInline ? 'inline-frame' : 'canvas-frame')
       };
       return `<script>(()=>{
@@ -168,7 +170,12 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
       window.eventClearEvent=(ev)=>listeners.delete(ev);
       window.eventOnButton=(name,fn)=>window.eventOn(window.getButtonEvent(name),fn);
       window.getButtonEvent=(name)=>\`script_button_\${cfg.scriptId}_\${String(name??'')}\`;
-      window.getScriptId=()=>cfg.scriptId||'';
+      window.getScriptId=()=>{
+        if(cfg.scriptId)return cfg.scriptId;
+        const name=window.getIframeName();
+        if(!name.startsWith('TH-script--'))throw new Error('你只能在脚本 iframe 内获取 getScriptId!');
+        return name.replace(/^TH-script--.+--/,'');
+      };
       window.getScriptName=()=>cfg.scriptName||'';
       window.getScriptButtons=()=>structuredClone(window.__ptButtons||[]);
       window.replaceScriptButtons=(buttons)=>{window.__ptButtons=Array.isArray(buttons)?buttons:[];__ptNativeParent.postMessage({type:'pi-tavern-script-buttons',scriptId:cfg.scriptId,buttons:window.__ptButtons},'*')};
@@ -176,26 +183,80 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
       window.appendInexistentScriptButtons=(btns)=>{const cur=window.getScriptButtons();const add=(Array.isArray(btns)?btns:[]).filter(b=>!cur.some(c=>c.name===b.name));if(add.length)window.replaceScriptButtons([...cur,...add])};
       window.initializeGlobal=(name,val)=>{globals.set(name,val);try{window[name]=val}catch{};const ws=globalResolvers.get(name)||[];globalResolvers.delete(name);ws.forEach(r=>r(val));window.eventEmit('pt_global_initialized_'+name,val)};
       window.waitGlobalInitialized=(name)=>new Promise(resolve=>{if(globals.has(name))return resolve(globals.get(name));if(window[name]!==undefined)return resolve(window[name]);if(!globalResolvers.has(name))globalResolvers.set(name,[]);globalResolvers.get(name).push(resolve)});
-      window.getCurrentMessageId=()=>Math.max(0,window.__ptMsgCount-1);
+      window.getMessageId=(iframeName)=>{
+        const match=String(iframeName??'').match(/^TH-message--(\\d+)--\\d+(?:_\\d+)?$/);
+        if(!match)throw Error('获取 '+iframeName+' 所在楼层 id 时出错: 不要对全局脚本 iframe 调用 getMessageId!');
+        return parseInt(match[1],10);
+      };
+      window.getIframeName=()=>{
+        if(cfg.iframeName)return cfg.iframeName;
+        if(window.name)return window.name;
+        let id='';
+        try{id=window.frameElement?.id||''}catch{}
+        if(id)return id;
+        throw new TypeError('Cannot resolve iframe name before the iframe is attached');
+      };
+      window.getCurrentMessageId=()=>{
+        const own=cfg.messageId;
+        if(typeof own==='number'&&Number.isFinite(own)&&own>=0)return own;
+        return window.getMessageId(window.getIframeName());
+      };
       window.getLastMessageId=()=>Math.max(0,window.__ptMsgCount-1);
-      window.substitudeMacros=s=>String(s??'').replace(/\{\{\s*(user|char|lastMessageId)\s*\}\}|<(user|char)>/gi,(_,a,b)=>{
+      window.substitudeMacros=s=>String(s??'').replace(/\\{\\{\\s*(user|char|lastMessageId)\\s*\\}\\}|<(user|char)>/gi,(_,a,b)=>{
         const key=(a||b).toLowerCase();
         return key==='lastmessageid'?String(window.getLastMessageId()):window.__ptMeta[key];
       });
       window.substituteMacros=window.substitudeMacros;
-      window.getVariables=()=>structuredClone(window.__ptVars||{});
-      window.getAllVariables=()=>structuredClone(window.__ptVars||{});
+      const parseTurnState=(t)=>{if(t&&t.stateJson){try{return JSON.parse(t.stateJson)||{}}catch{}}return{}};
+      const parseSnapshotVars=(raw)=>{
+        if(typeof raw!=='string'||!raw.trim())return null;
+        try{const v=JSON.parse(raw);return v&&typeof v==='object'&&!Array.isArray(v)?v:null}catch{return null}
+      };
+      const messageSwipeIndex=(st,swipes)=>{
+        const id=Number(st.swipeIndex);
+        return Number.isInteger(id)&&id>=0&&id<swipes.length?id:0;
+      };
+      // A turn's root may be its only committed snapshot on older saves.
+      const swipeVars=(st,selected,index)=>parseSnapshotVars(st.swipes?.[index]?.postVarsJson)
+        ?? (index===selected?parseSnapshotVars(st.postVarsJson):null) ?? {};
+      const snapshotVarsAt=idx=>{
+        const st=parseTurnState(window.__ptTurns[idx]);
+        const selected=messageSwipeIndex(st,st.swipes||[]);
+        return swipeVars(st,selected,selected);
+      };
+      const snapshotVarsForMessage=(option)=>{
+        const total=window.__ptTurns.length;
+        const rawId=option?.message_id;
+        const requested=rawId===undefined||rawId==='latest'?-1:rawId;
+        const numeric=typeof requested==='string'&&/^-?\\d+$/.test(requested.trim())?Number(requested.trim()):requested;
+        if(total<=0||!Number.isInteger(numeric)||numeric< -total||numeric>=total){
+          throw Error('提供的消息楼层号 '+JSON.stringify(rawId)+' 超出了范围 ['+(-total)+', '+total+')');
+        }
+        if(rawId===undefined||rawId==='latest'){
+          const list=Array.isArray(window.__ptTurns)?window.__ptTurns:[];
+          for(let i=list.length-1;i>=0;i--){if(list[i]?.role!=='system')return snapshotVarsAt(i)}
+          return{};
+        }
+        return snapshotVarsAt(numeric<0?total+numeric:numeric);
+      };
+      const rejectMessageWrite=(option)=>{if(option&&option.type==='message')throw new Error('消息和候选的历史变量只读，不能直接修改剧情快照。')};
+      window.getVariables=option=>option?.type==='message'?snapshotVarsForMessage(option):structuredClone(window.__ptVars||{});
+      // postVarsJson is a complete historical chat snapshot, not TH per-message
+      // overrides. Merging it would resurrect deleted fields and mask live edits.
+      window.getAllVariables=()=>window.getVariables();
       window.getVariable=(k,o)=>window.getvar(k,o);
-      window.replaceVariables=(next)=>{
+      window.replaceVariables=(next,option)=>{
+        rejectMessageWrite(option);
         if(next&&typeof next==='object'){window.__ptVars=panelVars(structuredClone(next))}
         return askParent({type:'pi-tavern-vars',vars:window.__ptVars}).then(()=>window.__ptVars);
       };
-      window.getvar=(k,o)=>{const root=window.__ptVars||{};if(!k||k==='stat_data')return root.stat_data??root??o?.defaults;const parts=String(k).replace(/^stat_data\\./,'').split('.').filter(Boolean);let c=root.stat_data??root;for(const p of parts){if(c==null||typeof c!=='object')return o?.defaults;c=c[p]}return c===undefined?o?.defaults:c};
-      window.insertOrAssignVariables=patch=>{Object.assign(window.__ptVars.stat_data||(window.__ptVars.stat_data={}),patch||{});askParent({type:'pi-tavern-vars',vars:window.__ptVars});return window.__ptVars};
-      window.insertVariables=patch=>{const target=window.__ptVars.stat_data||(window.__ptVars.stat_data={});for(const[k,v]of Object.entries(patch||{})){if(!(k in target))target[k]=v}askParent({type:'pi-tavern-vars',vars:window.__ptVars});return window.__ptVars};
-      window.deleteVariable=key=>{const target=window.__ptVars.stat_data||window.__ptVars;if(target&&typeof key==='string'){const parts=key.replace(/^stat_data\\./,'').split('.').filter(Boolean);let c=target;for(let i=0;i<parts.length-1;i++){if(c==null||typeof c!=='object')return window.__ptVars;c=c[parts[i]]}if(c&&parts.length)delete c[parts[parts.length-1]];askParent({type:'pi-tavern-vars',vars:window.__ptVars})}return window.__ptVars};
+      window.getvar=(k,o)=>{const root=o?.type==='message'?snapshotVarsForMessage(o):(window.__ptVars||{});if(!k||k==='stat_data')return root.stat_data??root??o?.defaults;const parts=String(k).replace(/^stat_data\\./,'').split('.').filter(Boolean);let c=root.stat_data??root;for(const p of parts){if(c==null||typeof c!=='object')return o?.defaults;c=c[p]}return c===undefined?o?.defaults:c};
+      window.insertOrAssignVariables=(patch,option)=>{rejectMessageWrite(option);Object.assign(window.__ptVars.stat_data||(window.__ptVars.stat_data={}),patch||{});askParent({type:'pi-tavern-vars',vars:window.__ptVars});return window.__ptVars};
+      window.insertVariables=(patch,option)=>{rejectMessageWrite(option);const target=window.__ptVars.stat_data||(window.__ptVars.stat_data={});for(const[k,v]of Object.entries(patch||{})){if(!(k in target))target[k]=v}askParent({type:'pi-tavern-vars',vars:window.__ptVars});return window.__ptVars};
+      window.deleteVariable=(key,option)=>{rejectMessageWrite(option);const target=window.__ptVars.stat_data||window.__ptVars;if(target&&typeof key==='string'){const parts=key.replace(/^stat_data\\./,'').split('.').filter(Boolean);let c=target;for(let i=0;i<parts.length-1;i++){if(c==null||typeof c!=='object')return window.__ptVars;c=c[parts[i]]}if(c&&parts.length)delete c[parts[parts.length-1]];askParent({type:'pi-tavern-vars',vars:window.__ptVars})}return window.__ptVars};
       window.registerVariableSchema=()=>true;
-      window.updateVariablesWith=fn=>{
+      window.updateVariablesWith=(fn,option)=>{
+        rejectMessageWrite(option);
         let next;
         try{next=fn(structuredClone(window.__ptVars||{}))}catch(e){return Promise.reject(e)}
         if(next&&typeof next.then==='function'){
@@ -206,56 +267,43 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
       };
       window.createChatMessages=(msgs,opts)=>{
         const arr=Array.isArray(msgs)?msgs:[msgs];
-        window.__ptMsgCount+=arr.length;
         return askParent({type:'pi-tavern-create-msgs',msgs:arr,refresh:opts?.refresh});
       };
-      const parseTurnState=(t)=>{if(t&&t.stateJson){try{return JSON.parse(t.stateJson)||{}}catch{}}return{}};
       window.setChatMessages=(msgs,opts)=>{
         const arr=Array.isArray(msgs)?msgs:[msgs];
-        const list=Array.isArray(window.__ptTurns)?window.__ptTurns:[];
-        for(const m of arr){
-          const idx=Number(m?.message_id??m?.id);
-          const t=Number.isFinite(idx)?list[idx]:null;
-          if(!t)continue;
-          const st=parseTurnState(t);
-          if(Array.isArray(m.swipes)){
-            const old=Array.isArray(st.swipes)?st.swipes:[];
-            st.swipes=m.swipes.map((c,j)=>Object.assign({},old[j]||{}, {content:String(typeof c==='string'?c:(c?.content??''))}));
-          }
-          if(m.swipe_id!==undefined&&Number.isFinite(Number(m.swipe_id))){
-            const n=Array.isArray(st.swipes)&&st.swipes.length?st.swipes.length:1;
-            st.swipeIndex=((Number(m.swipe_id)%n)+n)%n;
-          }
-          if(Array.isArray(st.swipes)&&st.swipes.length){
-            const si=Number.isFinite(Number(st.swipeIndex))?Number(st.swipeIndex):0;
-            t.content=st.swipes[si]?.content??t.content;
-          }
-          if(m.message!==undefined)t.content=String(m.message);
-          else if(m.content!==undefined)t.content=String(m.content);
-          t.stateJson=JSON.stringify(st);
-        }
         return askParent({type:'pi-tavern-set-msgs',msgs:arr,refresh:opts?.refresh});
       };
-      window.getChatMessages=(range)=>{
+      window.getChatMessages=(range,option)=>{
         const list=Array.isArray(window.__ptTurns)?window.__ptTurns:[];
-        const varsSnap=structuredClone(window.__ptVars||{});
+        const includeSwipes=!!option?.include_swipes;
         const mapTurn=(t,i)=>{
           const st=parseTurnState(t);
           let swipes=Array.isArray(st.swipes)?st.swipes.map(sc=>String(sc?.content??'')):[];
           if(!swipes.length)swipes=[t.content||''];
-          let swipeId=Number.isFinite(Number(st.swipeIndex))?Number(st.swipeIndex):0;
-          swipeId=((swipeId%swipes.length)+swipes.length)%swipes.length;
-          const variables=swipes.map((_,j)=>{if(j===swipeId)return structuredClone(varsSnap);const sc=st.swipes?.[j];if(sc?.postVarsJson){try{return JSON.parse(sc.postVarsJson)}catch{}}return structuredClone(varsSnap)});
-          return {message_id:i,id:t.id,name:t.role==='user'?window.__ptMeta.user:window.__ptMeta.char,role:t.role,is_user:t.role==='user',message:t.content||'',data:structuredClone(varsSnap),variables,swipe_id:swipeId,swipes};
+          const swipeId=messageSwipeIndex(st,swipes);
+          const swipesData=swipes.map((_,j)=>swipeVars(st,swipeId,j));
+          const base={message_id:i,id:t.id,name:t.role==='user'?window.__ptMeta.user:window.__ptMeta.char,role:t.role,is_user:t.role==='user',is_hidden:false,swipe_id:swipeId,swipes,swipes_data:swipesData,variables:structuredClone(swipesData)};
+          if(includeSwipes)return base;
+          return Object.assign(base,{message:t.content||'',data:structuredClone(swipesData[swipeId]||{})});
         };
-        const mapped=list.map(mapTurn);
-        if(range===undefined||range===null||range==='')return mapped;
-        if(typeof range==='number'){const idx=range<0?mapped.length+range:range;return mapped[idx]?[mapped[idx]]:[]}
-        const s=window.substitudeMacros(String(range)).trim();
-        if(/^-?\\d+$/.test(s)){const n=Number(s);const idx=n<0?mapped.length+n:n;return mapped[idx]?[mapped[idx]]:[]}
-        const rm=/^(-?\\d+)\\s*-\\s*(-?\\d+)$/.exec(s);
-        if(rm){let a=Number(rm[1]),b=Number(rm[2]);if(a<0)a=mapped.length+a;if(b<0)b=mapped.length+b;return mapped.slice(Math.max(0,a),b+1)}
-        return mapped;
+        if(!list.length||option?.hide_state==='hidden')return[];
+        // The range addresses the original transcript. Filter only after resolving
+        // absolute indexes, and decode snapshots only for the requested rows.
+        let start=0,end=list.length-1;
+        if(range!==undefined&&range!==null&&range!==''){
+          const text=window.substitudeMacros(String(range)).trim();
+          const match=/^(-?\\d+)(?:\\s*-\\s*(-?\\d+))?$/.exec(text);
+          if(!match)return[];
+          const bound=n=>Math.max(0,Math.min(list.length-1,n<0?list.length+n:n));
+          start=bound(Number(match[1]));
+          end=match[2]===undefined?start:bound(Number(match[2]));
+          if(start>end)[start,end]=[end,start];
+        }
+        const result=[];
+        for(let i=start;i<=end;i++){
+          if(!option?.role||option.role==='all'||list[i].role===option.role)result.push(mapTurn(list[i],i));
+        }
+        return result;
       };
       window.getSTChat=()=>(window.getChatMessages()||[]).map(m=>({message_id:m.message_id,id:m.id,name:m.name,role:m.role,is_user:m.is_user,is_system:false,mes:m.message,message:m.message,send_date:'',swipe_id:m.swipe_id,swipes:m.swipes,data:m.data,variables:m.variables,extra:{}}));
       window.deleteChatMessages=(ids)=>askParent({type:'pi-tavern-delete-msgs',ids:Array.isArray(ids)?ids:[ids]});
@@ -280,13 +328,19 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         },
         get data(){return window.__ptVars},
         get variables(){return window.__ptVars},
-        getMvuData:()=>structuredClone(window.__ptVars||{stat_data:{}}),
-        replaceMvuData:(nextData)=>{
+        getMvuData:(option)=>{
+          if(option&&typeof option==='object'&&option.type==='message')return window.getVariables(option);
+          return structuredClone(window.__ptVars||{stat_data:{}});
+        },
+        replaceMvuData:(nextData,option)=>{
+          rejectMessageWrite(option);
           if(nextData&&typeof nextData==='object')window.__ptVars=panelVars(structuredClone(nextData));
           return askParent({type:'pi-tavern-vars',vars:window.__ptVars}).then(()=>window.__ptVars);
         },
         getMvuVariable:(p,o)=>window.getvar(p,o),
-        getVariables:()=>structuredClone(window.__ptVars||{}),
+        getVariables:(option)=>window.getVariables(option),
+        getCurrentMvuData:()=>window.getVariables({type:'message',message_id:window.getCurrentMessageId()}),
+        replaceCurrentMvuData:(nextData)=>window.Mvu.replaceMvuData(nextData,{type:'message',message_id:window.getCurrentMessageId()}),
         parseMessage:async(text,oldData)=>{
           const src=String(text??'');
           const m=new RegExp('<UpdateVariable>([\\\\s\\\\S]*?)<\\\\/UpdateVariable>','i').exec(src);
@@ -427,6 +481,10 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
       window.uninjectPrompts=()=>{window.__ptInjects=[];return true};
       window.TavernHelper={
         builtin:{},
+        getIframeName:window.getIframeName,
+        getMessageId:window.getMessageId,
+        getCurrentMessageId:window.getCurrentMessageId,
+        getLastMessageId:window.getLastMessageId,
         createChatMessages:window.createChatMessages,
         setChatMessages:window.setChatMessages,
         getChatMessages:window.getChatMessages,

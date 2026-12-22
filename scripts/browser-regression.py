@@ -9,6 +9,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import tempfile
@@ -238,6 +239,472 @@ document.querySelector('#write').onclick=()=>replaceVariables({stat_data:{place:
     browser.js("hudCommand('close')")
     browser.until("hudFrame.clientHeight==="+str(height), 'restore after background preview')
     print('PASS portrait aspect, image preview and panel restoration')
+
+
+def check_statusbar(browser, api, stream_chat, root, base):
+    """Synthetic coffee-shop card: message/chat variable scopes, views, geometry and late writes."""
+    land_svg = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='80'%3E%3Crect width='160' height='80' fill='%23e8b26b'/%3E%3Cpath d='M0 80 L80 0 L160 80 Z' fill='%236b4b2a'/%3E%3C/svg%3E"
+    port_svg = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='80' height='160'%3E%3Crect width='80' height='160' fill='%2373b9a4'/%3E%3Ccircle cx='40' cy='80' r='28' fill='%232e6657'/%3E%3C/svg%3E"
+    status_html = r'''<html><head><title>咖啡店状态栏</title>
+<style>
+html,body{margin:0;background:transparent;font:13px/1.4 sans-serif;color:#333;}
+#app{position:relative;min-height:190px;padding:46px 8px 8px;display:flex;flex-direction:column;gap:6px;}
+#sell{position:absolute;left:8px;top:8px;width:150px;height:30px;}
+.row{display:flex;gap:10px;align-items:flex-end;}
+.pattern{outline:1px solid #666;}
+#zoomImg{display:block;}
+</style></head><body>
+<div id="app">
+  <button id="sell" @click="sell">卖出一杯</button>
+  <div><b id="title">{{ state.shop }}</b> <span id="owner">{{ state.owner }}</span> <span id="inspected">{{ state.inspected }}</span></div>
+  <div>会话:<span id="chatCoins">{{ state.chatCoins }}</span> 本楼:<span id="floorCoins">{{ state.floorCoins }}</span> 汇总:<span id="allCoins">{{ state.allCoins }}</span> 楼层:<span id="floorId">{{ state.floorId }}</span></div>
+  <div class="row">
+    <img id="land" class="pattern" src="__LAND__" style="width:160px;height:80px;object-fit:contain">
+    <img id="port" class="pattern" src="__PORT__" style="width:80px;height:160px;object-fit:contain">
+  </div>
+  <button id="zoomLand" @click="zoom('land')">放大横向杯垫</button>
+  <button id="zoomPort" @click="zoom('port')">放大竖向杯垫</button>
+  <dialog id="zoomDlg"><img id="zoomImg"></dialog>
+</div>
+<script>
+const { createApp, reactive, nextTick } = Vue;
+const safe = fn => { try { return {ok:true, value:fn()}; } catch(e) { return {ok:false, error:String(e && e.message || e)}; } };
+const errText = fn => { try { fn(); return 'NO_THROW'; } catch(e) { return String(e && e.message || e); } };
+function snapshot(){
+  const cidR = safe(() => getCurrentMessageId());
+  const lastR = safe(() => getLastMessageId());
+  const cid = cidR.ok ? cidR.value : 'latest';
+  const chatR = safe(() => getVariables());
+  const floorR = safe(() => getVariables({type:'message'}));
+  const ownR = safe(() => getVariables({type:'message', message_id:cid}));
+  const mvuChatR = safe(() => Mvu.getMvuData());
+  const mvuFloorR = safe(() => Mvu.getMvuData({type:'message'}));
+  const mvuNegR = safe(() => Mvu.getMvuData({type:'message', message_id:-1}));
+  const mvuLatestR = safe(() => Mvu.getMvuData({type:'message', message_id:'latest'}));
+  const allR = safe(() => getAllVariables());
+  const msgsR = safe(() => lastR.ok ? getChatMessages('0-' + lastR.value) : []);
+  const msgs = msgsR.ok && Array.isArray(msgsR.value) ? msgsR.value : [];
+  const btn = document.querySelector('#sell').getBoundingClientRect();
+  const center = {x: btn.left + btn.width / 2, y: btn.top + btn.height / 2};
+  const hit = document.elementFromPoint(center.x, center.y);
+  const land = document.querySelector('#land'), port = document.querySelector('#port'), zoomImg = document.querySelector('#zoomImg');
+  return {
+    cid: cidR, last: lastR, iframeName: safe(() => getIframeName()),
+    helper: safe(() => TavernHelper.getMessageId(TavernHelper.getIframeName())),
+    scoped: safe(() => Mvu.getMvuVariable('stat_data.金币', {type:'message', message_id:cid})),
+    selected: safe(() => getChatMessages(cid, {role:'assistant',include_swipes:true})[0]?.message_id),
+    byRole: safe(() => getChatMessages('1-2',{role:'user'}).map(m=>m.message_id)),
+    byRange: safe(() => getChatMessages('2-1',{role:'all'}).map(m=>m.message_id)),
+    chat: chatR, floor: floorR, own: ownR, all: allR,
+    mvuChat: mvuChatR, mvuFloor: mvuFloorR, mvuNeg: mvuNegR, mvuLatest: mvuLatestR,
+    rangeHigh: errText(() => getVariables({type:'message', message_id: lastR.value + 1})),
+    rangeLow: errText(() => getVariables({type:'message', message_id: -(lastR.value + 2)})),
+    mvuRange: errText(() => Mvu.getMvuData({type:'message', message_id: 9999})),
+    writeReject: errText(() => replaceVariables({stat_data:{}}, {type:'message'})),
+    mvuWriteReject: errText(() => Mvu.replaceMvuData({stat_data:{}}, {type:'message', message_id: 0})),
+    msgData: msgs.map(m => ({id:m.message_id, role:m.role, hasData:typeof m.data, coins:m.data?.stat_data?.金币,
+      swipes:(m.swipes||[]).length, swipeId:m.swipe_id,
+      swipesDataCoins:(m.swipes_data||[]).map(v => v?.stat_data?.金币)})),
+    ownerText: document.querySelector('#owner')?.textContent,
+    inspectedText: document.querySelector('#inspected')?.textContent,
+    chatCoinsText: document.querySelector('#chatCoins')?.textContent,
+    floorCoinsText: document.querySelector('#floorCoins')?.textContent,
+    allCoinsText: document.querySelector('#allCoins')?.textContent,
+    floorIdText: document.querySelector('#floorId')?.textContent,
+    btnCenter: center, hitId: hit?.id || '',
+    geom: {
+      land: {nw:land.naturalWidth, nh:land.naturalHeight, w:land.clientWidth, h:land.clientHeight, fit:getComputedStyle(land).objectFit},
+      port: {nw:port.naturalWidth, nh:port.naturalHeight, w:port.clientWidth, h:port.clientHeight, fit:getComputedStyle(port).objectFit},
+      dlgOpen: !!document.querySelector('dialog[open]'), zoomW: zoomImg.clientWidth, zoomH: zoomImg.clientHeight,
+      frameH: innerHeight
+    }
+  };
+}
+const state = reactive({shop:'', owner:'', inspected:'', chatCoins:'', floorCoins:'', allCoins:'', floorId:''});
+function refresh(){
+  const r = snapshot();
+  const chat = r.chat.ok ? (r.chat.value.stat_data || {}) : {};
+  const floor = r.floor.ok ? (r.floor.value.stat_data || {}) : {};
+  const all = r.all.ok ? (r.all.value.stat_data || {}) : {};
+  state.shop = chat.店名 || '';
+  state.owner = chat.店长称谓 || '';
+  state.inspected = chat.巡检 || '';
+  state.chatCoins = String(chat.金币 ?? '');
+  state.floorCoins = String(floor.金币 ?? '');
+  state.allCoins = String(all.金币 ?? '');
+  state.floorId = r.cid.ok ? String(r.cid.value) : 'ERR';
+  nextTick(() => { const full = snapshot(); window.__coffeeLast = full; parent.postMessage({coffee: full}, '*'); });
+}
+createApp({
+  setup(){
+    window.__coffeeRefresh = refresh;
+    return { state, sell: async () => {
+      await updateVariablesWith(vars => {
+        vars.stat_data = Object.assign({}, vars.stat_data || {});
+        vars.stat_data.金币 = Number(vars.stat_data.金币 || 0) + 5;
+        return vars;
+      });
+      refresh();
+    }, zoom: which => {
+      const src = document.querySelector(which === 'port' ? '#port' : '#land');
+      const z = document.querySelector('#zoomImg');
+      z.src = src.src;
+      z.style.width = (src.naturalWidth * 2) + 'px';
+      z.style.height = (src.naturalHeight * 2) + 'px';
+      document.querySelector('#zoomDlg').showModal();
+      setTimeout(refresh, 40);
+    } };
+  }
+}).mount('#app');
+refresh();
+setTimeout(refresh, 60);
+eventOn(Mvu.events.VARIABLE_UPDATE_ENDED, () => refresh());
+window.addEventListener('message', e => {
+  if (e.data?.cmd === 'report') parent.postMessage({coffee:snapshot()}, '*');
+  if (e.data?.cmd === 'zoom') document.querySelector(e.data.which === 'port' ? '#zoomPort' : '#zoomLand').click();
+  if (e.data?.cmd === 'closeZoom') { document.querySelector('dialog[open]')?.close(); setTimeout(refresh, 40); }
+});
+</script></body></html>'''.replace('__LAND__', land_svg).replace('__PORT__', port_svg)
+
+    recon_html = r'''<html><head><title>咖啡店对账卡</title>
+<style>html,body{margin:0;background:transparent;font:13px/1.4 sans-serif;color:#333;}#app{padding:8px;}</style></head><body>
+<div id="app">
+  <div>对账牌 <span id="reconFloor">{{ state.floorId }}</span> <span id="reconName">{{ state.name }}</span></div>
+  <div>会话:<span id="reconChat">{{ state.chatCoins }}</span> 本楼:<span id="reconOwn">{{ state.ownCoins }}</span> 各楼快照:<span id="reconFloors">{{ state.floors }}</span></div>
+</div>
+<script>
+const { createApp, reactive, nextTick } = Vue;
+const safe = fn => { try { return {ok:true, value:fn()}; } catch(e) { return {ok:false, error:String(e && e.message || e)}; } };
+const state = reactive({floorId:'', name:'', chatCoins:'', ownCoins:'', floors:''});
+function snapshot(){
+  const chatR = safe(() => getVariables());
+  const cidR = safe(() => getCurrentMessageId());
+  const lastR = safe(() => getLastMessageId());
+  const ownR = cidR.ok ? safe(() => getVariables({type:'message', message_id:cidR.value})) : {ok:false};
+  const msgsR = safe(() => lastR.ok ? getChatMessages('0-' + lastR.value) : []);
+  return {displayed:document.querySelector('#reconChat')?.textContent, chat: chatR, cid: cidR, last: lastR, own: ownR, iframeName: safe(() => getIframeName()), all: safe(() => getAllVariables()),
+    msgData: (msgsR.ok && Array.isArray(msgsR.value) ? msgsR.value : []).map(m => ({id:m.message_id, role:m.role, coins:m.data?.stat_data?.金币}))};
+}
+function refresh(){
+  const r = snapshot();
+  state.floorId = r.cid.ok ? String(r.cid.value) : 'ERR';
+  state.name = r.iframeName.ok ? r.iframeName.value : 'ERR';
+  state.chatCoins = r.chat.ok ? String(r.chat.value.stat_data?.金币 ?? '') : 'ERR';
+  state.ownCoins = r.own.ok ? String(r.own.value.stat_data?.金币 ?? '') : 'ERR';
+  state.floors = JSON.stringify(r.msgData);
+  nextTick(() => parent.postMessage({coffeeRecon: snapshot()}, '*'));
+}
+createApp({ setup(){ return {state}; } }).mount('#app');
+window.__coffeeRefresh = refresh;
+refresh(); setTimeout(refresh, 60);
+eventOn(Mvu.events.VARIABLE_UPDATE_ENDED, () => refresh());
+window.addEventListener('message', e => { if (e.data?.cmd === 'report') parent.postMessage({coffeeRecon:snapshot()}, '*'); });
+</script></body></html>'''
+
+    script_text = r'''
+const safe = fn => { try { return {ok:true, value:fn()}; } catch(e) { return {ok:false, error:String(e && e.message || e)}; } };
+const report = stage => parent.postMessage({coffeeScript: {
+  stage,
+  floor: safe(() => getCurrentMessageId()),
+  name: safe(() => getIframeName()),
+  scriptId: safe(() => getScriptId()),
+  chat: safe(() => getVariables()),
+  all: safe(() => getAllVariables()),
+  messageWriteRejected: (() => { try { replaceVariables({stat_data:{}}, {type:'message'}); return false; } catch(e) { return /消息|不支持/.test(String(e && e.message || e)); } })()
+}}, '*');
+report('boot');
+window.addEventListener('message', async e => {
+  if (e.data?.cmd === 'report') { report('report'); return; }
+  if (e.data?.cmd === 'late') {
+    const text = e.data.text || '迟到写入完成', wait = Number(e.data.delay) || 120;
+    try {
+      await new Promise(r => setTimeout(r, wait));
+      await updateVariablesWith(async vars => {
+        await new Promise(r => setTimeout(r, wait));
+        vars.stat_data = Object.assign({}, vars.stat_data || {}, {巡检: text});
+        return vars;
+      });
+      report('late:' + text);
+    } catch (err) { report('late-error:' + (err && err.message || err)); }
+  }
+});
+'''
+
+    def block(text):
+        return "```html" + chr(10) + text + chr(10) + "```" + chr(10)
+
+    card = {
+        'spec': 'chara_card_v3', 'spec_version': '3.0',
+        'data': {
+            'name': '午后咖啡店（合成）', 'description': '完全自造的咖啡店经营卡，无敏感内容。',
+            'first_mes': '午后咖啡店开门了，柜台上摆着两款手绘杯垫图案。',
+            'character_book': {'name': '咖啡店设定', 'entries': [{
+                'id': 0, 'comment': '营业设定', 'keys': ['咖啡'], 'enabled': True,
+                'content': '午后咖啡店只使用合成几何杯垫做装饰。'
+            }]},
+            'extensions': {'tavern_helper': [['scripts', [{
+                'type': 'script', 'enabled': True, 'name': '咖啡店巡检脚本', 'id': 'coffee_status_probe',
+                'content': script_text, 'button': {'enabled': False, 'buttons': []}, 'data': {}
+            }]], ['variables', {'stat_data': {
+                '店名': '午后咖啡店', '金币': 100, '咖啡豆': 12, '店长称谓': '{{user}} 当班', '巡检': '最初'
+            }}]]}
+        }
+    }
+
+    folder = root / 'coffee-cards'
+    folder.mkdir(exist_ok=True)
+    (folder / 'coffee-status.json').write_text(json.dumps(card, ensure_ascii=False), encoding='utf-8')
+    api('cards/scan', {'dir': str(folder)})
+    found = [c for c in api('cards')['cards'] if c.get('name') == '午后咖啡店（合成）']
+    assert found, 'coffee fixture card not indexed'
+    csid = api('sessions', {'cardId': found[0]['id'], 'title': '午后咖啡店第1天', 'ephemeral': False})['session']['id']
+    previous = Upstream.response
+    Upstream.response = '第一杯拿铁售出，金币入账。\n<UpdateVariable>_.set(\'stat_data.金币\', 118);_.set(\'stat_data.咖啡豆\', 10);</UpdateVariable>\n' + block(status_html)
+    stream_chat(csid, '来一杯拿铁')
+    Upstream.response = "美式备选。\n<UpdateVariable>_.set('stat_data.金币', 123);</UpdateVariable>"
+    stream_chat(csid, '再来一杯美式')
+    Upstream.response = '第二杯美式售出，杯子图案是横竖两款合成杯垫。\n<UpdateVariable>_.set(\'stat_data.金币\', 136);_.set(\'stat_data.咖啡豆\', 8);</UpdateVariable>\n' + block(status_html) + block(recon_html)
+    stream_chat(csid, regenerate=True)
+    Upstream.response = previous
+    other = api('sessions', {'cardId': found[0]['id'], 'title': '午后咖啡店分店'})['session']['id']
+    other_before = api('sessions/detail?id=' + other)['session']['varsJson']
+
+    browser.call('Page.navigate', url=base)
+    browser.until("document.querySelector('#cacheStatusBadge')?.textContent === '已就绪'", 'coffee workspace ready', 25)
+    clicked = browser.js("(()=>{const b=[...document.querySelectorAll('#sessionList .thread-title, .thread-title')].find(x=>x.textContent.includes('午后咖啡店第1天'));if(!b)return false;b.click();return true})()")
+    if not clicked:
+        clicked = browser.js("(()=>{const b=[...document.querySelectorAll('#leftSidebar *')].find(x=>x.children.length===0&&x.textContent.trim()==='午后咖啡店第1天');if(!b)return false;b.click();return true})()")
+    assert clicked, 'coffee thread not selectable'
+    browser.until("document.querySelector('#messageList')?.textContent.includes('第二杯美式售出')", 'coffee session loaded', 20)
+    time.sleep(.6)
+    browser.js("""window.__coffeeReports=[]; window.__coffeeRecon=[]; window.__coffeeScripts=[];
+      window.addEventListener('message', e => {
+        const frames=[...document.querySelectorAll('iframe.inline-iframe-embed')];
+        const idx=frames.findIndex(f=>f.contentWindow===e.source);
+        if (e.data?.coffee) __coffeeReports.push({frameIdx:idx, frameTitle:frames[idx]?.title, ...e.data.coffee});
+        if (e.data?.coffeeRecon) __coffeeRecon.push({frameIdx:idx, ...e.data.coffeeRecon});
+        if (e.data?.coffeeScript) __coffeeScripts.push(e.data.coffeeScript);
+      });
+      window.__coffeeRead = () => { for (const f of document.querySelectorAll('iframe.inline-iframe-embed')) f.contentWindow.postMessage({cmd:'report'}, '*'); };
+      window.__coffeeRead(); true;""")
+    browser.until("document.querySelectorAll('iframe.inline-iframe-embed[title=\"咖啡店状态栏\"]').length >= 1 && document.querySelectorAll('.inline-iframe-sleep').length >= 1", 'newest coffee status frame + older sleep collapsed', 15)
+    assert browser.js("document.querySelectorAll('iframe.inline-iframe-embed[title=\"咖啡店状态栏\"]').length") == 1, 'only newest turn status bar should stay live'
+    assert browser.js("document.querySelectorAll('iframe.inline-iframe-embed[title=\"咖啡店对账卡\"]').length") == 1, 'two views on the same turn should both mount as live frames'
+    browser.js("(()=>{const b=[...document.querySelectorAll('.inline-iframe-sleep')].find(x=>x.textContent.includes('咖啡店状态栏'));if(b)b.click();return !!b})()")
+    browser.until("document.querySelectorAll('iframe.inline-iframe-embed[title=\"咖啡店状态栏\"]').length === 2", 'older status frame wakes', 10)
+    time.sleep(.6)
+    browser.js("__coffeeReports=[]; __coffeeRecon=[]; __coffeeRead(); true")
+    time.sleep(.5)
+    reports = json.loads(browser.js("JSON.stringify(__coffeeReports)"))
+    recons = json.loads(browser.js("JSON.stringify(__coffeeRecon)"))
+    assert len(reports) >= 2, reports
+    reports = sorted(reports, key=lambda r: r['cid']['value'])
+    old, new = reports[0], reports[-1]
+    detail0 = api('sessions/detail?id=' + csid)
+    status_turns = [i for i, t in enumerate(detail0['turns']) if '第一杯拿铁' in t.get('content','') or '第二杯美式' in t.get('content','')]
+    assert status_turns == [old['cid']['value'], new['cid']['value']], (status_turns, old['cid'], new['cid'])
+    for r, own_coin in ((old, 118), (new, 136)):
+        cid = r['cid']['value']
+        assert r['iframeName'].get('ok') and re.fullmatch(fr'TH-message--{cid}--\d+', r['iframeName']['value']), r['iframeName']
+        assert r['floorIdText'] == str(cid)
+        assert r['chat']['value']['stat_data']['金币'] == 136, r['chat']
+        assert r['own']['value']['stat_data']['金币'] == own_coin, r['own']
+        assert r['floor']['value'] == r['mvuFloor']['value'] == r['mvuLatest']['value'] == r['mvuNeg']['value'], ('default/latest message scope must be the last non-system floor', r['floor'], r['mvuFloor'], r['mvuLatest'], r['mvuNeg'])
+        assert r['floor']['value']['stat_data']['金币'] == 136, r['floor']
+        assert r['all']['ok'] and r['all']['value']['stat_data']['金币'] == 136
+        assert r['rangeHigh'] != 'NO_THROW' and r['rangeLow'] != 'NO_THROW' and r['mvuRange'] != 'NO_THROW', (r['rangeHigh'], r['rangeLow'], r['mvuRange'])
+        assert r['writeReject'] != 'NO_THROW' and r['mvuWriteReject'] != 'NO_THROW'
+    assert old['chatCoinsText'] == '136' and old['floorCoinsText'] == '136'
+    assert new['chatCoinsText'] == '136' and new['floorCoinsText'] == '136'
+    assert len(recons) == 1, recons
+    rec = recons[0]
+    assert rec['cid']['value'] == new['cid']['value'], (rec['cid'], new['cid'])
+    assert rec['own']['value']['stat_data']['金币'] == 136 and rec['chat']['value']['stat_data']['金币'] == 136
+    print('PASS coffee card scopes: per-floor message snapshots vs live chat, MVU options, range errors, write rejection, two views')
+
+    # Manual edit changes live chat variables only; floor snapshots stay historical, and dynamic {{user}} stays raw at rest.
+    browser.js("__coffeeReports=[]; __coffeeRecon=[]; true")
+    edited = {'stat_data': {'店名': '午后咖啡店', '店长称谓': '{{user}} 当班', '咖啡豆': 8, '金币': 200, '巡检': '手改进度'}}
+    browser.js('varsEditor.value=' + json.dumps(json.dumps(edited, ensure_ascii=False)) + ';btnApplyVars.click(); true')
+    def saved_edit():
+        got = json.loads(api('sessions/detail?id=' + csid)['session']['varsJson'])
+        return got.get('stat_data', {}).get('金币') == 200 and got.get('stat_data', {}).get('巡检') == '手改进度'
+    wait(saved_edit, 'manual coffee vars saved')
+    # Only observe spontaneous Vue repaints; a probe must never refresh the card itself.
+    browser.until("new Set(__coffeeReports.filter(r=>r.chatCoinsText==='200').map(r=>r.cid.value)).size===2 && __coffeeRecon.some(r=>r.displayed==='200')", 'all three live views refreshed by the event alone')
+    time.sleep(.8)
+    browser.js("__coffeeReports=[]; __coffeeRecon=[]; __coffeeRead(); true")
+    time.sleep(.5)
+    reports = sorted(json.loads(browser.js("JSON.stringify(__coffeeReports)")), key=lambda r: r['cid']['value'])
+    old2, new2 = reports[0], reports[-1]
+    assert old2['chat']['value']['stat_data']['金币'] == 200 and new2['chat']['value']['stat_data']['金币'] == 200
+    assert old2['own']['value']['stat_data']['金币'] == 118 and new2['own']['value']['stat_data']['金币'] == 136, (old2['own'], new2['own'])
+    assert old2['floor']['value']['stat_data']['金币'] == 136 and new2['floor']['value']['stat_data']['金币'] == 136, (old2['floor'], new2['floor'])
+    assert old2['all']['value']['stat_data']['金币'] == 200 and new2['all']['value']['stat_data']['金币'] == 200
+    assert old2['chatCoinsText'] == '200' and new2['chatCoinsText'] == '200'
+    assert old2['floorCoinsText'] == '136' and new2['floorCoinsText'] == '136'
+    assert old2['inspectedText'] == '手改进度' and new2['inspectedText'] == '手改进度'
+    for r in (old2, new2):
+        assert '{{' not in r['ownerText'] and r['ownerText'].endswith('当班') and r['ownerText'].strip() != '当班', r['ownerText']
+    raw_after = json.loads(api('sessions/detail?id=' + csid)['session']['varsJson'])
+    assert raw_after['stat_data']['店长称谓'] == '{{user}} 当班', raw_after
+    rec2 = json.loads(browser.js("JSON.stringify(__coffeeRecon)"))
+    assert rec2 and rec2[-1]['own']['value']['stat_data']['金币'] == 136 and rec2[-1]['chat']['value']['stat_data']['金币'] == 200, rec2
+    print('PASS manual edit updates live HUD and dynamic {{user}} display without mutating raw variables or floor snapshots')
+
+    # getChatMessages must expose historical per-floor data/swipes snapshots, not the current chat variables.
+    msg_data = new2['msgData']
+    assistant_snaps = [m for m in msg_data if m['role'] == 'assistant' and m['hasData'] == 'object' and m['id'] in status_turns]
+    assert [m.get('coins') for m in assistant_snaps] == [118, 136], (assistant_snaps, msg_data)
+    assert assistant_snaps[-1]['swipesDataCoins'] == [123, 136], assistant_snaps
+    for m in msg_data:
+        assert m['swipesDataCoins'] and len(m['swipesDataCoins']) == max(1, m['swipes']), m
+        if m['swipes']:
+            assert m['swipesDataCoins'][m['swipeId']] == m.get('coins'), m
+    user_ids = [m['id'] for m in msg_data if m['role'] == 'user']
+    assert all(m['hasData'] == 'object' and not m.get('coins') for m in msg_data if m['id'] in user_ids), msg_data
+    for r, coin in ((old2, 118), (new2, 136)):
+        cid = r['cid']['value']
+        observed = [r[key].get('value') for key in ('helper', 'scoped', 'selected', 'byRole', 'byRange')]
+        assert observed == [cid, coin, cid, [1], [1, 2]], (cid, observed)
+    print('PASS getChatMessages exposes per-message historical data and swipe snapshots')
+
+    # Geometry: synthetic landscape/portrait patterns stay proportional while zooming, and button hit tests are not hijacked.
+    for r in (old2, new2):
+        g = r['geom']
+        assert (g['land']['nw'], g['land']['nh'], g['land']['fit']) == (160, 80, 'contain'), g
+        assert (g['port']['nw'], g['port']['nh'], g['port']['fit']) == (80, 160, 'contain'), g
+        assert abs(g['land']['w'] - 160) <= 2 and abs(g['land']['h'] - 80) <= 2, g
+        assert abs(g['port']['w'] - 80) <= 2 and abs(g['port']['h'] - 160) <= 2, g
+        assert abs((g['land']['w'] / g['land']['h']) - 2.0) < 0.02
+        assert abs((g['port']['w'] / g['port']['h']) - 0.5) < 0.02
+        assert not g['dlgOpen'] and g['zoomW'] == 0 and g['zoomH'] == 0, g
+        assert r['hitId'] == 'sell', r['hitId']
+    browser.js("__coffeeReports=[]; (()=>{const f=[...document.querySelectorAll('iframe.inline-iframe-embed[title=\"咖啡店状态栏\"]')].at(-1); f.contentWindow.postMessage({cmd:'zoom', which:'land'}, '*'); return true})()")
+    time.sleep(.5)
+    browser.js("__coffeeReports=[];__coffeeRead();true")
+    time.sleep(.5)
+    zoomed = sorted(json.loads(browser.js("JSON.stringify(__coffeeReports)")), key=lambda r: r['cid']['value'])[-1]
+    zg = zoomed['geom']
+    assert zg['dlgOpen'] and zg['zoomW'] == 320 and zg['zoomH'] == 160, zg
+    assert abs((zg['zoomW'] / zg['zoomH']) - 2.0) < 0.01, zg
+    browser.js("__coffeeReports=[]; (()=>{const f=[...document.querySelectorAll('iframe.inline-iframe-embed[title=\"咖啡店状态栏\"]')].at(-1); f.contentWindow.postMessage({cmd:'closeZoom'}, '*'); return true})()")
+    time.sleep(.4)
+    browser.js("__coffeeReports=[]; (()=>{const f=[...document.querySelectorAll('iframe.inline-iframe-embed[title=\"咖啡店状态栏\"]')].at(-1); f.contentWindow.postMessage({cmd:'zoom', which:'port'}, '*'); return true})()")
+    time.sleep(.5)
+    browser.js("__coffeeReports=[];__coffeeRead();true")
+    time.sleep(.5)
+    zoomed = sorted(json.loads(browser.js("JSON.stringify(__coffeeReports)")), key=lambda r: r['cid']['value'])[-1]
+    zg = zoomed['geom']
+    assert zg['dlgOpen'] and zg['zoomW'] == 160 and zg['zoomH'] == 320, zg
+    assert abs((zg['zoomW'] / zg['zoomH']) - 0.5) < 0.01, zg
+    browser.js("(()=>{const f=[...document.querySelectorAll('iframe.inline-iframe-embed[title=\"咖啡店状态栏\"]')].at(-1); f.contentWindow.postMessage({cmd:'closeZoom'}, '*'); return true})()")
+    time.sleep(.4)
+    browser.js("__coffeeReports=[];__coffeeRead();true")
+    time.sleep(.5)
+    closed = sorted(json.loads(browser.js("JSON.stringify(__coffeeReports)")), key=lambda r: r['cid']['value'])[-1]
+    assert not closed['geom']['dlgOpen'] and closed['geom']['zoomW'] == 0 and closed['geom']['zoomH'] == 0, closed['geom']
+    print('PASS synthetic pattern geometry and zoom ratios preserved in landscape/portrait views')
+
+    # Real pointer click on the sell button (coordinates, not JS .click) must reach the button and persist to chat variables only.
+    browser.js("[...document.querySelectorAll('iframe.inline-iframe-embed[title=\"咖啡店状态栏\"]')].at(-1).scrollIntoView({block:'center'}); true")
+    time.sleep(.35)
+    box = json.loads(browser.js("(()=>{const f=[...document.querySelectorAll('iframe.inline-iframe-embed[title=\"咖啡店状态栏\"]')].at(-1);const r=f.getBoundingClientRect();return JSON.stringify({left:r.left, top:r.top, w:r.width, h:r.height})})()"))
+    browser.js("__coffeeReports=[];__coffeeRead();true")
+    time.sleep(.4)
+    center = sorted(json.loads(browser.js("JSON.stringify(__coffeeReports)")), key=lambda r: r['cid']['value'])[-1]['btnCenter']
+    click_x, click_y = box['left'] + center['x'], box['top'] + center['y']
+    for kind in ('mousePressed', 'mouseReleased'):
+        browser.call('Input.dispatchMouseEvent', type=kind, x=click_x, y=click_y, button='left', clickCount=1)
+    def clicked_saved():
+        st = json.loads(api('sessions/detail?id=' + csid)['session']['varsJson']).get('stat_data', {})
+        return st.get('金币') == 205
+    wait(clicked_saved, 'real pointer click increments coffee coins')
+    time.sleep(.6)
+    browser.js("__coffeeReports=[];__coffeeRead();true")
+    time.sleep(.4)
+    after_click = sorted(json.loads(browser.js("JSON.stringify(__coffeeReports)")), key=lambda r: r['cid']['value'])
+    assert after_click[-1]['chatCoinsText'] == '205' and after_click[-1]['floorCoinsText'] == '136', after_click
+    assert abs(after_click[-1]['geom']['land']['w'] - 160) <= 2 and abs(after_click[-1]['geom']['port']['h'] - 160) <= 2
+    print('PASS real pointer click reaches sell button, updates live HUD only, geometry stays intact')
+
+    # Script host gets only the live chat variables (no message snapshot merge) and its own global iframe identity.
+    browser.js("__coffeeScripts=[]; document.querySelector('#scriptHostFrame')?.contentWindow?.postMessage({cmd:'report'}, '*'); true")
+    time.sleep(.5)
+    scripts = json.loads(browser.js("JSON.stringify(__coffeeScripts)"))
+    assert scripts, 'script host did not answer report'
+    host = scripts[-1]
+    assert host['floor']['ok'] is False and '不要对全局脚本' in host['floor']['error'], host['floor']
+    assert host['name'].get('ok') and host['name']['value'] == f'TH-script--global--{csid}', host['name']
+    assert host['scriptId'] == {'ok': True, 'value': 'coffee_status_probe'}, host['scriptId']
+    assert host['chat']['value']['stat_data']['金币'] == 205 and host['all']['value']['stat_data']['金币'] == 205
+    assert host['messageWriteRejected'] is True, host
+    print('PASS script host getIframeName/getScriptId/getCurrentMessageId and live-only variable scope')
+
+    # Late write after leaving the session must not reach the new session or the old one, and works normally while current.
+    browser.js(f"document.querySelector('#scriptHostFrame')?.contentWindow?.postMessage({{cmd:'late', text:'换局迟到写入', delay:180}}, '*'); true")
+    browser.until("(()=>{const b=[...document.querySelectorAll('.thread-title')].find(x=>x.textContent.includes('午后咖啡店分店'));if(!b)return false;b.click();return true})()", 'switch to second coffee session', 15)
+    browser.until("document.querySelector('#messageList')?.textContent.includes('午后咖啡店开门了') && !document.querySelector('#messageList').textContent.includes('第二杯美式售出')", 'second coffee session visible', 15)
+    time.sleep(.8)
+    assert api('sessions/detail?id=' + other)['session']['varsJson'] == other_before, 'late write leaked into newly selected session'
+    a_vars = json.loads(api('sessions/detail?id=' + csid)['session']['varsJson'])
+    assert a_vars['stat_data'].get('巡检') == '手改进度', a_vars
+    browser.js("__coffeeReports=[];__coffeeRead();true")
+    time.sleep(.4)
+    other_reports = json.loads(browser.js("JSON.stringify(__coffeeReports)"))
+    assert all(r['chat']['value']['stat_data']['巡检'] != '换局迟到写入' for r in other_reports), other_reports
+    print('PASS late write after switching sessions is rejected without mutating either session')
+
+    browser.until("(()=>{const b=[...document.querySelectorAll('.thread-title')].find(x=>x.textContent.includes('午后咖啡店第1天'));if(!b)return false;b.click();return true})()", 'switch back to first coffee session', 15)
+    browser.until("document.querySelector('#messageList')?.textContent.includes('第二杯美式售出')", 'first coffee session visible again', 15)
+    time.sleep(.6)
+    browser.until("document.querySelectorAll('iframe.inline-iframe-embed[title=\"咖啡店状态栏\"]').length >= 1", 'coffee status frame mounted after switch back', 15)
+    browser.js("__coffeeReports=[]; __coffeeRead(); true")
+    time.sleep(.5)
+    req_reports = sorted(json.loads(browser.js("JSON.stringify(__coffeeReports)")), key=lambda r: r['cid']['value'])
+    assert req_reports[-1]['chat']['value']['stat_data']['金币'] == 205 and req_reports[-1]['floor']['value']['stat_data']['金币'] == 136, req_reports
+    browser.js("__coffeeScripts=[]; document.querySelector('#scriptHostFrame')?.contentWindow?.postMessage({cmd:'late', text:'迟到写入完成', delay:120}, '*'); true")
+    def late_done():
+        st = json.loads(api('sessions/detail?id=' + csid)['session']['varsJson']).get('stat_data', {})
+        return st.get('巡检') == '迟到写入完成'
+    wait(late_done, 'delayed script update persists while current')
+    time.sleep(.6)
+    browser.js("__coffeeReports=[];__coffeeRecon=[];__coffeeRead();true")
+    time.sleep(.5)
+    after_late = sorted(json.loads(browser.js("JSON.stringify(__coffeeReports)")), key=lambda r: r['cid']['value'])
+    assert all(r['inspectedText'] == '迟到写入完成' for r in after_late), after_late
+    assert all(m.get('coins') == 118 for m in after_late[0]['msgData'] if m['id'] == min(status_turns))
+    assert all(m.get('coins') == 136 for m in after_late[-1]['msgData'] if m['id'] == max(status_turns))
+    assert after_late[-1]['floor']['value']['stat_data']['巡检'] == '最初'
+    assert after_late[-1]['chat']['value']['stat_data']['巡检'] == '迟到写入完成'
+    print('PASS delayed write updates live chat/HUD without rewriting historical floor snapshots')
+
+    # Reopen: message snapshots and late chat values must survive page reload without polluting each other.
+    browser.call('Page.navigate', url=base)
+    browser.until("document.querySelector('#cacheStatusBadge')?.textContent === '已就绪'", 'coffee workspace ready after reload', 25)
+    browser.js("(()=>{const b=[...document.querySelectorAll('.thread-title')].find(x=>x.textContent.includes('午后咖啡店第1天'));if(b)b.click();return !!b})()")
+    browser.until("document.querySelector('#messageList')?.textContent.includes('第二杯美式售出')", 'coffee session loaded after reopen', 20)
+    time.sleep(.6)
+    browser.js("""window.__coffeeReports=[]; window.addEventListener('message', e => {
+      const frames=[...document.querySelectorAll('iframe.inline-iframe-embed')];
+      const idx=frames.findIndex(f=>f.contentWindow===e.source);
+      if (e.data?.coffee) __coffeeReports.push({frameIdx:idx, ...e.data.coffee});
+    }); window.__coffeeRead=()=>{for(const f of document.querySelectorAll('iframe.inline-iframe-embed'))f.contentWindow.postMessage({cmd:'report'},'*')}; true""")
+    browser.until("document.querySelectorAll('iframe.inline-iframe-embed[title=\"咖啡店状态栏\"]').length >= 1", 'status frame after reopen', 15)
+    browser.js("(()=>{const b=[...document.querySelectorAll('.inline-iframe-sleep')].find(x=>x.textContent.includes('咖啡店状态栏'));if(b)b.click();return true})()")
+    browser.until("document.querySelectorAll('iframe.inline-iframe-embed[title=\"咖啡店状态栏\"]').length === 2", 'older status frame wakes after reopen', 10)
+    time.sleep(.5)
+    browser.js("__coffeeReports=[];__coffeeRead();true")
+    time.sleep(.5)
+    reopened = sorted(json.loads(browser.js("JSON.stringify(__coffeeReports)")), key=lambda r: r['cid']['value'])
+    reopened = [next(r for r in reopened if r['cid']['value'] == cid) for cid in sorted({r['cid']['value'] for r in reopened})]
+    assert len(reopened) == 2 and [r['cid']['value'] for r in reopened] == status_turns, reopened
+    assert reopened[0]['own']['value']['stat_data']['金币'] == 118 and reopened[-1]['own']['value']['stat_data']['金币'] == 136
+    assert reopened[0]['floor']['value']['stat_data']['金币'] == 136 and reopened[-1]['floor']['value']['stat_data']['金币'] == 136
+    assert reopened[-1]['chat']['value']['stat_data']['金币'] == 205 and reopened[-1]['chat']['value']['stat_data']['巡检'] == '迟到写入完成'
+    assert reopened[0]['inspectedText'] == reopened[-1]['inspectedText'] == '迟到写入完成'
+    assert reopened[0]['floorIdText'] == str(min(status_turns))
+    print('PASS reopen preserves message snapshots, live variables, two views and sleeping-panel wake')
 
 
 def main():
@@ -521,6 +988,7 @@ poll();
                 print('PASS turns/swipes rejection rejected with branch hint and preserves story')
                 check_theme_through_host(browser, 'dark')
                 check_hud(browser, api, append)
+                check_statusbar(browser, api, stream_chat, fixture_dir, base)
                 check_reading(browser, api, append)
             finally:
                 Upstream.release.set()

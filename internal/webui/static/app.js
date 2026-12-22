@@ -28,7 +28,9 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
     let activeStreamRow = null;
     let scriptHostSession = null;
     const frameContexts = new WeakMap();
-    const bindFrame = frame => {
+    const bridgeTurns = () => turns.filter(t => !t.__pending);
+    const bindFrame = (frame, opts = {}) => {
+      if (opts.iframeName) frame.name = opts.iframeName;
       const initial = currVars;
       frameContexts.set(frame, { sessionId: active?.id, generation: activeGeneration });
       // postMessage can arrive before a new document installs its listener.
@@ -889,8 +891,9 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       // Follow the embedding theme live. Chromium paints an opaque canvas when
       // a transparent frame and its parent disagree, hiding the UI under the script host.
       const vendorHead = `<base href="${origin}/"><meta name="color-scheme" content="light dark"><style>*,*::before,*::after{box-sizing:border-box;}html{--TH-viewport-height:${window.innerHeight || 800}px;color-scheme:light dark;}html,body{margin:0;max-width:100%;background:transparent;}</style><script src="${origin}/vendor/lodash.min.js"><\/script><script src="${origin}/vendor/jquery-3.5.1.min.js"><\/script><script src="${origin}/vendor/showdown.min.js"><\/script><script src="${origin}/vendor/vue.global.prod.min.js"><\/script><script src="${origin}/vendor/vue-router.global.prod.min.js"><\/script><script src="${origin}/vendor/zod-yaml.min.js"><\/script>`;
-      const b = vendorHead + makeBridge(currVars, storeSeed, turns.length, meta, {
-        turns,
+      const safeTurns = bridgeTurns();
+      const b = vendorHead + makeBridge(currVars, storeSeed, safeTurns.length, meta, {
+        turns: safeTurns,
         worldbookEntries: cardMeta.normalizedLore,
         ...opts
       });
@@ -901,7 +904,8 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       return html.replace(/^(?:\s*<!doctype[^>]*>)?/i, m => m + b);
     }
     function syncCanvasVars(only = null) {
-      const payload = { type: 'pi-tavern-sync-vars', vars: currVars, msgCount: turns.length, turns };
+      const safeTurns = bridgeTurns();
+      const payload = { type: 'pi-tavern-sync-vars', vars: currVars, msgCount: safeTurns.length, turns: safeTurns };
       const seen = new Set();
       const targets = only ? [only] : [inlineFrame, dock, $('scriptHostFrame'), ...inlineLiveFrames.values()];
       for (const f of targets) {
@@ -963,8 +967,10 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       frame.title = $('canvasTitle').textContent;
       frame.setAttribute('sandbox', sandbox);
       frame.referrerPolicy = 'no-referrer';
-      bindFrame(frame);
-      frame.srcdoc = withBridge(artifact.html);
+      const blockIdx = Number(String(artifact.key).split(':').pop()) || 0;
+      const iframeName = `TH-message--${artifact.turnIndex}--${blockIdx}`;
+      bindFrame(frame, { iframeName });
+      frame.srcdoc = withBridge(artifact.html, { iframeName, messageId: artifact.turnIndex });
       frameTurn = active.id;
     }
     function makeTraceNode(title, detailText) {
@@ -1066,22 +1072,23 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       // inline-iframe: mount live iframe for the newest 2 turns; older turns collapse into a click-to-wake button
       if (!isRecentTurn) {
         const wakeBtn = button('inline-iframe-sleep', `▸ 唤醒内嵌交互面板 · ${block.title || '点击展开'}`, () => {
-          const mounted = mountInlineIframe(block, turnKey);
+          const mounted = mountInlineIframe(block, turnKey, turnIndex);
           wakeBtn.replaceWith(mounted);
         });
         return wakeBtn;
       }
-      return mountInlineIframe(block, turnKey);
+      return mountInlineIframe(block, turnKey, turnIndex);
     }
-    function mountInlineIframe(block, turnKey = 't') {
+    function mountInlineIframe(block, turnKey = 't', turnIndex = -1) {
       const wrap = node('div', 'inline-iframe-wrap');
       const frame = node('iframe', 'inline-iframe-embed');
       const frameKey = `${turnKey}:${block.idx}`;
+      const iframeName = `TH-message--${turnIndex}--${block.idx}`;
       frame.title = block.title || '内嵌交互面板';
       frame.setAttribute('sandbox', sandbox);
       frame.referrerPolicy = 'no-referrer';
-      bindFrame(frame);
-      frame.srcdoc = withBridge(block.html, { isInline: true, blockIdx: block.idx, frameKey });
+      bindFrame(frame, { iframeName });
+      frame.srcdoc = withBridge(block.html, { isInline: true, blockIdx: block.idx, frameKey, iframeName, messageId: turnIndex });
       inlineLiveFrames.set(frameKey, frame);
       wrap.append(frame);
       return wrap;
@@ -1145,8 +1152,9 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         return `<!-- script:${s.id} -->\n<script>(()=>{const _c=${JSON.stringify(cfg).replace(/</g,'\\u003c')};window.getScriptId=()=>_c.scriptId;window.getScriptName=()=>_c.scriptName;window.getButtonEvent=n=>\`script_button_\${_c.scriptId}_\${String(n??'')}\`;window.eventOnButton=(n,fn)=>window.eventOn(window.getButtonEvent(n),fn);window.getScriptButtons=()=>structuredClone(_c.buttons);window.replaceScriptButtons=bs=>{_c.buttons=Array.isArray(bs)?bs:[];parent.postMessage({type:'pi-tavern-script-buttons',scriptId:_c.scriptId,buttons:_c.buttons},'*')};})();<\/script>\n<script type="module">\n${safeCode}\n<\/script>`;
       }).join('\n');
       const hostHtml = `<!doctype html><html><head><meta charset="utf-8"></head><body>${chunks}</body></html>`;
-      bindFrame(host);
-      host.srcdoc = withBridge(hostHtml, { isHost: true });
+      const iframeName = `TH-script--global--${active?.id || 'standby'}`;
+      bindFrame(host, { iframeName });
+      host.srcdoc = withBridge(hostHtml, { isHost: true, iframeName });
       renderScriptButtonsBar();
     }
     function renderMessageProse(container, row, text, blocks, isRecentTurn, turnKey, turnIndex = -1) {
@@ -3284,6 +3292,8 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
               if (role === 'user') addedUser = true;
             }
           }
+          if (!stillCurrent()) return;
+          syncCanvasVars();
           ack(true);
           if (addedUser) {
             clearTimeout(autoTriggerTimer);
@@ -3362,6 +3372,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
             }
           }
           if (!stillCurrent()) return;
+          if (touched) syncCanvasVars();
           ack(true);
           if (touched) await select(reqSessionId, { session: active, turns }, undefined, generation, { keepScriptHost: true });
         });
