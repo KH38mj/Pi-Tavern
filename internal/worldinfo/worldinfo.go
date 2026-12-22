@@ -248,8 +248,8 @@ func CheckWorldInfo(in ScanInput) Result {
 	if timed.Cooldown == nil {
 		timed.Cooldown = make(map[string]TimedEffect)
 	}
-	timedChanged := cleanExpiredEffects(timed.Sticky, chatLen)
-	if cleanExpiredEffects(timed.Cooldown, chatLen) {
+	timedChanged := cleanExpiredEffects(timed.Sticky, chatLen, nil)
+	if cleanExpiredEffects(timed.Cooldown, chatLen, timed.Sticky) {
 		timedChanged = true
 	}
 
@@ -510,10 +510,15 @@ func CheckWorldInfo(in ScanInput) Result {
 	return out
 }
 
-func cleanExpiredEffects(mp map[string]TimedEffect, chatLen int) bool {
+func cleanExpiredEffects(mp map[string]TimedEffect, chatLen int, preceding map[string]TimedEffect) bool {
 	changed := false
 	for k, eff := range mp {
 		if chatLen < eff.Start && !eff.Protected {
+			// A cooldown scheduled immediately after an active sticky is not
+			// evidence of a rewind. The sticky bucket has already been pruned.
+			if prev, ok := preceding[k]; ok && prev.Hash == eff.Hash && prev.End == eff.Start && prev.Start <= chatLen {
+				continue
+			}
 			delete(mp, k)
 			changed = true
 			continue

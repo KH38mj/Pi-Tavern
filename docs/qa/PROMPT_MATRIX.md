@@ -25,7 +25,7 @@ CGO_ENABLED=0 go test -count=1 ./internal/agent -run PromptMatrix
 | 注入分区 | `PosBeforeChar` → `StaticBeforeChar`；`PosAfterChar`/`PosEMTop` → `StaticAfterChar`；`PosOutlet` 合并到 `Outlets["HUD"]` | 关键词条目不得进入静态区；装饰器 `@@position depth / @@depth / @@role / @@order / @@activate` 覆盖生效 | 分区、排序、outlet 拼接顺序正确 |
 | 时序 | Sticky 在 `scanDepth=1` 下仍保持 1 轮；纯 Cooldown 到期前阻断、到期后复活 | Cooldown 内即使关键词可见也阻断；`ScanDepth=1` 忽略旧楼；`ScanDepth=0` 永不扫描 | 见下方「当前行为观察 1」 |
 
-**当前行为观察 1（已写入测试并显式注释，未改实现）**：同时配置 `sticky=2, cooldown=2` 的条目，在 sticky 结束后的下一回合，其 cooldown 因第 1 回合结束清除 `Protected`、下回合 `chatLen < eff.Start` 被 `cleanExpiredEffects` 清理，导致 sticky 过期后不会再被 cooldown 阻断（测试断言第 3 回合直接复活并重建 `Start=5` 的 cooldown）。单 cooldown 条目工作正常。是否需要按上游语义修正，需主代理决策。
+**修复 1**：[上游世界书](https://github.com/SillyTavern/SillyTavern/blob/release/public/scripts/world-info.js)在黏性结束后进入冷却。本地预排冷却只在匹配同一条目、内容哈希和黏性结束时间时保留。`sticky=2, cooldown=2` 从第 1 楼激活，序列化恢复后第 3 楼仍阻断，第 5 楼可再次激活；回退到激活前仍清理。单冷却对照第 3 楼已可激活。
 
 ## 2. 宏与正则阶段（`internal/macros/prompt_compat_matrix_test.go`）
 
@@ -88,5 +88,5 @@ CGO_ENABLED=0 go test -count=1 ./internal/agent -run PromptMatrix
 
 ## 6. 本轮结论
 
-- 四个新测试文件在隔离环境下通过；未修改任何业务代码、既有测试或路线图。
-- 观察 1（sticky+cooldown 组合被提前清理）、观察 2（旧卡空 placement 在 prompt 清洗不生效）、观察 3（`HasRequestScript` 徽标不看 enabled）、观察 4（TavernHelper 设置钩子仅直连）均以测试/断言固定当前行为，未擅自修正，待主代理决定是否立项。
+- 基准测试提交 `06a761b`，后续修改见各项说明。
+- 观察 2（旧卡空 placement 在 prompt 清洗不生效）、观察 3（`HasRequestScript` 徽标不看 enabled）、观察 4（TavernHelper 设置钩子仅直连）均以测试/断言固定当前行为，未擅自修正，待主代理决定是否立项。

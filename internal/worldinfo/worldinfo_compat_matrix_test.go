@@ -206,15 +206,25 @@ func TestWorldInfoCompatMatrixStickyCooldownAndScanDepth(t *testing.T) {
 		t.Fatalf("turn2 sticky/cooldown wrong: %v", uids(turn2.AllActivated))
 	}
 	// Turn 3: UID4 cooldown expires (End=3) and keyword is visible again -> reactivates.
-	// Observed current behavior for sticky+cooldown UID1: its cooldown entry (Start=3) is purged
-	// on turn2 by cleanExpiredEffects because Protected was cleared at end of turn1, so UID1
-	// reactivates on turn3 once sticky expires; documented in docs/qa/PROMPT_MATRIX.md.
+	// A pending cooldown survives serialization and begins when sticky ends.
+	vars := make(map[string]any)
+	SaveTimedState(vars, timed)
+	timed = LoadTimedState(vars)
 	turn3 := CheckWorldInfo(ScanInput{Entries: entries, Messages: []string{"来杯特调和冷萃", "闲聊", "再来杯特调和冷萃"}, DefaultScanDepth: 1, MacroEnv: env, Timed: timed, RNG: rng})
-	if containsUID(turn3.AllActivated, 1) != true || !containsUID(turn3.AllActivated, 4) {
-		t.Fatalf("turn3 sticky+cooldown observed behavior changed: %v", uids(turn3.AllActivated))
+	if containsUID(turn3.AllActivated, 1) || !containsUID(turn3.AllActivated, 4) {
+		t.Fatalf("turn3 expected only standalone cooldown to expire: %v", uids(turn3.AllActivated))
 	}
-	if eff, ok := timed.Cooldown["card.1"]; !ok || eff.Start != 5 {
-		t.Fatalf("sticky+cooldown re-activation should rebuild cooldown with Start=5, state=%+v", timed.Cooldown)
+	if eff, ok := timed.Cooldown["card.1"]; !ok || eff.Start != 3 || eff.End != 5 {
+		t.Fatalf("delayed cooldown lost: %+v", timed.Cooldown)
+	}
+	turn5 := CheckWorldInfo(ScanInput{Entries: entries, Messages: []string{"1", "2", "3", "4", "特调"}, DefaultScanDepth: 1, MacroEnv: env, Timed: timed, RNG: rng})
+	if !containsUID(turn5.AllActivated, 1) {
+		t.Fatal("expired cooldown should not block reactivation")
+	}
+	// Rewinding before activation still clears both effects.
+	CheckWorldInfo(ScanInput{Entries: entries, Messages: []string{"闲聊"}, MacroEnv: env, Timed: timed})
+	if len(timed.Sticky) != 0 || len(timed.Cooldown) != 0 {
+		t.Fatalf("rewind retained timers: %+v", timed)
 	}
 
 	// ScanDepth=1 ignores older messages; ScanDepth=0 never scans.
