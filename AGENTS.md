@@ -7,6 +7,7 @@
 - 接续开发先看[近期路线](docs/ROADMAP.md)的下一项和暂缓范围，再查[实施计划](docs/IMPLEMENTATION_PLAN.md)的依赖和[验收门禁](docs/ACCEPTANCE.md)。只读与当前任务有关的专题页。清单不是执行授权；用户只要求讨论、调研或写文档时，不改程序。
 - **B → C**：先内置独立 Node + Pi，沿用 RPC；后续有证据且确认后才迁 SDK。Pi 负责通用 Agent 能力，酒馆掌管 RP 和存档。保留轻量直连；不重写另一套 Pi，不为功能对齐削弱 Pi。见 [职责图](docs/ARCHITECTURE.md)。
 - 开工前明确本次目标、允许改动、通过条件与回退方式。已明确的常规步骤自主完成；不得自行扩大权限、付费、委派、发版或更换架构。
+- 排障优先用 [DevTools 快速入门](docs/devtools/QUICKSTART.md)及 [HTTP 合同](docs/devtools/HTTP_API.md)。Windows x64 从仓库根运行 `python scripts/devtools.py test all`，桌面加 `--desktop`。只使用隔离合成场景；改 API 同步机器清单并跑 `python scripts/check_http_api.py`。
 
 ## 不可突破的边界
 

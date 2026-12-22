@@ -850,7 +850,7 @@
           "[DONE]"
         ],
         "successTerminal": "正常完成：最后一条业务 JSON 事件为 type=done（通常携带 turn；Pi 同步命令可不带 turn），随后发送 data: [DONE] 并关闭连接",
-        "failureTerminal": "任何协议错误/截断/上游失败/取消：只能出现 type=error（error 字段为脱敏文本），随后 data: [DONE]；不得出现 type=done",
+        "failureTerminal": "任何协议错误/截断/上游失败/取消：可先收到 delta，最终业务事件为 type=error（错误字段不可直接对外展示），随后 data: [DONE]；不得出现 type=done",
         "onErrorNoDone": true,
         "commitRules": "仅收到成功终态并提交回合事务后才会落库 assistant 楼、varsJson、世界书状态、记忆与暂存工具操作；失败/取消会回滚暂存与事务，不提交半截回复或工具调用",
         "httpStatusNote": "SSE 头发送前校验失败返回 JSON 4xx/5xx；一旦进入流式响应 HTTP 状态固定为 200，后续失败只能通过在流内 error 事件表达"

@@ -4,7 +4,7 @@
 
 ## 全局约定
 
-- 启动入口：`cmd/pi-tavern --web 127.0.0.1:4329 --data-dir <隔离目录>`，默认地址 `http://127.0.0.1:4329`。
+- 启动入口：`cmd/pi-tavern --web 127.0.0.1:4329 --data-dir <隔离目录>`，示例地址 `http://127.0.0.1:4329`（不传 --web 则为桌面模式）。
 - 隔离与鉴权：全部持久化数据写入 --data-dir；角色卡源目录按只读处理；本地/局域网信任模型，无鉴权；不要暴露到不可信网络。
 - 错误形状：除阅读偏好接口使用 text/plain、头像/NotFound 使用 text/plain 外，错误体为 {"error":"..."}。
 - 跨源保护：所有 /api/* 请求 中，浏览器 Origin 非空且不等于当前 scheme://Host，或 Sec-Fetch-Site 为 cross-site/same-site 时拒绝，返回 HTTP 403 `{"error":"cross-origin browser API access denied"}`。
@@ -124,100 +124,24 @@
 
 - 帧格式：每条业务事件为 `data: <JSON>\n\n`，结束标记为 `data: [DONE]\n\n`；`Content-Type: text/event-stream; charset=utf-8`。
 - 事件 `type` 取值：`user_turn`、`delta`、`reset`、`tool_trace`、`vars_updated`、`chapter_rollup`、`usage`、`extension_ui`、`done`、`error`。
-- 成功终态：收到 `type=done`（通常含已落库 `turn`；Pi 同步命令可不含）后才允许出现 `data: [DONE]`。只有回合事务原子提交成功后才会写入 assistant 楼、变量/世界书快照、记忆、暂存工具结果与审计。
-- 失败终态：上游错误、协议缺成功终态（如 `response.incomplete`、`content_filter`、`length`、截断、取消）只能收到 `type=error`（脱敏错误文本），随后是 `data: [DONE]`；**不得出现 `type=done`**，不得落库半截回复或提交工具调用。
+- 成功终态：收到 `type=done`（通常含已落库 `turn`；Pi 同步命令可不含）后再收 `data: [DONE]`。只有回合事务原子提交成功后才会写入 assistant 楼与暂存的世界状态；失败仍可能留下 user 楼和审计。
+- 失败终态：上游错误、协议缺成功终态（如 `response.incomplete`、`content_filter`、`length`、截断、取消）可先收到 delta，最终业务事件为 `type=error`（错误字段不可直接对外展示），随后是 `data: [DONE]`；**不得出现 `type=done`**，不得落库半截回复或提交工具调用。
 - 一旦进入流式响应 HTTP 状态固定为 200，流开始前的校验错误才是 JSON 4xx/5xx（例如 `400 {"error":"missing sessionId"}`、`400 {"error":"未知的思考强度"}`、`500` 追加 user 楼失败）。
 - 客户端断开或调用取消会取消回合 context：已暂存内容回滚，不产生 `type=done`，连接结束。
 
 ## 隔离示例：健康 → 建局 → 发送 → 读楼 → 变量事件与审计
 
-完全使用合成上游与独立临时目录，不接触真实 `data/`、个人 Pi 配置或原始角色卡。先把服务端构建到独立路径，再运行下面唯一一个 Python 3 标准库脚本（脚本自带 OpenAI 兼容合成上游、启动服务、执行全流程并清理）：
+按[快速入门](QUICKSTART.md)准备环境，仓库根运行：
 
-```bash
-CGO_ENABLED=0 go build -o /tmp/pt-dvt1.exe ./cmd/pi-tavern
-export PT_BIN="$(cygpath -w /tmp/pt-dvt1.exe)"  # Git Bash 需要；Linux/macOS 可省略 PT_BIN（默认 /tmp/pt-dvt1.exe）
+```powershell
+python scripts/devtools.py test http
 ```
 
-```python
-# /tmp/dvt1_example.py — 仅 Python 3 标准库
-import json, os, shutil, subprocess, tempfile, threading, time, urllib.parse, urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+[可执行示例](../../scripts/ptdev/checks.py) 由 [Lab](../../scripts/ptdev/lab.py) 分配回环端口、校验进程归属并隔离配置。先 GET `/api/health`，保存指向本地模拟上游的直连设置，再执行两次以下流程：
 
-BASE, UP = "http://127.0.0.1:14329", "http://127.0.0.1:18790/v1"
-BIN = os.environ.get("PT_BIN", "/tmp/pt-dvt1.exe")
-DATA = tempfile.mkdtemp(prefix="pt-dvt1-data-")
+1. POST `/api/sessions`，body 为 `{"cardId":"__scratch__","title":"Synthetic stream","ephemeral":false}`；读取 `session.id`。
+2. POST `/api/sessions/vars` 两次，传入 `sessionId`、JSON **字符串** `varsJson`、来源 `source=fixture`。
+3. POST `/api/chat/stream`，传 `sessionId` 和合成 `content`，逐行读 SSE。
+4. GET `/api/sessions/detail?id=…`、`/api/sessions/vars/events?sessionId=…`、`/api/turn/audit?sessionId=…`，复核楼层、事件及审计。
 
-class Upstream(BaseHTTPRequestHandler):
-    def log_message(self, *args): pass
-    def do_POST(self):
-        self.rfile.read(int(self.headers.get("Content-Length", "0")))
-        self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
-        for chunk in [
-            {"choices": [{"delta": {"content": "你好，"}}]},
-            {"choices": [{"delta": {"content": "这是合成回复。"}}]},
-            {"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 12, "completion_tokens": 6}},
-        ]:
-            self.wfile.write(("data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n").encode()); self.wfile.flush()
-        self.wfile.write(b"data: [DONE]\n\n"); self.wfile.flush()
-
-srv = ThreadingHTTPServer(("127.0.0.1", 18790), Upstream)
-threading.Thread(target=srv.serve_forever, daemon=True).start()
-proc = subprocess.Popen([BIN, "--web", "127.0.0.1:14329", "--data-dir", DATA])
-
-def call(method, path, body=None):
-    data = None if body is None else json.dumps(body, ensure_ascii=False).encode()
-    req = urllib.request.Request(BASE + path, data=data, method=method, headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read().decode())
-
-try:
-    for _ in range(60):
-        try:
-            health = call("GET", "/api/health"); break
-        except Exception:
-            time.sleep(0.2)
-    print("health:", health)
-
-    saved = call("POST", "/api/settings", {
-        "runtimeMode": "direct", "providerType": "openai",
-        "baseUrl": UP, "apiKey": "fixture-key", "defaultModel": "mock-model",
-        "models": ["mock-model"], "temperature": 0.7, "magicContextEnabled": False,
-    })
-    print("settings:", saved["effectiveRuntimeMode"], saved["settings"]["defaultModel"])
-
-    created = call("POST", "/api/sessions", {"cardId": "__scratch__", "title": "DVT-1 示例", "scratchPrompt": "你是测试助手"})
-    sid = created["session"]["id"]
-    print("session:", sid, "ephemeral=", created["session"].get("ephemeral"), "turns=", len(created["turns"]))
-
-    call("POST", "/api/sessions/vars", {"sessionId": sid, "varsJson": '{"hp":10}', "source": "example-seed"})
-    call("POST", "/api/sessions/vars", {"sessionId": sid, "varsJson": '{"hp":9}', "source": "example-update"})
-
-    req = urllib.request.Request(BASE + "/api/chat/stream", method="POST",
-        data=json.dumps({"sessionId": sid, "content": "你好"}).encode(),
-        headers={"Content-Type": "application/json"})
-    events = []
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        assert resp.headers.get("Content-Type", "").startswith("text/event-stream")
-        for raw in resp:
-            line = raw.decode().strip()
-            if not line.startswith("data: "):
-                continue
-            payload = line[6:]
-            if payload == "[DONE]":
-                events.append("[DONE]"); break
-            events.append(json.loads(payload))
-    print("sse types:", [e if isinstance(e, str) else e["type"] for e in events])
-    assert events[-1] == "[DONE]" and any(e.get("type") == "done" for e in events if isinstance(e, dict))
-
-    detail = call("GET", "/api/sessions/detail?id=" + urllib.parse.quote(sid))
-    print("turns:", [(t["role"], t["content"]) for t in detail["turns"]])
-
-    ev = call("GET", "/api/sessions/vars/events?sessionId=" + urllib.parse.quote(sid) + "&limit=20")
-    print("vars events:", [(e["id"], e["source"]) for e in ev["events"]])
-    au = call("GET", "/api/turn/audit?sessionId=" + urllib.parse.quote(sid) + "&limit=20")
-    print("audit:", [(a.get("action"), a.get("callId")) for a in au["audit"]])
-finally:
-    proc.terminate(); proc.wait(timeout=10); srv.shutdown(); shutil.rmtree(DATA, ignore_errors=True)
-```
-
-预期关键输出：`sse types` 末尾包含 `"usage"`, `"done"`, `"[DONE]"`；`turns` 含 `("user","你好")` 与 `("assistant","你好，这是合成回复。")`；`vars events` 含 `example-seed`/`example-update`；`audit` 列出该会话的回合审计记录。无痕局（`__scratch__` 默认 `ephemeral=true`）同样支持变量账本与内存审计，且不写正式表。
+正例：`user_turn → delta → usage → done → [DONE]`，user 和 assistant 均落库。负例注入错误帧：`user_turn → delta → error → [DONE]`，只保留 user 楼。命令退出 0 表示两组断言均通过；不依赖固定端口或玩家配置。
