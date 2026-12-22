@@ -1,3 +1,34 @@
+// This runs inside srcdoc. Only expand rendered text: the stored value, code,
+// input controls and templates must stay literal even on a subsequent write.
+function watchPanelText(meta) {
+  const rendered = new WeakMap();
+  const expand = text => {
+    const value = text.data;
+    if (!value.includes('{{') || rendered.get(text) === value) return;
+    if (!text.parentElement || text.parentElement.closest('script,style,template,pre,code,textarea,select,[contenteditable]')) return;
+    const next = value.replace(/\{\{\s*(user|char)\s*\}\}/gi, (_, key) => meta[key.toLowerCase()] ?? _);
+    if (next === value) return;
+    rendered.set(text, next);
+    text.data = next;
+  };
+  function scan(node) {
+    if (node.nodeType === Node.TEXT_NODE) return expand(node);
+    const iter = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+    while (iter.nextNode()) expand(iter.currentNode);
+  }
+  const watch = () => {
+    if (!document.body) return;
+    scan(document.body);
+    new MutationObserver(records => {
+      for (const rec of records) {
+        if (rec.type === 'characterData') expand(rec.target);
+        else rec.addedNodes.forEach(scan);
+      }
+    }).observe(document.body, { childList: true, characterData: true, subtree: true });
+  };
+  document.addEventListener('DOMContentLoaded', watch, { once: true });
+}
+
 /* Sandboxed TavernHelper/SillyTavern host bridge document builder. */
 export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => {
       const bridgeCfg = {
@@ -28,9 +59,12 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
       window.__VUE_PROD_DEVTOOLS__=true;
       window.__VUE_OPTIONS_API__=true;
       window.__VUE_PROD_HYDRATION_MISMATCH_DETAILS__=false;
-      window.__ptVars=cfg.vars||{stat_data:{}};
-      if(!window.__ptVars.stat_data)window.__ptVars={stat_data:structuredClone(window.__ptVars)};
+      const panelVars=value=>value?.stat_data ? value : {stat_data:value||{}};
+      window.__ptVars=panelVars(cfg.vars);
+      let committedVars=structuredClone(window.__ptVars);
       window.__ptMeta=cfg.meta;
+      (${watchPanelText.toString()})(cfg.meta);
+      const varsEqual=window._?.isEqual || ((a,b)=>JSON.stringify(a)===JSON.stringify(b));
       window.__ptMsgCount=cfg.msgCount;
       window.__ptTurns=cfg.turns;
       window.__ptLore=cfg.worldbookEntries;
@@ -95,13 +129,16 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
       window.waitGlobalInitialized=(name)=>new Promise(resolve=>{if(globals.has(name))return resolve(globals.get(name));if(window[name]!==undefined)return resolve(window[name]);if(!globalResolvers.has(name))globalResolvers.set(name,[]);globalResolvers.get(name).push(resolve)});
       window.getCurrentMessageId=()=>Math.max(0,window.__ptMsgCount-1);
       window.getLastMessageId=()=>Math.max(0,window.__ptMsgCount-1);
-      window.substitudeMacros=s=>String(s??'').replace(/\\{\\{user\\}\\}|<user>/gi,window.__ptMeta.user).replace(/\\{\\{char\\}\\}|<char>/gi,window.__ptMeta.char).replace(/\\{\\{lastMessageId\\}\\}/gi,String(window.getLastMessageId()));
+      window.substitudeMacros=s=>String(s??'').replace(/\{\{\s*(user|char|lastMessageId)\s*\}\}|<(user|char)>/gi,(_,a,b)=>{
+        const key=(a||b).toLowerCase();
+        return key==='lastmessageid'?String(window.getLastMessageId()):window.__ptMeta[key];
+      });
       window.substituteMacros=window.substitudeMacros;
       window.getVariables=()=>structuredClone(window.__ptVars||{});
       window.getAllVariables=()=>structuredClone(window.__ptVars||{});
       window.getVariable=(k,o)=>window.getvar(k,o);
       window.replaceVariables=(next)=>{
-        if(next&&typeof next==='object'){window.__ptVars=next.stat_data?structuredClone(next):{stat_data:structuredClone(next)}}
+        if(next&&typeof next==='object'){window.__ptVars=panelVars(structuredClone(next))}
         return askParent({type:'pi-tavern-vars',vars:window.__ptVars}).then(()=>window.__ptVars);
       };
       window.getvar=(k,o)=>{const root=window.__ptVars||{};if(!k||k==='stat_data')return root.stat_data??root??o?.defaults;const parts=String(k).replace(/^stat_data\\./,'').split('.').filter(Boolean);let c=root.stat_data??root;for(const p of parts){if(c==null||typeof c!=='object')return o?.defaults;c=c[p]}return c===undefined?o?.defaults:c};
@@ -113,9 +150,9 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         let next;
         try{next=fn(structuredClone(window.__ptVars||{}))}catch(e){return Promise.reject(e)}
         if(next&&typeof next.then==='function'){
-          return next.then(v=>{if(v&&typeof v==='object'){window.__ptVars=v;return askParent({type:'pi-tavern-vars',vars:v}).then(()=>window.__ptVars)}return window.__ptVars});
+          return next.then(v=>{if(v&&typeof v==='object'){window.__ptVars=panelVars(v);return askParent({type:'pi-tavern-vars',vars:window.__ptVars}).then(()=>window.__ptVars)}return window.__ptVars});
         }
-        if(next&&typeof next==='object'){window.__ptVars=next;askParent({type:'pi-tavern-vars',vars:next})}
+        if(next&&typeof next==='object'){window.__ptVars=panelVars(next);askParent({type:'pi-tavern-vars',vars:window.__ptVars})}
         return window.__ptVars;
       };
       window.createChatMessages=(msgs,opts)=>{
@@ -196,8 +233,8 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         get variables(){return window.__ptVars},
         getMvuData:()=>structuredClone(window.__ptVars||{stat_data:{}}),
         replaceMvuData:(nextData)=>{
-          if(nextData&&typeof nextData==='object')window.__ptVars=structuredClone(nextData);
-          return askParent({type:'pi-tavern-vars',vars:window.__ptVars}).then(()=>{window.eventEmit('mag_variable_update_ended',window.__ptVars);window.eventEmit('mag_variable_updated',window.__ptVars);return window.__ptVars});
+          if(nextData&&typeof nextData==='object')window.__ptVars=panelVars(structuredClone(nextData));
+          return askParent({type:'pi-tavern-vars',vars:window.__ptVars}).then(()=>window.__ptVars);
         },
         getMvuVariable:(p,o)=>window.getvar(p,o),
         getVariables:()=>structuredClone(window.__ptVars||{}),
@@ -513,13 +550,16 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         const d=e.data;
         if(d?.type==='pi-tavern-ack'&&d.reqId&&pending.has(d.reqId)){const fn=pending.get(d.reqId);pending.delete(d.reqId);fn(d.result)}
         if(d?.type==='pi-tavern-sync-vars'){
-          const prev=window.__ptVars;
-          window.__ptVars=d.vars||{stat_data:{}};
+          const prev=committedVars;
+          window.__ptVars=panelVars(d.vars);
+          committedVars=structuredClone(window.__ptVars);
           if(Number.isFinite(d.msgCount))window.__ptMsgCount=d.msgCount;
           if(Array.isArray(d.turns))window.__ptTurns=d.turns;
           const emitLocal=(ev,...args)=>{for(const fn of [...(listeners.get(ev)||[])]){try{fn(...args)}catch(err){console.error(err)}}};
-          emitLocal('mag_variable_update_ended',window.__ptVars,prev);
-          emitLocal('mag_variable_updated',window.__ptVars);
+          if(!varsEqual(prev,committedVars)){
+            emitLocal('mag_variable_update_ended',window.__ptVars,prev);
+            emitLocal('mag_variable_updated',window.__ptVars);
+          }
           emitLocal('message_updated',Math.max(0,window.__ptMsgCount-1));
         }
         if(d?.type==='pi-tavern-event'&&d.eventName){

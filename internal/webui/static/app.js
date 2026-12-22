@@ -28,7 +28,14 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
     let activeStreamRow = null;
     let scriptHostSession = null;
     const frameContexts = new WeakMap();
-    const bindFrame = frame => frameContexts.set(frame, { sessionId: active?.id, generation: activeGeneration });
+    const bindFrame = frame => {
+      const initial = currVars;
+      frameContexts.set(frame, { sessionId: active?.id, generation: activeGeneration });
+      // postMessage can arrive before a new document installs its listener.
+      frame.addEventListener('load', () => {
+        if (frameIsCurrent(frame) && currVars !== initial) syncCanvasVars(frame);
+      }, { once: true });
+    };
     const frameIsCurrent = frame => frame?.isConnected && frameContexts.get(frame)?.sessionId === active?.id && frameContexts.get(frame)?.generation === generation;
     let renderedTurns = new Map();
     let artifact = null, frameTurn = null, animation = 0, modalOpener = null;
@@ -893,13 +900,13 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       if (root.test(html)) return html.replace(root, m => `${m}<head>${b}</head>`);
       return html.replace(/^(?:\s*<!doctype[^>]*>)?/i, m => m + b);
     }
-    function syncCanvasVars(excludeWin = null) {
+    function syncCanvasVars(only = null) {
       const payload = { type: 'pi-tavern-sync-vars', vars: currVars, msgCount: turns.length, turns };
       const seen = new Set();
-      const targets = [inlineFrame, dock, $('scriptHostFrame'), ...inlineLiveFrames.values()];
+      const targets = only ? [only] : [inlineFrame, dock, $('scriptHostFrame'), ...inlineLiveFrames.values()];
       for (const f of targets) {
         const win = f?.contentWindow;
-        if (!frameIsCurrent(f) || !win || win === excludeWin || seen.has(win)) continue;
+        if (!frameIsCurrent(f) || !win || seen.has(win)) continue;
         if (f.id !== 'scriptHostFrame' && f.hidden) continue;
         seen.add(win);
         try { win.postMessage(payload, '*'); } catch {}
@@ -1271,7 +1278,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       if (!obj || Array.isArray(obj) || typeof obj !== 'object') throw new Error('变量必须是 JSON 对象');
       return obj;
     }
-    function diff(excludeWin = null) {
+    function diff() {
       const frag = document.createDocumentFragment();
       const visit = (a, b, path) => {
         for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) {
@@ -1290,22 +1297,41 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       if (!frag.childNodes.length) frag.append(node('div', 'diff-line diff-mod', '无变更'));
       $('varsDiffView').replaceChildren(frag);
       $('varsEditor').value = JSON.stringify(currVars, null, 2);
-      syncCanvasVars(excludeWin);
+      syncCanvasVars();
     }
-    async function saveVars() {
-      if (!active || varsBusy) return;
-      const id = active.id, next = objectJSON($('varsEditor').value);
+    // Persist in input order. The writer needs the committed snapshot too, not
+    // just sibling frames. Identical echoes must not restart the update loop.
+    let variableWrites = Promise.resolve();
+    function persistVariables(next, source, frame = null) {
+      const sessionId = active.id, token = generation;
+      const current = () => active?.id === sessionId && generation === token;
       const varsJson = JSON.stringify(next);
-      varsBusy = $('btnApplyVars').disabled = true;
-      try {
-        await api('sessions/vars', { sessionId: id, varsJson, source: 'manual' });
-        if (active?.id !== id) return;
+      const write = variableWrites.then(async () => {
+        if (!current() || (frame && !frameIsCurrent(frame))) return false;
+        if (JSON.stringify(currVars) === varsJson) return true;
+        try {
+          await api('sessions/vars', { sessionId, varsJson, source });
+        } catch (err) {
+          if (current()) syncCanvasVars();
+          throw err;
+        }
+        if (!current()) return false;
         active.varsJson = varsJson;
         prevVars = currVars;
         currVars = next;
         diff();
-        loadVarsLedger();
-      } finally { varsBusy = $('btnApplyVars').disabled = false; }
+        if (source === 'manual') loadVarsLedger();
+        return true;
+      });
+      variableWrites = write.catch(() => {});
+      return write;
+    }
+    async function saveVars() {
+      if (!active || varsBusy) return;
+      const next = objectJSON($('varsEditor').value);
+      varsBusy = $('btnApplyVars').disabled = true;
+      try { await persistVariables(next, 'manual'); }
+      finally { varsBusy = $('btnApplyVars').disabled = false; }
     }
     function loreEntryKey(idx, e) {
       const u = e?.uid;
@@ -3221,15 +3247,10 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       if (d?.type === 'pi-tavern-vars' && d.vars && typeof d.vars === 'object') {
         const varsLimit = frameRole === 'script-host' ? 2000000 : 512000;
         if (tooLarge(d.vars, varsLimit, 'vars.write')) return;
-        const varsJson = JSON.stringify(d.vars);
-        active.varsJson = varsJson;
-        prevVars = currVars;
-        currVars = d.vars;
-        diff(e.source);
         const varsSource = frameRole === 'script-host' ? 'card_script' : (frameRole === 'canvas-frame' ? 'canvas_script' : 'inline_widget');
         run(async () => {
-          await api('sessions/vars', { sessionId: reqSessionId, varsJson, source: varsSource });
-          ack(d.vars);
+          try { ack(await persistVariables(d.vars, varsSource, sourceFrame) ? d.vars : false); }
+          catch (err) { ack(false); throw err; }
         });
         return;
       }
@@ -3394,17 +3415,12 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         }
         const mSetVar = /^\/setvar\s+key=(\S+)\s+([\s\S]+)$/i.exec(cmd);
         if (mSetVar) {
-          const next = structuredClone(currVars || { stat_data: {} });
-          const root = next.stat_data || (next.stat_data = {});
+          const next = structuredClone(currVars || {});
+          const root = next.stat_data ?? next;
           root[mSetVar[1].replace(/^stat_data\./, '')] = mSetVar[2];
-          const varsJson = JSON.stringify(next);
-          active.varsJson = varsJson;
-          prevVars = currVars;
-          currVars = next;
-          diff();
           run(async () => {
-            await api('sessions/vars', { sessionId: reqSessionId, varsJson, source: 'command' });
-            ack(mSetVar[2]);
+            try { ack(await persistVariables(next, 'command', sourceFrame) ? mSetVar[2] : false); }
+            catch (err) { ack(false); throw err; }
           });
           return;
         }

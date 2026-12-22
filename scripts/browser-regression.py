@@ -166,6 +166,57 @@ def check_reading(browser, api, append):
     print('PASS auto/manual reading layout, typography, independent iframe, mobile and reset')
 
 
+def check_hud(browser, api, append):
+    sid = api('sessions', {'cardId': '__scratch__', 'title': 'HUD fixture', 'ephemeral': False})['session']['id']
+    append(sid, 'user', 'HUD start')
+    api('sessions/vars', {'sessionId': sid, 'varsJson': json.dumps({'place': 'Dock'})})
+    append(sid, 'assistant', '''```html
+<html><head><title>HUD fixture</title></head><body>
+<div id="place"></div><div id="count"></div><pre id="raw"></pre>
+<img id="portrait" style="width:360px;height:120px" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='360'%3E%3Crect width='180' height='360' fill='green'/%3E%3C/svg%3E">
+<button id="write">write</button><script>
+let count = 0;
+function show() {
+  const place = getVariables().stat_data?.place || 'missing';
+  document.querySelector('#place').textContent = place;
+  document.querySelector('#raw').textContent = place;
+  document.querySelector('#count').textContent = String(++count);
+}
+show(); eventOn(Mvu.events.VARIABLE_UPDATE_ENDED,show);
+window.addEventListener('message',e=>{
+  if(e.data?.cmd==='write')document.querySelector('#write').click();
+  if(e.data?.cmd!=='read')return;
+  const img=document.querySelector('#portrait');
+  parent.postMessage({hud:{place:document.querySelector('#place').textContent,name:SillyTavern.name1,
+    raw:document.querySelector('#raw').textContent, fit:getComputedStyle(img).objectFit,
+    width:img.clientWidth,height:img.clientHeight,natural:img.naturalWidth}},'*');
+});
+document.querySelector('#write').onclick=()=>replaceVariables({stat_data:{place:'Harbor'}});
+</script></body></html>
+```''')
+    browser.call('Page.reload')
+    browser.until("document.querySelector('iframe[title=\"HUD fixture\"]')?.clientHeight>0", 'mounted HUD')
+    browser.js("""window.hudFrame=document.querySelector('iframe[title="HUD fixture"]');
+      window.addEventListener('message',e=>{if(e.source===hudFrame.contentWindow && e.data?.hud)window.hud=e.data.hud});
+      window.hudCommand=cmd=>hudFrame.contentWindow.postMessage({cmd},'*')""")
+    browser.until("(hudCommand('read'), window.hud?.place==='Dock')", 'flat initial vars')
+    name = browser.js('hud.name')
+    def edit(obj):
+        browser.js('varsEditor.value=' + json.dumps(json.dumps(obj)) + ';btnApplyVars.click()')
+        wait(lambda: json.loads(api('sessions/detail?id=' + sid)['session']['varsJson']) == obj, 'saved HUD data')
+    edit({'place': 'Station'})
+    browser.until("(hudCommand('read'), hud.place==='Station')", 'live flat variable in HUD', 3)
+    raw = '{{user}} / {{ USER }}'
+    edit({'stat_data': {'place': raw}})
+    browser.until("(hudCommand('read'), hud.place===" + json.dumps(name+' / '+name) + ")", 'HUD resolves player in dynamic text', 3)
+    assert browser.js('hud.raw') == raw
+    assert json.loads(api('sessions/detail?id=' + sid)['session']['varsJson'])['stat_data']['place'] == raw
+    browser.js("hudCommand('write')")
+    browser.until("(hudCommand('read'), hud.place==='Harbor')", 'writing widget got its own update', 3)
+    wait(lambda: json.loads(api('sessions/detail?id=' + sid)['session']['varsJson'])['stat_data']['place'] == 'Harbor', 'widget persisted')
+    print('PASS live HUD: flat, MVU, literal source, display macros and self-write')
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--binary', required=True, type=Path)
@@ -446,6 +497,7 @@ poll();
                 assert [c['content'] for c in json.loads(sw_target_after['stateJson'])['swipes']] == sw_swipes_before, 'turns/swipes rejection persisted swipe changes'
                 print('PASS turns/swipes rejection rejected with branch hint and preserves story')
                 check_theme_through_host(browser, 'dark')
+                check_hud(browser, api, append)
                 check_reading(browser, api, append)
             finally:
                 Upstream.release.set()
