@@ -382,11 +382,21 @@ def verify_point_node(browser, x, y, expect, desc):
 def click_iframe_local(browser, title, local_x, local_y, desc):
     ensure_script_host_passive(browser)
     locate = lambda: browser.js(target_point_js(title, local_x, local_y))
-    point = bring_point_into_band(browser, locate, desc)
-    verify_point_node(browser, point["x"], point["y"], "iframe", title)
-    pointer_click(browser, point["x"], point["y"])
-    restore_snap(browser)
-    return point
+    try:
+        # Host scrolling and iframe resize are asynchronous. Never press at a
+        # position sampled while the panel is moving, or retry a sent click.
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            point = bring_point_into_band(browser, locate, desc)
+            time.sleep(0.1)
+            latest = locate()
+            if latest and all(abs(latest[k] - point[k]) < 1 for k in ("x", "y")):
+                verify_point_node(browser, latest["x"], latest["y"], "iframe", title)
+                pointer_click(browser, latest["x"], latest["y"])
+                return latest
+        raise AssertionError("iframe target did not settle: %s" % desc)
+    finally:
+        restore_snap(browser)
 
 
 # ---------------------------------------------------------------------------
@@ -427,7 +437,15 @@ def check_short(browser, session, metrics):
         raise AssertionError("scoped card style did not apply to chip: %s" % chip)
 
     # 2. iframe auto height + aspect-ratio squares
-    rep = wait_panel(browser, token, lambda r: bool(r.get("frameViewport") and r["frameViewport"]["width"] > 100 and r["frameViewport"]["height"] > 50), "short panel initial report")
+    def panel_rendered(r):
+        # A load report can precede the first nonzero image layout. Still
+        # check the actual proportions separately (not part of readiness).
+        vp = r.get("frameViewport") or {}
+        return (vp.get("width", 0) > 100 and vp.get("height", 0) > 50
+                and all((r.get(key) or {}).get("clientHeight", 0) > 0
+                        for key in ("landscape", "portrait")))
+
+    rep = wait_panel(browser, token, panel_rendered, "short panel image layout")
     base_height = rep["expectedHeight"]
     info = wait_frame_height(browser, title, base_height, "short panel initial height")
     if info["rect"]["width"] < 100:
@@ -463,6 +481,9 @@ def check_short(browser, session, metrics):
     wait_frame_height(browser, title, grown_expected, "grow iframe height")
     metrics["frameGrownHeight"] = grown_expected
 
+    rep = wait_panel(browser, token, lambda r: abs(r["frameViewport"]["height"] - grown_expected) <= 3
+                     and r["clicks"]["grow"] == 1 and r["clicks"]["reset"] == 0,
+                     "resized panel button coordinates")
     reset_btn = rep.get("resetButton")
     click_iframe_local(browser, title, reset_btn["cx"], reset_btn["cy"], "reset-button")
     rep = wait_panel(browser, token, lambda r: r["clicks"]["reset"] == 1 and r["trusted"]["reset"] is True and r["growHeight"] <= 1, "reset click feedback")
