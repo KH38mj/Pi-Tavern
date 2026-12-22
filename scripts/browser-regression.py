@@ -814,6 +814,7 @@ sendTavernMessage('INLINE_SEND_SHOULD_NOT_APPEAR').catch(()=>{{}});
                 browser.call('Emulation.setDeviceMetricsOverride', width=1440, height=900, deviceScaleFactor=1, mobile=False)
                 browser.call('Page.navigate', url=base)
                 browser.until("document.querySelector('#messageList')?.textContent.includes('Original reply marker')", 'initial session A')
+                assert browser.js("document.querySelector('link[rel=icon]')?.href.startsWith('data:')"), 'unexpected implicit favicon request'
                 browser.until("document.querySelectorAll('#canvasTabBar button').length === 2", 'all canvas tabs including offscreen history')
                 browser.js("document.querySelector('#canvasTabBar button').click()")
                 browser.until("document.querySelector('#canvasTitle').textContent.includes('Old canvas fixture')", 'offscreen canvas selection')
