@@ -219,10 +219,13 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
       // A turn's root may be its only committed snapshot on older saves.
       const swipeVars=(st,selected,index)=>parseSnapshotVars(st.swipes?.[index]?.postVarsJson)
         ?? (index===selected?parseSnapshotVars(st.postVarsJson):null) ?? {};
-      const snapshotVarsAt=idx=>{
+      const snapshotVarsAt=(idx,option)=>{
         const st=parseTurnState(window.__ptTurns[idx]);
         const selected=messageSwipeIndex(st,st.swipes||[]);
-        return swipeVars(st,selected,selected);
+        const requested=option?.swipe_id??option?.swipe_index??selected;
+        if(!Number.isInteger(requested)||requested<0||requested>=Math.max(1,st.swipes?.length||0)
+          ||(option?.swipe_index!=null&&option.swipe_index!==requested))throw invalidVarScopeError();
+        return swipeVars(st,selected,requested);
       };
       const snapshotVarsForMessage=(option)=>{
         const total=window.__ptTurns.length;
@@ -234,29 +237,29 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         }
         if(rawId===undefined||rawId==='latest'){
           const list=Array.isArray(window.__ptTurns)?window.__ptTurns:[];
-          for(let i=list.length-1;i>=0;i--){if(list[i]?.role!=='system')return snapshotVarsAt(i)}
+          for(let i=list.length-1;i>=0;i--){if(list[i]?.role!=='system')return snapshotVarsAt(i,option)}
           return{};
         }
-        return snapshotVarsAt(numeric<0?total+numeric:numeric);
+        return snapshotVarsAt(numeric<0?total+numeric:numeric,option);
       };
       const messageWriteError=()=>new Error('消息和候选的历史变量只读，不能直接修改剧情快照。');
-      const invalidVarScopeError=(option)=>{let detail='';try{detail=JSON.stringify(option)}catch{detail=String(option)}return new Error('变量作用域无效或不支持（'+detail+'），不能把消息或候选作用域当作会话变量。')};
+      const invalidVarScopeError=()=>new Error('变量作用域或候选索引无效或不支持。');
       const resolveVarScope=(option)=>{
         if(option===undefined||option===null)return 'chat';
-        if(typeof option!=='object'||Array.isArray(option))throw invalidVarScopeError(option);
+        if(typeof option!=='object'||Array.isArray(option))throw invalidVarScopeError();
         const kinds=new Set();
         const add=kind=>{
           const normalized=typeof kind==='string'?kind.trim().toLowerCase():'';
           if(normalized==='message')kinds.add('message');
           else if(normalized==='chat')kinds.add('chat');
-          else throw invalidVarScopeError(option);
+          else throw invalidVarScopeError();
         };
         if(option.type!==undefined&&option.type!==null&&option.type!=='')add(option.type);
         if(option.scope!==undefined&&option.scope!==null&&option.scope!=='')add(option.scope);
         if(option.message_id!==undefined&&option.message_id!==null)kinds.add('message');
         if(option.swipe_id!==undefined&&option.swipe_id!==null)kinds.add('message');
         if(option.swipe_index!==undefined&&option.swipe_index!==null)kinds.add('message');
-        if(kinds.size>1)throw invalidVarScopeError(option);
+        if(kinds.size>1)throw invalidVarScopeError();
         return kinds.size===1?[...kinds][0]:'chat';
       };
       const rejectMessageWrite=(option)=>{if(resolveVarScope(option)==='message')throw messageWriteError()};
@@ -360,33 +363,10 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         getMvuVariable:(p,o)=>window.getvar(p,o),
         getVariables:(option)=>window.getVariables(option),
         getCurrentMvuData:()=>window.getVariables({type:'message',message_id:window.getCurrentMessageId()}),
-        replaceCurrentMvuData:(nextData)=>{rejectMessageWrite({type:'message'});return window.Mvu.replaceMvuData(nextData,{type:'message',message_id:window.getCurrentMessageId()})},
-        parseMessage:async(text,oldData)=>{
-          rejectMessageWrite({type:'message'});
-          const src=String(text??'');
-          const m=new RegExp('<UpdateVariable>([\\\\s\\\\S]*?)<\\\\/UpdateVariable>','i').exec(src);
-          if(!m)return false;
-          const base=structuredClone((oldData&&typeof oldData==='object')?oldData:(window.__ptVars||{stat_data:{}}));
-          if(!base.stat_data||typeof base.stat_data!=='object')base.stat_data={};
-          const ops=m[1];
-          let touched=false;
-          const _lib=window._;
-          const callRe=/^_\\.(set|add|assign|merge|unset)\\s*\\(([\\s\\S]+)\\)\\s*;?$/i;
-          for(const ln of ops.split(/\\r?\\n/)){
-            const s=ln.trim();if(!s||s.startsWith('//'))continue;
-            const call=callRe.exec(s);
-            if(call&&_lib){
-              try{
-                const fn=new Function('_','stat_data','with(stat_data||{}){ _.'+call[1]+'(stat_data, '+call[2]+'); }');
-                fn(_lib,base.stat_data);
-                touched=true;
-              }catch{}
-            }
-          }
-          if(!touched)return false;
-          await window.Mvu.replaceMvuData(base);
-          return base;
-        },
+        // Parsing must not run arbitrary operations against chat variables.
+        // Until message-local writes exist, fail before any optimistic mutation.
+        replaceCurrentMvuData:()=>{throw messageWriteError()},
+        parseMessage:async()=>{throw messageWriteError()},
         isDuringExtraAnalysis:()=>false
       };
       const patchZod=(src)=>{

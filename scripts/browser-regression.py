@@ -443,6 +443,10 @@ async function contractReject(oldId) {
     getvarIdMessageOld: readProbe(() => getvar('stat_data.金币', {message_id: oldId})),
     mvuScopeMessage: readProbe(() => Mvu.getMvuData({scope:'message'}).stat_data.金币),
     mvuIdMessageOld: readProbe(() => Mvu.getMvuData({message_id: oldId}).stat_data.金币),
+    alternate: readProbe(() => Mvu.getMvuData({type:'message',swipe_id:0}).stat_data.金币),
+    selected: readProbe(() => getVariables({message_id:-1,swipe_index:1}).stat_data.金币),
+    invalidSwipe: readProbe(() => getVariables({swipe_id:2})),
+    mixedSwipe: readProbe(() => getVariables({swipe_id:0,swipe_index:1})),
     currentMessage: readProbe(() => Mvu.getCurrentMvuData().stat_data.金币),
     mixedTypeMessageScopeChat: readProbe(() => getVariables({type:'message', scope:'chat'})),
     mixedChatMessageId: readProbe(() => getVariables({type:'chat', message_id: oldId})),
@@ -857,12 +861,12 @@ window.addEventListener('message', async e => {
         'chat': 205, 'defaultMessage': 136, 'scopeMessage': 136, 'idMessageOld': 118,
         'allScopeMessage': 136, 'allIdMessageOld': 118, 'getvarScopeMessage': 136,
         'getvarIdMessageOld': 118, 'mvuScopeMessage': 136, 'mvuIdMessageOld': 118,
-        'currentMessage': 136,
+        'currentMessage': 136, 'alternate': 123, 'selected': 136,
     }
     for name, expected in read_expected.items():
         got = contract['reads'].get(name)
         assert got == {'ok': True, 'value': expected}, (name, got, expected)
-    for name in ('mixedTypeMessageScopeChat', 'mixedChatMessageId', 'mixedChatScopeMessageId', 'mixedGetvar', 'mixedMvu', 'unknownType', 'unknownAll'):
+    for name in ('mixedTypeMessageScopeChat', 'mixedChatMessageId', 'mixedChatScopeMessageId', 'mixedGetvar', 'mixedMvu', 'unknownType', 'unknownAll', 'invalidSwipe', 'mixedSwipe'):
         got = contract['reads'].get(name)
         assert got and got.get('ok') is False and re.search('作用域|不支持', got.get('error', '')), (name, got)
     time.sleep(.3)
