@@ -53,6 +53,12 @@ func TestPiEntryToolStagingFailureAndConflict(t *testing.T) {
 		return s
 	}
 
+	var notifications []string
+	observe := func(ev StreamEvent) {
+		if ev.Type == "vars_updated" {
+			notifications = append(notifications, ev.VarsJSON)
+		}
+	}
 	mode := "fail"
 	var currentSessionID string
 	fake := pirpc.NewFakeRuntime()
@@ -90,7 +96,7 @@ func TestPiEntryToolStagingFailureAndConflict(t *testing.T) {
 	mode = "fail"
 	failSess := newSession("s_pi_fail")
 	currentSessionID = failSess.ID
-	if err := eng.RunTurn(ctx, failSess.ID, "", false, func(StreamEvent) {}); err == nil {
+	if err := eng.RunTurn(ctx, failSess.ID, "", false, observe); err == nil {
 		t.Fatalf("expected Pi failure")
 	}
 	got, _ := st.GetSession(ctx, failSess.ID)
@@ -105,7 +111,7 @@ func TestPiEntryToolStagingFailureAndConflict(t *testing.T) {
 	mode = "conflict"
 	conflictSess := newSession("s_pi_conflict")
 	currentSessionID = conflictSess.ID
-	err = eng.RunTurn(ctx, conflictSess.ID, "", false, func(StreamEvent) {})
+	err = eng.RunTurn(ctx, conflictSess.ID, "", false, observe)
 	if !errors.Is(err, store.ErrTurnConflict) {
 		t.Fatalf("expected ErrTurnConflict, got %v", err)
 	}
@@ -123,6 +129,7 @@ func TestPiEntryToolStagingFailureAndConflict(t *testing.T) {
 	currentSessionID = okSess.ID
 	var text strings.Builder
 	if err := eng.RunTurn(ctx, okSess.ID, "", false, func(ev StreamEvent) {
+		observe(ev)
 		if ev.Type == "delta" {
 			text.WriteString(ev.Delta)
 		}
@@ -131,6 +138,9 @@ func TestPiEntryToolStagingFailureAndConflict(t *testing.T) {
 	}
 	if !strings.Contains(text.String(), "Pi 正式提交") {
 		t.Fatalf("unexpected Pi final text: %q", text.String())
+	}
+	if len(notifications) != 1 || notifications[0] != `{"credits":880}` {
+		t.Fatalf("expected one committed panel update; got %v", notifications)
 	}
 	got, _ = st.GetSession(ctx, okSess.ID)
 	mems, _ = st.SearchMemories(ctx, summaries[0].ID, "", 10)

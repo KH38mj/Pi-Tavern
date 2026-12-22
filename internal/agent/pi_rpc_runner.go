@@ -228,10 +228,8 @@ func (e *Engine) runTurnViaPiRPC(
 			*varsDirty = true
 		}
 		*traces = append(*traces, tr)
-		latestVars := *currVarsJSON
 		stateMu.Unlock()
 		emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
-		emit(StreamEvent{Type: "vars_updated", VarsJSON: latestVars})
 		if cfg.EnableZhuyinCodec {
 			out = gateway.EncodeNaturalText(out)
 		}
