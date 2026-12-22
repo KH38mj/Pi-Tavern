@@ -1,0 +1,429 @@
+.app-shell[data-theme="sky"] {
+  --blue: #315477;
+  --bg: #e9f3fc;
+  --rail: #eff7ff;
+  --surface: #fff;
+  --sheet-elevated: #fff;
+  --text: #243d58;
+  --secondary: #4b6683;
+  --muted: #526f89;
+  --hairline: #3f628c35;
+  --hover: #d5efff;
+  --active: #a4e9ff;
+  --accent: #0575ad;
+  --accent-ink: white;
+  --thumb: #a6c6de;
+  --thumb-hover: #709bbb;
+  --accent-fill: #c1edff;
+  --selection: #80dffe;
+  --scrim: #18355490;
+  --shadow: 0 10px 35px #254c7133;
+  --font-script: var(--font-ui);
+  --left-width: 272px;
+  color-scheme: light;
+}
+
+.app-shell[data-theme="sky"] {
+  --bar-height: 52px;
+  --sky-dots: radial-gradient(#a9d2ee50 1px, transparent 1.5px) 0 0 / 8px 8px;
+  --sky-paper: linear-gradient(109deg,#fff 78%,#f2faff 78%);
+  --sky-shadow: 0 2px 2px #29456d22;
+  --add-text: #14715a;
+  --del-text: #a12c50;
+  --mod-text: #9e5714;
+  --live: #00866d;
+
+  & :where(button, input, select, textarea) { border-radius: 6px; }
+  & :focus-visible { outline-color: #157cbd; }
+  & :is(#btnSend,#btnSaveSettings,#btnPickFiles,#btnEmptyPickCard,.btn-start-card) {
+    background: #67d9ff;
+    border: 1px solid #4abeed;
+    color: #143f62;
+    box-shadow: var(--sky-shadow);
+    font-weight: 750;
+    transform: skewX(-6deg);
+    &:hover:not(:disabled) { background: #ffe578; border-color: #deb541; color: #213c56; }
+  }
+  & :is(.tab-btn,.subtab-btn,.filter-chip,.lore-pill,.canvas-tab-btn).is-active {
+    background: var(--blue);
+    color: white;
+  }
+  & .modal-dialog {
+    background: #f6fbff;
+    border: 2px solid #fff;
+    border-radius: 13px;
+    box-shadow: var(--shadow);
+    & .modal-header h2 {
+      font-weight: 800;
+      color: var(--blue);
+      border-bottom: 4px solid #ffe05b;
+      transform: skewX(-6deg);
+      font-size: 1.25rem;
+    }
+  }
+  & :is(#piRuntimeBadge,.pi-rpc-info-bar,.runtime-mode-card,.pi-models-config-badge,.tab-btn, .preset-summary-bar) {
+    color: var(--blue);
+  }
+  & .runtime-mode-card.is-active { color: #174765; background: #d1f5ff; border-color: #63dafa; }
+  & #btnSyncPiModels { color: #116298; }
+  & .pi-rpc-info-bar { flex-wrap: wrap; }
+  & #piRpcDetailText { flex: 1 1 260px; overflow-wrap: anywhere; }
+  & #piModelsConfigBadge:empty { display: none; }
+  & #libVirtualViewport { background: var(--sky-dots), #e1eff9; }
+  & .lib-row {
+    background: white;
+    border-radius: 7px;
+    border-bottom: 3px solid #dceaf5;
+    &:hover, &:focus-within { background: #e7faff; }
+  }
+  & :is(.lib-avatar, .persona-mini-avatar) { border-radius: 50%; color: #235782; background: #ceefff; }
+  & .btn-trial-card { color: #93530b; border-color: #f2cd57; }
+  & #tapeLibraryEmpty {
+    display: grid;
+    align-content: center;
+    justify-items: center;
+    gap: 12px;
+    height: 100%;
+    text-align: center;
+    padding: 12px;
+    color: var(--secondary);
+    & svg { display: none; }
+    &::before {
+      content: "";
+      width: 120px;
+      height: 90px;
+      background: url("./courier.svg") top center / 115% auto no-repeat;
+      border-bottom: 3px solid #67d9ff;
+    }
+  }
+  & #leftSidebar {
+    padding: 0 12px 12px;
+    background: #f7fbff;
+    border-right: 1px solid var(--hairline);
+    &::before {
+      content: "SkyTalk";
+      flex: none;
+      margin: 0 -12px;
+      padding: 9px 22px;
+      background: linear-gradient(113deg,#ff85a2 71%, #ff95b1 71% 82%, #ffadc1 82%);
+      color: white;
+      font: 1000 italic 25px/34px Arial, sans-serif;
+      letter-spacing: -.04em;
+    }
+  }
+  & :is(#btnNewScratch, #btnEmptyScratch) { background: #ffeb97; color: #654616; border-color: #f9cb60; }
+  & #btnNewThread { background: var(--blue); color: white; }
+  & #sidebarSearch { background: #eaf3fa; border: 0; }
+  & #projectTree:empty::before { content: "暂无匹配的会话"; display: block; text-align: center; padding: 28px 0; color: var(--secondary); }
+  & .project-group { padding-bottom: 8px; border-bottom: 1px solid var(--hairline); }
+  & .project-header .project-icon {
+    flex: 0 0 32px !important;
+    height: 32px !important;
+    background: #d7ecff;
+    color: #2874a9;
+    border-radius: 50%;
+    font-size: 1rem;
+    font-weight: 800;
+  }
+  & .project-header button { font-size: .96rem; font-weight: 750; }
+  & .thread-list { padding-left: 26px; }
+  & .thread-item { border-radius: 5px; min-height: 36px; }
+  & .thread-item.is-active { background: var(--blue); color: white; & button { color: white; } }
+  & .thread-item button { font-size: .81rem; }
+  & .sidebar-footer { flex-wrap: wrap; }
+  & .topbar {
+    background: #fff;
+    border-bottom: 0;
+    z-index: 1;
+    box-shadow: var(--sky-shadow);
+    & :is(#btnSkyLobby, #btnAppearance, .topbar-pill) {
+      background: #edf7ff;
+      border: 1px solid var(--hairline);
+      color: var(--blue);
+      transform: skew(-6deg);
+      min-height: 32px;
+      &:hover { background: var(--active); }
+    }
+    & #btnSkyLobby { flex: none; background: #64d8ff; font-size: .92rem; font-weight: 800; }
+    & #btnPromoteSession { color: #284f6a; background: #ffe987; }
+    & .ephemeral-badge { color: #91530d; }
+  }
+  & .story-masthead {
+    background: white;
+    width: 100%;
+    min-height: 74px;
+    padding: 8px clamp(12px, 2vw, 32px);
+    &::before { display: none; }
+    & .story-portrait {
+      width: 55px;
+      height: 55px;
+      flex-basis: 55px;
+      border-radius: 50%;
+      border: 2px solid #b8ecff;
+      background: url("./courier.svg") 36% 3% / 166% auto no-repeat, #c0ecff;
+      & span { visibility: hidden; }
+      & img { background: white; }
+    }
+    & .story-masthead-copy { gap: 0; }
+    & #storyCharacterName { color: var(--blue); font-size: 1.25rem; font-weight: 800; }
+    & #storyProgress { display: none; }
+    & :is(#greetingSwitcher,.story-context-toggle) { background: #edf6fe; border: 1px solid #d3e3ef; color: #28567c; }
+  }
+  & #messageViewport { background: var(--sky-dots), #eaf3fc; }
+  & #messageList .msg-meta { color: #315477; font-weight: 700; }
+  & #messageList .msg-prose {
+    color: #223852;
+    border: 0;
+    background: #fff;
+    padding: 14px 20px;
+    box-shadow: var(--sky-shadow);
+    border-radius: 3px 16px 16px;
+    width: fit-content;
+    max-width: 100%;
+    &:has(.inline-iframe-wrap) { width: 100%; }
+  }
+  & #messageList .msg-user .msg-prose { background: #9ce8ff; border-radius: 16px 3px 16px 16px; margin-left: auto; }
+  & #messageList .msg-actions { opacity: 1; }
+  & #messageList .msg-actions button { color: #496888; background: #ffffffbf; }
+  & #sceneNav button {
+    font-weight: 700;
+    color: var(--blue);
+    background: var(--sky-paper);
+    border: 0;
+    box-shadow: var(--sky-shadow);
+    transform: skewX(-6deg);
+    &:hover:not(:disabled) { background: #88e6ff; }
+  }
+  & #sceneNav #sceneMode { background: #ffefa9; padding-inline: 16px; }
+  & #sceneNav #sceneMode:hover { background: #ffdb61; }
+  & #sceneNav #skyReply { background: #6edbff; padding-inline: 20px; }
+  & #sceneNav #skyReply:hover { background: #a0ebff; }
+  &.sky-reading #composerForm { display: none; }
+  & #composerForm {
+    background: #fff;
+    border: 1px solid #bfdaee;
+    box-shadow: var(--sky-shadow);
+    padding: 8px 12px;
+    &:focus-within { border-color: #3eb7f4; }
+  }
+  & :is(#piRuntimeBadge, #btnAttachImage, #modelSelect, #chatThinking) { background: #ecf6ff; color: #224668; border-color: #c6deef; }
+  & #btnSend { min-width: 82px; font-size: 1rem; }
+  & #cacheStatusBadge { color: var(--secondary); overflow-wrap: anywhere; white-space: normal; max-height: 3em; overflow: auto; }
+  & #emptyWorkspace {
+    margin-block: auto;
+    &::before {
+      content: "";
+      width: 100%;
+      height: clamp(90px, 24dvh, 240px);
+      border-radius: 14px;
+      background: url("./courier.svg") center top / auto 195% no-repeat, url("./harbor.svg") center / cover;
+    }
+  }
+}
+
+/* The dialogue box is the live turn. Tall prose can extend beyond one
+   screen, including its original editing, branching and panel controls. */
+.app-shell.in-scene[data-theme="sky"] {
+  --dialogue: #112846e8;
+  --inset: max(5%, (100% - var(--thread-width)) / 2);
+  & #sceneArt {
+    &::before {
+      position: absolute;
+      inset: -4px;
+      background: url("./harbor.svg") center / cover;
+      filter: blur(1.8px);
+      content: "";
+    }
+    &::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(#095f9a73, transparent 22%, transparent 60%, #14365c80);
+    }
+  }
+  & #sceneActor {
+    inset: 14% 0 0;
+    background: url("./courier.svg") 55% top / auto 124% no-repeat;
+    &:has(img) { background: none; inset: 12% 0 18%; }
+  }
+  & .topbar { box-shadow: none; background: #ffffffef; }
+  & #storyMasthead {
+    padding: 9px 2%;
+    background: none;
+    border: none;
+    & #storyCharacterName {
+      color: white;
+      background: #1e4166d9;
+      padding: 4px 20px;
+      border-left: 5px solid #72e5ff;
+      border-radius: 2px 6px 6px 2px;
+      transform: skewX(-9deg);
+    }
+    & :is(#greetingSwitcher, .story-context-toggle) {
+      box-shadow: var(--sky-shadow);
+      background: #ffffffef;
+      transform: skew(-6deg);
+    }
+  }
+  & #messageViewport {
+    background: transparent;
+    scrollbar-width: none;
+  }
+  & #messageList > .msg-row {
+    justify-content: end;
+    padding-top: 2px;
+    & > * { background: var(--dialogue); padding-inline: var(--inset); color: white; margin: 0; }
+    & .msg-meta {
+      position: relative;
+      box-sizing: border-box;
+      width: 100%;
+      text-align: left;
+      color: #95edff;
+      padding-block: 18px 10px;
+      font-size: 1.25rem;
+      font-weight: 800;
+      overflow-wrap: anywhere;
+      &::after {
+        content: "";
+        display: block;
+        margin-top: 8px;
+        height: 2px;
+        background: linear-gradient(90deg,#69dbfe 12%, #d6f4ff48 12%);
+      }
+    }
+    &.msg-user .msg-meta { color: #ffe19b; }
+    & .msg-prose {
+      --bg: #1c3752;
+      --surface: #223960;
+      --secondary: #c4e4ff;
+      --accent: #84e0ff;
+      --text: white;
+      --hairline: #ffffff47;
+      border-radius: 0;
+      padding-block: 4px 18px;
+      width: 100%;
+      min-height: min(15cqh, 116px);
+      box-shadow: none;
+      font-size: calc(var(--read-size, 16px) * 1.1);
+    }
+    & .msg-actions {
+      padding-block: 0 7px;
+      gap: 4px;
+      & button { background: #334f6b; border: 1px solid #ffffff35; color: #e1f2ff; }
+      & button:hover { background: #27658c; }
+    }
+  }
+  & #sceneIntro {
+    margin-top: auto;
+    color: white;
+    padding: 22px var(--inset);
+    background: var(--dialogue);
+    & strong { color: #8feaff; }
+  }
+  & #sceneNav {
+    width: 100%;
+    background: var(--dialogue);
+    padding: 6px var(--inset) 12px;
+    color: white;
+    & .scene-rule { height: 1px; background: #ffffff30; margin-inline: 14px; }
+    & #sceneNext { background: #ffdc69; }
+    & output { min-width: 70px; }
+  }
+  &.sky-reading #sceneNav { padding-bottom: max(20px, env(safe-area-inset-bottom)); }
+  & #composerForm { border: 0; margin-block: 8px 10px; box-shadow: var(--shadow); }
+  & #composerToolbar { flex-wrap: nowrap; }
+  & #modelSelect { flex: 1; }
+  & #cacheStatusBadge { flex: 1; }
+  & #scriptButtonsBar { background: #eef8ff; }
+}
+@container story (width > 820px) {
+  .app-shell[data-theme="sky"] #composerForm {
+    display: grid;
+    grid-template-columns: auto minmax(60px,1fr) auto auto auto;
+    gap: 6px;
+    align-items: center;
+    & #composerToolbar { display: contents; }
+    & #composerImagesStrip { grid-column: 1/-1; }
+    & #btnAttachImage { grid-column: 1; grid-row: 2; }
+    & #composerInput { grid-column: 2 / 5; grid-row: 2; height: 40px; min-height: 40px; }
+    & #btnSend { grid-column: 5; grid-row: 2; height: 40px; }
+    & #piRuntimeBadge { grid-row: 3; grid-column: 1 / 3; justify-self: start; }
+    & #modelSelect { grid-row: 3; grid-column: 3; }
+    & #chatThinking { grid-row: 3; grid-column: 4; }
+    & #cacheStatusBadge { grid-row: 3; grid-column: 5; max-width: 210px; }
+  }
+}
+@container story (width < 920px) {
+  .app-shell[data-theme="sky"] {
+    & .topbar { gap: 4px; }
+    & .topbar:has(.ephemeral-toolbar:not([hidden])) {
+      & :is(.ephemeral-badge, .breadcrumb, #topbarPersonaName, #appearanceLabel) { display: none; }
+      & #btnAppearance { margin-left: auto; }
+    }
+    & #storyMasthead { gap: 4px; padding-inline: 8px; }
+    & #storyMasthead #storyCharacterName { font-size: 1.05rem; padding-inline: 10px; }
+    & #storySessionName { display: none; }
+    & #composerForm { width: calc(100% - 14px); padding: 6px; gap: 4px; }
+    & #composerToolbar { gap: 5px; }
+    & #modelSelect { flex: 1; min-width: 36px; max-width: 180px; }
+  }
+}
+@container story (width < 620px) {
+  .app-shell[data-theme="sky"] {
+    & #sceneActor { background-position: 37% top; background-size: auto 94%; top: 13%; }
+    & #messageList .msg-prose { font-size: var(--read-size,16px); }
+    & #composerForm #composerToolbar { flex-wrap: wrap; }
+    & #composerForm #cacheStatusBadge { order: -1; flex: 1 0 100%; font-size: .72rem; }
+    & #btnSend { min-width: 56px; transform: none; }
+    & #sceneNav { padding: 6px 12px; }
+    & #sceneNav .scene-rule { margin-inline: 0; }
+    & #sceneNav :is(#sceneMode, #skyReply) { padding-inline: 8px; }
+    & #sceneNav output { font-size: .8rem; min-width: 56px; }
+    & #btnSkyLobby { padding-inline: 6px; font-size: .82rem; }
+    & #sceneArt::before { background-position: 75% center; }
+    & .topbar { flex-wrap: wrap; padding: 4px 6px; height: auto; }
+    & #topbarPersonaName { display: none; }
+    & .topbar:has(#btnPromoteSession:not([hidden])) .ephemeral-toolbar { width: 100%; justify-content: end; }
+    & #messageViewport #messageList .msg-meta { font-size: 1rem; padding-block: 10px 5px; }
+    & #messageViewport #messageList .msg-prose { padding-block: 6px 12px; }
+    & .story-masthead-actions { gap: 3px; }
+    & .story-tools { gap: 3px; }
+  }
+}
+@media (height < 580px) {
+  .app-shell[data-theme="sky"] {
+    --bar-height: 42px;
+    & #storyMasthead { padding-block: 3px; }
+    & #sceneActor { background-size: auto 110%; top: 17%; }
+    & #sceneNav { padding-block: 3px; }
+    & #composerForm { padding-block: 3px; gap: 2px; margin-block: 2px; }
+    & #messageViewport #messageList .msg-meta { padding-block: 5px; font-size: 1rem; }
+    & #messageViewport #messageList .msg-prose { padding-block: 4px; min-height: 0; }
+  }
+}
+@media (height < 520px) and (orientation: landscape) {
+  .app-shell.in-scene[data-theme="sky"] {
+    & #sceneActor { background-size: auto 90%; top: 10%; }
+    & #messageList .msg-row .msg-prose { font-size: var(--read-size,16px); }
+    & #messageList .msg-prose p + p { margin-top: .3em; }
+    & #messageList .msg-row .msg-actions { justify-content: end; padding-bottom: 0; }
+    & #sceneNav { padding-bottom: 6px; }
+    & #composerToolbar { gap: 3px; }
+  }
+}
+@media (width < 580px) {
+  .app-shell[data-theme="sky"] {
+    & .modal-header { flex-wrap: nowrap; }
+    & #settingsHeading { font-size: 1rem; }
+    & :is(.settings-grid,.runtime-mode-bar) { grid-template-columns: minmax(0,1fr); }
+    & .runtime-mode-title { flex-wrap: wrap; }
+    & .pi-rpc-info-bar { gap: 6px; padding: 8px; margin-inline: 0; }
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .app-shell[data-theme="sky"] :is(#sceneActor,.modal-dialog) { animation: sky-unfold .29s ease-out; }
+  .app-shell[data-theme="sky"] #sceneNav #sceneNext:enabled svg {
+    animation: sky-cue 1.5s ease-in-out infinite alternate;
+  }
+}
+@keyframes sky-cue { to { translate: 3px 0; } }

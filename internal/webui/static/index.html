@@ -6,6 +6,13 @@
   <meta name="color-scheme" content="dark light">
   <title>Pi-Tavern</title>
   <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./cassette/cassette.css">
+  <link rel="stylesheet" href="./appearance.css">
+  <link rel="stylesheet" href="./crimson/crimson.css">
+  <link rel="stylesheet" href="./scenes/reader.css">
+  <link rel="stylesheet" href="./crimson/panel.css">
+  <link rel="stylesheet" href="./sky/lobby.css">
+  <link rel="stylesheet" href="./sky/story.css">
   <script src="./vendor/lodash.min.js"></script>
   <script src="./vendor/jquery-3.5.1.min.js"></script>
   <script src="./vendor/showdown.min.js"></script>
@@ -17,6 +24,43 @@
   <div id="appShell" class="app-shell" data-theme="dark">
     <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true" focusable="false" style="position:absolute;overflow:hidden">
       <defs>
+        <g id="sky-plane" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round">
+          <path d="m2 10 20-7-6 18-5-7-5 4 1-6zM7 12 22 3 11 14"/>
+        </g>
+        <g id="sky-home" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M2 11 12 3 22 11 M5 10V21H10V15H14V21H19V10"/>
+        </g>
+        <g id="sky-focus" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round">
+          <path d="M9 4H4V9M15 4H20V9M4 15V20H9M15 20H20V15"/><circle cx="12" cy="12" r="3.5"/>
+        </g>
+        <g id="sky-cards" stroke="#274b70" stroke-width="2.2" stroke-linejoin="round">
+          <path fill="#74ccff" d="M5 13 30 5l9 31-25 7z"/>
+          <path fill="white" d="M18 5l27 6-7 33-27-6z"/>
+          <g transform="rotate(12 28 25)">
+            <path fill="#4dcafd" d="M18 11h20v20H18z" stroke="none"/>
+            <path d="M21 31v-1a7 6 0 0 1 14 0v1" fill="white" stroke="none"/><circle cx="28" cy="20" r="4.5" fill="white" stroke="none"/>
+            <path d="M18 35H32" stroke-linecap="round"/>
+          </g>
+          <path d="m41 0 2 6 6 2-6 2-2 6-2-6-6-2 6-2z" fill="#ffdd64" stroke-width="1.5"/>
+        </g>
+        <g id="sky-folder" stroke="#274b70" stroke-linejoin="round" stroke-width="2.2">
+          <path fill="#f8ba48" d="M4 39V10h14l4 5h19v24z"/><path d="m11 5 25-2 2 28-25 3z" fill="white"/>
+          <path d="m15 11 17-2m-16 7 10-1" stroke="#67b8ef"/>
+          <path d="m5 40 5-19h36l-6 19z" fill="#ffdd69"/><path fill="#fff" d="M24 30v-6h6v6h5l-8 8-8-8z" stroke-width="1.6"/>
+        </g>
+        <g id="sky-notes" stroke="#274b70" stroke-width="2.2" stroke-linejoin="round">
+          <path d="M5 7h30v31H5z" fill="#739fdd" transform="rotate(-9 20 23)"/>
+          <path d="M12 6h29v36H12z" fill="white"/>
+          <path d="M12 6h6v36h-6z" fill="#67cce9"/><path d="M22 14H36M22 20H32"/>
+          <path d="M25 35l2-7 15-14 5 5-15 14z" fill="#ffdc55"/>
+        </g>
+        <g id="sky-badge" stroke="#274b70" stroke-width="2.2" stroke-linejoin="round">
+          <path d="M12 4h26l-4 16H16z" fill="#4ecbfc"/>
+          <rect x="5" y="13" width="40" height="28" rx="4" fill="white"/>
+          <path d="M11 35v-2a7 6 0 0 1 14 0v2z" fill="#61c8f5"/>
+          <circle cx="18" cy="23" r="4.5" fill="#a5dcff"/><path d="M29 23H40M29 28H39M29 33H35"/>
+          <rect x="20" y="10" width="10" height="6" rx="1" fill="#ffdb65"/>
+        </g>
         <g id="icon-compose" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
           <path d="M12 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6"/>
           <path d="m10 14 1-4 7-7 3 3-7 7-4 1Z"/>
@@ -25,6 +69,14 @@
         <g id="icon-folder" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M3 8V6a1 1 0 0 1 1-1h5l2 3h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V8Z"/></g>
         <g id="icon-library" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><rect x="3" y="5" width="4" height="14" rx="1"/><rect x="9" y="5" width="4" height="14" rx="1"/><path d="m15 6 4-1 3 13-4 1z"/></g>
         <g id="icon-theme" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="8"/><path d="M12 4v16a8 8 0 0 0 0-16Z" fill="currentColor" stroke="none"/></g>
+        <g id="icon-ink" fill="currentColor" fill-rule="evenodd">
+          <path d="m2 22 4-14 10-4 4 4-4 10zm5-4 5-5a2 2 0 1 0-1-1l-5 5zM16 3l3-2 4 4-2 3z"/>
+        </g>
+        <g id="icon-tape" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round">
+          <rect x="1.5" y="4" width="21" height="16" rx="2"/><path d="M6 20l1.5-4h9l1.5 4M7 8h10a2.5 2.5 0 0 1 0 5H7a2.5 2.5 0 0 1 0-5Z"/>
+          <path d="M7 10.5h.1m9.9 0h.1" stroke-linecap="round"/>
+        </g>
+        <path id="icon-rewind" fill="currentColor" d="M2 12 12 5v14zm10 0L22 5v14z"/>
         <g id="icon-panel" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></g>
         <g id="icon-prev" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m14 6-6 6 6 6"/></g>
         <g id="icon-close" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="m6 6 12 12M18 6 6 18"/></g>
@@ -41,7 +93,128 @@
       </defs>
     </svg>
 
+    <section id="appearancePanel" popover aria-label="界面风格">
+      <h2>界面风格</h2>
+      <button type="button" data-style="dark"><i></i>经典深色</button>
+      <button type="button" data-style="light"><i></i>经典浅色</button>
+      <button type="button" data-style="cassette" id="btnCassette">
+        <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-tape"/></svg>磁带未来主义
+      </button>
+      <button type="button" data-style="crimson" id="btnCrimson">
+        <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-ink"/></svg>绯红剧场 <small>P5</small>
+      </button>
+      <button type="button" data-style="sky" id="btnSky">
+        <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><use href="#sky-plane"/></svg>晴空通信 <small>BA</small>
+      </button>
+    </section>
+
+    <dialog id="skyLobby" aria-label="晴空通信大厅">
+      <div class="sky-horizon" aria-hidden="true"></div>
+      <div class="sky-courier" aria-hidden="true"><i></i></div>
+      <button class="sky-id" data-sky="btnTopbarPersona" type="button" title="主控人设">
+        <span>PI</span><strong id="skyUser"></strong><small>晴空通信</small>
+      </button>
+      <div class="sky-stats">
+        <button data-sky="btnOpenLibrary" type="button">
+          <svg viewBox="0 0 50 46" aria-hidden="true"><use href="#sky-cards"/></svg>卡片<b id="skyCards"></b>
+        </button>
+        <button data-sky="archive" type="button">
+          <svg viewBox="0 0 50 46" aria-hidden="true"><use href="#sky-notes"/></svg>存档<b id="skySaves"></b>
+        </button>
+      </div>
+      <div class="sky-tools">
+        <button id="skyFocus" type="button" aria-label="隐藏界面" title="隐藏界面" aria-pressed="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#sky-focus"/></svg>
+        </button>
+        <button data-sky="btnOpenSettings" type="button" aria-label="模型设置" title="模型设置">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-settings"/></svg>
+        </button>
+        <button data-sky="back" type="button" aria-label="返回工作台" title="返回工作台（Esc）">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-close"/></svg>
+        </button>
+      </div>
+      <nav class="sky-shortcuts" aria-label="通讯快捷方式">
+        <button data-sky="talk" type="button">
+          <svg viewBox="0 0 48 44" aria-hidden="true">
+            <path d="M3 17Q3 4 17 4H31Q45 4 45 17V22Q45 33 31 34L16 42L17 34Q3 34 3 22Z" fill="#ff80a1" stroke="#87435f" stroke-width="2"/>
+            <path d="M12 15Q16 11 20 15M28 15Q32 11 36 15M19 21Q24 28 29 21" fill="none" stroke="white" stroke-linecap="round" stroke-width="3"/>
+          </svg>
+          <span>通讯</span>
+        </button>
+        <button data-sky="btnNewScratch" type="button">
+          <svg viewBox="0 0 48 44" aria-hidden="true">
+            <path d="M9 26A16 16 0 1 1 39 26L33 34H15Z" fill="#ffdb60" stroke="#654924" stroke-width="2"/>
+            <path d="M19 21L24 26L29 21M24 26V34M16 35H32L30 41H19Z" fill="white" stroke="#705838" stroke-width="2"/>
+            <path d="M13 15L18 10" stroke="white" stroke-linecap="round" stroke-width="4"/>
+          </svg>
+          <span>灵感</span>
+        </button>
+      </nav>
+      <button type="button" id="skyQuote" title="下一句"></button>
+      <div class="sky-jump">
+        <div id="skyRecent"></div>
+        <button id="skyStart" data-sky="start" type="button" autofocus>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#sky-plane"/></svg>
+          <span>开始故事</span><i aria-hidden="true"></i>
+        </button>
+      </div>
+      <nav class="sky-dock" aria-label="大厅菜单">
+        <button data-sky="btnOpenLibrary" type="button">
+          <svg viewBox="0 0 50 46" aria-hidden="true"><use href="#sky-cards"/></svg>角色卡库
+        </button>
+        <button data-sky="btnImportFiles" type="button">
+          <svg viewBox="0 0 50 46" aria-hidden="true"><use href="#sky-folder"/></svg>导入卡片
+        </button>
+        <button data-sky="btnImportJsonl" type="button">
+          <svg viewBox="0 0 50 46" aria-hidden="true"><use href="#sky-notes"/></svg>导入存档
+        </button>
+        <button data-sky="btnTopbarPersona" type="button">
+          <svg viewBox="0 0 50 46" aria-hidden="true"><use href="#sky-badge"/></svg>主控人设
+        </button>
+      </nav>
+      <time id="skyClock"></time>
+    </dialog>
+    <div id="skyTransition" aria-hidden="true"></div>
+
+    <dialog id="inkMenu" aria-label="绯红剧场行动菜单">
+      <div class="ink-poster" aria-hidden="true">
+        <div class="ink-rays"></div>
+        <div class="ink-artist"></div>
+      </div>
+      <div class="ink-menu-body">
+        <div class="ink-logo" aria-label="Pi-Tavern"><b>Pi</b><i>T</i><b>av</b><i>e</i><b>rn</b><em>!</em></div>
+        <nav id="inkChoices" aria-label="行动选择">
+          <button type="button" id="inkResume" data-hint="回到当前会话" hidden>
+            <span>继续故事</span><b lang="en">RESUME</b>
+          </button>
+          <button type="button" data-action="btnOpenLibrary" data-hint="挑选一张角色卡，开始新的故事。">
+            <span>角色卡库</span><b lang="en">CAST</b>
+          </button>
+          <button type="button" data-action="btnNewScratch" data-hint="开启临时对话，喜欢这段剧情再保存。">
+            <span>灵感模式</span><b lang="en">FREE TALK</b>
+          </button>
+          <button type="button" data-action="btnImportFiles" data-hint="从本机导入 PNG、JSON 或 CHARX 角色卡。">
+            <span>导入卡片</span><b lang="en">IMPORT</b>
+          </button>
+          <button type="button" data-action="btnImportJsonl" data-hint="读取 JSONL 聊天存档，接着上次的剧情。">
+            <span>导入存档</span><b lang="en">LOAD</b>
+          </button>
+          <button type="button" data-action="btnOpenSettings" data-hint="设置模型、主控人设与写作预设。">
+            <span>模型设置</span><b lang="en">SYSTEM</b>
+          </button>
+        </nav>
+      </div>
+      <button type="button" id="inkBack"><kbd>Esc</kbd> 返回工作台</button>
+      <footer>
+        <span id="inkHint"></span>
+        <span class="ink-manual"><kbd>↑</kbd><kbd>↓</kbd> 选择　<kbd>Enter</kbd> 确认</span>
+      </footer>
+    </dialog>
+    <div class="ink-only" id="inkCut" aria-hidden="true"><b></b></div>
+
     <aside id="leftSidebar" class="left-sidebar" aria-label="会话侧栏">
+      <div class="ink-only ink-archive"><b>ARCHIVE</b> 会话档案</div>
+      <div class="tape-only tape-brand"><span class="tape-stripes"></span>Pi-Tavern<span class="tape-vents"></span></div>
       <header class="sidebar-header">
         <div class="sidebar-new-row">
           <button type="button" id="btnNewThread" aria-haspopup="dialog" aria-controls="cardLibraryModal">
@@ -55,7 +228,12 @@
         </div>
         <input id="sidebarSearch" type="search" placeholder="搜索卡片或会话" aria-label="搜索卡片或会话" autocomplete="off">
       </header>
+      <div class="tape-only tape-shelf">会话磁带<span id="tapeCount"></span></div>
       <nav id="projectTree" class="project-tree" aria-label="会话列表"></nav>
+      <div class="tape-only tape-shelf-empty">
+        <svg width="38" height="38" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-tape"/></svg>
+        <span id="tapeShelfHint"></span>
+      </div>
       <footer class="sidebar-footer">
         <button id="btnOpenLibrary" type="button" aria-haspopup="dialog" aria-controls="cardLibraryModal">
           <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-library"/></svg>
@@ -69,27 +247,41 @@
           <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-upload"/></svg>
         </button>
         <button id="btnImportJsonl" type="button" aria-label="导入 .jsonl 聊天存档" title="导入 SillyTavern (.jsonl) 聊天记录存档">
-          <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-upload"/></svg>
+          <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M4 4h16v13H9l-5 4zM8 9h8m-8 4h5"/></svg>
         </button>
         <button id="btnOpenSettings" type="button" aria-label="模型与人设设置" title="模型与人设设置" aria-haspopup="dialog" aria-controls="settingsModal">
           <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-settings"/></svg>
         </button>
-        <button id="btnThemeToggle" type="button" aria-label="切换主题" title="切换主题">
+        <button id="btnThemeToggle" type="button" aria-label="切换深浅色" title="切换深浅色">
           <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-theme"/></svg>
         </button>
       </footer>
     </aside>
 
     <main id="centerPane" class="center-pane">
+      <div id="sceneArt" aria-hidden="true" hidden><div id="sceneActor"></div></div>
       <header class="topbar">
         <button type="button" id="btnToggleLeft" aria-label="切换会话侧栏" title="切换会话侧栏" aria-controls="leftSidebar" aria-expanded="true">
           <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-panel"/></svg>
+        </button>
+        <button type="button" id="btnSkyLobby" title="返回大厅 (Alt+M)" aria-haspopup="dialog" aria-controls="skyLobby">
+          <svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true"><use href="#sky-home"/></svg>大厅
+        </button>
+        <button type="button" id="btnInkMenu" class="ink-only" title="行动菜单 (Alt+M)" aria-haspopup="dialog" aria-controls="inkMenu">
+          <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-ink"/></svg>MENU
         </button>
         <div class="breadcrumb" aria-label="当前会话">
           <span id="breadcrumbCard">工作区</span>
           <span aria-hidden="true">/</span>
           <span id="breadcrumbThread">未选择会话</span>
         </div>
+        <button id="btnAppearance" type="button" popovertarget="appearancePanel" aria-label="界面风格" title="界面风格">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true">
+            <path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/>
+          </svg>
+          <span id="appearanceLabel">外观</span>
+          <svg width="10" height="6" viewBox="0 0 10 6" aria-hidden="true"><path d="m1 1 4 4 4-4" stroke="currentColor" stroke-width="1.5" fill="none"/></svg>
+        </button>
         <div id="sessionQuickBar" class="session-quick-bar" role="group" aria-label="主控与存档快捷操作">
           <button type="button" id="btnTopbarPersona" class="topbar-pill persona-topbar-pill" aria-expanded="false" aria-controls="personaDrawer" title="切换本局主控人设 (User Persona) 或管理多套主控卡">
             <span id="topbarPersonaAvatar" class="persona-mini-avatar" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24"><use href="#icon-user"/></svg></span>
@@ -105,6 +297,7 @@
         </div>
       </header>
       <header id="storyMasthead" class="story-masthead" aria-label="当前故事与角色">
+        <div class="tape-only tape-standby"><b>待机</b><span>可将角色卡或聊天存档拖入窗口</span></div>
         <div class="story-masthead-main">
           <div id="storyCharacterPortrait" class="story-portrait" aria-hidden="true"><span>?</span></div>
           <div class="story-masthead-copy">
@@ -216,27 +409,85 @@
       </section>
       <div id="messageViewport" class="message-viewport">
         <div id="messageList" class="message-list" role="log" aria-label="会话消息"></div>
+        <div id="sceneIntro"><strong>轮到你了</strong><span>写下第一句，故事由你开场。</span></div>
+        <div class="tape-only tape-leader">
+          <strong>从第一句话开始</strong>
+          <span>输入一段设定，或直接开始对话。</span>
+        </div>
+        <div class="ink-only ink-leader">
+          <b>YOUR TURN!</b>
+          <span>写下第一句，故事由你开场。</span>
+        </div>
         <section id="startupStatus" class="empty-workspace" role="status">
           <h1>正在打开酒馆…</h1>
           <p>正在读取设置和会话，首次检查本地文件可能需要一点时间。</p>
         </section>
         <section id="emptyWorkspace" class="empty-workspace" hidden>
-          <h1>新建会话</h1>
-          <p>选择一张卡片，开启灵感模式随手试车，或直接将 .png / .json 卡片拖入窗口任意位置。</p>
+          <div class="tape-only tape-art" aria-hidden="true"></div>
+          <h1><span class="classic-only">新建会话</span><span class="tape-only">装入故事磁带</span></h1>
+          <p class="classic-only">选择一张卡片，开启灵感模式随手试车，或直接将 .png / .json 卡片拖入窗口任意位置。</p>
+          <p class="tape-only">从卡片库挑选角色，或开启一段临时对话。</p>
           <div class="empty-actions">
-            <button id="btnEmptyScratch" type="button">灵感模式（临时会话）</button>
-            <button id="btnEmptyPickCard" type="button" aria-haspopup="dialog" aria-controls="cardLibraryModal">卡片库</button>
-            <button id="btnEmptyImportJsonl" type="button">导入酒馆存档 (.jsonl)</button>
-            <button id="btnEmptyScanDir" type="button">选择文件夹</button>
-            <button id="btnEmptyPickFiles" type="button">导入卡片文件</button>
+            <button id="btnEmptyScratch" type="button">
+              <svg class="tape-only" width="19" height="19" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-bolt"/></svg>
+              <span>灵感模式<span class="classic-only">（临时会话）</span></span>
+            </button>
+            <button id="btnEmptyPickCard" type="button" aria-haspopup="dialog" aria-controls="cardLibraryModal">
+              <svg class="tape-only" width="19" height="19" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M5 3v18l15-9z"/></svg>
+              <span><span class="tape-only">打开</span>卡片库</span>
+            </button>
+            <button id="btnEmptyImportJsonl" type="button" title="导入酒馆存档 (.jsonl)">
+              <svg class="tape-only" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-upload"/></svg>
+              <span class="classic-only">导入酒馆存档 (.jsonl)</span><span class="tape-only">导入存档</span>
+            </button>
+            <button id="btnEmptyScanDir" type="button">
+              <svg class="tape-only" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-folder"/></svg>
+              选择文件夹
+            </button>
+            <button id="btnEmptyPickFiles" type="button">
+              <svg class="tape-only" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-library"/></svg>
+              <span>导入卡片<span class="classic-only">文件</span></span>
+            </button>
           </div>
         </section>
       </div>
+      <nav id="sceneNav" aria-label="剧情阅读" hidden>
+        <button type="button" id="sceneMode" aria-controls="messageViewport"></button>
+        <span class="scene-rule"></span>
+        <button type="button" id="scenePrev" aria-label="上一幕" title="上一幕（←）">
+          <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-prev"/></svg>
+        </button>
+        <output id="scenePosition" aria-label="当前楼层"></output>
+        <button type="button" id="sceneNext" aria-label="下一幕" title="下一幕（→）">
+          <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-prev" transform="rotate(180 12 12)"/></svg>
+        </button>
+        <button type="button" id="sceneLast">最新</button>
+        <button type="button" id="skyReply" aria-controls="composerForm" aria-expanded="true" hidden>收起</button>
+      </nav>
       <div id="scriptButtonsBar" class="script-buttons-bar" role="toolbar" aria-label="脚本快捷操作" hidden></div>
       <form id="composerForm" class="composer-box">
+        <div class="tape-only tape-transport" role="group" aria-label="故事磁带定位">
+          <div class="tape-keys">
+            <button type="button" id="tapePrev" aria-label="上一楼" title="上一楼">
+              <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-rewind"/></svg>
+            </button>
+            <button type="button" id="tapeNext" aria-label="下一楼" title="下一楼">
+              <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-rewind" transform="rotate(180 12 12)"/></svg>
+            </button>
+            <button type="button" id="tapeLatest" aria-label="回到最新消息" title="回到最新消息">
+              <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M4 4v16l12-8zM17 4h3v16h-3z"/></svg>
+              <span>最新</span>
+            </button>
+          </div>
+          <input type="range" id="tapeSeek" aria-label="定位到楼层" min="1" max="1" value="1">
+          <span class="tape-counter" title="当前楼层 / 总楼层"><b id="tapePosition"></b> / <span id="tapeTotal"></span></span>
+          <button type="button" id="tapeFold" aria-controls="composerInput composerToolbar composerImagesStrip" aria-expanded="true" aria-label="收起输入区" title="收起输入区">
+            <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-prev" transform="rotate(-90 12 12)"/></svg>
+          </button>
+        </div>
         <div id="composerImagesStrip" class="composer-images-strip" aria-label="待发送图片附件" hidden></div>
         <textarea id="composerInput" name="content" rows="2" placeholder="输入消息（支持直接 Ctrl+V 粘贴截图/立绘，或点下方 🖼️ 附图演戏）" aria-label="消息内容"></textarea>
-        <div class="composer-toolbar">
+        <div class="composer-toolbar" id="composerToolbar">
           <button type="button" id="btnAttachImage" class="composer-icon-btn" title="上传参考图 / 角色立绘 / 截图（也支持直接在输入框 Ctrl+V 粘贴）" aria-label="添加图片附件">
             <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-image"/></svg>
           </button>
@@ -422,6 +673,10 @@
         </div>
         <div id="libVirtualViewport" class="lib-viewport" aria-label="卡片列表" tabindex="0">
           <div id="libVirtualSpacer" class="lib-spacer" style="position:relative"></div>
+          <div class="tape-only tape-library-empty" id="tapeLibraryEmpty" hidden>
+            <svg width="44" height="44" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-tape"/></svg>
+            <span id="tapeLibraryHint"></span>
+          </div>
         </div>
       </section>
     </div>

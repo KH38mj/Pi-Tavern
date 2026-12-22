@@ -203,12 +203,23 @@ export class MessageVirtualList {
     this.schedule();
   }
 
-  scrollToIndex(index) {
+  scrollToIndex(index, { alignStart = false } = {}) {
     const turns = this.getTurns();
     if (!Number.isInteger(index) || index < 0 || index >= turns.length) return false;
     this.stickToBottom = false;
     this.viewport.scrollTop = this.prefix[index] ?? index * MESSAGE_ROW_ESTIMATE;
     this.render(true);
+    if (alignStart) {
+      // Let ResizeObserver measure the newly mounted overscan before aligning
+      // the requested header. A smooth scroll would target the old estimates.
+      const row = this.rows.get(index);
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (row?.isConnected && !this.stickToBottom) {
+          row.scrollIntoView({ behavior: 'instant', block: 'start' });
+        }
+      }));
+      return true;
+    }
     requestAnimationFrame(() => {
       const row = this.rows.get(index);
       if (row) row.scrollIntoView({ behavior: 'smooth', block: 'center' });

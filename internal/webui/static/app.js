@@ -1,4 +1,9 @@
 import { setupReading } from './reading.js';
+import { setupCassette } from './cassette/cassette.js';
+import { setupAppearance } from './appearance.js';
+import { setupCrimson } from './crimson/menu.js';
+import { setupScenes } from './scenes/reader.js';
+import { setupSky } from './sky/lobby.js';
 import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
 import { makeBridge } from './sandbox-bridge.js';
 import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list.js';
@@ -67,6 +72,13 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       toastTimer = setTimeout(() => { bar.hidden = true; }, 3200);
     }
 
+    function reportStatus(message) {
+      const badge = $('cacheStatusBadge');
+      badge.textContent = message;
+      // Reading layouts can hide just the toolbar, even with an active story.
+      if (!badge.getClientRects().length && modal.hidden && settingsModal.hidden) showToast(message);
+    }
+
     function node(tag, cls, text) {
       const e = document.createElement(tag);
       if (cls) e.className = cls;
@@ -82,7 +94,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
     }
     function run(fn) {
       Promise.resolve().then(fn).catch(err => {
-        $('cacheStatusBadge').textContent = `错误：${err.message}`;
+        reportStatus(`错误：${err.message}`);
         if (!modal.hidden) $('scanStatusText').textContent = err.message;
       });
     }
@@ -160,6 +172,8 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         frag.append(group);
       }
       $('projectTree').replaceChildren(frag);
+      $('tapeCount').textContent = String(sessions.length).padStart(2, '0');
+      $('tapeShelfHint').textContent = term ? '没有匹配的会话' : '还没有保存的会话';
     }
     async function remove(s) {
       if (!window.confirm(`删除「${s.title || s.cardName}」？`)) return;
@@ -179,16 +193,20 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       run(loadDirs);
       $('libSearchInput').focus();
     }
-    function closeModal() {
+    function closeModal({ enteringStory = false } = {}) {
       if (modal.hidden) return;
       modal.hidden = true;
       modalOpener?.focus();
+      crimson.backFrom('btnOpenLibrary', enteringStory);
+      sky.backFrom('btnOpenLibrary', enteringStory);
     }
     function applyFilter() {
       const term = lower($('libSearchInput').value.trim());
       const key = { lore: 'hasWorldbook', mvu: 'hasMvu', ejs: 'hasEjs', html: 'hasRegexHtml' }[filter];
       filtered = cards.filter(c => (!key || c[key]) && matches([c.name, c.creator, c.filePath, ...(c.tags || [])], term));
       $('libraryCountBadge').textContent = cards.length;
+      $('tapeLibraryEmpty').hidden = filtered.length > 0;
+      $('tapeLibraryHint').textContent = cards.length ? '没有匹配的卡片，试试其他关键词或筛选条件。' : '将 .png、.json 或 .charx 角色卡拖到这里。';
       spacer.style.position = 'relative';
       spacer.style.height = `${filtered.length * ROW_H}px`;
       viewport.scrollTop = 0;
@@ -261,7 +279,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         const { stats, indexed } = await api('cards/scan', { dir });
         await Promise.all([refreshCards(), loadDirs()]);
         $('scanStatusText').textContent = `已挂载 ${indexed} 张卡 · ${stats.elapsedMs} ms`;
-        $('cacheStatusBadge').textContent = `已导入 ${indexed} 张卡`;
+        reportStatus(`已导入 ${indexed} 张卡`);
       } finally { scanBusy = false; }
     }
     async function pickFolder() {
@@ -278,7 +296,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         await Promise.all([refreshCards(), loadDirs()]);
         const msg = `已挂载 ${res.indexed} 张卡 · ${res.stats?.elapsedMs ?? 0} ms`;
         $('scanStatusText').textContent = msg;
-        $('cacheStatusBadge').textContent = msg;
+        reportStatus(msg);
       } finally { scanBusy = false; }
     }
     async function pickFiles() {
@@ -290,7 +308,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       if (res.canceled || !res.imported?.length) return;
       await refreshCards();
       $('scanStatusText').textContent = `已导入 ${res.count} 张角色卡`;
-      $('cacheStatusBadge').textContent = `已导入 ${res.count} 张卡`;
+      reportStatus(`已导入 ${res.count} 张卡`);
       if (res.imported.length === 1) await create(res.imported[0].id);
     }
     async function uploadFileList(fileList) {
@@ -305,7 +323,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       }
       const valid = arr.filter(f => /\.(png|json|charx)$/i.test(f.name));
       if (!valid.length) return;
-      $('cacheStatusBadge').textContent = `正在导入 ${valid.length} 个文件…`;
+      reportStatus(`正在导入 ${valid.length} 个文件…`);
       const fd = new FormData();
       for (const f of valid) fd.append('files', f, f.name);
       const r = await fetch('/api/cards/upload', { method: 'POST', body: fd });
@@ -321,7 +339,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       await refreshCards();
       const msg = `已导入 ${data.count} 张角色卡`;
       $('scanStatusText').textContent = msg;
-      $('cacheStatusBadge').textContent = msg;
+      reportStatus(msg);
       if (data.imported?.length === 1) await create(data.imported[0].id);
     }
 
@@ -1269,6 +1287,13 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       }
     });
     const messageRows = messageVirtual.rows;
+    const cassette = setupCassette(shell, messageVirtual, scrollToFloor);
+    const crimson = setupCrimson(shell);
+    const scenes = setupScenes(shell, messageVirtual);
+    const sky = setupSky(shell, scenes, () => ({
+      player: activeUserName(), active, cards: cards.length, saves: sessions.length
+    }));
+    setupAppearance(shell, { cassette, crimson, scenes, sky });
     const messageHeights = messageVirtual.heights;
     const rebuildMessagePrefix = () => messageVirtual.rebuildPrefix();
     const disposeMessageRow = (index, row) => messageVirtual.disposeRow(index, row);
@@ -1278,6 +1303,8 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
     const resetMessageWindow = options => {
       indexHistory({ preferNewest: options?.preferNewest });
       messageVirtual.reset(options);
+      cassette.reset();
+      scenes.update();
     };
     const bottom = () => messageVirtual.bottom();
 
@@ -1774,6 +1801,9 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       $('composerInput').disabled = starting && !active;
       btnSend.disabled = !active;
       btnSend.textContent = sending ? '■ 停止' : '↑ 发送';
+      cassette.setSending(sending);
+      crimson.sync(active?.id, sending);
+      scenes.sync(active?.id, sending);
     }
     function cancelSendForNavigation() {
       clearTimeout(autoTriggerTimer);
@@ -1819,7 +1849,9 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         showToast(`未找到第 #${floorNum} 楼`);
         return;
       }
-      messageVirtual.scrollToIndex(idx);
+      if (scenes.active()) scenes.jump(idx);
+      else messageVirtual.scrollToIndex(idx, { alignStart: shell.dataset.theme === 'cassette' });
+      cassette.markFloor(floorNum);
       requestAnimationFrame(() => {
         const row = messageRows.get(idx);
         if (!row) return;
@@ -2238,6 +2270,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       renderPersonaChips();
       renderExternalWorldbooks();
       chrome(); inspector(); renderMemoryPanel(); diff(); tree();
+      if (mobileSidebarQuery.matches && ['cassette', 'crimson', 'sky'].includes(shell.dataset.theme)) syncSidebarForViewport();
       loadLongTermMemories();
       loadVarsLedger();
       if (artifact) canvas(true);
@@ -2258,7 +2291,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       greetingIndices.set(data.session.id, index);
       tree();
       if (token === generation) {
-        closeModal();
+        closeModal({ enteringStory: true });
         await select(data.session.id, data, index, token);
         if (ephemeral) showToast(`已进入「${name}」无痕试玩模式（不留存档，满意可点顶栏保存转正）`);
       }
@@ -2267,7 +2300,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       const token = ++generation;
       cancelSendForNavigation();
       const data = await api('sessions', { cardId: '__scratch__', title: '灵感随手聊', ephemeral: true });
-      closeModal();
+      closeModal({ enteringStory: true });
       if (token === generation) {
         await select(data.session.id, data, 0, token);
         $('composerInput')?.focus();
@@ -2723,6 +2756,8 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       settingsFetchSeq++;
       settingsModal.hidden = true;
       restoreChatEffectiveUI();
+      crimson.backFrom('btnOpenSettings');
+      sky.backFrom('btnOpenSettings');
     }
     async function fetchUpstreamModels() {
       const payload = {
@@ -3081,7 +3116,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         if (err.name === 'AbortError') {
           $('cacheStatusBadge').textContent = '已手动停止';
         } else {
-          $('cacheStatusBadge').textContent = `错误：${err.message}`;
+          reportStatus(`错误：${err.message}`);
           if (proseNode && !streamedRaw) proseNode.textContent = `[请求失败] ${err.message}`;
         }
       } finally {
@@ -3687,8 +3722,9 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       const toggle = $('btnToggleLeft');
       if (!toggle) return;
       // On narrow screens the story is the default; navigation opens as a drawer.
-      shell.classList.toggle('left-collapsed', mobileSidebarQuery.matches);
-      toggle.setAttribute('aria-expanded', String(!mobileSidebarQuery.matches));
+      const collapse = mobileSidebarQuery.matches || scenes.active();
+      shell.classList.toggle('left-collapsed', collapse);
+      toggle.setAttribute('aria-expanded', String(!collapse));
     };
     syncSidebarForViewport();
     mobileSidebarQuery.addEventListener?.('change', syncSidebarForViewport);
@@ -3705,14 +3741,9 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       shell.classList.add('right-collapsed');
       $('btnToggleRight').setAttribute('aria-expanded', 'false');
     });
-    try { shell.dataset.theme = localStorage.getItem('pi-tavern-theme') === 'light' ? 'light' : 'dark'; } catch { shell.dataset.theme = 'dark'; }
     setupReading(api);
     // Start on the conversation rather than an empty canvas; explicit panels open it on demand.
     if (!artifact) shell.classList.add('right-collapsed');
-    on('btnThemeToggle', 'click', () => {
-      shell.dataset.theme = shell.dataset.theme === 'dark' ? 'light' : 'dark';
-      try { localStorage.setItem('pi-tavern-theme', shell.dataset.theme); } catch { /* Persistence unavailable. */ }
-    });
     for (const b of document.querySelectorAll('.tab-btn[data-tab]')) b.addEventListener('click', () => tab(b.dataset.tab));
     for (const b of $('libFilterBar').querySelectorAll('.filter-chip')) b.addEventListener('click', () => {
       filter = b.dataset.filter;
@@ -3735,7 +3766,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       });
     }, { passive: true, capture: true });
     document.addEventListener('keydown', e => {
-      if (e.isComposing || (e.key === 'Escape' && $('readingPanel').matches(':popover-open'))) return;
+      if (e.isComposing || shell.querySelector('dialog[open]') || (e.key === 'Escape' && shell.querySelector(':popover-open'))) return;
       if (e.key === 'Escape') { closeModal(); closeSettings(); }
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
       if (lower(e.key) === 'k') { e.preventDefault(); openModal(); }
@@ -3771,6 +3802,8 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         if (generation !== initialGeneration || active) return;
         if (sessions.length) await select(recent()[0].id);
         else if (cards.length) await create((cards.find(c => c.hasRegexHtml) || cards[0]).id);
+        else if (shell.dataset.theme === 'crimson') crimson.open();
+        if (shell.dataset.theme === 'sky') sky.open();
       } finally {
         starting = false;
         chrome();

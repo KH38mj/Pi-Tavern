@@ -1,0 +1,158 @@
+.app-shell[data-theme="crimson"] {
+  & #sceneNav {
+    color: var(--paper);
+    & button {
+      font-weight: 900;
+      border: 0;
+      background: var(--black);
+      color: var(--paper);
+      border-radius: 0;
+      transform: skew(-9deg);
+      &:hover:not(:disabled), &:focus-visible { background: var(--paper); color: var(--black); }
+    }
+    & #sceneMode { background: var(--red); color: white; padding-inline: 14px; }
+    & #sceneMode:hover { background: var(--paper); color: var(--black); }
+    & output { background: var(--black); padding: 4px 9px; transform: rotate(-3deg); }
+  }
+  &.in-scene {
+    --stage-left: 39%;
+    --stage-right: 4%;
+    & #sceneArt {
+      background: url("./impact.svg") center / cover, var(--red);
+      &::after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        background: var(--black);
+        clip-path: polygon(31% 100%, 41% 82%, 37% 85%, 100% 61%, 100% 100%);
+      }
+    }
+    & #sceneActor {
+      inset: 11% auto 0 -5%;
+      width: 72%;
+      background: url("./illustrator.svg") left top / 100% auto no-repeat;
+      filter: drop-shadow(9px 6px var(--black));
+      &:has(img) {
+        inset: 13% auto 2% .5%;
+        transform: rotate(-4deg);
+        width: 38%;
+        background: none;
+        & img { filter: drop-shadow(-6px 6px var(--paper)); }
+      }
+    }
+    & #storyMasthead {
+      background: transparent;
+      padding: 10px 2%;
+      &::before { background: var(--black); clip-path: polygon(0 0,100% 0,100% 100%,51% 63%,54% 73%,0 100%); }
+      &::after { display: none; }
+    }
+    & #messageList > .msg-row, & #sceneIntro {
+      padding: 32px var(--stage-right) 16px var(--stage-left);
+      justify-content: center;
+      &::before {
+        content: "";
+        position: absolute;
+        inset: 6% 0 2% 34%;
+        z-index: -1;
+        background: radial-gradient(#fff1 1px, transparent 1.4px) 0 0 / 6px 6px, var(--black);
+        clip-path: polygon(3% 12%, 57% 4%,54% 8%,100% 0,100% 95%,66% 90%,70% 94%,1% 100%,6% 57%,0 61%,6% 43%);
+      }
+    }
+    & #sceneIntro {
+      position: relative;
+      margin-block: auto;
+      color: var(--paper);
+      & strong { font: italic 1000 clamp(24px, 6cqw, 76px)/1.3 var(--loud); }
+      & span { font-weight: 800; padding: 6px 12px; align-self: start; background: var(--red); transform: rotate(-3deg); }
+    }
+    & #messageList .msg-meta {
+      position: relative;
+      z-index: 1;
+      margin: 0 0 -6px -1.5%;
+      align-self: start;
+      padding: 4px 18px;
+      font: 1000 italic clamp(18px, 2.15cqw, 36px)/1.25 var(--loud);
+      background: var(--red);
+      color: white;
+      box-shadow: 6px 5px var(--black);
+      transform: rotate(-5deg) skewX(-9deg);
+      text-align: left;
+    }
+    & #messageList .msg-prose {
+      position: relative;
+      color: var(--black);
+      padding: clamp(24px, 3.2cqw, 56px) clamp(18px, 3cqw, 48px);
+      font-size: calc(var(--read-size, 16px) * 1.14);
+      background: var(--paper);
+      border: 0;
+      border-radius: 0;
+      box-shadow: 7px 7px var(--red), 14px 14px var(--black);
+      --secondary: #564655;
+      --bg: #ebe5de;
+      --surface: white;
+      --text: #17141b;
+      --accent: #b00424;
+      --hairline: #2519243b;
+      &::before {
+        position: absolute;
+        display: block;
+        content: "";
+        left: -3.4cqw;
+        top: 28%;
+        width: 3.5cqw;
+        height: 48px;
+        background: var(--paper);
+        clip-path: polygon(0 0,100% 35%,100% 100%);
+      }
+    }
+    & #messageList .msg-user .msg-meta {
+      align-self: end;
+      margin-right: -6px;
+      background: var(--black);
+      box-shadow: -5px 4px var(--red);
+      transform: rotate(4deg) skewX(-7deg);
+    }
+    & #messageList .msg-user .msg-prose::before { left: auto; right: -3cqw; transform: scaleX(-1); }
+    & #messageList .inline-iframe-wrap {
+      margin-inline: max(-2cqw, calc((100% - var(--panel-width, 100%)) / 2));
+    }
+    & #messageList .msg-actions { margin: 23px 0 0; gap: 6px; align-self: end; background: var(--black); padding: 5px; }
+    & #sceneNav, & #composerForm {
+      width: calc(100% - var(--stage-left) - var(--stage-right));
+      margin-inline: var(--stage-left) var(--stage-right);
+    }
+    & #sceneNav {
+      padding-bottom: 10px;
+      & #sceneMode { transform: rotate(-3deg) skew(-9deg); }
+      & .scene-rule { height: 9px; background: repeating-linear-gradient(-60deg, #fff 0 3px, transparent 3px 8px); }
+    }
+    & #composerForm { padding: 7px; }
+  }
+}
+
+@container story (width < 760px) {
+  .app-shell.in-scene[data-theme="crimson"] {
+    & :is(#messageViewport, #sceneNav, #composerForm) {
+      --stage-left: 5%;
+      --stage-right: 5%;
+    }
+    & #sceneActor {
+      inset: 7% 0 26%;
+      width: 100%;
+      background-position: center 12%;
+      &:has(img) { inset: 11% 0 40%; width: 100%; transform: none; }
+    }
+    & #messageList > .msg-row, & #sceneIntro {
+      justify-content: end;
+      padding-block: 32px 4px;
+      &::before { display: none; }
+    }
+    & #messageList .msg-prose { font-size: var(--read-size, 16px); padding-block: 20px 16px; }
+    & #sceneIntro { margin: auto 0 14px; }
+    & #sceneIntro strong { background: var(--black); width: fit-content; padding-inline: 8px; }
+    & #sceneNav { padding-bottom: 4px; }
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .app-shell.in-scene[data-theme="crimson"] #sceneActor { animation: ink-burst .29s ease-out; }
+}

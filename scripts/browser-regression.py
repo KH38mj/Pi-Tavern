@@ -94,6 +94,34 @@ class Browser:
         return wait(lambda: self.js(code), description, timeout)
 
 
+def check_hidden_status(browser):
+    # Exercise both ways of hiding status: the whole composer, or just its toolbar.
+    for theme in ['cassette', 'sky']:
+        browser.js(f"btnAppearance.click(); appearancePanel.querySelector('[data-style={theme}]').click()")
+        if theme == 'sky':
+            browser.until('skyLobby.open', 'sky lobby')
+            browser.js('skyStart.click()')
+        else:
+            browser.js('tapeFold.click()')
+        browser.until('!cacheStatusBadge.getClientRects().length && !skyLobby.open', f'{theme} status hidden')
+        browser.js("""(() => {
+            cacheStatusBadge.textContent = '';
+            const row = [...messageList.querySelectorAll('.msg-row')].find(el => el.textContent.includes('SWIPE_ACTIVE_B'));
+            [...row.querySelectorAll('button')].find(el => el.textContent === '‹').click();
+        })()""")
+        browser.until("cacheStatusBadge.textContent.includes('先从该楼分支')", f'{theme} rejected swipe')
+        assert browser.js("""(() => {
+            const r = toastBar.getBoundingClientRect();
+            return toastBar.innerText === cacheStatusBadge.textContent && r.height > 0 &&
+                r.top >= 0 && r.bottom <= innerHeight && r.left >= 0 && r.right <= innerWidth &&
+                document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === toastBar &&
+                !cacheStatusBadge.getClientRects().length;
+        })()"""), f'{theme}: missing visible branch hint while reading'
+        browser.until('toastBar.hidden', f'{theme} toast dismissed', 6)
+    browser.js("btnAppearance.click(); appearancePanel.querySelector('[data-style=dark]').click()")
+    print('PASS historical swipe hint visible above folded cassette and sky reading mode')
+
+
 def check_theme_through_host(browser, target):
     # A mismatched iframe color-scheme paints an opaque canvas even though
     # computed backgrounds are transparent and the buttons remain clickable.
@@ -987,6 +1015,8 @@ poll();
                 assert [c['content'] for c in json.loads(sw_target_after['stateJson'])['swipes']] == sw_swipes_before, 'turns/swipes rejection persisted swipe changes'
                 print('PASS turns/swipes rejection rejected with branch hint and preserves story')
                 check_theme_through_host(browser, 'dark')
+                check_hidden_status(browser)
+                assert api(f'sessions/detail?id={sw}')['turns'] == sw_after['turns'], 'theme swipe changed story'
                 check_hud(browser, api, append)
                 check_statusbar(browser, api, stream_chat, fixture_dir, base)
                 check_reading(browser, api, append)

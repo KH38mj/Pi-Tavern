@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 378">
+  <title>Pi-Tavern C90 · A</title>
+  <defs>
+    <linearGradient id="body" x2=".18" y2="1">
+      <stop stop-color="#535657"/><stop offset=".16" stop-color="#313436"/>
+      <stop offset=".71" stop-color="#202225"/><stop offset=".97" stop-color="#292c2d"/><stop offset="1" stop-color="#101113"/>
+    </linearGradient>
+    <linearGradient id="paper" x2=".95" y2=".3">
+      <stop stop-color="#f2eddc"/><stop offset="1" stop-color="#d8d1bd"/>
+    </linearGradient>
+    <linearGradient id="edge" x2="0" y2="1">
+      <stop stop-color="#808485"/><stop offset=".15" stop-color="#343637"/>
+      <stop offset=".75" stop-color="#131415"/><stop offset="1" stop-color="#414445"/>
+    </linearGradient>
+    <linearGradient id="steel" x2=".8" y2="1">
+      <stop stop-color="#777"/><stop offset=".32" stop-color="#eee7d9"/><stop offset=".54" stop-color="#94968e"/><stop offset="1" stop-color="#434543"/>
+    </linearGradient>
+    <linearGradient id="glass" x2="0" y2="1">
+      <stop stop-color="#151618"/><stop offset=".4" stop-color="#4d4d49"/><stop offset="1" stop-color="#232528"/>
+    </linearGradient>
+    <pattern id="ribs" width="4" height="4" patternUnits="userSpaceOnUse">
+      <path stroke="#08090a" d="M0 1h4"/><path stroke="#676866" d="M0 2h4"/>
+    </pattern>
+    <pattern id="windings" width="2" height="2" patternUnits="userSpaceOnUse">
+      <path stroke="#383634" stroke-width=".6" d="M0 0v2"/>
+    </pattern>
+    <g id="screw">
+      <circle r="10" fill="#0c0d0e" stroke="#565757"/>
+      <circle r="7" fill="url(#steel)"/><path fill="#151618" d="M-1.4-5h2.8v3.6H5v2.8H1.4V5h-2.8V1.4H-5v-2.8h3.6z"/>
+    </g>
+    <g id="spool">
+      <circle r="51" fill="#131415" stroke="#454546" stroke-width="2"/>
+      <circle r="45" fill="#090a0a" stroke="#262729" stroke-width="4"/>
+      <circle r="40" fill="#3f403e" stroke="#666763" stroke-width="1.5"/>
+      <circle r="36" fill="url(#paper)" stroke="#888981" stroke-width="2"/>
+      <circle r="32" fill="none" stroke="#9b9a90" stroke-width="2" stroke-dasharray="2 5"/>
+      <circle r="28" fill="#101113"/>
+      <circle r="23" fill="none" stroke="#e5dfce" stroke-width="12" stroke-dasharray="9 15.086"/>
+      <circle r="13" fill="#09090a" stroke="#262629"/>
+    </g>
+    <clipPath id="window"><rect x="240" y="141" width="120" height="60" rx="6"/></clipPath>
+    <g id="hole">
+      <circle r="12" fill="#090a0a" stroke="#535454" stroke-width="1.4"/>
+      <circle r="9" stroke="#202224" stroke-width="2"/>
+    </g>
+    <filter id="grain">
+      <feTurbulence type="fractalNoise" baseFrequency=".72" numOctaves="3" stitchTiles="stitch"/>
+      <feColorMatrix type="saturate" values="0"/>
+    </filter>
+  </defs>
+
+  <!-- Moulded enclosure, seam and friction ridges. -->
+  <rect x="2" y="3" width="596" height="374" rx="24" fill="#08090a"/>
+  <rect x="4" y="2" width="592" height="369" rx="21" fill="url(#body)" stroke="url(#edge)" stroke-width="3"/>
+  <rect x="9" y="7" width="582" height="359" rx="17" fill="none" stroke="#121416"/>
+  <path d="M39 18h522M40 355h520" stroke="#121314" stroke-width="5"/>
+  <path d="M39 21h522" stroke="#67686a"/>
+  <path d="M20 49v221m560-221v221" stroke="url(#ribs)" stroke-width="12"/>
+  <rect x="27" y="26" width="546" height="264" rx="17" stroke="#575858" stroke-width="2" fill="#101114"/>
+  <rect x="32" y="31" width="536" height="254" rx="13" fill="url(#paper)"/>
+
+  <!-- Two-colour letterpress label with a four-band spectrum. -->
+  <g font-family="Arial, sans-serif" fill="#191a19" font-weight="bold">
+    <rect x="52" y="47" width="46" height="44" rx="4" fill="#1e1f1d"/>
+    <text x="75" y="83" text-anchor="middle" font-size="38" fill="#f6edd8">A</text>
+    <text x="111" y="84" font-size="48" font-style="italic" font-weight="1000" letter-spacing="-2.6">Pi-Tavern</text>
+    <g transform="translate(365 51) skewX(-22)">
+      <path fill="#ef4325" d="M0 0h12v32H0z"/><path fill="#ff7529" d="M16 0h12v32H16z"/><path fill="#f6ae34" d="M32 0h12v32H32z"/>
+    </g>
+    <text x="546" y="86" font-size="53" font-weight="1000" letter-spacing="-3" text-anchor="end">C90</text>
+    <path d="M52 101h495" stroke="#272926" stroke-width="2"/>
+    <path fill="#ffba37" d="M32 111h536v31H32z"/><path fill="#ff8223" d="M32 141h536v31H32z"/>
+    <path fill="#f64e1b" d="M32 171h536v31H32z"/><path fill="#c83020" d="M32 201h536v30H32z"/>
+    <text x="51" y="265" font-size="17" font-weight="1000">TYPE I</text>
+    <text x="135" y="264" font-size="12" letter-spacing="1">NORMAL POSITION</text>
+    <path d="M124 249v18m208-9h132" stroke="#272926" stroke-width="2"/>
+    <text x="546" y="265" font-size="15" font-style="italic" font-weight="1000" text-anchor="end">STEREO</text>
+  </g>
+  <!-- Recessed head window and the two spindles. -->
+  <rect x="106" y="109" width="388" height="128" rx="62" opacity=".25"/>
+  <rect x="106" y="106" width="388" height="128" rx="62" fill="url(#edge)" stroke="#262726" stroke-width="2"/>
+  <rect x="111" y="111" width="378" height="118" rx="59" fill="#1d1e20" stroke="#080909" stroke-width="3"/>
+  <use href="#spool" transform="translate(173 171) rotate(17)"/>
+  <use href="#spool" transform="translate(427 171) rotate(-11)"/>
+  <rect x="237" y="138" width="126" height="66" rx="8" fill="#090a0a" stroke="#4a4b48"/>
+  <g clip-path="url(#window)">
+    <rect x="240" y="141" width="120" height="60" fill="url(#glass)"/>
+    <circle cx="173" cy="171" r="104" fill="#121111" stroke="#7e7465" stroke-width="2"/>
+    <circle cx="173" cy="171" r="102" fill="url(#windings)"/>
+    <circle cx="427" cy="171" r="91" fill="#101111" stroke="#605b52" stroke-width="2"/>
+    <path d="M260 204l40-66h30l-40 66m8 0 40-66h5l-40 66" fill="#fff" opacity=".07"/>
+    <path stroke="#ccc7af" stroke-width="1.5" d="M249 168v7m10-7v7m10-7v7m10-7v7m10-7v7m11-12v17m11-12v7m10-7v7m10-7v7m10-7v7m10-7v7"/>
+  </g>
+  <text x="300" y="134" text-anchor="middle" fill="#dfdac7" font-family="monospace" font-size="12" xml:space="preserve">100    50     0</text>
+  <path d="M295 217h10l-5-7z" fill="#e5dfce"/>
+  <use href="#screw" transform="translate(300 256) rotate(-22)"/>
+
+  <path fill="#0c0d0e" stroke="#60615e" d="M88 370l23-67q2-7 9-7h360q7 0 9 7l23 67"/>
+  <path fill="url(#body)" d="M92 370l22-66q2-5 8-5h356q6 0 8 5l22 66"/>
+  <path fill="url(#ribs)" opacity=".55" d="M97 367l21-64h364l21 64z"/>
+  <path stroke="#151718" stroke-width="4" d="M123 362h354"/>
+  <use href="#hole" x="155" y="340"/><use href="#hole" x="445" y="340"/>
+  <use href="#hole" transform="translate(217 326) scale(1.24 .94)"/>
+  <use href="#hole" transform="translate(383 326) scale(1.24 .94)"/>
+  <rect x="287" y="332" width="26" height="10" rx="3" fill="#101113"/>
+  <use href="#screw" transform="translate(24 22) rotate(27)"/>
+  <use href="#screw" transform="translate(576 22) rotate(54)"/>
+  <use href="#screw" transform="translate(24 349) rotate(18)"/>
+  <use href="#screw" transform="translate(576 349) rotate(-8)"/>
+  <rect x="4" y="3" width="592" height="368" rx="21" filter="url(#grain)" opacity=".09"/>
+</svg>
