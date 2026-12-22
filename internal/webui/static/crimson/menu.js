@@ -1,14 +1,18 @@
 // The command screen only dispatches existing UI actions. Opening it must
 // never rebuild history, steal a draft, or reload a card's script host.
-export function setupCrimson(shell) {
+import { UI_THEME_API_VERSION, createResourceScope } from '../ui-registry.js';
+
+export function setupCrimson(shell, ui) {
   const $ = id => document.getElementById(id);
   const dialog = $('inkMenu');
   const choices = [...$('inkChoices').querySelectorAll('button')];
   const resume = $('inkResume');
   const cut = $('inkCut');
   const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+  const scope = createResourceScope();
   let current = null, sessionId = null, returnChoice = null;
-  const enabled = () => shell.dataset.theme === 'crimson';
+  let enabled = false, disposed = false;
+  const active = () => enabled && !disposed;
 
   function highlight(choice) {
     $('inkHint').textContent = choice.dataset.hint;
@@ -19,7 +23,7 @@ export function setupCrimson(shell) {
   }
 
   function open(previous) {
-    if (!enabled() || dialog.open || !$('cardLibraryModal').hidden || !$('settingsModal').hidden) return;
+    if (!active() || dialog.open || !$('cardLibraryModal').hidden || !$('settingsModal').hidden) return;
     resume.hidden = !sessionId;
     cut.classList.remove('play');
     resume.dataset.hint = $('storySessionName').textContent;
@@ -40,11 +44,11 @@ export function setupCrimson(shell) {
 
   choices.forEach((choice, i) => {
     choice.style.setProperty('--index', i);
-    choice.addEventListener('focus', () => highlight(choice));
-    choice.addEventListener('pointermove', event => {
+    scope.listen(choice, 'focus', () => highlight(choice));
+    scope.listen(choice, 'pointermove', event => {
       if (event.pointerType === 'mouse' && current !== choice) choice.focus({ preventScroll: true });
     });
-    choice.addEventListener('click', () => {
+    scope.listen(choice, 'click', () => {
       const action = choice.dataset.action;
       returnChoice = ['btnOpenLibrary', 'btnOpenSettings'].includes(action) ? choice : null;
       dialog.close();
@@ -54,13 +58,13 @@ export function setupCrimson(shell) {
         cut.firstElementChild.textContent = choice.querySelector('span').textContent;
         cut.classList.add('play');
       }
-      if (action) $(action).click();
+      if (action) ui.run(action);
     });
   });
-  cut.addEventListener('animationend', () => cut.classList.remove('play'));
-  $('inkBack').addEventListener('click', () => dialog.close());
-  $('btnInkMenu').addEventListener('click', () => open());
-  dialog.addEventListener('keydown', e => {
+  scope.listen(cut, 'animationend', () => cut.classList.remove('play'));
+  scope.listen($('inkBack'), 'click', () => dialog.close());
+  scope.listen($('btnInkMenu'), 'click', () => open());
+  scope.listen(dialog, 'keydown', e => {
     e.stopPropagation();
     if (e.isComposing) return;
     if (e.key === 'Enter') {
@@ -76,14 +80,14 @@ export function setupCrimson(shell) {
       (list.indexOf(current) + step + list.length) % list.length;
     list[next].focus();
   });
-  document.addEventListener('keydown', e => {
-    if (enabled() && e.altKey && e.code === 'KeyM' && !e.repeat && !e.isComposing) {
+  scope.listen(document, 'keydown', e => {
+    if (active() && e.altKey && e.code === 'KeyM' && !e.repeat && !e.isComposing) {
       e.preventDefault();
       open();
     }
   });
   // A file dropped on the art still uses the normal workspace drop handler.
-  dialog.addEventListener('dragenter', e => {
+  scope.listen(dialog, 'dragenter', e => {
     if (e.dataTransfer?.types.includes('Files')) dialog.close();
   });
 
@@ -91,7 +95,7 @@ export function setupCrimson(shell) {
     const changed = id !== sessionId;
     sessionId = id;
     shell.classList.toggle('ink-writing', sending);
-    if (!changed || !enabled()) return;
+    if (!changed || !active()) return;
     if (dialog.open) dialog.close();
     if (id && !reduced.matches) {
       $('storyMasthead').animate([
@@ -100,5 +104,27 @@ export function setupCrimson(shell) {
       ], { duration: 235, easing: 'cubic-bezier(.15,.85,.25,1)' });
     }
   }
-  return { open, sync, backFrom };
+  function activate() { enabled = true; }
+  function deactivate() {
+    enabled = false;
+    returnChoice = null;
+    cut.classList.remove('play');
+    shell.classList.remove('ink-writing');
+    if (dialog.open) dialog.close();
+  }
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    deactivate();
+    scope.dispose();
+  }
+  return { activate, deactivate, dispose, open, sync, backFrom, ready(hasActive) { if (!hasActive) open(); } };
 }
+
+export const crimsonTheme = {
+  id: 'crimson',
+  label: '绯红剧场',
+  placeholder: '写下你的行动…',
+  apiVersion: UI_THEME_API_VERSION,
+  mount: ({ shell, ui }) => setupCrimson(shell, ui)
+};

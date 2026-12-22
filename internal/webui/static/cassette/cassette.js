@@ -1,5 +1,7 @@
 // The deck is a view over the existing virtual history. Never move a mounted
 // turn (it may host a live iframe) or maintain a second copy of the story.
+import { UI_THEME_API_VERSION, createResourceScope } from '../ui-registry.js';
+
 export function setupCassette(shell, history, jumpToFloor) {
   const $ = id => document.getElementById(id);
   const composer = $('composerInput');
@@ -9,8 +11,10 @@ export function setupCassette(shell, history, jumpToFloor) {
   const latest = $('tapeLatest');
   const fold = $('tapeFold');
   const { viewport } = history;
+  const scope = createResourceScope();
   const atEnd = () => viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 2;
   let enabled = false;
+  let disposed = false;
   let frame = 0, pinned = 0, seeking = false;
   let shownFloor = -1, shownCount = -1;
   const count = () => history.getTurns().length;
@@ -57,59 +61,81 @@ export function setupCassette(shell, history, jumpToFloor) {
     pinned = floor;
     display(floor);
   }
-
   function expandInput(expanded) {
     fold.setAttribute('aria-expanded', String(expanded));
     fold.title = expanded ? '收起输入区' : '展开输入区';
     fold.setAttribute('aria-label', fold.title);
   }
-  fold.addEventListener('click', () => {
-    const keepBottom = atEnd();
-    const expand = fold.getAttribute('aria-expanded') === 'false';
-    expandInput(expand);
-    if (keepBottom) history.bottom();
-    if (expand) composer.focus();
-  });
   function setSending(sending) {
     if (sending) expandInput(true);
     fold.disabled = sending;
     shell.classList.toggle('tape-recording', sending);
   }
 
-  prev.addEventListener('click', () => jumpToFloor(slider.valueAsNumber - 1));
-  next.addEventListener('click', () => jumpToFloor(slider.valueAsNumber + 1));
-  latest.addEventListener('click', () => {
-    history.bottom();
-    reset();
+  scope.listen(fold, 'click', () => {
+    const keepBottom = atEnd();
+    const expand = fold.getAttribute('aria-expanded') === 'false';
+    expandInput(expand);
+    if (keepBottom) history.bottom();
+    if (expand) composer.focus();
   });
+  scope.listen(prev, 'click', () => jumpToFloor(slider.valueAsNumber - 1));
+  scope.listen(next, 'click', () => jumpToFloor(slider.valueAsNumber + 1));
+  scope.listen(latest, 'click', () => { history.bottom(); reset(); });
   // Preview the counter while dragging, commit once to avoid mounting every
   // intermediate card panel in long stories.
-  slider.addEventListener('input', () => {
-    seeking = true;
-    display(slider.valueAsNumber);
-  });
-  slider.addEventListener('change', () => jumpToFloor(slider.valueAsNumber));
-  slider.addEventListener('pointercancel', reset);
-  slider.addEventListener('pointerup', () => {
+  scope.listen(slider, 'input', () => { seeking = true; display(slider.valueAsNumber); });
+  scope.listen(slider, 'change', () => jumpToFloor(slider.valueAsNumber));
+  scope.listen(slider, 'pointercancel', reset);
+  scope.listen(slider, 'pointerup', () => {
     // Returning to the original notch can end a drag without a change event.
     requestAnimationFrame(() => { if (seeking) reset(); });
   });
-  viewport.addEventListener('scroll', followScroll, { passive: true });
+  scope.listen(viewport, 'scroll', followScroll, { passive: true });
   for (const event of ['wheel', 'pointerdown', 'keydown']) {
-    viewport.addEventListener(event, () => { pinned = 0; }, { passive: true });
+    scope.listen(viewport, event, () => { pinned = 0; }, { passive: true });
   }
   const observer = new ResizeObserver(followScroll);
   observer.observe(history.list);
   observer.observe(viewport);
+  scope.add(() => { if (frame) cancelAnimationFrame(frame); frame = 0; });
+  scope.add(() => observer.disconnect());
+
+  function deactivate() {
+    enabled = false;
+    if (frame) cancelAnimationFrame(frame);
+    frame = 0;
+    seeking = false;
+    shell.classList.remove('tape-recording');
+  }
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    deactivate();
+    scope.dispose();
+  }
 
   return {
-    syncTheme() {
-      enabled = shell.dataset.theme === 'cassette';
+    scrollAlign: 'start',
+    activate() {
+      enabled = true;
       expandInput(true);
       reset();
     },
+    deactivate,
+    dispose,
+    sync(sessionId, sending) { setSending(sending); },
     reset() { expandInput(true); reset(); },
     markFloor,
     setSending
   };
 }
+
+export const cassetteTheme = {
+  id: 'cassette',
+  label: '磁带未来主义',
+  placeholder: '输入消息…   Shift + Enter 换行',
+  repeatToClassic: true,
+  apiVersion: UI_THEME_API_VERSION,
+  mount: ({ shell, history, jumpToFloor }) => setupCassette(shell, history, jumpToFloor)
+};

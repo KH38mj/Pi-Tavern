@@ -1,9 +1,6 @@
 import { setupReading } from './reading.js';
-import { setupCassette } from './cassette/cassette.js';
-import { setupAppearance } from './appearance.js';
-import { setupCrimson } from './crimson/menu.js';
-import { setupScenes } from './scenes/reader.js';
-import { setupSky } from './sky/lobby.js';
+import { setupUIHost } from './ui-host.js';
+import { createWorkspaceUI } from './ui-actions.js';
 import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
 import { makeBridge } from './sandbox-bridge.js';
 import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list.js';
@@ -163,9 +160,9 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         list.hidden = !term && collapsed.has(id);
         for (const s of visible) {
           const item = node('div', `thread-item${active?.id === s.id ? ' is-active' : ''}`);
-          item.append(button('thread-title', s.title || name, () => select(s.id)),
+          item.append(button('thread-title', s.title || name, () => ui.run('sessions.open', s.id)),
             button('btn-thread-del', '×', () => remove(s), '删除会话'));
-          item.addEventListener('click', () => run(() => select(s.id)));
+          item.addEventListener('click', () => run(() => ui.run('sessions.open', s.id)));
           list.append(item);
         }
         group.append(head, list);
@@ -197,8 +194,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       if (modal.hidden) return;
       modal.hidden = true;
       modalOpener?.focus();
-      crimson.backFrom('btnOpenLibrary', enteringStory);
-      sky.backFrom('btnOpenLibrary', enteringStory);
+      uiHost.backFrom('btnOpenLibrary', enteringStory);
     }
     function applyFilter() {
       const term = lower($('libSearchInput').value.trim());
@@ -697,7 +693,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         panel.classList.toggle('is-active', selected);
         panel.classList.toggle('active', selected);
       }
-      if (name === 'memory') loadLongTermMemories();
+      if (name === 'memory') ui.run('memory.refresh');
       if (name === 'diff') loadVarsLedger();
     }
     function compile(list) {
@@ -999,11 +995,11 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       return trace;
     }
     async function switchSwipe(turnId, nextIdx) {
-      const reqSessionId = active?.id;
+      const token = generation, reqSessionId = active?.id;
       if (!reqSessionId) return;
       const seq = ++swipeSeq;
       const res = await api('turns/swipe', { id: turnId, index: nextIdx });
-      if (!res?.turn || !active || active.id !== reqSessionId || seq !== swipeSeq) return;
+      if (!res?.turn || !active || active.id !== reqSessionId || seq !== swipeSeq || token !== generation) return;
       const idx = turns.findIndex(x => x.id === turnId);
       if (idx !== -1) turns[idx] = res.turn;
       if (res.session) {
@@ -1245,14 +1241,14 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         const curIdx = st.swipeIndex ?? (st.swipes.length - 1);
         const pill = node('span', 'swipe-pill');
         pill.append(
-          button('', '‹', () => switchSwipe(t.id, curIdx - 1)),
+          button('', '‹', ui.command('history.swipe').bind(null, t.id, curIdx - 1)),
           node('span', '', `${curIdx + 1} / ${st.swipes.length}`),
-          button('', '›', () => switchSwipe(t.id, curIdx + 1))
+          button('', '›', ui.command('history.swipe').bind(null, t.id, curIdx + 1))
         );
         actions.append(pill);
       }
       if (!user && isLatestAssistant) {
-        actions.append(button('', '↻ 重新生成', () => send('', false, true)));
+        actions.append(button('', '↻ 重新生成', ui.command('chat.regenerate')));
       }
       if (t.id && !t.__pending) {
         actions.append(
@@ -1287,13 +1283,33 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       }
     });
     const messageRows = messageVirtual.rows;
-    const cassette = setupCassette(shell, messageVirtual, scrollToFloor);
-    const crimson = setupCrimson(shell);
-    const scenes = setupScenes(shell, messageVirtual);
-    const sky = setupSky(shell, scenes, () => ({
-      player: activeUserName(), active, cards: cards.length, saves: sessions.length
-    }));
-    setupAppearance(shell, { cassette, crimson, scenes, sky });
+    // All built-ins dispatch the same player actions as the classic controls.
+    const controls = ['btnOpenLibrary', 'btnNewScratch', 'btnImportFiles', 'btnImportJsonl',
+      'btnOpenSettings', 'btnTopbarPersona', 'btnToggleLeft', 'btnToggleRight'];
+    const workspace = createWorkspaceUI(() => ({
+      id: active?.id, generation, sending, ready: !active || generation === activeGeneration,
+      floors: turns.length, player: activeUserName(), cards: cards.length, saves: sessions.length,
+      active: active ? Object.freeze({ id: active.id, title: active.title }) : null
+    }), {
+      ...Object.fromEntries(controls.map(id => [id, () => $(id).click()])),
+      'chat.submit': () => send($('composerInput').value, true),
+      'chat.stop': () => abortCtrl?.abort(),
+      'chat.regenerate': () => !sending && send('', false, true),
+      'history.jump': scrollToFloor,
+      'history.swipe': (id, index) => !sending && turns.some(t => t.id === id && !t.__pending) && switchSwipe(id, index),
+      'variables.open': () => tab('diff'),
+      'variables.apply': saveVars,
+      'memory.open': () => tab('memory'),
+      'memory.refresh': loadLongTermMemories,
+      'sessions.open': id => sessions.some(s => s.id === id) && select(id),
+    }, showToast);
+    const { ui, publish } = workspace;
+    const uiHost = setupUIHost(shell, {
+      history: messageVirtual, jumpToFloor: floor => ui.run('history.jump', floor), ui
+    });
+    window.addEventListener('pagehide', e => {
+      if (!e.persisted) { uiHost.dispose(); workspace.dispose(); }
+    });
     const messageHeights = messageVirtual.heights;
     const rebuildMessagePrefix = () => messageVirtual.rebuildPrefix();
     const disposeMessageRow = (index, row) => messageVirtual.disposeRow(index, row);
@@ -1303,8 +1319,8 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
     const resetMessageWindow = options => {
       indexHistory({ preferNewest: options?.preferNewest });
       messageVirtual.reset(options);
-      cassette.reset();
-      scenes.update();
+      uiHost.reset();
+      publish('history.changed');
     };
     const bottom = () => messageVirtual.bottom();
 
@@ -1333,6 +1349,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       $('varsDiffView').replaceChildren(frag);
       $('varsEditor').value = JSON.stringify(currVars, null, 2);
       syncCanvasVars();
+      publish('variables.changed');
     }
     // Persist in input order. The writer needs the committed snapshot too, not
     // just sibling frames. Identical echoes must not restart the update loop.
@@ -1801,9 +1818,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       $('composerInput').disabled = starting && !active;
       btnSend.disabled = !active;
       btnSend.textContent = sending ? '■ 停止' : '↑ 发送';
-      cassette.setSending(sending);
-      crimson.sync(active?.id, sending);
-      scenes.sync(active?.id, sending);
+      uiHost.sync(active?.id, sending);
     }
     function cancelSendForNavigation() {
       clearTimeout(autoTriggerTimer);
@@ -1849,9 +1864,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         showToast(`未找到第 #${floorNum} 楼`);
         return;
       }
-      if (scenes.active()) scenes.jump(idx);
-      else messageVirtual.scrollToIndex(idx, { alignStart: shell.dataset.theme === 'cassette' });
-      cassette.markFloor(floorNum);
+      uiHost.jump(idx);
       requestAnimationFrame(() => {
         const row = messageRows.get(idx);
         if (!row) return;
@@ -1954,6 +1967,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         if (seq !== ledgerRefreshSeq || active !== session) return;
         longTermMemories = Array.isArray(res?.memories) ? res.memories : [];
         renderLongTermMemories(!!res?.ephemeral);
+        publish('memory.changed');
       } catch {
         if (seq === ledgerRefreshSeq && active === session) renderLongTermMemories();
       }
@@ -2270,7 +2284,8 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       renderPersonaChips();
       renderExternalWorldbooks();
       chrome(); inspector(); renderMemoryPanel(); diff(); tree();
-      if (mobileSidebarQuery.matches && ['cassette', 'crimson', 'sky'].includes(shell.dataset.theme)) syncSidebarForViewport();
+      publish('session.changed');
+      if (mobileSidebarQuery.matches && !uiHost.isClassic()) syncSidebarForViewport();
       loadLongTermMemories();
       loadVarsLedger();
       if (artifact) canvas(true);
@@ -2756,8 +2771,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       settingsFetchSeq++;
       settingsModal.hidden = true;
       restoreChatEffectiveUI();
-      crimson.backFrom('btnOpenSettings');
-      sky.backFrom('btnOpenSettings');
+      uiHost.backFrom('btnOpenSettings');
     }
     async function fetchUpstreamModels() {
       const payload = {
@@ -2873,6 +2887,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       const controller = new AbortController();
       abortCtrl = controller;
       sending = true;
+      publish('chat.started');
       const current = () => abortCtrl === controller && generation === token && active?.id === id;
       // Auto-sync unapplied scratch prompt edits before dispatching turn (even if drawer was collapsed)
       if ($('scratchPromptInput') && ($('scratchPromptInput').value || '').trim() !== String(active.scratchPrompt || '').trim()) {
@@ -3062,6 +3077,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
               ensureAssistantRow();
               streamedRaw += ev.delta;
               pendingText += ev.delta;
+              publish('chat.streaming');
               scheduleStreamFlush();
             } else if (ev.type === 'usage' && ev.promptTokens) {
               const k = (ev.promptTokens / 1000).toFixed(1);
@@ -3097,6 +3113,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
               if (host?.contentWindow) {
                 try { host.contentWindow.postMessage({ type: 'pi-tavern-event', eventName: 'message_received', args: [turns.length - 1] }, '*'); } catch {}
               }
+              publish('chat.committed');
               active.updatedAt = ev.turn.createdAt || Date.now();
               upsert(active);
               renderMemoryPanel();
@@ -3113,6 +3130,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         if (current() && !completed) throw new Error('生成连接提前结束');
       } catch (err) {
         if (!current()) return;
+        if (!completed) publish('chat.aborted');
         if (err.name === 'AbortError') {
           $('cacheStatusBadge').textContent = '已手动停止';
         } else {
@@ -3486,7 +3504,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
     });
     $('composerForm').addEventListener('submit', e => {
       e.preventDefault();
-      run(() => send($('composerInput').value, true));
+      run(ui.command('chat.submit'));
     });
     $('composerInput').addEventListener('keydown', e => {
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
@@ -3704,7 +3722,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         lore();
       });
     });
-    on('btnApplyVars', 'click', saveVars);
+    on('btnApplyVars', 'click', () => ui.run('variables.apply'));
     on('btnRefreshLongTerm', 'click', loadLongTermMemories);
     on('btnRefreshVarsLedger', 'click', loadVarsLedger);
     let memQueryTimer = 0;
@@ -3722,7 +3740,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       const toggle = $('btnToggleLeft');
       if (!toggle) return;
       // On narrow screens the story is the default; navigation opens as a drawer.
-      const collapse = mobileSidebarQuery.matches || scenes.active();
+      const collapse = mobileSidebarQuery.matches || uiHost.isReading();
       shell.classList.toggle('left-collapsed', collapse);
       toggle.setAttribute('aria-expanded', String(!collapse));
     };
@@ -3802,8 +3820,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         if (generation !== initialGeneration || active) return;
         if (sessions.length) await select(recent()[0].id);
         else if (cards.length) await create((cards.find(c => c.hasRegexHtml) || cards[0]).id);
-        else if (shell.dataset.theme === 'crimson') crimson.open();
-        if (shell.dataset.theme === 'sky') sky.open();
+        uiHost.ready(!!active);
       } finally {
         starting = false;
         chrome();

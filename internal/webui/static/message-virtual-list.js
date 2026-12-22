@@ -31,7 +31,9 @@ export class MessageVirtualList {
     this.list.classList.add('is-virtualized');
     this.observer = new ResizeObserver(entries => {
       const turns = this.getTurns();
-      const anchor = this.indexAt(this.scrollOffset());
+      // During theme reflow the first visible row may itself shrink from a
+      // full-screen panel to one line. Keep the selected row, not that edge.
+      const anchor = this.layoutAnchor ?? this.indexAt(this.scrollOffset());
       const oldAnchorOffset = this.prefix[anchor] || 0;
       let changed = false;
       for (const entry of entries) {

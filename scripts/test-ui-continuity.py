@@ -341,6 +341,20 @@ def run_continuity(lab, ctl, card_id, vp_label):
                     fails.append(f"[{theme}] horizontal document overflow")
             except Exception as exc:
                 fails.append(f"[{theme}] state probe failed: {redact(str(exc))}")
+        # A controller failure must drop only the appearance, not the story.
+        recovered = browser.js("""(() => {
+          const menu = document.getElementById('inkMenu');
+          let tripped = false;
+          menu.showModal = () => { tripped = true; throw new Error('synthetic menu failure'); };
+          try { document.querySelector('#appearancePanel [data-style=crimson]').click(); }
+          finally { delete menu.showModal; }
+          return tripped && document.getElementById('appShell').dataset.theme === 'dark' &&
+            !menu.open && !document.getElementById('toastBar').hidden;
+        })()""")
+        if not recovered:
+            fails.append('failed menu did not return to classic with a notice')
+        state = evaluate_state(browser, part1, prompt)
+        fails.extend('[recovery] ' + msg for msg in check_state(state, 'dark', part1, prompt))
     finally:
         ctl.release.set()
     err = wait_quiet(browser, "!document.querySelector('#messageList .stream-preview')", "streaming row settled", 20)
