@@ -740,7 +740,11 @@ def main():
     try:
         lab.__enter__()
         entered = True
-        lab.browser.call("Emulation.setDeviceMetricsOverride", width=VW, height=VH, deviceScaleFactor=1, mobile=False)
+        # WebView2 maps input in the native display scale. Forcing 1 on a
+        # scaled display can send pointer events to a different child frame.
+        scale = lab.browser.js("devicePixelRatio")
+        output["deviceScaleFactor"] = scale
+        lab.browser.call("Emulation.setDeviceMetricsOverride", width=VW, height=VH, deviceScaleFactor=scale, mobile=False)
         try:
             lab.browser.call("Emulation.setFocusEmulationEnabled", enabled=True)
         except Exception:
