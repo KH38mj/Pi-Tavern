@@ -1,0 +1,10 @@
+{
+  "apiVersion": 1,
+  "id": "harbor",
+  "name": "港湾",
+  "version": "1.0.0",
+  "resources": {
+    "dark": "#81C4EA",
+    "light": "#225785"
+  }
+}
