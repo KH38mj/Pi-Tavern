@@ -936,6 +936,16 @@ def main():
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
 <script src="https://unpkg.com/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
 </head><body><div id="three-probe">pending</div><script>
+const missing = document.createElement('script');
+missing.src = 'https://fixture-cdn.invalid/not-bundled.js';
+missing.onerror = () => {
+    if (typeof THREE !== 'undefined' && typeof THREE.OrbitControls === 'function') {
+        const fallback = document.getElementById('three-probe');
+        fallback.textContent = 'LOCAL_FALLBACK';
+        fallback.style.height = '290px';
+    }
+};
+document.head.append(missing);
 const el=document.getElementById('three-probe');
 if(typeof THREE==='undefined'||typeof THREE.OrbitControls==='undefined'){el.textContent='THREE_MISSING';}
 else{try{const scene=new THREE.Scene();const cam=new THREE.PerspectiveCamera(60,1,1,10);const r=new THREE.WebGLRenderer({alpha:true});const c=new THREE.OrbitControls(cam,r.domElement);el.textContent='THREE_RENDER_OK';}catch(e){el.textContent='THREE_ERR '+e.message;}}
@@ -972,6 +982,8 @@ sendTavernMessage('INLINE_SEND_SHOULD_NOT_APPEAR').catch(()=>{{}});
                     with urllib.request.urlopen(f'http://127.0.0.1:{cdp_port}/json', timeout=2) as res:
                         return next((x['webSocketDebuggerUrl'] for x in json.load(res) if x['type'] == 'page'), None)
                 browser = Browser(wait(target, 'Edge CDP'))
+                browser.call('Network.enable')
+                browser.call('Network.setBlockedURLs', urls=['https://*'])
                 browser.call('Emulation.setDeviceMetricsOverride', width=1440, height=900, deviceScaleFactor=1, mobile=False)
                 browser.call('Page.navigate', url=base)
                 browser.until("document.querySelector('#messageList')?.textContent.includes('Original reply marker')", 'initial session A')
@@ -1041,6 +1053,8 @@ sendTavernMessage('INLINE_SEND_SHOULD_NOT_APPEAR').catch(()=>{{}});
                 assert '/vendor/three.r128.min.js' in three_srcdoc and '/vendor/three.r128.OrbitControls.js' in three_srcdoc, 'three.js CDN URLs not rewritten to local vendor'
                 assert 'src="https://' not in three_srcdoc and "src='https://" not in three_srcdoc, 'three.js still references external CDN'
                 print('PASS three.js r128 + OrbitControls rewritten to local vendor')
+                browser.until("document.querySelector('iframe.inline-iframe-embed[title=\"Three 探针\"]')?.getBoundingClientRect().height >= 290", 'unavailable external script must leave local dependencies and panel usable')
+                print('PASS CDN unavailable: missing script reports error, local OrbitControls and inline panel remain available')
                 for width, height in [(1024, 768), (390, 844)]:
                     browser.call('Emulation.setDeviceMetricsOverride', width=width, height=height, deviceScaleFactor=1, mobile=width<500)
                     browser.until("document.querySelector('#messageViewport').clientWidth > 150 && document.documentElement.scrollWidth <= innerWidth+1 && document.querySelector('#composerInput').getBoundingClientRect().width > 100", f'{width}px layout')
