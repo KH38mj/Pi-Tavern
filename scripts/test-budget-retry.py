@@ -311,7 +311,10 @@ def run_direct_mode(lab, card_id, server, checks, facts):
     sid = archive_session(lab, card_id, "工具续轮超窗")
     before = MH.session_turns(lab, sid)
     res, recs = chat(lab, server, sid, f"PTCRTOOL {RECALL_KEY} 请继续。", ["tool", "overflow"], True)
+    billed = MH.api(lab, "usage?sessionId=" + sid)["attempts"]
     add_checks(checks, [
+        ("ledger_tool_continuation", [(a['purpose'],a['status']) for a in billed] == [('tool','error'),('main','success'),('rollup','success')]),
+        ("ledger_tool_attempt_ids", len(billed)==3 and billed[0]['runId']==billed[1]['runId'] and [a['attempt'] for a in billed]==[2,1,1]),
         ("after_tool_no_third_request", len(recs) == 2 and recs[-1]["kind"] == "overflow"),
         ("after_tool_saw_result", len(recs) >= 2 and any(m["role"] == "tool" for m in recs[1]["messages"])),
         ("after_tool_no_commit", res["terminal"] == "error" and not res["has_done_event"]

@@ -32,7 +32,8 @@ MEM_MARKERS = {1: "PTMEMM1SAME", 2: "PTMEMM2SAME", 3: "PTMEMM3SAME"}
 EDIT_TAG = "PTMEMEDTAG"
 EDIT_KEY = "PTMEMEDKEY"
 EDIT_SUM = {1: "PTMEMEDC1SUM", 2: "PTMEMEDC2SUM", 3: "PTMEMEDC3SUM"}
-EDIT_MEM = {1: "PTMEMEDKEYM1", 2: "PTMEMEDKEYM2", 3: "PTMEMEDKEYM3"}
+# Recall by whole keyword, not by a substring of an unrelated identifier.
+EDIT_MEM = {i: f"{EDIT_KEY} M{i}" for i in (1, 2, 3)}
 EDIT_SOURCE_TEXT = "PTMEMEDSOURCEEDIT 第20楼已由源局改写。"
 EDIT_BRANCH_TEXT = "PTMEMEDBRANCHEDIT 第20楼已由分支改写。"
 
@@ -650,17 +651,26 @@ def verify_reopen(previous, current):
                 rows[sid] = saved
         if len({items[0]["id"] for items in rows.values()}) != 2:
             raise RuntimeError("old_source_reused")
-        for exe in (current, previous, current):
+        initial = dict(history=None, canUndo=False, revision=0, hidden=False, locked=False)
+        revision = None
+        for step, exe in enumerate((current, previous, current)):
             with open_fixture_db(exe, root) as lab:
                 for sid, expected in rows.items():
                     actual = memories_by_marker(lab, sid)[0]
                     target = [dict(m) for m in expected]
                     if exe == previous:
                         target[0].pop('sourceChapterId', None)
+                        for key in initial:
+                            target[0].pop(key, None)
                     elif sid == next(iter(rows)):
                         target[0]['needsReview'] = True
+                        target[0].update(initial)
                     elif not target[0].get('sourceChapterId'):
                         raise RuntimeError("missing_chapter_link")
+                    elif step == 2:
+                        target = revision
+                    elif any(target[0][key] != value for key, value in initial.items()):
+                        raise RuntimeError('unexpected_revision')
                     if actual != target:
                         raise RuntimeError("reopen_source_drift")
                     detail = api(lab, "sessions/detail?id=" + sid)
@@ -668,6 +678,20 @@ def verify_reopen(previous, current):
                         raise RuntimeError("reopen_history_drift")
                     if exe == current and sid != next(iter(rows)) and target[0]['sourceChapterId'] != detail['chapters'][0]['id']:
                         raise RuntimeError("wrong_chapter_link")
+                if exe == current:
+                    attempts = api(lab, 'usage?sessionId=' + sid)['attempts']
+                    if len(attempts) != 1 or attempts[0]['purpose'] != 'rollup' or attempts[0]['status'] != 'success':
+                        raise RuntimeError('rollup_usage_drift')
+                    if step == 0:
+                        baseline = attempts
+                        api(lab, 'memories', dict(sessionId=sid, id=target[0]['id'], action='replace', revision=0,
+                                                  content='PT_CHANGED', reason='PT_EVIDENCE'))
+                        revision = memories_by_marker(lab, sid)[0]
+                        if (revision[0]['revision'] != 1 or revision[0]['content'] != 'PT_CHANGED'
+                                or revision[0]['history'][0]['content'] != target[0]['content']):
+                            raise RuntimeError('bad_revision')
+                    elif attempts != baseline:
+                        raise RuntimeError('usage_drift')
         db = sqlite3.connect((root / "data" / "pi-tavern.db").as_uri() + "?mode=ro", uri=True)
         try:
             if (db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]
