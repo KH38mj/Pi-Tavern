@@ -896,6 +896,64 @@ window.addEventListener('message', async e => {
     print('PASS no-arg and explicit chat-scope writes keep existing behavior without mutating message snapshots')
 
 
+def check_imports(browser, api, root):
+    """Use actual picker change events; never call the JS upload functions directly."""
+    def pick(element, *paths):
+        doc = browser.call('DOM.getDocument')['root']['nodeId']
+        node = browser.call('DOM.querySelector', nodeId=doc, selector='#' + element)['nodeId']
+        browser.call('DOM.setFileInputFiles', nodeId=node, files=[str(p.resolve()) for p in paths])
+        browser.until(f'{element}.files.length === 0', element + ' reset')
+
+    root.mkdir()
+    first, second = root / '港口.json', root / 'forest.json'
+    preset = {'prompts': [{'identifier': 'main', 'name': 'Place', 'role': 'system', 'content': 'At the port.'}],
+              'prompt_order': [{'character_id': 100001, 'order': [{'identifier': 'main', 'enabled': True}]}]}
+    first.write_text(json.dumps(preset), encoding='utf8')
+    second.write_text(json.dumps(preset), encoding='utf8')
+    browser.until('!btnOpenSettings.disabled && startupStatus.hidden', 'app ready')
+    browser.js('btnOpenSettings.click()')
+    browser.until('!settingsModal.hidden && cfgBaseUrl.value', 'settings loaded')
+    pick('presetFileInput', first, second)
+    browser.until('cfgPresetSelect.value === "港口" && [...cfgPresetSelect.options].some(o => o.value === "forest")'
+                  ' && !btnTogglePresetEntries.hidden && cfgStylePrompt.value.includes("At the port.")',
+                  'both presets imported and first applied', 6)
+    first.write_text('{', encoding='utf8')
+    pick('presetFileInput', first)
+    browser.until('settingsStatusText.innerText.includes("JSON 解析失败")', 'invalid preset visible in settings')
+    assert api('settings')['settings']['activePresetName'] == '港口'
+    preset['prompts'][0]['content'] = 'At the lighthouse.'
+    first.write_text(json.dumps(preset), encoding='utf8')
+    pick('presetFileInput', first)
+    browser.until('settingsStatusText.textContent.includes("已导入并应用预设：港口")'
+                  ' && cfgStylePrompt.value.includes("At the lighthouse.")', 'same file can be selected again')
+    assert 'At the lighthouse.' in api('settings')['settings']['stylePrompt']
+    browser.js('settingsCloseBtn.click()')
+    print('PASS preset picker: multi-select, apply, invalid JSON, same-file retry and persistence')
+
+    folder = root / 'cards'
+    folder.mkdir()
+    for control, name in [('fallbackFileInput', 'Port'), ('fallbackDirInput', 'Forest')]:
+        card = (folder if control == 'fallbackDirInput' else root) / (name + '.json')
+        card.write_text(json.dumps({'name': name, 'description': 'Fixture', 'first_mes': 'Welcome to ' + name}), encoding='utf8')
+        pick(control, folder if control == 'fallbackDirInput' else card)
+        browser.until(f'messageList.innerText.includes("Welcome to {name}")', control)
+    book = root / 'HarborBook.json'
+    book.write_text(json.dumps({'entries': {'0': {'uid': 0, 'key': ['harbor'], 'content': 'Visit the harbor.'}}}), encoding='utf8')
+    pick('worldbookFileInput', book)
+    browser.until('extWbList.textContent.includes("HarborBook")', 'worldbook imported')
+    chat = root / 'story.jsonl'
+    chat.write_text(json.dumps({'name': 'Guide', 'is_user': False, 'mes': 'SAVED-HARBOR-STORY'}) + '\n', encoding='utf8')
+    pick('jsonlFileInput', chat)
+    browser.until('messageList.innerText.includes("SAVED-HARBOR-STORY")', 'JSONL loaded')
+    image = root / 'shape.svg'
+    image.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><circle r="2"/></svg>', encoding='utf8')
+    pick('composerImageInput', image)
+    browser.until('composerImagesStrip.querySelector("img")?.naturalWidth === 4', 'attachment preview')
+    pick('personaAvatarInput', image)
+    browser.until('personaFormAvatarPreview.querySelector("img")?.naturalWidth === 4', 'avatar preview')
+    print('PASS file and folder card pickers, worldbook, JSONL, composer image and avatar')
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--binary', required=True, type=Path)
@@ -1196,6 +1254,7 @@ poll();
                 check_hud(browser, api, append)
                 check_statusbar(browser, api, stream_chat, fixture_dir, base)
                 check_reading(browser, api, append)
+                check_imports(browser, api, root / 'pickers')
             finally:
                 Upstream.release.set()
                 if browser:

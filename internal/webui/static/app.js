@@ -100,6 +100,15 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
     function on(id, event, fn) {
       $(id).addEventListener(event, e => run(() => fn(e)));
     }
+    function onFiles(id, consume) {
+      // Snapshot File objects before clearing the live FileList or deferring work.
+      const input = $(id);
+      input.addEventListener('change', () => {
+        const files = Array.from(input.files || []);
+        input.value = '';
+        if (files.length) run(() => consume(files));
+      });
+    }
     async function api(path, body, method = body === undefined ? 'GET' : 'POST') {
       const res = await fetch(`/api/${path}`, {
         method,
@@ -3538,7 +3547,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       }
     });
     on('btnAttachImage', 'click', () => $('composerImageInput')?.click());
-    on('composerImageInput', 'change', e => { const files = e.target.files; run(() => addComposerImageFiles(files)); e.target.value = ''; });
+    onFiles('composerImageInput', addComposerImageFiles);
     on('btnTopbarPersona', 'click', () => togglePersonaDrawer());
     on('btnClosePersonaDrawer', 'click', () => togglePersonaDrawer(false));
     on('btnNewPersonaCard', 'click', () => { selectPersonaForEdit(null); $('personaFormName')?.focus(); });
@@ -3546,22 +3555,17 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
     on('btnDeletePersonaCard', 'click', deletePersonaCard);
     on('sessionPersonaSelect', 'change', e => bindSessionPersona(e.target.value, false));
     on('btnPickPersonaAvatar', 'click', () => $('personaAvatarInput')?.click());
-    on('personaAvatarInput', 'change', e => {
-      const file = e.target.files?.[0];
-      e.target.value = '';
-      if (!file) return;
-      run(async () => {
-        const parsed = await readImageFileAsDataUrl(file, 160);
-        editingPersonaAvatar = parsed.dataUrl;
-        fillAvatarNode($('personaFormAvatarPreview'), editingPersonaAvatar, '?');
-      });
+    onFiles('personaAvatarInput', async ([file]) => {
+      const parsed = await readImageFileAsDataUrl(file, 160);
+      editingPersonaAvatar = parsed.dataUrl;
+      fillAvatarNode($('personaFormAvatarPreview'), editingPersonaAvatar, '?');
     });
     on('btnUploadWorldbook', 'click', () => $('worldbookFileInput')?.click());
-    on('worldbookFileInput', 'change', e => { const files = e.target.files; run(() => uploadWorldbooks(files)); e.target.value = ''; });
+    onFiles('worldbookFileInput', uploadWorldbooks);
     on('btnExportJsonl', 'click', exportActiveSessionJsonl);
     on('btnImportJsonl', 'click', () => $('jsonlFileInput')?.click());
     on('btnEmptyImportJsonl', 'click', () => $('jsonlFileInput')?.click());
-    on('jsonlFileInput', 'change', e => { const files = e.target.files; run(() => uploadJsonlFiles(files)); e.target.value = ''; });
+    onFiles('jsonlFileInput', uploadJsonlFiles);
     const stTa = $('send_textarea');
     const stBtn = $('send_but');
     if (stTa) {
@@ -3603,8 +3607,8 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
     });
     for (const id of ['btnImportDir', 'btnEmptyScanDir', 'btnPickFolder']) on(id, 'click', pickFolder);
     for (const id of ['btnImportFiles', 'btnEmptyPickFiles', 'btnPickFiles']) on(id, 'click', pickFiles);
-    on('fallbackFileInput', 'change', e => { const files = e.target.files; run(() => uploadFileList(files)); e.target.value = ''; });
-    on('fallbackDirInput', 'change', e => { const files = e.target.files; run(() => uploadFileList(files)); e.target.value = ''; });
+    onFiles('fallbackFileInput', uploadFileList);
+    onFiles('fallbackDirInput', uploadFileList);
     let dragDepth = 0;
     const dropOverlay = $('dropOverlay');
     window.addEventListener('dragenter', e => {
@@ -3621,11 +3625,13 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       if (!dragDepth) dropOverlay.hidden = true;
     });
     window.addEventListener('drop', e => {
-      if (!e.dataTransfer?.files?.length) return;
+      // Drag data is only readable during the drop event.
+      const files = Array.from(e.dataTransfer?.files || []);
+      if (!files.length) return;
       e.preventDefault();
       dragDepth = 0;
       dropOverlay.hidden = true;
-      run(() => uploadFileList(e.dataTransfer.files));
+      run(() => uploadFileList(files));
     });
     on('modalCloseBtn', 'click', closeModal);
     modal.addEventListener('click', e => { if (e.target === modal) closeModal(); });
@@ -3662,7 +3668,15 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
     on('btnFetchModels', 'click', fetchUpstreamModels);
     on('btnSaveSettings', 'click', saveSettingsForm);
     on('btnImportPreset', 'click', () => $('presetFileInput').click());
-    on('presetFileInput', 'change', e => { const files = e.target.files; run(() => uploadPresets(files)); e.target.value = ''; });
+    onFiles('presetFileInput', async files => {
+      $('settingsStatusText').textContent = '正在导入预设…';
+      try {
+        await uploadPresets(files);
+      } catch (err) {
+        $('settingsStatusText').textContent = `预设导入失败：${err.message}`;
+        throw err;
+      }
+    });
     on('cfgPresetSelect', 'change', e => {
       const val = e.target.value;
       const found = presets.find(p => p.name === val);
