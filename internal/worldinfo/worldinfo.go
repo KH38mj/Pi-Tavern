@@ -3,14 +3,11 @@ package worldinfo
 import (
 	"fmt"
 	"math/rand"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 
-	"github.com/dop251/goja"
 	"github.com/pi-tavern/pi-tavern/internal/card"
 	"github.com/pi-tavern/pi-tavern/internal/macros"
 )
@@ -721,68 +718,6 @@ func evaluateEntryKeys(haystack string, e card.LoreEntrySummary, in ScanInput) b
 	default:
 		return matchedSec > 0
 	}
-}
-
-// MatchSingleKey is a 1:1 port of WorldInfoBuffer.matchKeys in SillyTavern public/scripts/world-info.js.
-func MatchSingleKey(haystack, needle string, caseSensitive, matchWholeWords bool) bool {
-	// Check JS /pattern/flags literal
-	if strings.HasPrefix(needle, "/") {
-		if last := strings.LastIndex(needle, "/"); last > 0 {
-			pat := needle[1:last]
-			flags := needle[last+1:]
-			re2Flags := ""
-			if strings.Contains(flags, "i") {
-				re2Flags += "i"
-			}
-			if strings.Contains(flags, "m") {
-				re2Flags += "m"
-			}
-			if strings.Contains(flags, "s") {
-				re2Flags += "s"
-			}
-			full := pat
-			if re2Flags != "" {
-				full = "(?" + re2Flags + ")" + pat
-			}
-			if re, err := regexp.Compile(full); err == nil {
-				return re.MatchString(haystack)
-			}
-			// Fallback to Goja JS RegExp for lookarounds
-			vm := goja.New()
-			_ = vm.Set("__h", haystack)
-			_ = vm.Set("__p", pat)
-			_ = vm.Set("__f", flags)
-			if v, err := vm.RunString(`new RegExp(__p, __f).test(__h)`); err == nil {
-				return v.ToBoolean()
-			}
-			return false
-		}
-	}
-
-	h := haystack
-	n := needle
-	if !caseSensitive {
-		h = strings.ToLower(h)
-		n = strings.ToLower(n)
-	}
-	if matchWholeWords {
-		parts := strings.Fields(n)
-		if len(parts) > 1 {
-			return strings.Contains(h, n)
-		}
-		// Exact SillyTavern behavior: only apply word boundaries if first/last char is ASCII \w;
-		// Chinese/Japanese/punctuation keys use plain substring match!
-		runes := []rune(n)
-		if len(runes) > 0 && isASCIIWord(runes[0]) && isASCIIWord(runes[len(runes)-1]) {
-			re := regexp.MustCompile(`(?:^|\W)` + regexp.QuoteMeta(n) + `(?:$|\W)`)
-			return re.MatchString(h)
-		}
-	}
-	return strings.Contains(h, n)
-}
-
-func isASCIIWord(r rune) bool {
-	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || (r < 128 && unicode.IsLetter(r))
 }
 
 func simpleHash(s string) int {
