@@ -918,13 +918,29 @@ func (s *Store) AddMemoryWithMeta(ctx context.Context, cardID, category, content
 	return s.addMemory(ctx, cardID, category, content, sourceSessionID, sourceTurnID, importance, confidence, true)
 }
 
+// beginMemoryWrite reserves SQLite's writer before taking a read snapshot.
+// A deferred read followed by a write from another handle would otherwise
+// fail immediately with SQLITE_BUSY_SNAPSHOT, bypassing the busy timeout.
+// No rows change, and unrelated transactions remain deferred.
+func (s *Store) beginMemoryWrite(ctx context.Context) (*sql.Tx, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE memories SET id=id WHERE 0`); err != nil {
+		_ = tx.Rollback()
+		return nil, err
+	}
+	return tx, nil
+}
+
 // addMemory routes ordinary (non-turn-transaction) writes through addMemoryTx
 // in one transaction so deduplication uses the same provenance key as turn
 // commit. When the source names a stored floor, its current candidate is
 // resolved so replay updates only that candidate and never revives an inactive
 // one; unbound test floors and explicit shared writes keep candidate 0.
 func (s *Store) addMemory(ctx context.Context, cardID, category, content, sourceSessionID string, sourceTurnID int64, importance int, confidence float64, setMeta bool) (*MemoryItem, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginMemoryWrite(ctx)
 	if err != nil {
 		return nil, err
 	}

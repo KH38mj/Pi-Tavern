@@ -75,16 +75,6 @@ func chapterRollupTurnRef(t Turn, floor int) ChapterRollupTurn {
 	return ref
 }
 
-func sameChapterRollupChapter(a, b SessionChapter) bool {
-	return a.ID == b.ID &&
-		a.ChapterIndex == b.ChapterIndex &&
-		a.StartTurnID == b.StartTurnID &&
-		a.EndTurnID == b.EndTurnID &&
-		a.StartFloor == b.StartFloor &&
-		a.EndFloor == b.EndFloor &&
-		a.Pinned == b.Pinned
-}
-
 func verifyChapterRollupSnapshot(snapshot ChapterRollupSnapshot, turns []Turn, chapters []SessionChapter) error {
 	if len(snapshot.Turns) == 0 {
 		return fmt.Errorf("%w: empty source slice", ErrChapterRollupConflict)
@@ -110,7 +100,7 @@ func verifyChapterRollupSnapshot(snapshot ChapterRollupSnapshot, turns []Turn, c
 		return fmt.Errorf("%w: chapter list length changed", ErrChapterRollupConflict)
 	}
 	for i := range chapters {
-		if !sameChapterRollupChapter(chapters[i], snapshot.Chapters[i]) {
+		if chapters[i] != snapshot.Chapters[i] {
 			return fmt.Errorf("%w: chapter %d changed since generation", ErrChapterRollupConflict, snapshot.Chapters[i].ChapterIndex)
 		}
 	}
@@ -206,9 +196,9 @@ func listChaptersTx(ctx context.Context, tx *sql.Tx, sessionID string) ([]Sessio
 // only; draft/scratch sessions never write formal memories.
 func (s *Store) CommitChapterRollup(ctx context.Context, commit ChapterRollupCommit) (*SessionChapter, error) {
 	if IsEphemeralSession(commit.SessionID) {
-		return s.commitEphemeralChapterRollup(commit)
+		return s.commitEphemeralChapterRollup(ctx, commit)
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginMemoryWrite(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -274,7 +264,7 @@ func (s *Store) CommitChapterRollup(ctx context.Context, commit ChapterRollupCom
 	return &ch, nil
 }
 
-func (s *Store) commitEphemeralChapterRollup(commit ChapterRollupCommit) (*SessionChapter, error) {
+func (s *Store) commitEphemeralChapterRollup(ctx context.Context, commit ChapterRollupCommit) (*SessionChapter, error) {
 	s.ephMu.Lock()
 	defer s.ephMu.Unlock()
 	entry, ok := s.ephSessions[commit.SessionID]
@@ -286,6 +276,9 @@ func (s *Store) commitEphemeralChapterRollup(commit ChapterRollupCommit) (*Sessi
 	}
 	now := time.Now().UnixMilli()
 	ch := prepareRollupChapter(commit.Chapter, commit.SessionID, commit.Snapshot, entry.chapters, now)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	ch.ID = s.allocEphemeralTurnIDLocked(commit.SessionID)
 	entry.chapters = append(entry.chapters, ch)
 	cp := ch
