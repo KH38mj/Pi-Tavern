@@ -1905,13 +1905,31 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       );
     }
 
+    const CONTEXT_WINDOW_MAX = 10000000;
+    function parseContextWindow(raw) {
+      const text = String(raw ?? '').trim();
+      if (!text) return { ok: true, value: 0 };
+      if (!/^\d+$/.test(text)) return { ok: false, value: 0 };
+      const value = Number(text);
+      if (!Number.isSafeInteger(value) || value > CONTEXT_WINDOW_MAX || (value !== 0 && value < 1024)) {
+        return { ok: false, value: 0 };
+      }
+      return { ok: true, value };
+    }
+
     async function saveMagicContextCfg() {
       const hotWindowTurns = Math.max(6, Number($('memHotTurnsInput')?.value) || 30);
       const rollupChunkTurns = Math.max(4, Number($('memChunkTurnsInput')?.value) || 20);
       const summaryModel = ($('memSummaryModelInput')?.value || '').trim();
+      const contextWindow = parseContextWindow($('memContextWindowInput')?.value);
+      if (!contextWindow.ok) {
+        showToast('上下文窗口需为 0（未知）或 1024–10000000 的整数');
+        return;
+      }
+      const contextRetry = !!$('memContextRetryInput')?.checked;
       await persistMagicSettings(
-        { hotWindowTurns, rollupChunkTurns, summaryModel },
-        `已保存策略：保留热窗口 ${hotWindowTurns} 楼，每满 ${rollupChunkTurns} 楼整章冰封`
+        { hotWindowTurns, rollupChunkTurns, summaryModel, contextWindow: contextWindow.value, contextRetry },
+        `已保存策略：热窗口参考 ${hotWindowTurns} 楼，每满 ${rollupChunkTurns} 楼冰封；窗口 ${contextWindow.value === 0 ? '未知' : contextWindow.value + ' tokens'}，超窗重试${contextRetry ? '已授权一次' : '关闭'}`
       );
     }
 
@@ -2097,8 +2115,13 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         if (dot) dot.className = `dot ${isOn ? 'dot-const' : 'dot-off'}`;
       }
       if ($('magicToggleLabel')) $('magicToggleLabel').textContent = isOn ? 'Magic Context 已开启' : 'Magic Context 已暂停';
+      const contextWindow = Number.isInteger(settings?.contextWindow) && (settings.contextWindow === 0 || settings.contextWindow >= 1024) && settings.contextWindow <= CONTEXT_WINDOW_MAX
+        ? settings.contextWindow
+        : 0;
       if ($('memHotTurnsInput') && document.activeElement !== $('memHotTurnsInput')) $('memHotTurnsInput').value = hotWin;
       if ($('memChunkTurnsInput') && document.activeElement !== $('memChunkTurnsInput')) $('memChunkTurnsInput').value = chunkWin;
+      if ($('memContextWindowInput') && document.activeElement !== $('memContextWindowInput')) $('memContextWindowInput').value = contextWindow;
+      if ($('memContextRetryInput')) $('memContextRetryInput').checked = settings?.contextRetry === true;
       if ($('memSummaryModelInput') && document.activeElement !== $('memSummaryModelInput')) $('memSummaryModelInput').value = settings?.summaryModel || '';
 
       const countBadge = $('tabMemoryCount');
@@ -2134,7 +2157,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         return;
       }
       if (!sessionChapters.length) {
-        listEl.append(node('div', 'empty-hint', `当前尚无冰封章节（对话超过 ${hotWin + chunkWin} 楼将自动整章归档，也可随时点击上方「✨ 立即归档新章」手动提炼前段剧情）`));
+        listEl.append(node('div', 'empty-hint', `当前尚无冰封章节（约超过 ${hotWin + chunkWin} 楼会按步长自动归档；热窗口只是归档触发参考，不是上下文预算硬上限，单条超长仍可能超窗；也可随时点击上方「✨ 立即归档新章」手动提炼前段剧情）`));
         return;
       }
 
@@ -2823,14 +2846,20 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
     async function saveSettingsForm() {
       const saveSeq = ++settingsFetchSeq;
       const currentModels = [...$('cfgDefaultModel').options].map(o => o.value);
+      const nextProviderType = $('cfgProviderType').value;
+      const nextBaseUrl = $('cfgBaseUrl').value.trim();
+      const nextDefaultModel = $('cfgDefaultModel').value;
+      const modelOrEndpointChanged = nextProviderType !== (settings?.providerType || 'openai') ||
+        nextBaseUrl !== (settings?.baseUrl || '') ||
+        nextDefaultModel !== (settings?.defaultModel || '');
       const payload = {
         runtimeMode: selectedRuntimeMode || effectiveRuntimeMode || 'direct',
         runtimeSource: $('cfgRuntimeSource')?.value || 'auto',
         runtimePolicyVersion: 1,
-        providerType: $('cfgProviderType').value,
-        baseUrl: $('cfgBaseUrl').value.trim(),
+        providerType: nextProviderType,
+        baseUrl: nextBaseUrl,
         apiKey: $('cfgApiKey').value.trim(),
-        defaultModel: $('cfgDefaultModel').value,
+        defaultModel: nextDefaultModel,
         models: currentModels,
         modelsSource: settingsDraftModelsSource,
         temperature: Number($('cfgTemperature').value) || 0.85,
@@ -2844,7 +2873,9 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         magicContextEnabled: settings?.magicContextEnabled ?? true,
         hotWindowTurns: settings?.hotWindowTurns || 30,
         rollupChunkTurns: settings?.rollupChunkTurns || 20,
-        summaryModel: settings?.summaryModel || ''
+        summaryModel: settings?.summaryModel || '',
+        contextWindow: modelOrEndpointChanged ? 0 : (Number.isInteger(settings?.contextWindow) ? settings.contextWindow : 0),
+        contextRetry: modelOrEndpointChanged ? false : settings?.contextRetry === true
       };
       // Revoke scheduled actions immediately, including re-enable before 400ms.
       if (!isTrustedBridgePolicy(payload)) {
@@ -2855,6 +2886,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       const res = await api('settings', payload);
       if (saveSeq !== settingsFetchSeq) return;
       settings = res.settings;
+      renderMemoryPanel();
       thinkingOverride = undefined;
       chatThinking.value = settings.thinkingLevel || '';
       effectiveRuntimeMode = res.effectiveRuntimeMode || payload.runtimeMode;

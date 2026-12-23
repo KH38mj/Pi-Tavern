@@ -638,10 +638,10 @@
           </div>
           <div id="memStatsLine" class="mem-stats-line">尚未加载会话</div>
           <details class="mem-cfg-details">
-            <summary>⚙️ 窗口与归档步长设置</summary>
+            <summary>⚙️ 窗口、预算与归档策略</summary>
             <div class="mem-cfg-grid">
               <label>
-                <span>热窗口原文楼数</span>
+                <span>热窗口原文楼数（归档触发参考）</span>
                 <input id="memHotTurnsInput" type="number" min="6" max="200" step="2" value="30">
               </label>
               <label>
@@ -649,11 +649,20 @@
                 <input id="memChunkTurnsInput" type="number" min="4" max="100" step="2" value="20">
               </label>
               <label class="mem-cfg-wide">
+                <span>模型上下文窗口（tokens；0 = 未知，或 1024–10000000）</span>
+                <input id="memContextWindowInput" type="number" min="0" max="10000000" step="1" inputmode="numeric" value="0" placeholder="0 = 未知；不按模型名猜测">
+              </label>
+              <label class="mem-cfg-wide mem-cfg-check">
+                <input id="memContextRetryInput" type="checkbox">
+                <span>允许一次明确超窗后的缩减重试（默认关；仅在明确超窗、未执行工具且未输出时触发，可能产生额外请求与费用）</span>
+              </label>
+              <p class="mem-cfg-wide mem-cfg-note">窗口 0 表示容量未知；填入值为显式配置或预估容量，不是精确 token 计费。输入上限按「窗口 − 回复预留 − 工具续轮预留 − 估算余量」估算，仍放不下会明确失败。开启重试只在明确超窗时复用同一用户楼缩减再请求一次，不重复提交用户楼。更换模型或接口端点后，旧窗口与重试授权不再适用，请重新设置。</p>
+              <label class="mem-cfg-wide">
                 <span>归档专用副模型（留空则跟随当前对话模型）</span>
                 <input id="memSummaryModelInput" type="text" placeholder="留空跟随当前模型，如 gemini-4-carbon">
               </label>
               <div class="mem-cfg-wide mem-cfg-actions">
-                <small class="lore-stats-text">每攒满步长才追加冰封 1 章，期间前缀纹丝不动以锁住 90%+ KV 缓存</small>
+                <small class="lore-stats-text">每攒满步长才追加冰封 1 章；归档期间稳定前缀有利于上游复用提示缓存，但实际命中与节省由上游决定，不保证固定命中率。热窗口楼数只是自动归档触发参考，不是上下文预算硬上限，单条超长内容仍可能超窗。</small>
                 <button type="button" id="btnSaveMagicCfg" class="lore-save-btn is-dirty">保存策略</button>
               </div>
             </div>

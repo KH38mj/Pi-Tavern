@@ -2415,7 +2415,7 @@ body {
 
 .mem-cfg-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 7px;
   margin-top: 8px;
 }
@@ -2447,6 +2447,51 @@ body {
   justify-content: space-between;
   gap: 8px;
   margin-top: 2px;
+  flex-wrap: wrap;
+}
+
+.mem-cfg-grid .mem-cfg-check {
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 6px;
+  color: var(--text);
+  line-height: 1.45;
+}
+
+.mem-cfg-grid input[type="checkbox"] {
+  flex: 0 0 auto;
+  width: auto;
+  margin: 2px 0 0;
+  padding: 0;
+  accent-color: #d9822b;
+}
+
+.mem-cfg-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.69rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.mem-cfg-check span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.mem-cfg-actions .lore-stats-text {
+  flex: 1 1 200px;
+  min-width: 0;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 480px) {
+  .mem-cfg-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .mem-flashback-box {
