@@ -53,6 +53,7 @@ type TraceRecord struct {
 }
 
 type Engine struct {
+	prefixes   prefixMonitor
 	store      *store.Store
 	httpClient *http.Client
 	piClient   pirpc.Runtime
@@ -546,7 +547,7 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, mode
 	}
 
 	// Render dynamic worldbook entries (green-light, recursive, sticky, depth, card depth_prompt, EJS injectPrompt)
-	// and keep them strictly at the request tail so historical turns & top system prefix keep 98% KV cache!
+	// and keep them at the tail without promising any particular cache hit rate.
 	var (
 		traces       []TraceRecord
 		finalBuilder strings.Builder
@@ -786,6 +787,16 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, mode
 		}
 	}
 
+	checkPrefix := func() {
+		if store.IsEphemeralSession(sessionID) || isScratch {
+			return
+		}
+		if why := e.prefixes.compare(sessionID, []any{cfg.RuntimeMode, cfg.RuntimeSource, cfg.ProviderType, cfg.BaseURL, model}, []any{useTools, extraToolDefs}, msgs); why != "" {
+			tr := TraceRecord{ToolName: "context_prefix", Title: "宿主前缀变化", Detail: why + "。保留本轮实际值；不代表上游缓存命中情况。"}
+			traces = append(traces, tr)
+			emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+		}
+	}
 	var callFormatter *presetToolCallFormatter
 	consumeCalls := false
 	if activePreset != nil && strings.TrimSpace(activePreset.Scripts.OutputToolCallFormatter) != "" {
@@ -824,6 +835,7 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, mode
 		run := func() (bool, error) {
 			return e.runTurnViaPiRPC(txCtx, cfg, model, sess, isScratch, parsedCard, promptTurns, coldCutIdx, sysPrompt, dynamicContextBlock, msgs, &currVarsJSON, &varsDirty, &traces, &finalBuilder, lastUserMsg, outputScript, presetToolRuntimes, emit)
 		}
+		checkPrefix()
 		handled, err := run()
 		for err != nil && finalBuilder.Len() == 0 && reduce(err) {
 			handled, err = run()
@@ -866,6 +878,7 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, mode
 				emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
 			}
 		}
+		checkPrefix()
 		for step := 0; step < 4; step++ {
 			var stepBuilder strings.Builder
 			var decoder *gateway.StreamDecoder

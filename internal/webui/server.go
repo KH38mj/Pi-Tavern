@@ -170,7 +170,9 @@ func buildPiModelsJSON(cfg store.AppSettings) ([]byte, bool) {
 			pd = &providerDef{BaseURL: baseURL, API: api, APIKey: strings.TrimSpace(cfg.APIKey)}
 			providers[provider] = pd
 		}
-		pd.Models = append(pd.Models, map[string]any{"id": id, "name": id})
+		// Pi defaults custom models to text-only and silently drops both current and replayed images.
+		// Pass through the same user attachments as direct mode; the upstream may reject them.
+		pd.Models = append(pd.Models, map[string]any{"id": id, "name": id, "input": []string{"text", "image"}})
 	}
 	addModel(defaultProvider, defaultID)
 	for _, m := range cfg.Models {
