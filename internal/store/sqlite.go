@@ -712,6 +712,9 @@ type settingsBudgetScope struct {
 	model, endpoint, protocol, runtimeMode, runtimeSource, modelsSource string
 }
 
+// SameBudgetScope uses the same canonical provider identity on save and on retry.
+func SameBudgetScope(a, b AppSettings) bool { return budgetScopeOf(a) == budgetScopeOf(b) }
+
 func budgetScopeOf(cfg AppSettings) settingsBudgetScope {
 	return settingsBudgetScope{
 		model:         strings.TrimSpace(cfg.DefaultModel),
@@ -891,7 +894,7 @@ func (s *Store) SaveSettings(ctx context.Context, next AppSettings) (AppSettings
 	if next.CacheTTLSeconds <= 0 {
 		next.CacheTTLSeconds = 3600
 	}
-	if budgetScopeOf(next) != budgetScopeOf(curr) {
+	if !SameBudgetScope(next, curr) {
 		// Budget authorization belongs to one model/endpoint/protocol/runtime scope;
 		// never carry it across a scope switch, even when sent in the same save.
 		next.ContextWindow = 0

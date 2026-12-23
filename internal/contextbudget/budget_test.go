@@ -17,3 +17,14 @@ func TestBudget(t *testing.T) {
 		t.Fatal("unexpected tools")
 	}
 }
+
+func TestSmallWindow(t *testing.T) {
+	for _, tools := range []bool{true, false} {
+		if Measure(1024, 300, 0, tools).Exceeded() {
+			t.Fatal("small prompt blocked by defaults")
+		}
+		if !Measure(1024, 300, 970, tools).Exceeded() {
+			t.Fatal("explicit reply cap reduced")
+		}
+	}
+}

@@ -18,9 +18,15 @@ func Measure(window, bytes, reply int, tools bool) Estimate {
 	r := Estimate{Window: window, Input: (bytes + 2) / 3, Reply: reply}
 	if reply <= 0 {
 		r.Reply = 2048
+		if window > 0 {
+			r.Reply = min(r.Reply, window/4)
+		}
 	}
 	if tools {
 		r.Tools = 512
+		if window > 0 {
+			r.Tools = min(r.Tools, window/8)
+		}
 	}
 	r.Margin = max(128, (window+19)/20)
 	return r

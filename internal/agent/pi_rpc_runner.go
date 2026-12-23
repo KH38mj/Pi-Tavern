@@ -116,7 +116,7 @@ func (e *Engine) runTurnViaPiRPC(
 		}
 		m := msgs[i]
 		// Skip the dynamicContextBlock system message because bridge_ext appends TailContext directly to UserMessage
-		if m.Role == "system" && tailForPi != "" && m.Content == tailForPi {
+		if m.Role == "system" && tailForPi != "" && m.budgetTail {
 			continue
 		}
 		switch m.Role {

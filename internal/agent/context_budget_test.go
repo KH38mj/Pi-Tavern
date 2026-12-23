@@ -99,3 +99,42 @@ func TestBudgetProtocolPreflight(t *testing.T) {
 		t.Fatal("provider classification")
 	}
 }
+
+func TestBudgetRankedReduction(t *testing.T) {
+	plan := optionalTail{required: "world", full: "flash123", noFlash: "123", prefixes: []string{"1", "12"}}
+	for _, want := range []string{"123", "12", "1", "world"} {
+		next, _ := plan.next(true)
+		if next != want {
+			t.Fatalf("got %q, want %q", next, want)
+		}
+	}
+	plan.noFlash = "123"
+	if next, _ := plan.next(false); next != "world" {
+		t.Fatal("paid retry should use minimum safe tail")
+	}
+	a := store.AppSettings{DefaultModel: "pt", BaseURL: "https://example.invalid/v1/", ProviderType: "openai"}
+	b := a
+	b.BaseURL = "https://EXAMPLE.invalid/v1"
+	b.ProviderType = "openai-compatible"
+	if !store.SameBudgetScope(a, b) {
+		t.Fatal("equivalent scope")
+	}
+	b.ModelsSource = "upstream"
+	if store.SameBudgetScope(a, b) {
+		t.Fatal("different source")
+	}
+}
+
+func TestBudgetTailScriptRoundTrip(t *testing.T) {
+	before := []chatMsg{{Role: "system", Content: "world", budgetTail: true}, {Role: "system", Content: "post", budgetTail: true}, {Role: "user", Content: "ask"}}
+	after := []chatMsg{{Role: "system", Content: "world"}, {Role: "system", Content: "post"}, {Role: "user", Content: "changed"}}
+	if !retainBudgetTail(before, after) || !after[0].budgetTail || !after[1].budgetTail || after[2].budgetTail {
+		t.Fatal("tail lost")
+	}
+	after[0].budgetTail = false
+	after[1].budgetTail = false
+	after[1].Content = "different"
+	if retainBudgetTail(before, after) || after[0].budgetTail || after[1].budgetTail {
+		t.Fatal("unexpected partial ownership")
+	}
+}

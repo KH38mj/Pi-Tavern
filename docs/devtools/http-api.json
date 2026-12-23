@@ -773,7 +773,7 @@
         "保存到 SQLite app_settings；刷新内存运行时策略",
         "当 effectiveRuntimeMode=pi_rpc 时同步 <data-dir>/pi/models.json（手工维护的文件不覆盖，返回 notice）",
         "piCli 可用时探测 Pi 状态",
-        "defaultModel、baseUrl、providerType、runtimeMode 或 runtimeSource 实际变化时清除 contextWindow 与 contextRetry（同一次请求携带也清除，需在新范围再次显式保存）"
+        "defaultModel、baseUrl、providerType、modelsSource、runtimeMode 或 runtimeSource 实际变化时清除 contextWindow 与 contextRetry（同一次请求携带也清除，需在新范围再次显式保存）"
       ]
     },
     {

@@ -222,7 +222,7 @@ func (e *Engine) UsePiRPC(cfg store.AppSettings) bool {
 }
 
 type chatMsg struct {
-	budgetTail bool
+	budgetTail bool                    // host-created system message also carried by Pi TailContext
 	Role       string                  `json:"role"`
 	Content    string                  `json:"content,omitempty"`
 	Images     []store.MediaAttachment `json:"-"`
@@ -643,9 +643,12 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, mode
 				var mb strings.Builder
 				mb.WriteString("<long_term_memories>\n以下为与当前话题相关的长期记忆条目（编号可用于 memory_store forget）：\n")
 				ids := make([]string, 0, len(mems))
-				for _, m := range mems {
+				for index, m := range mems {
 					fmt.Fprintf(&mb, "- [#%d %s] %s\n", m.ID, m.Category, m.Content)
 					ids = append(ids, fmt.Sprintf("#%d", m.ID))
+					if index+1 < len(mems) {
+						tail.prefixes = append(tail.prefixes, strings.TrimSpace(tail.required+"\n\n"+mb.String()+"</long_term_memories>"))
+					}
 				}
 				mb.WriteString("</long_term_memories>")
 				block := mb.String()
@@ -771,6 +774,10 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, mode
 				traces = append(traces, tr)
 				emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
 			} else if changed {
+				if !retainBudgetTail(msgs, nextMsgs) {
+					dynamicContextBlock = ""
+					tail.full = ""
+				}
 				msgs = nextMsgs
 				tr := TraceRecord{ToolName: "preset_request_script", Title: "请求改写脚本已执行 · 已更新本次请求"}
 				traces = append(traces, tr)
@@ -800,23 +807,14 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, mode
 		if !e.canReduce(txCtx, cfg, failure, reduced) {
 			return false
 		}
-		target := tail.required
-		dropFlashOnly := errors.Is(failure, contextbudget.ErrLocal) && tail.noFlash != ""
-		if dropFlashOnly {
-			target = tail.noFlash
-		}
+		target, title := tail.next(errors.Is(failure, contextbudget.ErrLocal))
 		smaller, required, ok := tail.shrink(msgs, target)
 		if !ok {
 			return false
 		}
-		msgs, dynamicContextBlock, reduced = smaller, required, !dropFlashOnly
-		tail.full, tail.noFlash = target, ""
-		title := "本地预算不足，已移除可选闪回和自动召回"
-		if dropFlashOnly {
-			title = "本地预算不足，先移除可选闪回，保留自动召回"
-		} else if errors.Is(failure, contextbudget.ErrProvider) {
-			title = "上游超窗，按授权移除可选闪回和自动召回后重试一次"
-		}
+		msgs, dynamicContextBlock = smaller, required
+		tail.full = target
+		reduced = target == tail.required
 		tr := TraceRecord{ToolName: "context_reduce", Title: title, Detail: "保留剧情、设定、输入和工具记录"}
 		traces = append(traces, tr)
 		emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: title, ToolDetail: tr.Detail})
@@ -849,6 +847,9 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, mode
 			}
 			nextMsgs, nextStops, hooked, skipped, hookWarnings := runPresetTavernHelperHooks(activePreset.Scripts.TavernHelperScripts, model, msgs, currentStops)
 			if hooked > 0 {
+				if !retainBudgetTail(msgs, nextMsgs) {
+					tail.full = ""
+				}
 				msgs = nextMsgs
 				if cfg.Sampling == nil {
 					samplingCopy := card.PresetSampling{}
@@ -2894,7 +2895,7 @@ func applyPresetPostEntries(
 		if enableZhuyin {
 			encDirective = gateway.EncodeNaturalText(encDirective)
 		}
-		prefillMsgs = append(prefillMsgs, chatMsg{Role: "system", Content: encDirective})
+		prefillMsgs = append(prefillMsgs, chatMsg{Role: "system", Content: encDirective, budgetTail: true})
 	}
 
 	if len(prefillMsgs) == 0 {

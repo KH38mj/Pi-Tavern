@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/pi-tavern/pi-tavern/internal/contextbudget"
@@ -52,11 +53,49 @@ func explicitOverflow(status int, raw []byte) bool {
 	return resp.Error.Code == "context_length_exceeded" || resp.Error.Type == "context_length_exceeded"
 }
 
+// Script results are JSON and cannot carry internal origin flags. Preserve
+// ownership only if every host tail stayed at the same position unchanged.
+// Otherwise use the rewritten messages themselves, never a stale Pi tail.
+func retainBudgetTail(before, after []chatMsg) bool {
+	for i, m := range before {
+		if m.budgetTail && (i >= len(after) || after[i].Role != "system" || m.Content != after[i].Content || after[i].Name != "" || after[i].ToolCallID != "" || len(after[i].ToolCalls) != 0 || len(after[i].Images) != 0) {
+			return false
+		}
+	}
+	for i, m := range before {
+		if m.budgetTail {
+			after[i].budgetTail = true
+		}
+	}
+	return true
+}
+
 // Only shrink the exact host-created tail. Provider scripts can re-order,
 // duplicate or change arbitrary text: never guess the source from a substring.
 type optionalTail struct {
 	required, full, post, noFlash string
+	prefixes                      []string
 	encoded                       bool
+}
+
+// Local probes discard flashbacks first, then the lowest-ranked memories.
+// After a provider rejection there is only one paid attempt, so use the
+// smallest safe tail directly. No parse of untrusted memory text is needed.
+func (t *optionalTail) next(local bool) (string, string) {
+	if local {
+		if t.noFlash != "" {
+			v := t.noFlash
+			t.noFlash = ""
+			return v, "本地预算不足，先移除可选闪回，保留自动召回"
+		}
+		if n := len(t.prefixes); n > 0 {
+			v := t.prefixes[n-1]
+			t.prefixes = t.prefixes[:n-1]
+			return v, fmt.Sprintf("本地预算不足，保留前 %d 条召回", n)
+		}
+		return t.required, "本地预算不足，移除剩余可选内容"
+	}
+	return t.required, "上游超窗，按授权移除可选闪回和自动召回后重试一次"
 }
 
 func (t optionalTail) shrink(msgs []chatMsg, target string) ([]chatMsg, string, bool) {
@@ -100,5 +139,5 @@ func (e *Engine) canReduce(ctx context.Context, cfg store.AppSettings, err error
 		return false
 	}
 	now, readErr := e.store.GetSettings(ctx, false)
-	return readErr == nil && now.ContextRetry && now.DefaultModel == cfg.DefaultModel && now.BaseURL == cfg.BaseURL && now.ProviderType == cfg.ProviderType && now.RuntimeMode == cfg.RuntimeMode && now.RuntimeSource == cfg.RuntimeSource && now.ModelsSource == cfg.ModelsSource && now.ContextWindow == cfg.ContextWindow
+	return readErr == nil && now.ContextRetry && store.SameBudgetScope(now, cfg) && now.ContextWindow == cfg.ContextWindow
 }
