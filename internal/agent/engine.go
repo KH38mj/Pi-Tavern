@@ -585,6 +585,10 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, mode
 		}
 	}()
 	txCtx := store.WithTurnTransaction(ctx, turnTx)
+	if !isScratch {
+		txCtx = withAccounting(txCtx, e.store, sessionID, turnTx.RunID, "main")
+	}
+	ledger := account(txCtx)
 	if usePi && e.piClient != nil {
 		approval, approvalErr := e.piClient.CaptureResourceApproval()
 		if approvalErr != nil {
@@ -645,6 +649,9 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, mode
 				mb.WriteString("<long_term_memories>\n以下为与当前话题相关的长期记忆条目（编号可用于 memory_store forget）：\n")
 				ids := make([]string, 0, len(mems))
 				for index, m := range mems {
+					if ledger != nil {
+						ledger.recalls = append(ledger.recalls, store.RecallRef{ID: m.ID, Reason: m.MatchReason})
+					}
 					fmt.Fprintf(&mb, "- [#%d %s] %s\n", m.ID, m.Category, m.Content)
 					ids = append(ids, fmt.Sprintf("#%d", m.ID))
 					if index+1 < len(mems) {
@@ -776,6 +783,9 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, mode
 				emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
 			} else if changed {
 				if !retainBudgetTail(msgs, nextMsgs) {
+					if ledger != nil {
+						ledger.recalls = nil
+					}
 					dynamicContextBlock = ""
 					tail.full = ""
 				}
@@ -810,6 +820,7 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, mode
 		}
 	}
 	reportBudget := func(est contextbudget.Estimate) {
+		ledger.setEstimate(est)
 		emit(StreamEvent{Type: "context_budget", ToolTitle: "上下文预算（估算）", ToolDetail: est.String()})
 	}
 	txCtx = context.WithValue(txCtx, estimateKey{}, reportBudget)
@@ -818,12 +829,21 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, mode
 		if !e.canReduce(txCtx, cfg, failure, reduced) {
 			return false
 		}
-		target, title := tail.next(errors.Is(failure, contextbudget.ErrLocal))
+		local := errors.Is(failure, contextbudget.ErrLocal)
+		keptAll := local && tail.noFlash != ""
+		target, title := tail.next(local)
 		smaller, required, ok := tail.shrink(msgs, target)
 		if !ok {
 			return false
 		}
 		msgs, dynamicContextBlock = smaller, required
+		if ledger != nil {
+			if target == tail.required {
+				ledger.recalls = nil
+			} else if !keptAll {
+				ledger.recalls = ledger.recalls[:min(len(ledger.recalls), len(tail.prefixes)+1)]
+			}
+		}
 		tail.full = target
 		reduced = target == tail.required
 		tr := TraceRecord{ToolName: "context_reduce", Title: title, Detail: "保留剧情、设定、输入和工具记录"}
@@ -860,6 +880,9 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, mode
 			nextMsgs, nextStops, hooked, skipped, hookWarnings := runPresetTavernHelperHooks(activePreset.Scripts.TavernHelperScripts, model, msgs, currentStops)
 			if hooked > 0 {
 				if !retainBudgetTail(msgs, nextMsgs) {
+					if ledger != nil {
+						ledger.recalls = nil
+					}
 					tail.full = ""
 				}
 				msgs = nextMsgs
@@ -880,6 +903,9 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, mode
 		}
 		checkPrefix()
 		for step := 0; step < 4; step++ {
+			if step > 0 && ledger != nil {
+				ledger.purpose = "tool"
+			}
 			var stepBuilder strings.Builder
 			var decoder *gateway.StreamDecoder
 			if cfg.EnableZhuyinCodec {
@@ -1613,6 +1639,16 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 	if req.Temperature != nil && *req.Temperature >= 0 {
 		cfg.Temperature = *req.Temperature
 	}
+	if req.SessionID != "" && !store.IsEphemeralSession(req.SessionID) {
+		if sess, se := e.store.GetSession(ctx, req.SessionID); se == nil && sess.CardID != store.ScratchCardID {
+			purpose := "raw"
+			if ctx.Value(rollupKey{}) != nil {
+				purpose = "rollup"
+			}
+			ctx = withAccounting(ctx, e.store, req.SessionID, "", purpose)
+			ctx = context.WithValue(ctx, estimateKey{}, account(ctx).setEstimate)
+		}
+	}
 	model := resolveRequestedModel(cfg, req.Model, usePi)
 	scopeBudget(&cfg, model, usePi)
 
@@ -1686,6 +1722,7 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 			userText = "请按指令直接输出结果。"
 		}
 		res, pErr := e.piClient.RunTurn(ctx, pirpc.TurnRequest{
+			OnEstimate: account(ctx).setEstimate, Callbacks: pirpc.StreamCallbacks{OnMeter: account(ctx).piEvent},
 			ContextWindow:   cfg.ContextWindow,
 			Model:           model,
 			ThinkingLevel:   cfg.ThinkingLevel,
@@ -1693,6 +1730,7 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 			SystemPrompt:    sysText,
 			HistoryMessages: hist,
 		})
+		account(ctx).piFinish(ctx, pErr)
 		if pErr != nil {
 			return "", pErr
 		}
@@ -2076,7 +2114,7 @@ func (e *Engine) streamOpenAIOnce(
 	useTools bool,
 	onDelta func(string),
 	extraTools []map[string]any,
-) ([]toolCall, int, int, error) {
+) (resultCalls []toolCall, usedInput, usedRead int, sendErr error) {
 	url := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/") + "/chat/completions"
 	payload := map[string]any{
 		"model":          model,
@@ -2110,6 +2148,8 @@ func (e *Engine) streamOpenAIOnce(
 		req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
 	}
 
+	ledger := account(ctx)
+	defer ledger.direct(ctx, "chat", &sendErr, &usedInput, &usedRead)()
 	resp, err := e.httpClient.Do(req)
 	if err != nil {
 		return nil, 0, 0, err
@@ -2118,6 +2158,7 @@ func (e *Engine) streamOpenAIOnce(
 
 	if resp.StatusCode >= 400 {
 		errBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		ledger.observe(errBytes)
 		if explicitOverflow(resp.StatusCode, errBytes) {
 			return nil, 0, 0, contextbudget.ErrProvider
 		}
@@ -2142,7 +2183,12 @@ func (e *Engine) streamOpenAIOnce(
 				} `json:"prompt_tokens_details"`
 			} `json:"usage"`
 		}
-		if err := json.NewDecoder(resp.Body).Decode(&single); err != nil {
+		var data json.RawMessage
+		if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+			return nil, 0, 0, err
+		}
+		ledger.observe(data)
+		if err := json.Unmarshal(data, &single); err != nil {
 			return nil, 0, 0, err
 		}
 		if len(single.Choices) > 0 {
@@ -2197,6 +2243,9 @@ func (e *Engine) streamOpenAIOnce(
 		if dataStr == "[DONE]" {
 			sawDone = true
 			break
+		}
+		if strings.Contains(dataStr, `"usage`) {
+			ledger.observe([]byte(dataStr))
 		}
 		if strings.EqualFold(eventName, "error") {
 			return nil, promptTok, cachedTok, fmt.Errorf("上游流返回错误帧: %s", sseErrorText(dataStr))
@@ -2321,7 +2370,7 @@ func (e *Engine) streamGeminiOnce(
 	useTools bool,
 	onDelta func(string),
 	extraTools []map[string]any,
-) ([]toolCall, int, int, error) {
+) (resultCalls []toolCall, usedInput, usedRead int, sendErr error) {
 	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
 	if !strings.Contains(base, "/v1beta") {
 		base += "/v1beta"
@@ -2443,6 +2492,8 @@ func (e *Engine) streamGeminiOnce(
 		req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
 	}
 
+	ledger := account(ctx)
+	defer ledger.direct(ctx, "gemini", &sendErr, &usedInput, &usedRead)()
 	resp, err := e.httpClient.Do(req)
 	if err != nil {
 		return nil, 0, 0, err
@@ -2451,6 +2502,7 @@ func (e *Engine) streamGeminiOnce(
 
 	if resp.StatusCode >= 400 {
 		errBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		ledger.observe(errBytes)
 		if explicitOverflow(resp.StatusCode, errBytes) {
 			return nil, 0, 0, contextbudget.ErrProvider
 		}
@@ -2485,6 +2537,9 @@ func (e *Engine) streamGeminiOnce(
 		}
 		if dataStr == "[DONE]" {
 			break
+		}
+		if strings.Contains(dataStr, `"usage`) {
+			ledger.observe([]byte(dataStr))
 		}
 		if strings.EqualFold(eventName, "error") {
 			return nil, promptTok, cachedTok, fmt.Errorf("Gemini 流返回错误帧: %s", sseErrorText(dataStr))
@@ -2573,7 +2628,7 @@ func (e *Engine) streamOpenAIResponsesOnce(
 	useTools bool,
 	onDelta func(string),
 	extraTools []map[string]any,
-) ([]toolCall, int, int, error) {
+) (resultCalls []toolCall, usedInput, usedRead int, sendErr error) {
 	url := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/") + "/responses"
 	var instructions string
 	input := make([]map[string]any, 0, len(msgs))
@@ -2663,6 +2718,8 @@ func (e *Engine) streamOpenAIResponsesOnce(
 		req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
 	}
 
+	ledger := account(ctx)
+	defer ledger.direct(ctx, "responses", &sendErr, &usedInput, &usedRead)()
 	resp, err := e.httpClient.Do(req)
 	if err != nil {
 		return nil, 0, 0, err
@@ -2671,6 +2728,7 @@ func (e *Engine) streamOpenAIResponsesOnce(
 
 	if resp.StatusCode >= 400 {
 		errBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		ledger.observe(errBytes)
 		if explicitOverflow(resp.StatusCode, errBytes) {
 			return nil, 0, 0, contextbudget.ErrProvider
 		}
@@ -2701,6 +2759,9 @@ func (e *Engine) streamOpenAIResponsesOnce(
 		dataStr := strings.TrimSpace(line[5:])
 		if dataStr == "" || dataStr == "[DONE]" {
 			continue
+		}
+		if strings.Contains(dataStr, `"usage`) {
+			ledger.observe([]byte(dataStr))
 		}
 		if strings.EqualFold(eventName, "error") {
 			return nil, promptTok, cachedTok, fmt.Errorf("Responses 流返回错误帧: %s", sseErrorText(dataStr))

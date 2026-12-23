@@ -227,7 +227,10 @@ def run_direct_mode(lab, card_id, server, checks, facts):
     after = MH.session_turns(lab, sid)
     history_ok = all(t1.count(MH.FLOOR_MARKERS[n]) == 1 for n in range(21, 26))
     last_is_user = bool(r1["messages"]) and r1["messages"][-1].get("role") == "user"
+    billed = MH.api(lab, "usage?sessionId=" + sid)["attempts"]
     add_checks(checks, [
+        ("ledger_rollup_failure_retry", [(a['purpose'],a['status']) for a in billed]==[('retry','success'),('main','error'),('rollup','success')]),
+        ("ledger_shrink", len(billed)==3 and billed[0]['runId']==billed[1]['runId'] and not billed[0]['recalls'] and bool(billed[1]['recalls'])),
         ("retry_success_two_physical_requests", len(recs) == 2),
         ("retry_success_first_is_overflow_400", r0["status"] == 400 and r0["kind"] == "overflow"),
         ("retry_success_second_ok_200", r1["status"] == 200 and r1["kind"] == "ok"),

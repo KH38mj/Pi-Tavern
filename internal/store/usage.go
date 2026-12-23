@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS usage_attempts (
  recalls_json TEXT NOT NULL DEFAULT '[]',
  PRIMARY KEY (session_id, run_id, attempt)
 );
+CREATE INDEX IF NOT EXISTS idx_usage_run ON usage_attempts(run_id);
 CREATE INDEX IF NOT EXISTS idx_usage_session_created ON usage_attempts(session_id, created_at DESC);
 CREATE TRIGGER IF NOT EXISTS usage_session_delete AFTER DELETE ON sessions BEGIN
  DELETE FROM usage_attempts WHERE session_id = OLD.id;
@@ -140,6 +141,9 @@ func normalizeUsageAttempt(sessionID string, a UsageAttempt) (UsageAttempt, erro
 	}
 	recalls := make([]RecallRef, 0, len(a.Recalls))
 	for _, r := range a.Recalls {
+		if !slices.Contains([]string{"term", "phrase", "category", "cjk_bigram"}, r.Reason) {
+			return UsageAttempt{}, errors.New("unknown recall reason")
+		}
 		if r.ID < 0 {
 			return UsageAttempt{}, fmt.Errorf("usage: recall id must not be negative, got %d", r.ID)
 		}
@@ -209,6 +213,10 @@ func (s *Store) RecordUsage(ctx context.Context, sessionID string, a UsageAttemp
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	var foundSession int
+	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM sessions WHERE id=?`, sessionID).Scan(&foundSession); err != nil {
+		return err
+	}
 	var otherSession string
 	err = tx.QueryRowContext(ctx, `SELECT session_id FROM usage_attempts WHERE run_id = ? AND session_id <> ? LIMIT 1`, normalized.RunID, sessionID).Scan(&otherSession)
 	if err == nil {

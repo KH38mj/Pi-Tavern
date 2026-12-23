@@ -409,7 +409,7 @@ func (e *Engine) rollupSessionChapterLimited(ctx context.Context, sessionID stri
 	if sumModel == "" {
 		sumModel = cfg.DefaultModel
 	}
-	rawOut, err := e.GenerateRaw(ctx, GenerateRawRequest{
+	rawOut, err := e.GenerateRaw(context.WithValue(ctx, rollupKey{}, true), GenerateRawRequest{
 		SessionID:    sessionID,
 		Model:        sumModel,
 		SystemPrompt: sys,

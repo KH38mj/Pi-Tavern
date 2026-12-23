@@ -1561,7 +1561,7 @@ func (c *Client) dispatchLine(raw []byte) {
 				if hasEndUsage {
 					endMeterUsage = &endUsage
 				}
-				emitted, finalUsage := st.meter.finish(cb, endMeterUsage, true)
+				emitted, finalUsage := st.meter.finish(cb, endMeterUsage, !budgetExpected)
 				if emitted && cb.OnUsage != nil {
 					pTok := usageCountOrZero(finalUsage.Input)
 					oTok := usageCountOrZero(finalUsage.Output)

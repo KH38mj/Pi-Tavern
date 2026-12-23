@@ -359,6 +359,7 @@ func (e *Engine) runTurnViaPiRPC(
 		ResourceApproval: turnResourceApprovalFromContext(ctx),
 		Handlers:         handlers,
 		Callbacks: pirpc.StreamCallbacks{
+			OnMeter: account(ctx).piEvent,
 			OnTextDelta: func(rawDelta string) {
 				if ctx.Err() != nil {
 					return
@@ -491,6 +492,7 @@ func (e *Engine) runTurnViaPiRPC(
 		},
 	})
 
+	account(ctx).piFinish(ctx, err)
 	if err != nil {
 		return false, err
 	}

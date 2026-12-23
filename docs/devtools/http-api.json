@@ -1887,6 +1887,49 @@
     },
     {
       "method": "GET",
+      "path": "/api/usage",
+      "group": "记忆与楼层",
+      "summary": "最近 100 次请求的独立用量账本",
+      "mutating": false,
+      "params": [
+        {
+          "name": "sessionId",
+          "in": "query",
+          "type": "string",
+          "required": true,
+          "description": "会话 id"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "attempts"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "missing sessionId",
+          "when": "缺少 sessionId"
+        },
+        {
+          "status": 404,
+          "error": "session not found",
+          "when": "会话不存在"
+        },
+        {
+          "status": 500,
+          "error": "usage unavailable",
+          "when": "读取账本失败"
+        }
+      ],
+      "sideEffects": [
+        "只读；无痕/草稿返回空列表。未知金额、计数为 null；recalls 只有记忆编号和固定匹配类别。"
+      ]
+    },
+    {
+      "method": "GET",
       "path": "/api/memories",
       "group": "记忆与楼层",
       "summary": "查询会话/卡片可见长期记忆",

@@ -77,6 +77,7 @@
 
 | 接口 | 读写 | 参数 | 成功响应 | 错误 | 副作用与说明 |
 |---|---|---|---|---|---|
+| `GET /api/usage` | 读/探针 | `sessionId`（query, string, 必填） | 200 `application/json; charset=utf-8`；字段：`attempts` | 400 缺会话 ID，404 会话不存在，500 读取失败 | 最近 100 次请求；无痕/草稿为空，未知计数或金额为 null。 |
 | `GET /api/memories` | 读/探针 | `sessionId`（query, string, 必填）：会话 id<br>`query`（query, string, 可选）：英文整词或中文短语检索，允许零结果；命中条目可带 matchReason（phrase/term/cjk_bigram/category），空查询列可见记忆<br>`limit`（query, integer, 可选）：返回条数，1..300，缺省 100；非法值回退默认 | 200 `application/json; charset=utf-8`；字段：`memories`, `ephemeral`, `cardId` | 400 `missing sessionId`：缺少 sessionId<br>404 `session not found`：会话不存在<br>500 `<err.Error()>`：检索记忆失败 | 只读；无痕局或灵感卡直接返回空列表并带 ephemeral=true；条目可含 sourceChapterId（归档章 ID）或 needsReview（旧楼记忆来源待复核） |
 | `DELETE /api/memories` | 写 | `sessionId`（query, string, 必填）：会话 id<br>`id`（query, integer, 必填）：记忆 id，>0 | 200 `application/json; charset=utf-8`；字段：`ok`, `deleted` | 400 `missing sessionId or id`：缺少 sessionId 或 id 非法<br>404 `session not found`：会话不存在<br>400 `临时无痕会话不写入长期记忆库`：无痕局或灵感卡禁止删除记忆<br>500 `<err.Error()>`：删除失败 | 按 session 所属 cardId 与 sessionId 范围删除一条记忆；返回 deleted 表示是否实际命中 |
 | `DELETE /api/sessions` | 写 | `id`（query, string, 必填）：会话 id | 200 `application/json; charset=utf-8`；字段：`ok` | 400 `missing id`：缺少 id 参数<br>500 `<err.Error()>`：删除失败 | 从持久化存储删除会话及其关联楼层/状态数据（无痕局不在此接口持久化路径） |

@@ -1432,6 +1432,27 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "event": ev, "varsJson": nextVars, "session": sess})
 	})
 
+	mux.HandleFunc("GET /api/usage", func(w http.ResponseWriter, r *http.Request) {
+		sid := strings.TrimSpace(r.URL.Query().Get("sessionId"))
+		if sid == "" {
+			writeJSON(w, 400, map[string]string{"error": "missing sessionId"})
+			return
+		}
+		sess, err := st.GetSession(r.Context(), sid)
+		if err != nil {
+			writeJSON(w, 404, map[string]string{"error": "session not found"})
+			return
+		}
+		items := []store.UsageAttempt{}
+		if !store.IsEphemeralSession(sid) && sess.CardID != store.ScratchCardID {
+			items, err = st.ListUsage(r.Context(), sid, 100)
+			if err != nil {
+				writeJSON(w, 500, map[string]string{"error": "usage unavailable"})
+				return
+			}
+		}
+		writeJSON(w, 200, map[string]any{"attempts": items})
+	})
 	mux.HandleFunc("GET /api/memories", func(w http.ResponseWriter, r *http.Request) {
 		sessionID := strings.TrimSpace(r.URL.Query().Get("sessionId"))
 		if sessionID == "" {
