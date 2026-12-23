@@ -189,3 +189,44 @@ func TestOriginsSwipeChangeEvenWithSameText(t *testing.T) {
 		}
 	}
 }
+
+func TestOriginLegacyReplayKeepsForgetAndReview(t *testing.T) {
+	ctx := context.Background()
+	s := openRollupTestStore(t)
+	_, err := s.CreateSession(ctx, "a", "card", "story", "", `{}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	turns := appendRollupTurns(t, s, "a", 2)
+	tail := turns[1].ID
+	res, err := s.db.Exec(`INSERT INTO memories(card_id,category,content,source_session_id,source_turn_id,created_at) VALUES('card','fact','same','a',?,1)`, tail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.db.Exec(`INSERT INTO memory_forgets(card_id,memory_id,source_session_id,source_turn_id,created_at) VALUES('card',?,'a',?,2)`, id, turns[3].ID); err != nil {
+		t.Fatal(err)
+	}
+	replay, err := s.AddMemoryWithMeta(ctx, "card", "fact", "same", "a", tail, 71, 0.72)
+	if err != nil || replay.ID != id || !replay.NeedsReview {
+		t.Fatalf("replay=%+v err=%v", replay, err)
+	}
+	visible, err := s.SearchMemoriesVisible(ctx, "card", "a", "same", 10)
+	if err != nil || len(visible) != 0 {
+		t.Fatal("forgotten memory reappeared", visible, err)
+	}
+	if _, err = s.db.Exec(`UPDATE memory_forgets SET active=0 WHERE memory_id=?`, id); err != nil {
+		t.Fatal(err)
+	}
+	ch := originChapter(t, s, turns, 1, 2, "same")
+	if err = s.DeleteSessionChapter(ctx, "a", ch.ID); err != nil {
+		t.Fatal(err)
+	}
+	visible, err = s.SearchMemoriesVisible(ctx, "card", "a", "same", 10)
+	if err != nil || len(visible) != 1 || visible[0].ID != id || visible[0].Importance != 71 || !visible[0].NeedsReview {
+		t.Fatalf("legacy row was reclassified: %+v err=%v", visible, err)
+	}
+}

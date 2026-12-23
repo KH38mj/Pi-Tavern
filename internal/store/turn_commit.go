@@ -264,9 +264,19 @@ func writeMemoryTx(ctx context.Context, tx *sql.Tx, cardID, category, content, s
 		category = "story"
 	}
 	var existing MemoryItem
-	err := tx.QueryRowContext(ctx, `SELECT id, card_id, category, content, source_session_id, source_turn_id, importance, confidence, created_at, updated_at FROM memories WHERE card_id=? AND content=? AND source_session_id=? AND source_turn_id=? AND COALESCE(source_swipe_index,0)=?
- AND COALESCE((SELECT chapter_id FROM memory_origins WHERE memory_id=memories.id),CASE WHEN source_turn_id=0 THEN 0 ELSE -1 END)=? ORDER BY id ASC LIMIT 1`, cardID, content, sourceSessionID, sourceTurnID, sourceSwipeIndex, chapterID).
-		Scan(&existing.ID, &existing.CardID, &existing.Category, &existing.Content, &existing.SourceSessionID, &existing.SourceTurnID, &existing.Importance, &existing.Confidence, &existing.CreatedAt, &existing.UpdatedAt)
+	// Only an explicit replay of the same source tuple can reuse an old
+	// unclassified row. Keep its ID, forget markers and review flag; never
+	// attach such a row to a chapter, even for identical text at its tail.
+	err := tx.QueryRowContext(ctx, `
+ SELECT m.id, m.card_id, m.category, m.content, m.source_session_id, m.source_turn_id,
+        m.importance, m.confidence, m.created_at, m.updated_at,
+        o.memory_id IS NULL AND m.source_turn_id>0
+ FROM memories m LEFT JOIN memory_origins o ON o.memory_id=m.id
+ WHERE m.card_id=? AND m.content=? AND m.source_session_id=? AND m.source_turn_id=?
+   AND COALESCE(m.source_swipe_index,0)=? AND (o.chapter_id=? OR (?=0 AND o.memory_id IS NULL))
+ ORDER BY o.memory_id IS NULL, m.id LIMIT 1`, cardID, content, sourceSessionID, sourceTurnID, sourceSwipeIndex, chapterID, chapterID).
+		Scan(&existing.ID, &existing.CardID, &existing.Category, &existing.Content, &existing.SourceSessionID, &existing.SourceTurnID, &existing.Importance, &existing.Confidence, &existing.CreatedAt, &existing.UpdatedAt, &existing.NeedsReview)
+	existing.SourceChapterID = chapterID
 	if err == nil {
 		if setMeta {
 			existing.Importance = importance
@@ -296,7 +306,7 @@ func writeMemoryTx(ctx context.Context, tx *sql.Tx, cardID, category, content, s
 	if _, err = tx.ExecContext(ctx, `INSERT INTO memory_origins(memory_id,chapter_id) VALUES(?,?)`, id, chapterID); err != nil {
 		return nil, err
 	}
-	return &MemoryItem{ID: id, CardID: cardID, Category: category, Content: content, SourceSessionID: sourceSessionID, SourceTurnID: sourceTurnID, SourceSwipeIdx: sourceSwipeIndex, Importance: importance, Confidence: confidence, CreatedAt: now, UpdatedAt: now}, nil
+	return &MemoryItem{ID: id, SourceChapterID: chapterID, CardID: cardID, Category: category, Content: content, SourceSessionID: sourceSessionID, SourceTurnID: sourceTurnID, SourceSwipeIdx: sourceSwipeIndex, Importance: importance, Confidence: confidence, CreatedAt: now, UpdatedAt: now}, nil
 }
 
 func (s *Store) commitEphemeralTurnTransaction(tx *TurnTransaction, payload TurnCommitPayload) (*Turn, error) {
