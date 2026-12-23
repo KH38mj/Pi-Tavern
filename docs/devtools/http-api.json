@@ -1955,6 +1955,13 @@
           "type": "integer",
           "required": false,
           "description": "返回条数，1..300，缺省 100；非法值回退默认"
+        },
+        {
+          "name": "includeHidden",
+          "type": "integer",
+          "in": "query",
+          "required": false,
+          "description": "管理搜索传 1 可找回本局隐藏的条目，不影响模型召回。"
         }
       ],
       "success": {

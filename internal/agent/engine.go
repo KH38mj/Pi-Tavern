@@ -1965,6 +1965,9 @@ func (e *Engine) executeToolInner(ctx context.Context, sessionID, cardID string,
 				if !ok {
 					return fmt.Sprintf("当前会话无权访问长期记忆 #%d。", args.ID), TraceRecord{ToolName: "memory_store", Title: fmt.Sprintf("遗忘长期记忆 #%d（无权访问）", args.ID)}, ""
 				}
+				if locked, err := e.store.MemoryLocked(ctx, ownerSession, args.ID); err != nil || locked {
+					return "该记忆已锁定或暂不可更改。", TraceRecord{ToolName: "memory_store", Title: "记忆受保护，未遗忘"}, ""
+				}
 				payload := store.StagedMemoryPayload{MemoryID: args.ID, SourceSessionID: sessionID}
 				if err := e.store.StageTurnOperation(ctx, tx, tc.ID, "memory_forget", payload); err != nil {
 					return "暂存遗忘失败: " + err.Error(), TraceRecord{ToolName: "memory_store", Title: "暂存遗忘长期记忆失败", Detail: err.Error()}, ""

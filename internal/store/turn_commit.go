@@ -121,6 +121,13 @@ func (s *Store) CommitTurnTransaction(ctx context.Context, tx *TurnTransaction, 
 					return nil, err
 				}
 				if exists > 0 {
+					var protected bool
+					if err := sqlTx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM memory_heads WHERE memory_id=? AND session_id=? AND (hidden=1 OR locked=1))`, mp.MemoryID, tx.SessionID).Scan(&protected); err != nil {
+						return nil, err
+					}
+					if protected {
+						return nil, ErrTurnConflict
+					}
 					// Forgetting is a reversible tombstone tied to this floor/candidate;
 					// switching swipes or regenerating can reactivate the memory.
 					if _, err := sqlTx.ExecContext(ctx, `INSERT INTO memory_forgets (card_id, memory_id, source_session_id, source_turn_id, source_swipe_index, active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)`, cardID, mp.MemoryID, tx.SessionID, saved.ID, swipeIndex, now); err != nil {

@@ -65,13 +65,13 @@ type ManagedMemory struct {
 }
 
 // Version history is deliberately absent from MemoryItem (tool payloads).
-func (s *Store) ManagedMemories(ctx context.Context, card, sid, q string, limit int) ([]ManagedMemory, error) {
+func (s *Store) ManagedMemories(ctx context.Context, card, sid, q string, limit int, includeHidden bool) ([]ManagedMemory, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-	items, err := searchMemoryRows(ctx, tx, card, sid, 0, true, q, limit, strings.TrimSpace(q) == "")
+	items, err := searchMemoryRows(ctx, tx, card, sid, 0, true, q, limit, includeHidden || strings.TrimSpace(q) == "")
 	if err != nil {
 		return nil, err
 	}
@@ -135,7 +135,7 @@ func (s *Store) ReviseMemory(ctx context.Context, c MemoryChange) error {
 	err = tx.QueryRowContext(ctx, `SELECT COALESCE(h.revision,0),COALESCE(h.content,m.content),COALESCE(h.locked,0),COALESCE(h.hidden,0),COALESCE(h.previous,-1),COALESCE(h.since_turn,m.source_turn_id),COALESCE((SELECT MAX(id) FROM turns WHERE session_id=s.id),0)
  FROM sessions s JOIN memories m ON m.card_id=s.card_id LEFT JOIN memory_heads h ON h.memory_id=m.id AND h.session_id=s.id
  WHERE s.id=? AND s.card_id<>? AND m.id=? AND m.active=1 AND (m.source_session_id='' OR m.source_turn_id=0 OR m.source_session_id=s.id)
- AND NOT EXISTS(SELECT 1 FROM memory_forgets f WHERE f.memory_id=m.id AND f.active=1 AND f.source_session_id IN ('',s.id))`, c.SessionID, ScratchCardID, c.ID).Scan(&rev, &body, &locked, &hidden, &prev, &since, &anchor)
+ AND (h.locked=1 OR NOT EXISTS(SELECT 1 FROM memory_forgets f WHERE f.memory_id=m.id AND f.active=1 AND f.source_session_id IN ('',s.id)))`, c.SessionID, ScratchCardID, c.ID).Scan(&rev, &body, &locked, &hidden, &prev, &since, &anchor)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrTurnConflict
 	}

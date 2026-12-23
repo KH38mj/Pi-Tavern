@@ -1474,7 +1474,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 				limit = parsed
 			}
 		}
-		items, err := st.ManagedMemories(r.Context(), sess.CardID, sess.ID, strings.TrimSpace(r.URL.Query().Get("query")), limit)
+		items, err := st.ManagedMemories(r.Context(), sess.CardID, sess.ID, strings.TrimSpace(r.URL.Query().Get("query")), limit, r.URL.Query().Get("includeHidden") == "1")
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return

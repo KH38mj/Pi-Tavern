@@ -1026,6 +1026,7 @@ func (s *Store) addMemory(ctx context.Context, cardID, category, content, source
 	return item, nil
 }
 
+// Deprecated: unscoped baseline for storage diagnostics only. Session callers must use SearchMemoriesVisible.
 func (s *Store) SearchMemories(ctx context.Context, cardID, query string, limit int) ([]MemoryItem, error) {
 	return s.searchMemories(ctx, cardID, "", 0, false, query, limit)
 }
@@ -1079,7 +1080,9 @@ func searchMemoryRows(ctx context.Context, db interface {
 		forgetWhere += ` AND NOT (f.source_session_id = ? AND f.source_turn_id = ?)`
 		forgetArgs = append(forgetArgs, sessionID, excludeTurnID)
 	}
-	where += ` AND NOT EXISTS (SELECT 1 FROM memory_forgets f WHERE ` + forgetWhere + `)`
+	// Candidate switches replay historical tombstones. A newer session lock
+	// masks them, without changing their original meaning after unlock.
+	where += ` AND (COALESCE(h.locked,0)=1 OR NOT EXISTS (SELECT 1 FROM memory_forgets f WHERE ` + forgetWhere + `))`
 	args = append(args, forgetArgs...)
 	if query == "" {
 		rows, err := db.QueryContext(ctx, `
@@ -1159,13 +1162,19 @@ func (s *Store) MemoryVisibleToSession(ctx context.Context, cardID, sessionID st
 	var count int
 	err := s.db.QueryRowContext(ctx, `
 		SELECT COUNT(1) FROM memories
-		WHERE id = ? AND card_id = ? AND active = 1 AND NOT EXISTS(SELECT 1 FROM memory_heads WHERE session_id=? AND memory_id=memories.id AND (locked=1 OR hidden=1))
+		WHERE id = ? AND card_id = ? AND active = 1 AND NOT EXISTS(SELECT 1 FROM memory_heads WHERE session_id=? AND memory_id=memories.id AND hidden=1)
 		  AND (source_session_id = '' OR source_turn_id = 0 OR source_session_id = ?)
 	`, id, cardID, sessionID, sessionID).Scan(&count)
 	if err != nil {
 		return false, err
 	}
 	return count > 0, nil
+}
+
+func (s *Store) MemoryLocked(ctx context.Context, sessionID string, id int64) (bool, error) {
+	var locked bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM memory_heads WHERE session_id=? AND memory_id=? AND locked=1)`, sessionID, id).Scan(&locked)
+	return locked, err
 }
 
 // DeleteMemoryForSession physically deletes a memory only when it is visible in

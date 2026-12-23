@@ -2016,7 +2016,7 @@ import {
       const q = ($('memLongTermQuery')?.value || '').trim();
       const suffix = q ? `&query=${encodeURIComponent(q)}` : '';
       try {
-        const res = await api(`memories?sessionId=${encodeURIComponent(session.id)}${suffix}`);
+        const res = await api(`memories?sessionId=${encodeURIComponent(session.id)}&includeHidden=1${suffix}`);
         if (seq !== memoryRefreshSeq || active !== session) return;
         longTermEphemeral = !!(res?.ephemeral || isEphemeralSession(session));
         longTermMemories = longTermEphemeral ? [] : (Array.isArray(res?.memories) ? res.memories : []);
