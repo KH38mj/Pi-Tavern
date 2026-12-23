@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/pi-tavern/pi-tavern/internal/contextbudget"
+	"github.com/pi-tavern/pi-tavern/internal/meter"
 )
 
 // HistoryMsg matches Pi's AgentMessage wire format for user/assistant history injection.
@@ -244,12 +245,26 @@ type Status struct {
 	ErrorMessage string               `json:"error,omitempty"`
 }
 
+const (
+	MeterStageStart  = "start"
+	MeterStageUpdate = "update"
+	MeterStageEnd    = "end"
+)
+
 type StreamCallbacks struct {
 	OnTextDelta     func(delta string)
 	OnThinkingDelta func(delta string)
 	OnToolStart     func(callID, name string, args map[string]any)
 	OnToolEnd       func(callID, name, resultText string, isErr bool)
-	OnUsage         func(promptTokens, cachedTokens, completionTokens int)
+	// OnUsage is the legacy per-request summary callback; it fires once when a
+	// request's assistant message ends with a positive prompt or output count.
+	OnUsage func(promptTokens, cachedTokens, completionTokens int)
+	// OnMeter reports protocol usage for every real assistant provider request:
+	// exactly one start, zero or more updates, and one end. The start is emitted
+	// at the budget gate when the turn uses context budgeting, otherwise on
+	// message_start. Counters left nil are unknown (failed or interrupted
+	// requests), never fabricated zeros.
+	OnMeter func(stage string, u meter.Usage)
 	// OnExtensionUIRequest receives extension UI requests. For dialog methods
 	// (select/confirm/input/editor) the returned response is sent exactly once;
 	// ok=false or a nil callback cancels the dialog. Fire-and-forget notifications
@@ -384,10 +399,121 @@ type rpcResponse struct {
 	Data    json.RawMessage `json:"data"`
 }
 
+type streamMeter struct {
+	mu          sync.Mutex
+	open        bool
+	ended       bool
+	accumulated meter.Usage
+	lastUpdate  meter.Usage
+}
+
+func cloneUsage(u meter.Usage) meter.Usage {
+	var out meter.Usage
+	out.Merge(u)
+	return out
+}
+
+func hasUsage(u meter.Usage) bool {
+	return u.Input != nil || u.Read != nil || u.Write != nil || u.Output != nil
+}
+
+func usageCountEqual(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+func sameUsage(a, b meter.Usage) bool {
+	return usageCountEqual(a.Input, b.Input) && usageCountEqual(a.Read, b.Read) &&
+		usageCountEqual(a.Write, b.Write) && usageCountEqual(a.Output, b.Output)
+}
+
+func (m *streamMeter) start(cb StreamCallbacks) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.open {
+		return
+	}
+	m.open = true
+	m.ended = false
+	if cb.OnMeter != nil {
+		cb.OnMeter(MeterStageStart, meter.Usage{})
+		if hasUsage(m.accumulated) && !sameUsage(m.accumulated, m.lastUpdate) {
+			m.lastUpdate = cloneUsage(m.accumulated)
+			cb.OnMeter(MeterStageUpdate, cloneUsage(m.accumulated))
+		}
+	}
+}
+
+func (m *streamMeter) update(cb StreamCallbacks, u meter.Usage) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.open {
+		if m.ended {
+			return
+		}
+		// message_update overtook the budget gate/message_start; hold it until
+		// the authoritative start emits so ordering and totals stay intact.
+		m.accumulated.Merge(u)
+		return
+	}
+	m.accumulated.Merge(u)
+	if sameUsage(m.accumulated, m.lastUpdate) {
+		return
+	}
+	m.lastUpdate = cloneUsage(m.accumulated)
+	if cb.OnMeter != nil {
+		cb.OnMeter(MeterStageUpdate, cloneUsage(m.accumulated))
+	}
+}
+
+func (m *streamMeter) finish(cb StreamCallbacks, u *meter.Usage, allowOrphanStart bool) (bool, meter.Usage) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.open {
+		if m.ended || !allowOrphanStart {
+			return false, meter.Usage{}
+		}
+		m.open = true
+		m.ended = false
+		if cb.OnMeter != nil {
+			cb.OnMeter(MeterStageStart, meter.Usage{})
+		}
+	}
+	if u != nil {
+		m.accumulated.Merge(*u)
+	}
+	final := cloneUsage(m.accumulated)
+	m.open = false
+	m.ended = true
+	m.accumulated = meter.Usage{}
+	m.lastUpdate = meter.Usage{}
+	if cb.OnMeter != nil {
+		cb.OnMeter(MeterStageEnd, cloneUsage(final))
+	}
+	return true, final
+}
+
+func usageCountOrZero(p *int64) int {
+	if p == nil {
+		return 0
+	}
+	return int(*p)
+}
+
+func decodePiUsage(raw json.RawMessage) (meter.Usage, bool) {
+	if len(raw) == 0 {
+		return meter.Usage{}, false
+	}
+	return meter.Decode("pi", raw)
+}
+
 type runStreamState struct {
 	estimates           []contextbudget.Estimate
 	started, overBudget bool
 	mu                  sync.Mutex
+	meter               streamMeter
 	currentMsgText      strings.Builder
 	finalAssistant      string
 	thinkingBuf         strings.Builder
@@ -491,18 +617,26 @@ func (c *Client) startBridgeHTTP() error {
 			return
 		}
 		c.turnMu.RLock()
-		defer c.turnMu.RUnlock()
-		if v.Turn == 0 || v.Turn != c.activeTurn.BudgetTurn || !c.streamActive {
+		if v.Turn == 0 || v.Turn != c.activeTurn.BudgetTurn || !c.streamActive || c.streamState == nil {
+			c.turnMu.RUnlock()
 			http.Error(w, "stale", 409)
 			return
 		}
 		est := contextbudget.Measure(c.activeTurn.window, v.Bytes, v.Reply, v.Tools)
 		st := c.streamState
+		cb := c.streamCB
 		st.mu.Lock()
-		defer st.mu.Unlock()
 		st.estimates = append(st.estimates, est)
 		st.overBudget = st.overBudget || est.Exceeded()
-		_ = json.NewEncoder(w).Encode(map[string]bool{"allow": !st.overBudget})
+		allow := !st.overBudget
+		st.mu.Unlock()
+		c.turnMu.RUnlock()
+		if allow {
+			// The approved budget gate is the authoritative request start when
+			// budgeting is on, even if message_start arrived earlier.
+			st.meter.start(cb)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]bool{"allow": allow})
 	}))
 	// Pre-execution approval gate for every Pi tool call (native MCP, skills,
 	// host tools and proxy tools). Revocation is sticky for the turn snapshot.
@@ -993,8 +1127,12 @@ func (c *Client) readLoop(stdout io.Reader, cmd *exec.Cmd, stderrBuf *boundedBuf
 	}
 	c.pendingMu.Unlock()
 
+	var meterSt *runStreamState
+	var meterCB StreamCallbacks
+	var settledToClose chan struct{}
 	c.turnMu.Lock()
 	if c.settledCh != nil {
+		settledToClose = c.settledCh
 		if c.streamState != nil {
 			c.streamState.mu.Lock()
 			if c.streamState.errMsg == "" {
@@ -1005,12 +1143,19 @@ func (c *Client) readLoop(stdout io.Reader, cmd *exec.Cmd, stderrBuf *boundedBuf
 				}
 			}
 			c.streamState.mu.Unlock()
+			meterSt = c.streamState
+			meterCB = c.streamCB
 		}
-		close(c.settledCh)
 		c.settledCh = nil
 		c.streamActive = false
 	}
 	c.turnMu.Unlock()
+	if meterSt != nil {
+		meterSt.meter.finish(meterCB, nil, false)
+	}
+	if settledToClose != nil {
+		close(settledToClose)
+	}
 }
 
 func (c *Client) Abort(ctx context.Context) error {
@@ -1033,7 +1178,9 @@ func (c *Client) Abort(ctx context.Context) error {
 func (c *Client) silenceStreamCallbacks(settledCh chan struct{}) {
 	c.turnMu.Lock()
 	if c.settledCh == settledCh {
-		c.streamCB = StreamCallbacks{}
+		// Text/tool callbacks are muted after cancel, but metering must still be
+		// able to close the in-flight request as unknown rather than drop it.
+		c.streamCB = StreamCallbacks{OnMeter: c.streamCB.OnMeter}
 	}
 	c.turnMu.Unlock()
 }
@@ -1069,13 +1216,24 @@ func (c *Client) terminateActiveProcess() {
 }
 
 func (c *Client) forceSettleStream(settledCh chan struct{}) {
+	var meterSt *runStreamState
+	var meterCB StreamCallbacks
+	matched := false
 	c.turnMu.Lock()
 	if settledCh != nil && c.settledCh == settledCh {
-		close(settledCh)
+		matched = true
+		meterSt = c.streamState
+		meterCB = c.streamCB
 		c.settledCh = nil
 		c.streamActive = false
 	}
 	c.turnMu.Unlock()
+	if meterSt != nil {
+		meterSt.meter.finish(meterCB, nil, false)
+	}
+	if matched {
+		close(settledCh)
+	}
 }
 
 func (c *Client) handleExtensionUIRequest(req ExtensionUIRequest) {
@@ -1227,6 +1385,7 @@ func (c *Client) dispatchLine(raw []byte) {
 	cb := c.streamCB
 	st := c.streamState
 	settledCh := c.settledCh
+	budgetExpected := c.activeTurn.BudgetTurn != 0
 	c.turnMu.RUnlock()
 	if !active || st == nil {
 		return
@@ -1243,15 +1402,15 @@ func (c *Client) dispatchLine(raw []byte) {
 			st.mu.Lock()
 			st.currentMsgText.Reset()
 			st.mu.Unlock()
+			if !budgetExpected {
+				// External/no-budget path has no before_provider_request gate.
+				st.meter.start(cb)
+			}
 		}
 
 	case "message_update":
 		var ev struct {
-			Usage *struct {
-				Input     int `json:"input"`
-				Output    int `json:"output"`
-				CacheRead int `json:"cacheRead"`
-			} `json:"usage"`
+			Usage                 json.RawMessage `json:"usage"`
 			AssistantMessageEvent struct {
 				Type  string `json:"type"`
 				Delta string `json:"delta"`
@@ -1260,16 +1419,19 @@ func (c *Client) dispatchLine(raw []byte) {
 		if json.Unmarshal(raw, &ev) != nil {
 			return
 		}
-		if ev.Usage != nil && (ev.Usage.Input > 0 || ev.Usage.Output > 0 || ev.Usage.CacheRead > 0) {
+		if u, ok := decodePiUsage(ev.Usage); ok {
 			st.mu.Lock()
-			st.promptTokens = ev.Usage.Input + ev.Usage.CacheRead
-			st.cachedTokens = ev.Usage.CacheRead
-			st.completionTokens = ev.Usage.Output
-			pTok, cTok, oTok := st.promptTokens, st.cachedTokens, st.completionTokens
-			st.mu.Unlock()
-			if cb.OnUsage != nil {
-				cb.OnUsage(pTok, cTok, oTok)
+			if u.Input != nil {
+				st.promptTokens = int(*u.Input)
 			}
+			if u.Read != nil {
+				st.cachedTokens = int(*u.Read)
+			}
+			if u.Output != nil {
+				st.completionTokens = int(*u.Output)
+			}
+			st.mu.Unlock()
+			st.meter.update(cb, u)
 		}
 		switch ev.AssistantMessageEvent.Type {
 		case "text_delta":
@@ -1297,15 +1459,11 @@ func (c *Client) dispatchLine(raw []byte) {
 	case "message_end":
 		var ev struct {
 			Message struct {
-				Role         string `json:"role"`
-				StopReason   string `json:"stopReason"`
-				ErrorMessage string `json:"errorMessage"`
-				Usage        *struct {
-					Input     int `json:"input"`
-					Output    int `json:"output"`
-					CacheRead int `json:"cacheRead"`
-				} `json:"usage"`
-				Content []struct {
+				Role         string          `json:"role"`
+				StopReason   string          `json:"stopReason"`
+				ErrorMessage string          `json:"errorMessage"`
+				Usage        json.RawMessage `json:"usage"`
+				Content      []struct {
 					Type     string `json:"type"`
 					Text     string `json:"text"`
 					Thinking string `json:"thinking"`
@@ -1325,6 +1483,7 @@ func (c *Client) dispatchLine(raw []byte) {
 				}
 				st.mu.Unlock()
 			case "assistant":
+				endUsage, hasEndUsage := decodePiUsage(ev.Message.Usage)
 				var authoritative strings.Builder
 				hasToolCalls := false
 				for _, part := range ev.Message.Content {
@@ -1342,10 +1501,16 @@ func (c *Client) dispatchLine(raw []byte) {
 					success = true
 				}
 				st.mu.Lock()
-				if ev.Message.Usage != nil && (ev.Message.Usage.Input > 0 || ev.Message.Usage.Output > 0 || ev.Message.Usage.CacheRead > 0) {
-					st.promptTokens = ev.Message.Usage.Input + ev.Message.Usage.CacheRead
-					st.cachedTokens = ev.Message.Usage.CacheRead
-					st.completionTokens = ev.Message.Usage.Output
+				if hasEndUsage {
+					if endUsage.Input != nil {
+						st.promptTokens = int(*endUsage.Input)
+					}
+					if endUsage.Read != nil {
+						st.cachedTokens = int(*endUsage.Read)
+					}
+					if endUsage.Output != nil {
+						st.completionTokens = int(*endUsage.Output)
+					}
 				}
 				txt := authoritative.String()
 				if txt == "" {
@@ -1391,10 +1556,18 @@ func (c *Client) dispatchLine(raw []byte) {
 					st.recoveryArmed = hasToolCalls
 					st.recoveryReady = false
 				}
-				pTok, cTok, oTok := st.promptTokens, st.cachedTokens, st.completionTokens
 				st.mu.Unlock()
-				if cb.OnUsage != nil && (pTok > 0 || oTok > 0) {
-					cb.OnUsage(pTok, cTok, oTok)
+				var endMeterUsage *meter.Usage
+				if hasEndUsage {
+					endMeterUsage = &endUsage
+				}
+				emitted, finalUsage := st.meter.finish(cb, endMeterUsage, true)
+				if emitted && cb.OnUsage != nil {
+					pTok := usageCountOrZero(finalUsage.Input)
+					oTok := usageCountOrZero(finalUsage.Output)
+					if pTok > 0 || oTok > 0 {
+						cb.OnUsage(pTok, usageCountOrZero(finalUsage.Read), oTok)
+					}
 				}
 				if committed {
 					if cb.OnCommitted != nil {
@@ -1455,6 +1628,7 @@ func (c *Client) dispatchLine(raw []byte) {
 		st.currentMsgText.Reset()
 		st.thinkingBuf.Reset()
 		st.mu.Unlock()
+		st.meter.finish(cb, nil, false)
 		if cb.OnReset != nil {
 			cb.OnReset()
 		}
@@ -1470,6 +1644,7 @@ func (c *Client) dispatchLine(raw []byte) {
 			}
 			st.mu.Unlock()
 		}
+		st.meter.finish(cb, nil, false)
 		c.turnMu.Lock()
 		if c.settledCh == settledCh && c.settledCh != nil {
 			close(c.settledCh)
