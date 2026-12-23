@@ -508,10 +508,31 @@ type treeEntry struct {
 }
 
 func verifyRuntimeTree(root, wantSHA string, wantCount int, wantBytes int64) error {
-	// Reuse one buffer across the many small files instead of allocating
-	// 256 KiB for every entry. Keep the manifest order and all file checks.
-	buf := make([]byte, 256*1024)
-	var entries []treeEntry
+	return verifyTreeWithHasher(root, wantSHA, wantCount, wantBytes, hashFileWithBuffer)
+}
+
+func verifyTreeWithHasher(root, wantSHA string, wantCount int, wantBytes int64, hash func(string, []byte) (string, error)) error {
+	// Bound outstanding opens on first use. Each job owns a stable entry;
+	// only the walking goroutine appends to the slice or updates totals.
+	const workers = 8
+	var entries []*treeEntry
+	jobs := make(chan *treeEntry, workers)
+	var group sync.WaitGroup
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	for range workers {
+		group.Go(func() {
+			buf := make([]byte, 256*1024)
+			for e := range jobs {
+				sum, err := hash(filepath.Join(root, e.rel), buf)
+				if err != nil {
+					cancel(err)
+					return
+				}
+				e.hash = sum
+			}
+		})
+	}
 	var total int64
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -541,17 +562,25 @@ func verifyRuntimeTree(root, wantSHA string, wantCount int, wantBytes int64) err
 		if err != nil {
 			return err
 		}
-		hash, err := hashFileWithBuffer(path, buf)
-		if err != nil {
-			return err
+		e := &treeEntry{rel: relSlash, size: info.Size()}
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case jobs <- e:
+			entries = append(entries, e)
+			total += e.size
+			return nil
 		}
-		entries = append(entries, treeEntry{rel: relSlash, size: info.Size(), hash: hash})
-		total += info.Size()
-		return nil
 	})
+	close(jobs)
+	group.Wait()
 	if err != nil {
 		return err
 	}
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
+	// Completion order cannot affect the canonical manifest digest.
 	sort.Slice(entries, func(i, j int) bool { return entries[i].rel < entries[j].rel })
 	h := sha256.New()
 	for _, e := range entries {
