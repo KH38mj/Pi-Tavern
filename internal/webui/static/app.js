@@ -6,6 +6,11 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
 import { makeBridge } from './sandbox-bridge.js';
 import { auditType, slashGeneration, isTrustedBridgePolicy, bridgeLlmCapability, bridgeIngressAllowed } from './bridge-policy.js';
 import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list.js';
+import {
+  budgetSummary, buildMemoryActionPayload, formatCost, formatCount, formatRunId, groupAttempts,
+  isMemoryHidden, isMemoryLocked, matchReasonLabel, memoryHistory, memoryRevision, normalizeAttempt,
+  protocolLabel, purposeLabel, recallReasonLabel, statusLabel, summarizeAttempts
+} from './memory-panel.js';
 
 (() => {
   'use strict';
@@ -49,7 +54,12 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
     let scriptButtonsMap = new Map();
     let loreOverrides = {}, loreModeFilter = 'all', inspectorSubTab = 'lore', expandedLoreKeys = new Set();
     let sessionChapters = [], expandedChapterIds = new Set(), rollupBusy = false;
-    let longTermMemories = [], varsLedger = [], ledgerRefreshSeq = 0;
+    let longTermMemories = [], longTermEphemeral = false, memoryRefreshSeq = 0, memoryEditId = null;
+    const memoryActionBusy = new Set();
+    const hiddenMemoryIds = new Map();
+    let varsLedger = [], ledgerRefreshSeq = 0;
+    let usageAttempts = [], usageEphemeral = false, usageError = '', usageMeta = null, usageRefreshSeq = 0;
+    const expandedUsageRuns = new Set(), seenUsageRuns = new Set();
     let piModels = [], piStatus = null, piModelsConfig = 'missing', effectiveRuntimeMode = 'direct', selectedRuntimeMode = '';
     let settingsDraftModelsSource = '', settingsFetchSeq = 0, chatSelectSnapshot = null;
     let personas = [], editingPersonaId = '', editingPersonaAvatar = '', effectivePersona = null;
@@ -1311,7 +1321,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       'variables.open': () => tab('diff'),
       'variables.apply': saveVars,
       'memory.open': () => tab('memory'),
-      'memory.refresh': loadLongTermMemories,
+      'memory.refresh': () => { loadLongTermMemories(); loadUsage(); },
       'sessions.open': id => sessions.some(s => s.id === id) && select(id),
     }, showToast);
     const { ui, publish } = workspace;
@@ -1944,6 +1954,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         else if (res?.chapter) sessionChapters.push(res.chapter);
         if (res?.chapter?.id) expandedChapterIds.add(res.chapter.id);
         renderMemoryPanel();
+        loadUsage();
         showToast(`📖 已归档第 ${res?.chapter?.chapterIndex || sessionChapters.length} 章：「${res?.chapter?.title || ''}」`);
       } finally {
         rollupBusy = false;
@@ -1982,25 +1993,49 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       }
     }
 
+    function isEphemeralSession(session) {
+      return !!session && (!!session.ephemeral || session.cardId === 'scratch');
+    }
+
     async function loadLongTermMemories() {
       const session = active;
       if (!session) {
         longTermMemories = [];
+        longTermEphemeral = false;
+        memoryEditId = null;
         renderLongTermMemories();
         return;
       }
-      const seq = ++ledgerRefreshSeq;
+      const seq = ++memoryRefreshSeq;
+      if (isEphemeralSession(session)) {
+        longTermMemories = [];
+        longTermEphemeral = true;
+        memoryEditId = null;
+        renderLongTermMemories(true);
+        return;
+      }
       const q = ($('memLongTermQuery')?.value || '').trim();
       const suffix = q ? `&query=${encodeURIComponent(q)}` : '';
       try {
         const res = await api(`memories?sessionId=${encodeURIComponent(session.id)}${suffix}`);
-        if (seq !== ledgerRefreshSeq || active !== session) return;
-        longTermMemories = Array.isArray(res?.memories) ? res.memories : [];
-        renderLongTermMemories(!!res?.ephemeral);
+        if (seq !== memoryRefreshSeq || active !== session) return;
+        longTermEphemeral = !!(res?.ephemeral || isEphemeralSession(session));
+        longTermMemories = longTermEphemeral ? [] : (Array.isArray(res?.memories) ? res.memories : []);
+        renderLongTermMemories(longTermEphemeral);
         publish('memory.changed');
       } catch {
-        if (seq === ledgerRefreshSeq && active === session) renderLongTermMemories();
+        if (seq === memoryRefreshSeq && active === session) renderLongTermMemories(longTermEphemeral);
       }
+    }
+
+    function memoryActionButton(label, action, busy, title = '') {
+      const btn = button('mem-action-btn', label, action, title || label);
+      if (busy) {
+        btn.disabled = true;
+        btn.classList.add('is-busy');
+      }
+      if (title) btn.title = title;
+      return btn;
     }
 
     function renderLongTermMemories(ephemeralHint = false) {
@@ -2011,38 +2046,340 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         listEl.append(node('div', 'empty-hint', '选择会话后加载长期记忆'));
         return;
       }
-      if (active.ephemeral || active.cardId === 'scratch' || ephemeralHint) {
-        listEl.append(node('div', 'empty-hint', '当前为临时无痕会话：长期记忆写入已被隔离，不会落库'));
+      if (isEphemeralSession(active) || ephemeralHint || longTermEphemeral) {
+        listEl.append(node('div', 'empty-hint', '当前为临时无痕/草稿会话：长期记忆写入与召回账本已隔离，不会落库'));
         return;
       }
-      if (!longTermMemories.length) {
+      const session = active;
+      const hiddenSet = hiddenMemoryIds.get(session.id);
+      const visible = longTermMemories.filter(m => m && typeof m === 'object');
+      if (!visible.length) {
         listEl.append(node('div', 'empty-hint', '尚无长期记忆。Agent 可调用 memory_store 主动记录。'));
         return;
       }
+      if (memoryEditId !== null && !visible.some(m => Number(m.id) === memoryEditId)) memoryEditId = null;
+      const turnLabel = turnId => {
+        const id = Number(turnId);
+        if (!Number.isInteger(id) || id <= 0) return '';
+        const idx = turns.findIndex(t => !t.__pending && Number(t.id) === id);
+        return idx >= 0 ? `第 #${idx + 1} 楼` : `回合 #${id}`;
+      };
       const frag = document.createDocumentFragment();
-      for (const m of longTermMemories) {
-        const item = node('div', 'mem-longterm-item');
+      for (const m of visible) {
+        const memoryId = Number(m.id);
+        const revision = memoryRevision(m);
+        const locked = isMemoryLocked(m);
+        const hidden = isMemoryHidden(m) || !!(hiddenSet && hiddenSet.has(memoryId));
+        const history = memoryHistory(m);
+        const busy = memoryActionBusy.has(`${session.id}:${memoryId}`);
+        const item = node('div', `mem-longterm-item${locked ? ' is-locked' : ''}${hidden ? ' is-hidden' : ''}`);
         const meta = node('div', 'mem-longterm-meta');
-        meta.append(node('span', '', `#${m.id} · ${m.category || 'story'}`));
-        if (m.needsReview) meta.append(node('span', '', '旧记忆 · 来源待复核'));
-        if (m.sourceChapterId) meta.append(node('span', '', `归档来源 · 章节 ID ${m.sourceChapterId}`));
+        meta.append(node('span', '', `#${m.id} · ${m.category || 'story'} · 修订 ${revision}`));
+        if (locked) meta.append(node('span', 'mem-badge is-locked', '已锁定'));
+        if (hidden) meta.append(node('span', 'mem-badge is-hidden', '本局已隐藏 · 不参与召回'));
+        if (m.matchReason) meta.append(node('span', 'mem-badge is-match', `匹配依据：${matchReasonLabel(m.matchReason)}`));
+        if (m.needsReview) meta.append(node('span', 'mem-badge is-review', '旧记忆 · 来源待复核'));
+        if (m.sourceChapterId) {
+          const ch = sessionChapters.find(c => Number(c.id) === Number(m.sourceChapterId));
+          if (ch) {
+            const chLabel = `归档来源 · 第 ${ch.chapterIndex} 章 #${ch.startFloor}-${ch.endFloor} 楼`;
+            meta.append(button('mem-floor-jump', chLabel, () => scrollToFloor(Number(ch.startFloor)), `跳到第 ${ch.startFloor} 楼`));
+          } else {
+            meta.append(node('span', 'mem-badge', `归档来源 · 章节 ID ${m.sourceChapterId}`));
+          }
+        }
+        const sourceTurnId = Number(m.sourceTurnId);
+        if (Number.isInteger(sourceTurnId) && sourceTurnId > 0) {
+          const sameSession = !m.sourceSessionId || String(m.sourceSessionId) === String(session.id);
+          const turnIdx = sameSession ? turns.findIndex(t => !t.__pending && Number(t.id) === sourceTurnId) : -1;
+          if (turnIdx >= 0) {
+            const floor = turnIdx + 1;
+            meta.append(button('mem-floor-jump', `来源 #${floor} 楼`, () => scrollToFloor(floor), `跳到来源第 ${floor} 楼`));
+          } else if (m.sourceSessionId && !sameSession) {
+            meta.append(node('span', 'mem-badge', `来源会话 ${String(m.sourceSessionId).slice(0, 14)} · 回合 #${sourceTurnId}`));
+          } else {
+            meta.append(node('span', 'mem-badge', `来源回合 #${sourceTurnId}`));
+          }
+        } else if (m.sourceSessionId) {
+          meta.append(node('span', 'mem-badge', `来源会话 ${String(m.sourceSessionId).slice(0, 14)}`));
+        }
         if (m.importance || m.confidence) meta.append(node('span', '', `重要度 ${m.importance ?? 50} · 置信 ${Math.round((m.confidence ?? 0.8) * 100)}%`));
-        if (m.sourceSessionId) meta.append(node('span', '', `来源 ${String(m.sourceSessionId).slice(0, 14)}${m.sourceTurnId ? ` · 回合 #${m.sourceTurnId}` : ''}`));
         if (m.updatedAt) meta.append(node('span', '', new Date(m.updatedAt).toLocaleString()));
         const content = node('div', 'mem-longterm-content', m.content || '');
-        const del = button('遗忘', async () => {
-          if (!active) return;
-          const session = active;
-          try {
-            await api(`memories?id=${encodeURIComponent(m.id)}&sessionId=${encodeURIComponent(session.id)}`, undefined, 'DELETE');
-            if (active !== session) return;
-            longTermMemories = longTermMemories.filter(x => x.id !== m.id);
-            renderLongTermMemories();
-            showToast(`已遗忘长期记忆 #${m.id}`);
-          } catch (err) { showToast(`遗忘失败：${err.message}`); }
-        });
-        item.append(meta, content, del);
+        item.append(meta, content);
+        if (history.length) {
+          const det = document.createElement('details');
+          det.className = 'mem-history-details';
+          const summary = document.createElement('summary');
+          summary.textContent = `变化历史（${history.length} 条修订记录）`;
+          det.append(summary);
+          const histList = node('div', 'mem-history-list');
+          for (const h of history) {
+            const row = node('div', 'mem-history-row');
+            const fromLabel = turnLabel(h.fromTurnId);
+            const toLabel = turnLabel(h.toTurnId);
+            const range = fromLabel || toLabel
+              ? `${fromLabel || '起始未知'} → ${toLabel || '当前未知'}`
+              : '适用区间未知';
+            const when = h.createdAt ? new Date(h.createdAt).toLocaleString() : '时间未知';
+            const head = node('div', 'mem-history-head');
+            head.append(node('span', '', range), node('span', '', when));
+            row.append(head, node('div', 'mem-history-reason', `变化依据：${h.reason || '未注明'}`), node('div', 'mem-history-content', h.content || '（无历史内容记录）'));
+            histList.append(row);
+          }
+          det.append(histList);
+          item.append(det);
+        }
+        if (!locked && memoryEditId === memoryId) {
+          const form = node('div', 'mem-edit-form');
+          const contentInput = document.createElement('textarea');
+          contentInput.className = 'mem-edit-content';
+          contentInput.rows = 3;
+          contentInput.value = m.content || '';
+          contentInput.placeholder = '更正后的记忆内容';
+          contentInput.setAttribute('aria-label', `记忆 #${memoryId} 更正后的内容`);
+          const reasonInput = document.createElement('input');
+          reasonInput.type = 'text';
+          reasonInput.className = 'mem-edit-reason';
+          reasonInput.value = '';
+          reasonInput.maxLength = 500;
+          reasonInput.placeholder = '变化依据（必填，例如：第 24 楼已归还钥匙）';
+          reasonInput.setAttribute('aria-label', `记忆 #${memoryId} 变化依据`);
+          const formActions = node('div', 'mem-edit-actions');
+          formActions.append(
+            memoryActionButton('保存更正', () => performMemoryAction(session, m, 'replace', { content: contentInput.value, reason: reasonInput.value }), busy, '提交更正并记录变化依据'),
+            memoryActionButton('取消', () => { memoryEditId = null; if (active === session) renderLongTermMemories(); }, busy, '收起更正表单')
+          );
+          form.append(contentInput, reasonInput, formActions);
+          item.append(form);
+        }
+        const actions = node('div', 'mem-longterm-actions');
+        if (locked) {
+          actions.append(
+            memoryActionButton('解锁', () => performMemoryAction(session, m, 'unlock'), busy, '解锁后可再次更正或隐藏'),
+            node('span', 'mem-lock-note', '已锁定：仅可解锁')
+          );
+        } else {
+          actions.append(
+            memoryActionButton(memoryEditId === memoryId ? '收起更正' : '确认更正', () => {
+              if (active !== session) return;
+              memoryEditId = memoryEditId === memoryId ? null : memoryId;
+              renderLongTermMemories();
+            }, busy, '编辑内容并填写变化依据'),
+            memoryActionButton('锁定', () => performMemoryAction(session, m, 'lock'), busy, '锁定后只允许解锁'),
+            memoryActionButton(hidden ? '已隐藏' : '本局隐藏', () => performMemoryAction(session, m, 'hide'), busy || hidden, hidden ? '本局已隐藏，不再参与召回' : '本局不再召回该记忆，不影响其它会话'),
+            memoryActionButton('撤销', () => performMemoryAction(session, m, 'undo'), busy || (!history.length && !hidden), (history.length || hidden) ? '撤销上次修订或恢复召回' : '没有可撤销的修订')
+          );
+        }
+        item.append(actions);
         frag.append(item);
+      }
+      listEl.append(frag);
+    }
+
+    async function performMemoryAction(session, memory, action, extra = {}) {
+      if (!session || active !== session) return;
+      if (isEphemeralSession(session)) {
+        showToast('临时无痕/草稿会话不写入记忆账本');
+        return;
+      }
+      const key = `${session.id}:${memory.id}`;
+      if (memoryActionBusy.has(key)) return;
+      let payload;
+      try {
+        payload = buildMemoryActionPayload({
+          sessionId: session.id, id: memory.id, revision: memoryRevision(memory), action, ...extra
+        });
+      } catch (err) {
+        showToast(err.message);
+        return;
+      }
+      memoryActionBusy.add(key);
+      let reload = false;
+      try {
+        const res = await fetch('/api/memories', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        let body = null;
+        try { body = await res.json(); } catch { /* non-JSON error body */ }
+        if (!res.ok) {
+          const err = new Error(body?.error || `记忆操作失败：HTTP ${res.status}`);
+          err.status = res.status;
+          throw err;
+        }
+        if (active !== session) return;
+        if (action === 'hide') {
+          let set = hiddenMemoryIds.get(session.id);
+          if (!set) { set = new Set(); hiddenMemoryIds.set(session.id, set); }
+          set.add(Number(memory.id));
+        } else if (action === 'undo') {
+          hiddenMemoryIds.get(session.id)?.delete(Number(memory.id));
+        }
+        memoryEditId = null;
+        const labels = { replace: '已确认更正', lock: '已锁定', unlock: '已解锁', hide: '已在本局隐藏，本局不再召回', undo: '已撤销上次修订' };
+        showToast(`记忆 #${memory.id}：${labels[action] || '已更新'}`);
+        reload = true;
+      } catch (err) {
+        if (active !== session) return;
+        if (err.status === 409) {
+          memoryEditId = null;
+          reload = true;
+          showToast('记忆已被其它操作更新（409 冲突），已刷新列表，请重新确认');
+        } else {
+          showToast(`记忆操作失败：${err.message}`);
+        }
+      } finally {
+        memoryActionBusy.delete(key);
+      }
+      if (reload && active === session) await loadLongTermMemories();
+    }
+
+    async function loadUsage() {
+      const session = active;
+      if (!session) {
+        usageAttempts = [];
+        usageEphemeral = false;
+        usageError = '';
+        usageMeta = null;
+        renderUsage();
+        return;
+      }
+      const seq = ++usageRefreshSeq;
+      if (isEphemeralSession(session)) {
+        usageAttempts = [];
+        usageEphemeral = true;
+        usageError = '';
+        usageMeta = null;
+        renderUsage();
+        return;
+      }
+      try {
+        const res = await api(`usage?sessionId=${encodeURIComponent(session.id)}`);
+        if (seq !== usageRefreshSeq || active !== session) return;
+        usageEphemeral = !!res?.ephemeral;
+        usageAttempts = usageEphemeral ? [] : (Array.isArray(res?.attempts) ? res.attempts.map((a, i) => normalizeAttempt(a, i)) : []);
+        usageError = '';
+        usageMeta = { window: res?.window, estimate: res?.estimate, reserve: res?.reserve };
+        if (usageAttempts.length) {
+          for (const group of groupAttempts(usageAttempts)) {
+            if (!seenUsageRuns.has(group.runId)) {
+              seenUsageRuns.add(group.runId);
+              expandedUsageRuns.add(group.runId);
+            }
+          }
+        }
+        renderUsage();
+      } catch (err) {
+        if (seq !== usageRefreshSeq || active !== session) return;
+        usageAttempts = [];
+        usageEphemeral = false;
+        usageError = err.message || '读取失败';
+        usageMeta = null;
+        renderUsage();
+      }
+    }
+
+    function renderUsage() {
+      const budgetEl = $('memUsageBudget');
+      const listEl = $('memUsageList');
+      if (!budgetEl || !listEl) return;
+      listEl.replaceChildren();
+      budgetEl.classList.remove('is-unknown', 'is-over', 'is-ok', 'is-tight');
+      if (!active) {
+        budgetEl.textContent = '选择会话后加载请求账本与剩余预算估算';
+        listEl.append(node('div', 'empty-hint', '选择会话后查看最近请求'));
+        return;
+      }
+      if (isEphemeralSession(active) || usageEphemeral) {
+        budgetEl.textContent = '当前为临时无痕/草稿会话：不记录请求账本';
+        listEl.append(node('div', 'empty-hint', '当前为临时无痕/草稿会话：用量与召回账本已隔离，不会落库'));
+        return;
+      }
+      if (usageError) {
+        budgetEl.textContent = '剩余预算估算：暂不可用';
+        listEl.append(node('div', 'empty-hint', `请求账本读取失败：${usageError}`));
+        return;
+      }
+      const newest = usageAttempts[0] || {};
+      const budgetSource = {
+        window: usageMeta?.window ?? newest.window,
+        estimate: usageMeta?.estimate ?? newest.estimate,
+        reserve: usageMeta?.reserve ?? newest.reserve
+      };
+      const budget = budgetSummary(budgetSource);
+      budgetEl.dataset.tone = budget.tone;
+      budgetEl.classList.add(`is-${budget.tone}`);
+      budgetEl.textContent = `剩余预算估算：${budget.text}（预估用量非账单；分词与图片可能带来误差）`;
+      if (!usageAttempts.length) {
+        listEl.append(node('div', 'empty-hint', '尚无请求账本记录。发起一次生成后，这里按运行分组显示主请求、工具续轮、重试与归档用量。'));
+        return;
+      }
+      const frag = document.createDocumentFragment();
+      for (const group of groupAttempts(usageAttempts)) {
+        const sum = summarizeAttempts(group.attempts);
+        const det = document.createElement('details');
+        det.className = 'mem-usage-group';
+        det.open = expandedUsageRuns.has(group.runId);
+        det.addEventListener('toggle', () => {
+          if (det.open) expandedUsageRuns.add(group.runId);
+          else expandedUsageRuns.delete(group.runId);
+        });
+        const summary = document.createElement('summary');
+        summary.className = 'mem-usage-summary';
+        summary.title = group.runId ? `运行 ${group.runId}` : '未知运行';
+        const statusParts = [];
+        for (const [key, label] of [['success', '成功'], ['error', '失败'], ['cancelled', '已取消'], ['pending', '进行中']]) {
+          if (sum.statuses[key]) statusParts.push(`${label} ${sum.statuses[key]}`);
+        }
+        if (sum.statuses.other) statusParts.push(`其它 ${sum.statuses.other}`);
+        summary.append(
+          node('span', 'mem-usage-run', group.runId ? `运行 ${formatRunId(group.runId)}` : '未知运行'),
+          node('span', 'mem-usage-count', `${sum.count} 次尝试`),
+          node('span', `mem-usage-state${sum.statuses.error ? ' is-error' : ''}`, statusParts.join(' · ') || '状态未知'),
+          node('span', 'mem-usage-totals', `输入 ${formatCount(sum.input)} · 输出 ${formatCount(sum.output)} · 费用 ${formatCost(sum.costUsd, sum.priceVersions)}`),
+          node('span', 'mem-usage-recall-count', `召回 ${sum.recallCount}`)
+        );
+        det.append(summary);
+        for (const attempt of group.attempts) {
+          const row = node('div', `mem-usage-attempt is-${attempt.status || 'unknown'}`);
+          const head = node('div', 'mem-usage-attempt-head');
+          head.append(
+            node('span', 'mem-usage-title', `#${attempt.attempt} · ${purposeLabel(attempt.purpose)} · ${protocolLabel(attempt.protocol)}`),
+            node('span', `mem-usage-badge is-${attempt.status || 'unknown'}`, statusLabel(attempt.status))
+          );
+          if (attempt.createdAt) head.append(node('span', 'mem-usage-time', new Date(attempt.createdAt).toLocaleString()));
+          row.append(head);
+          const metrics = node('div', 'mem-usage-metrics');
+          const metric = (label, value) => {
+            const unknown = value === null || value === undefined;
+            metrics.append(node('span', `mem-usage-metric${unknown ? ' is-unknown' : ''}`, `${label} ${formatCount(value)}`));
+          };
+          metric('输入', attempt.input);
+          metric('读缓存', attempt.read);
+          metric('写缓存', attempt.write);
+          metric('输出', attempt.output);
+          const unknownCost = attempt.costUsd === null || attempt.costUsd === undefined;
+          metrics.append(node('span', `mem-usage-metric${unknownCost ? ' is-unknown' : ''}`, `费用 ${formatCost(attempt.costUsd, attempt.priceVersion)}`));
+          row.append(metrics);
+          if (attempt.window !== null || attempt.estimate !== null || attempt.reserve !== null) {
+            const attemptBudget = budgetSummary(attempt);
+            row.append(node('div', `mem-usage-budget is-${attemptBudget.tone}`, `预算：${attemptBudget.text}`));
+          }
+          const recallLine = node('div', 'mem-usage-recalls');
+          if (!attempt.recalls.length) {
+            recallLine.append(node('span', 'is-empty', '召回：无'));
+          } else {
+            recallLine.append(node('span', 'mem-usage-recalls-label', `召回 ${attempt.recalls.length} 条：`));
+            for (const recall of attempt.recalls) {
+              recallLine.append(node('span', 'mem-usage-recall', `#${recall.id === null ? '未知ID' : recall.id} · ${recallReasonLabel(recall.reason)}`));
+            }
+          }
+          row.append(recallLine);
+          det.append(row);
+        }
+        frag.append(det);
       }
       listEl.append(frag);
     }
@@ -2321,9 +2658,21 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       renderPersonaChips();
       renderExternalWorldbooks();
       chrome(); inspector(); renderMemoryPanel(); diff(); tree();
+      memoryEditId = null;
+      longTermMemories = [];
+      longTermEphemeral = false;
+      usageAttempts = [];
+      usageEphemeral = false;
+      usageError = '';
+      usageMeta = null;
+      expandedUsageRuns.clear();
+      seenUsageRuns.clear();
+      renderLongTermMemories();
+      renderUsage();
       publish('session.changed');
       if (mobileSidebarQuery.matches && !uiHost.isClassic()) syncSidebarForViewport();
       loadLongTermMemories();
+      loadUsage();
       loadVarsLedger();
       if (artifact) canvas(true);
       else { canvas(); shell.classList.add('right-collapsed'); }
@@ -3114,6 +3463,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
               if (existC !== -1) sessionChapters[existC] = ev.chapter;
               else sessionChapters.push(ev.chapter);
               renderMemoryPanel();
+              loadUsage();
               showToast(`📖 已自动冰封归档第 ${ev.chapter.chapterIndex} 章：「${ev.chapter.title}」`);
             } else if (ev.type === 'reset') {
               if (flushTimer) clearTimeout(flushTimer);
@@ -3170,6 +3520,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
               upsert(active);
               renderMemoryPanel();
               loadLongTermMemories();
+              loadUsage();
               loadVarsLedger();
               tree();
               if (messageVirtual.stickToBottom) $('messageViewport').scrollTop = $('messageViewport').scrollHeight;
@@ -3228,6 +3579,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         sending = false;
         abortCtrl = null;
         chrome();
+        loadUsage();
       }
     }
     let autoTriggerTimer = 0, policyRevision = 0;
@@ -3788,7 +4140,8 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
       });
     });
     on('btnApplyVars', 'click', () => ui.run('variables.apply'));
-    on('btnRefreshLongTerm', 'click', loadLongTermMemories);
+    on('btnRefreshLongTerm', 'click', () => { loadLongTermMemories(); loadUsage(); });
+    on('btnRefreshUsage', 'click', loadUsage);
     on('btnRefreshVarsLedger', 'click', loadVarsLedger);
     let memQueryTimer = 0;
     const memQueryInput = $('memLongTermQuery');
