@@ -1,0 +1,41 @@
+name: 角色卡或预设兼容问题
+description: 面板、变量、正则、世界书或预设在这里和原来表现不同。
+title: "[兼容] "
+body:
+  - type: markdown
+    attributes:
+      value: 这里是公开页面。请用虚构的名字和数据演示，不要贴出原卡、私人剧情、密钥、真实服务地址或存档。
+  - type: input
+    id: environment
+    attributes:
+      label: 运行环境
+      description: 系统、酒馆版本、桌面或浏览器、随包 Pi 或直连。知道对照客户端和扩展版本的话也请写上。
+    validations:
+      required: true
+  - type: dropdown
+    id: layout
+    attributes:
+      label: 哪些界面会出现？
+      multiple: true
+      options: [经典, 磁带未来主义, 绯红剧场, 晴空通信, 没有对照]
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      description: 卡片格式、依赖的预设或脚本、出错时的操作。比如刚开局、改变量、旧楼切候选、换局或重启。
+    validations:
+      required: true
+  - type: textarea
+    id: comparison
+    attributes:
+      label: 正常表现和实际差异
+      description: 例如本局余额已从 10 变成 8，面板仍是 10，重开后恢复。请注明哪些是实际对照、哪些是预期。
+    validations:
+      required: true
+  - type: textarea
+    id: isolation
+    attributes:
+      label: 有哪些对照结果？（选填）
+      description: 换用示范卡、关掉预设、换回经典界面后还会出现吗？不用开启额外权限来测试。

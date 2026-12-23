@@ -1,0 +1,41 @@
+name: 程序问题
+description: 启动、模型设置、生成、界面或存档出现异常。
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: 这里的内容会公开。请勿上传密钥、私人聊天、完整日志、数据库或 data 目录。截图请遮住个人信息。
+  - type: input
+    id: build
+    attributes:
+      label: 系统和版本
+      description: 操作系统、酒馆版本或提交号；桌面或网页，网页请注明浏览器。
+    validations:
+      required: true
+  - type: dropdown
+    id: runtime
+    attributes:
+      label: 运行方式
+      options: [随包 Pi, 外部 Pi, 内置轻量直连, 不清楚或尚未启动]
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 怎样能看到这个问题？
+      description: 从打开酒馆开始，依次写下你点了什么。是每次都出现，还是偶尔？
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际发生了什么？
+      description: 如果有错误信息，只贴脱敏后的关键一两行。
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 你希望发生什么？
+    validations:
+      required: true

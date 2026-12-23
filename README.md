@@ -10,6 +10,8 @@ Pi-Tavern 是一个在本机运行的 AI 角色扮演客户端，用 Go 编写�
 
 *《雾港 · 灯塔来信》演示会话。点击回复下方的「雾海航图」，可以把地图放在右侧，边看边聊。图中的地图和剧情仅用于演示。*
 
+**第一次玩？** 拖入原创文字卡[《雾港 · 灯塔来信》](examples/cards/fog-harbor.json)，不用配置模型就能读两个开场。[跟着林岚试试第一局 →](docs/QUICKSTART.md)
+
 ## 核心功能
 
 - **角色卡与存档**：将 `.png`、`.json` 或 `.charx` 角色卡拖入窗口，导入或导出 SillyTavern 的 `.jsonl` 聊天记录。支持世界书、预设、正则和交互面板。
@@ -64,7 +66,7 @@ go build -trimpath -o dist/Pi-Tavern.exe ./cmd/pi-tavern
 
 ## 反馈与文档
 
-遇到面板空白、按钮无响应或其他兼容问题，欢迎[提交 Issue](https://github.com/KH38mj/Pi-Tavern/issues/new)。请说明使用的是网页还是桌面窗口、复现步骤、预期结果和实际表现。截图前请遮住密钥与私人对话。
+遇到面板空白、按钮无响应或其他兼容问题，欢迎[提交 Issue](https://github.com/KH38mj/Pi-Tavern/issues/new/choose)。请说明使用的是网页还是桌面窗口、复现步骤、预期结果和实际表现。截图前请遮住密钥与私人对话。
 
 [架构与开发](docs/ARCHITECTURE.md) · [随包构建](docs/RELEASE_MATRIX.md) · [安全说明](docs/SECURITY_MODEL.md) · [Windows 测试记录](docs/qa/B5_WINDOWS_CANDIDATE.md)
 
