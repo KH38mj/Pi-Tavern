@@ -305,6 +305,7 @@ func (s *Store) commitEphemeralTurnTransaction(tx *TurnTransaction, payload Turn
 	}
 	// Snapshot for rollback on any error.
 	oldTurns := cloneTurns(entry.turns)
+	oldChapters := cloneChapters(entry.chapters)
 	oldSession := entry.session
 	oldWI := entry.wiStateJSON
 	oldEvLen := len(entry.varEvents)
@@ -312,6 +313,7 @@ func (s *Store) commitEphemeralTurnTransaction(tx *TurnTransaction, payload Turn
 	oldAuditLen := len(entry.turnAudit)
 	restore := func() {
 		entry.turns = oldTurns
+		entry.chapters = oldChapters
 		entry.session = oldSession
 		entry.wiStateJSON = oldWI
 		entry.varEvents = entry.varEvents[:oldEvLen]
@@ -349,6 +351,7 @@ func (s *Store) commitEphemeralTurnTransaction(tx *TurnTransaction, payload Turn
 			stateBytes, _ := json.Marshal(ts)
 			last.Content = payload.Content
 			last.StateJSON = string(stateBytes)
+			removeEphemeralChaptersCoveringFloorLocked(entry, len(entry.turns))
 			cp := *last
 			saved = &cp
 		} else {

@@ -292,6 +292,10 @@ func (s *Store) updateEphemeralTurnContent(turnID int64, content string) (*Turn,
 	}
 	for i := range entry.turns {
 		if entry.turns[i].ID == turnID {
+			if entry.turns[i].Content == content {
+				cp := entry.turns[i]
+				return &cp, nil
+			}
 			var st TurnState
 			if entry.turns[i].StateJSON != "" {
 				_ = json.Unmarshal([]byte(entry.turns[i].StateJSON), &st)
@@ -303,6 +307,7 @@ func (s *Store) updateEphemeralTurnContent(turnID int64, content string) (*Turn,
 				}
 			}
 			entry.turns[i].Content = content
+			removeEphemeralChaptersCoveringFloorLocked(entry, i+1)
 			entry.revision++
 			cp := entry.turns[i]
 			return &cp, nil
@@ -372,38 +377,64 @@ func (s *Store) deleteEphemeralTurn(turnID int64, truncateAfter bool) error {
 	return nil
 }
 
+func removeEphemeralChaptersCoveringFloorLocked(entry *ephemeralEntry, floor int) {
+	if entry == nil || floor <= 0 || len(entry.chapters) == 0 {
+		return
+	}
+	kept := entry.chapters[:0]
+	removed := false
+	for _, c := range entry.chapters {
+		if c.StartFloor <= floor && floor <= c.EndFloor {
+			removed = true
+			continue
+		}
+		kept = append(kept, c)
+	}
+	if !removed {
+		entry.chapters = kept
+		return
+	}
+	reindexEphemeralChapters(kept)
+	entry.chapters = kept
+}
+
+func reindexEphemeralChapters(chapters []SessionChapter) {
+	for i := range chapters {
+		chapters[i].ChapterIndex = i + 1
+	}
+}
+
+func validEphemeralChaptersForTurns(turns []Turn, chapters []SessionChapter) []SessionChapter {
+	turnSet := make(map[int64]int, len(turns))
+	for i, t := range turns {
+		turnSet[t.ID] = i + 1
+	}
+	kept := make([]SessionChapter, 0, len(chapters))
+	for _, c := range chapters {
+		if c.StartTurnID <= 0 || c.EndTurnID <= 0 || c.EndFloor < c.StartFloor {
+			continue
+		}
+		startFloor, startOK := turnSet[c.StartTurnID]
+		endFloor, endOK := turnSet[c.EndTurnID]
+		if !startOK || !endOK || startFloor > endFloor {
+			continue
+		}
+		// The original span proves no turn inside the chapter was deleted or truncated.
+		if endFloor-startFloor != c.EndFloor-c.StartFloor {
+			continue
+		}
+		c.StartFloor, c.EndFloor = startFloor, endFloor
+		kept = append(kept, c)
+	}
+	reindexEphemeralChapters(kept)
+	return kept
+}
+
 func pruneEphemeralChaptersLocked(entry *ephemeralEntry) {
 	if entry == nil || len(entry.chapters) == 0 {
 		return
 	}
-	maxFloor := len(entry.turns)
-	turnSet := make(map[int64]int, maxFloor)
-	for i, t := range entry.turns {
-		turnSet[t.ID] = i + 1
-	}
-	kept := entry.chapters[:0]
-	for _, c := range entry.chapters {
-		if c.EndFloor > maxFloor {
-			continue
-		}
-		if c.EndTurnID > 0 {
-			if f, ok := turnSet[c.EndTurnID]; !ok {
-				continue
-			} else {
-				c.EndFloor = f
-			}
-		}
-		if c.StartTurnID > 0 {
-			if f, ok := turnSet[c.StartTurnID]; ok {
-				c.StartFloor = f
-			}
-		}
-		kept = append(kept, c)
-	}
-	for i := range kept {
-		kept[i].ChapterIndex = i + 1
-	}
-	entry.chapters = kept
+	entry.chapters = validEphemeralChaptersForTurns(entry.turns, entry.chapters)
 }
 
 func (s *Store) commitEphemeralAssistantTurn(sessionID, content, stateJSON, varsJSON, wiStateJSON string) (*Turn, error) {
@@ -525,6 +556,7 @@ func (s *Store) appendEphemeralTurnSwipe(sessionID, content string, tracesRaw js
 		entry.wiStateJSON = postWI
 	}
 	entry.session.UpdatedAt = now
+	removeEphemeralChaptersCoveringFloorLocked(entry, lastIdx+1)
 	entry.revision++
 	cp := *last
 	return &cp, nil
@@ -582,6 +614,7 @@ func (s *Store) switchEphemeralTurnSwipe(turnID int64, targetIdx int) (*Turn, *S
 		}
 		appendEphemeralVariableEventLocked(entry, sid, turnID, "swipe_switch", fmt.Sprintf("swipe %d", idx), beforeVars, entry.session.VarsJSON)
 		entry.session.UpdatedAt = time.Now().UnixMilli()
+		removeEphemeralChaptersCoveringFloorLocked(entry, i+1)
 		entry.revision++
 		cp := *t
 		return &cp, cloneSession(entry.session), nil
@@ -655,17 +688,21 @@ func (s *Store) forkEphemeralSession(newID, srcSessionID string, upToTurnID int6
 			CreatedAt: t.CreatedAt,
 		})
 	}
+	mappedChapters := make([]SessionChapter, 0, len(src.chapters))
 	for _, ch := range src.chapters {
-		if ch.EndFloor > len(next.turns) {
+		startID, startOK := turnIDMap[ch.StartTurnID]
+		endID, endOK := turnIDMap[ch.EndTurnID]
+		if ch.StartTurnID <= 0 || ch.EndTurnID <= 0 || !startOK || !endOK {
 			continue
 		}
 		cp := ch
 		cp.ID = s.allocEphemeralTurnIDLocked(newID)
 		cp.SessionID = newID
-		cp.StartTurnID = turnIDMap[ch.StartTurnID]
-		cp.EndTurnID = turnIDMap[ch.EndTurnID]
-		next.chapters = append(next.chapters, cp)
+		cp.StartTurnID = startID
+		cp.EndTurnID = endID
+		mappedChapters = append(mappedChapters, cp)
 	}
+	next.chapters = validEphemeralChaptersForTurns(next.turns, mappedChapters)
 	for _, ev := range src.varEvents {
 		cp := ev
 		cp.SessionID = newID
@@ -764,6 +801,8 @@ func (s *Store) replaceEphemeralTurnSwipes(turnID int64, swipes []string, swipeI
 			return nil, nil, ErrHistoricalSwipeNeedsFork
 		}
 		st.Swipes = cands
+		beforeContent := t.Content
+		beforeIdx := st.SwipeIndex
 		st.SwipeIndex = idx
 		cand := cands[idx]
 		st.Traces = cand.Traces
@@ -783,6 +822,10 @@ func (s *Store) replaceEphemeralTurnSwipes(turnID int64, swipes []string, swipeI
 		}
 		appendEphemeralVariableEventLocked(entry, sid, turnID, "swipe_replace", fmt.Sprintf("swipe %d", idx), beforeVars, entry.session.VarsJSON)
 		entry.session.UpdatedAt = now
+		if beforeContent != t.Content || beforeIdx != st.SwipeIndex {
+			removeEphemeralChaptersCoveringFloorLocked(entry, i+1)
+			entry.revision++
+		}
 		cp := *t
 		return &cp, cloneSession(entry.session), nil
 	}
@@ -888,7 +931,7 @@ func (s *Store) PromoteSession(ctx context.Context, tmpSessionID, permID, custom
 		snapSession = entry.session
 		snapWI = entry.wiStateJSON
 		snapTurns = cloneTurns(entry.turns)
-		snapChapters = cloneChapters(entry.chapters)
+		snapChapters = validEphemeralChaptersForTurns(snapTurns, cloneChapters(entry.chapters))
 	}
 	s.ephMu.RUnlock()
 	if !ok {
@@ -956,6 +999,11 @@ func (s *Store) PromoteSession(ctx context.Context, tmpSessionID, permID, custom
 		turnIDMap[t.ID] = newTID
 	}
 	for _, ch := range snapChapters {
+		startTurnID, startOK := turnIDMap[ch.StartTurnID]
+		endTurnID, endOK := turnIDMap[ch.EndTurnID]
+		if !startOK || !endOK {
+			continue
+		}
 		pinnedInt := 0
 		if ch.Pinned {
 			pinnedInt = 1
@@ -965,7 +1013,7 @@ func (s *Store) PromoteSession(ctx context.Context, tmpSessionID, permID, custom
 				session_id, chapter_index, start_turn_id, end_turn_id, start_floor, end_floor,
 				title, summary, state_note, hooks, pinned, created_at, updated_at
 			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, permID, ch.ChapterIndex, turnIDMap[ch.StartTurnID], turnIDMap[ch.EndTurnID],
+		`, permID, ch.ChapterIndex, startTurnID, endTurnID,
 			ch.StartFloor, ch.EndFloor, ch.Title, ch.Summary, ch.StateNote, ch.Hooks, pinnedInt, ch.CreatedAt, now)
 		if err != nil {
 			return nil, nil, err
