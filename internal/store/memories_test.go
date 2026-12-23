@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-func TestMemoriesDeduplicateProvenanceAndCardScopedDelete(t *testing.T) {
+func TestMemoriesDeduplicateSameSourceAndCardScopedDelete(t *testing.T) {
 	ctx := context.Background()
 	st, err := Open(filepath.Join(t.TempDir(), "memories.db"))
 	if err != nil {
@@ -18,19 +18,34 @@ func TestMemoriesDeduplicateProvenanceAndCardScopedDelete(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AddMemoryWithSource first: %v", err)
 	}
-	second, err := st.AddMemoryWithSource(ctx, "card_a", "event", "午夜归还怀表", "sess_2", 42)
+	second, err := st.AddMemoryWithSource(ctx, "card_a", "event", "午夜归还怀表", "sess_1", 41)
 	if err != nil {
-		t.Fatalf("AddMemoryWithSource duplicate: %v", err)
+		t.Fatalf("AddMemoryWithSource same-source replay: %v", err)
 	}
 	if second.ID != first.ID {
-		t.Fatalf("duplicate memory created new row: first=%d second=%d", first.ID, second.ID)
+		t.Fatalf("same-source replay created new row: first=%d second=%d", first.ID, second.ID)
 	}
-	if second.Category != "event" || second.SourceSessionID != "sess_2" || second.SourceTurnID != 42 || second.UpdatedAt == 0 {
-		t.Fatalf("duplicate save did not refresh provenance/category: %+v", second)
+	if second.Category != "event" || second.SourceSessionID != "sess_1" || second.SourceTurnID != 41 || second.UpdatedAt == 0 {
+		t.Fatalf("same-source replay did not refresh category/metadata: %+v", second)
+	}
+	other, err := st.AddMemoryWithSource(ctx, "card_a", "event", "午夜归还怀表", "sess_2", 42)
+	if err != nil {
+		t.Fatalf("AddMemoryWithSource other source: %v", err)
+	}
+	if other.ID == first.ID {
+		t.Fatalf("different source reused memory id %d", other.ID)
+	}
+	if other.SourceSessionID != "sess_2" || other.SourceTurnID != 42 {
+		t.Fatalf("other source provenance wrong: %+v", other)
 	}
 	items, err := st.SearchMemories(ctx, "card_a", "怀表", 10)
-	if err != nil || len(items) != 1 {
-		t.Fatalf("expected one deduplicated memory, got %+v err=%v", items, err)
+	if err != nil || len(items) != 2 {
+		t.Fatalf("expected two source-owned memories, got %+v err=%v", items, err)
+	}
+	for _, m := range items {
+		if m.ID == first.ID && (m.SourceSessionID != "sess_1" || m.SourceTurnID != 41 || m.Category != "event") {
+			t.Fatalf("different source write overwrote first row: %+v", m)
+		}
 	}
 
 	// Another card must not be able to delete card_a's memory.
@@ -40,7 +55,15 @@ func TestMemoriesDeduplicateProvenanceAndCardScopedDelete(t *testing.T) {
 	}
 	deleted, err = st.DeleteMemory(ctx, "card_a", first.ID)
 	if err != nil || !deleted {
-		t.Fatalf("owner delete failed: deleted=%v err=%v", deleted, err)
+		t.Fatalf("first owner delete failed: deleted=%v err=%v", deleted, err)
+	}
+	items, _ = st.SearchMemories(ctx, "card_a", "", 10)
+	if len(items) != 1 || items[0].ID != other.ID {
+		t.Fatalf("deleting first row affected other source: %+v", items)
+	}
+	deleted, err = st.DeleteMemory(ctx, "card_a", other.ID)
+	if err != nil || !deleted {
+		t.Fatalf("other owner delete failed: deleted=%v err=%v", deleted, err)
 	}
 	items, _ = st.SearchMemories(ctx, "card_a", "", 10)
 	if len(items) != 0 {
@@ -88,8 +111,8 @@ func TestMemoryMetaPersistsAndDuplicateUpdatesMeta(t *testing.T) {
 	if item.Importance != 88 || item.Confidence != 0.45 {
 		t.Fatalf("importance/confidence not saved: %+v", item)
 	}
-	// Default writer on duplicate must preserve existing importance/confidence.
-	dup, err := st.AddMemoryWithSource(ctx, "card_meta", "promise", "钥匙藏在钟楼地下", "s2", 9)
+	// Default writer on same-source duplicate must preserve existing importance/confidence.
+	dup, err := st.AddMemoryWithSource(ctx, "card_meta", "promise", "钥匙藏在钟楼地下", "s1", 7)
 	if err != nil {
 		t.Fatalf("AddMemoryWithSource duplicate: %v", err)
 	}

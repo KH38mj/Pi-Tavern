@@ -883,19 +883,22 @@ type MemoryItem struct {
 }
 
 // AddMemory preserves the original card-scoped API while routing through the
-// provenance-aware, de-duplicating memory writer.
+// provenance-aware, de-duplicating memory writer as an explicit shared fact.
 func (s *Store) AddMemory(ctx context.Context, cardID, category, content string) (*MemoryItem, error) {
 	return s.AddMemoryWithSource(ctx, cardID, category, content, "", 0)
 }
 
-// AddMemoryWithSource saves one long-term memory. Saving an identical fact for
-// the same card updates its category/provenance instead of creating duplicates.
+// AddMemoryWithSource saves one long-term memory keyed by card, source
+// session/floor and active candidate. Replaying the same source and content
+// updates its category while preserving metadata; different sources keep
+// separate rows instead of taking over each other.
 func (s *Store) AddMemoryWithSource(ctx context.Context, cardID, category, content, sourceSessionID string, sourceTurnID int64) (*MemoryItem, error) {
 	return s.addMemory(ctx, cardID, category, content, sourceSessionID, sourceTurnID, 50, 0.8, false)
 }
 
 // AddMemoryWithMeta saves a memory with explicit importance (1..100) and
-// confidence (0..1). On duplicate content it updates the metadata too.
+// confidence (0..1). Same-source replay updates the metadata too; different
+// sources remain separate rows.
 func (s *Store) AddMemoryWithMeta(ctx context.Context, cardID, category, content, sourceSessionID string, sourceTurnID int64, importance int, confidence float64) (*MemoryItem, error) {
 	if importance <= 0 {
 		importance = 50
@@ -915,44 +918,39 @@ func (s *Store) AddMemoryWithMeta(ctx context.Context, cardID, category, content
 	return s.addMemory(ctx, cardID, category, content, sourceSessionID, sourceTurnID, importance, confidence, true)
 }
 
+// addMemory routes ordinary (non-turn-transaction) writes through addMemoryTx
+// in one transaction so deduplication uses the same provenance key as turn
+// commit. When the source names a stored floor, its current candidate is
+// resolved so replay updates only that candidate and never revives an inactive
+// one; unbound test floors and explicit shared writes keep candidate 0.
 func (s *Store) addMemory(ctx context.Context, cardID, category, content, sourceSessionID string, sourceTurnID int64, importance int, confidence float64, setMeta bool) (*MemoryItem, error) {
-	content = strings.TrimSpace(content)
-	if category == "" {
-		category = "story"
-	}
-	now := time.Now().UnixMilli()
-	var existing MemoryItem
-	err := s.db.QueryRowContext(ctx, `
-		SELECT id, card_id, category, content, source_session_id, source_turn_id, importance, confidence, created_at, updated_at
-		FROM memories WHERE card_id = ? AND content = ? ORDER BY id ASC LIMIT 1
-	`, cardID, content).Scan(&existing.ID, &existing.CardID, &existing.Category, &existing.Content, &existing.SourceSessionID, &existing.SourceTurnID, &existing.Importance, &existing.Confidence, &existing.CreatedAt, &existing.UpdatedAt)
-	if err == nil {
-		if setMeta {
-			existing.Importance = importance
-			existing.Confidence = confidence
-		}
-		_, _ = s.db.ExecContext(ctx, `
-			UPDATE memories SET category = ?, source_session_id = ?, source_turn_id = ?, importance = ?, confidence = ?, updated_at = ? WHERE id = ?
-		`, category, sourceSessionID, sourceTurnID, existing.Importance, existing.Confidence, now, existing.ID)
-		existing.Category = category
-		existing.SourceSessionID = sourceSessionID
-		existing.SourceTurnID = sourceTurnID
-		existing.UpdatedAt = now
-		return &existing, nil
-	}
-	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO memories (card_id, category, content, source_session_id, source_turn_id, importance, confidence, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, cardID, category, content, sourceSessionID, sourceTurnID, importance, confidence, now, now)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
-	id, _ := res.LastInsertId()
-	return &MemoryItem{
-		ID: id, CardID: cardID, Category: category, Content: content,
-		SourceSessionID: sourceSessionID, SourceTurnID: sourceTurnID,
-		Importance: importance, Confidence: confidence, CreatedAt: now, UpdatedAt: now,
-	}, nil
+	defer func() { _ = tx.Rollback() }()
+	swipeIndex := 0
+	if sourceSessionID != "" && sourceTurnID > 0 {
+		var stateJSON string
+		err := tx.QueryRowContext(ctx, `SELECT state_json FROM turns WHERE id = ? AND session_id = ?`, sourceTurnID, sourceSessionID).Scan(&stateJSON)
+		switch {
+		case err == nil:
+			var st TurnState
+			if strings.TrimSpace(stateJSON) != "" && json.Unmarshal([]byte(stateJSON), &st) == nil && len(st.Swipes) > 0 && st.SwipeIndex >= 0 && st.SwipeIndex < len(st.Swipes) {
+				swipeIndex = st.SwipeIndex
+			}
+		case !errors.Is(err, sql.ErrNoRows):
+			return nil, err
+		}
+	}
+	item, err := addMemoryTx(ctx, tx, cardID, category, content, sourceSessionID, sourceTurnID, swipeIndex, importance, confidence, setMeta, time.Now().UnixMilli())
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return item, nil
 }
 
 func (s *Store) SearchMemories(ctx context.Context, cardID, query string, limit int) ([]MemoryItem, error) {
