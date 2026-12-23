@@ -125,7 +125,8 @@
 ## SSE 终态约定（`POST /api/chat/stream`）
 
 - 帧格式：每条业务事件为 `data: <JSON>\n\n`，结束标记为 `data: [DONE]\n\n`；`Content-Type: text/event-stream; charset=utf-8`。
-- 事件 `type` 取值：`user_turn`、`delta`、`reset`、`tool_trace`、`vars_updated`、`chapter_rollup`、`usage`、`extension_ui`、`done`、`error`。
+- `context_budget` 是非终态事件，`toolDetail` 仅给出请求大小估算和预留，不可累计为实际用量。超窗缩减另见 `tool_trace` 的 `context_reduce`。
+- 事件 `type` 取值：`user_turn`、`delta`、`reset`、`tool_trace`、`context_budget`、`vars_updated`、`chapter_rollup`、`usage`、`extension_ui`、`done`、`error`。
 - 成功终态：收到 `type=done`（通常含已落库 `turn`；Pi 同步命令可不含）后再收 `data: [DONE]`。只有回合事务原子提交成功后才会写入 assistant 楼与暂存的世界状态；失败仍可能留下 user 楼和审计。
 - 失败终态：上游错误、协议缺成功终态（如 `response.incomplete`、`content_filter`、`length`、截断、取消）可先收到 delta，最终业务事件为 `type=error`（错误字段不可直接对外展示），随后是 `data: [DONE]`；**不得出现 `type=done`**，不得落库半截回复或提交工具调用。
 - 一旦进入流式响应 HTTP 状态固定为 200，流开始前的校验错误才是 JSON 4xx/5xx（例如 `400 {"error":"missing sessionId"}`、`400 {"error":"未知的思考强度"}`、`500` 追加 user 楼失败）。

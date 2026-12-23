@@ -253,8 +253,8 @@ def post_stream(lab, payload):
             error_texts.append(str(err))
     types = [str(ev.get("type", "")) for ev in events]
     delta_text = "".join(
-        str(ev.get("content", "")) for ev in events
-        if ev.get("type") == "delta" and ev.get("content")
+        str(ev.get("delta", "")) for ev in events
+        if ev.get("type") == "delta" and ev.get("delta")
     )
     error_blob = "\n".join(error_texts)
     return {
@@ -418,11 +418,20 @@ def run_mode(binary, runtime, mode):
                 probe_history(lab, capture, sid, floors, chapters, hot_start,
                               f"sufficient_{floors}", check, facts)
 
+            # No chapter has ever replaced a floor here. Never silently keep only
+            # the newest hot window, even when a smaller request could fit.
+            whole = mh.create_session(lab, card_id, "连续601楼未归档", 601)
+            probe_history(lab, capture, whole, 601, [], 1, "continuous_601", check, facts)
             _, got_long = set_context(lab, LONG_WINDOW, False)
             check("overflow_window_8192_saved",
                   got_long.get("settings", {}).get("contextWindow") == LONG_WINDOW
                   and got_long.get("settings", {}).get("contextRetry") is False)
 
+            capture.clear()
+            denied = post_stream(lab, {"sessionId": whole, "content": "PTCONTINUOUS"})
+            check("continuous_overflow_no_truncation", denied["has_error"] and denied["error_contains_code"]
+                  and not capture.snapshot() and "context_budget" in denied["types"])
+            facts["continuousDenied"] = {"requests": len(capture.snapshot()), "sse": denied["types"]}
             sid_long = mh.create_session(lab, card_id, "单条超长本地拦截", 3)
             before_long = mh.session_turns(lab, sid_long)
             capture.clear()

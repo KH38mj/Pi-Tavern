@@ -87,6 +87,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             kind = self.server.error_plan.pop(0) if self.server.error_plan else "ok"
             status = 400 if kind in ("overflow", "invalid") else 200
             self.server.records.append({"rollup": False, "status": status, "kind": kind, "messages": messages, "text": combined})
+        if kind == "tool":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            call = {"index": 0, "id": "call_budget", "type": "function",
+                    "function": {"name": "card_lore", "arguments": json.dumps({"query": "sample"})}}
+            for delta, reason in [({"role": "assistant", "tool_calls": [call]}, None), ({}, "tool_calls")]:
+                packet = {"choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
+                self.wfile.write(("data: " + json.dumps(packet) + chr(10)*2).encode())
+            self.wfile.write(b"data: [DONE]" + bytes([10, 10]))
+            return
         if kind == "overflow":
             msg = f"{TCB.ERROR_CODE}: synthetic context overflow"
             return self.reply_json(400, {"error": {"message": msg, "type": "invalid_request_error", "code": TCB.ERROR_CODE}})
@@ -293,6 +304,18 @@ def run_direct_mode(lab, card_id, server, checks, facts):
     ])
     facts["nothingToShrink"] = {"requests": len(recs), "hadOptional": optional_tags(t0), "terminal": res["terminal"]}
 
+    # A tool result is a hard boundary, not another retry opportunity.
+    sid = archive_session(lab, card_id, "工具续轮超窗")
+    before = MH.session_turns(lab, sid)
+    res, recs = chat(lab, server, sid, f"PTCRTOOL {RECALL_KEY} 请继续。", ["tool", "overflow"], True)
+    add_checks(checks, [
+        ("after_tool_no_third_request", len(recs) == 2 and recs[-1]["kind"] == "overflow"),
+        ("after_tool_saw_result", len(recs) >= 2 and any(m["role"] == "tool" for m in recs[1]["messages"])),
+        ("after_tool_no_commit", res["terminal"] == "error" and not res["has_done_event"]
+          and len(TCB.assistant_turns(MH.session_turns(lab, sid))) == len(TCB.assistant_turns(before))),
+    ])
+    facts["afterTool"] = {"requests": len(recs), "types": res["types"]}
+
     # Non-overflow error: never retry even with authorization and shrinkable optional content.
     sid = archive_session(lab, card_id, "预算重试非超窗不重试回归")
     before = MH.session_turns(lab, sid)
@@ -363,7 +386,7 @@ def main(argv=None):
         results = [run_mode(binary, runtime, mode) for mode in modes]
         ok = all(r["ok"] for r in results)
         if args.json:
-            print(json.dumps({"ok": ok, "binary": str(binary), "runtime": str(runtime) if runtime else None, "results": results}, ensure_ascii=False))
+            print(json.dumps({"ok": ok, "results": results}, ensure_ascii=False))
         else:
             for result in results:
                 print(f"mode={result['mode']} ok={result['ok']} checks={len(result.get('checks', []))}")

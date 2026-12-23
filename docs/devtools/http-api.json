@@ -967,6 +967,7 @@
           "delta",
           "reset",
           "tool_trace",
+          "context_budget",
           "vars_updated",
           "chapter_rollup",
           "usage",

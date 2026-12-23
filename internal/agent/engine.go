@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
+	"github.com/pi-tavern/pi-tavern/internal/contextbudget"
 	"github.com/pi-tavern/pi-tavern/internal/gateway"
 	"github.com/pi-tavern/pi-tavern/internal/lorevm"
 	"github.com/pi-tavern/pi-tavern/internal/macros"
@@ -221,6 +222,7 @@ func (e *Engine) UsePiRPC(cfg store.AppSettings) bool {
 }
 
 type chatMsg struct {
+	budgetTail bool
 	Role       string                  `json:"role"`
 	Content    string                  `json:"content,omitempty"`
 	Images     []store.MediaAttachment `json:"-"`
@@ -382,6 +384,7 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, mode
 	}
 	usePi := e.UsePiRPC(cfg)
 	model := resolveRequestedModel(cfg, modelOverride, usePi)
+	scopeBudget(&cfg, model, usePi)
 	if !usePi && strings.TrimSpace(cfg.BaseURL) == "" {
 		return errors.New("尚未配置模型接口地址，请点击左下角「设置」选择预设或填入接口")
 	}
@@ -601,6 +604,7 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, mode
 		traces = append(traces, tr)
 		emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
 	}
+	tail := optionalTail{required: dynamicContextBlock, encoded: cfg.EnableZhuyinCodec}
 	if coldCutIdx > 0 {
 		flashQuery := lastUserMsg
 		if lastCharMsg != "" {
@@ -645,6 +649,9 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, mode
 				}
 				mb.WriteString("</long_term_memories>")
 				block := mb.String()
+				if dynamicContextBlock != tail.required {
+					tail.noFlash = strings.TrimSpace(tail.required + "\n\n" + block)
+				}
 				if strings.TrimSpace(dynamicContextBlock) != "" {
 					dynamicContextBlock += "\n\n" + block
 				} else {
@@ -713,6 +720,7 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, mode
 			emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
 		}
 	}
+	tail.full = dynamicContextBlock
 	if strings.TrimSpace(dynamicContextBlock) != "" {
 		tailBlock := dynamicContextBlock
 		if cfg.EnableZhuyinCodec {
@@ -721,10 +729,10 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, mode
 		// Insert right before the newest user message (preserving exact history prefix up to the latest turn!)
 		if len(msgs) >= 2 && msgs[len(msgs)-1].Role == "user" {
 			last := msgs[len(msgs)-1]
-			msgs[len(msgs)-1] = chatMsg{Role: "system", Content: tailBlock}
+			msgs[len(msgs)-1] = chatMsg{Role: "system", Content: tailBlock, budgetTail: true}
 			msgs = append(msgs, last)
 		} else {
-			msgs = append(msgs, chatMsg{Role: "system", Content: tailBlock})
+			msgs = append(msgs, chatMsg{Role: "system", Content: tailBlock, budgetTail: true})
 		}
 	}
 	depthInjects, depthTitles := collectDepthInjections(parsedCard, wiRes, macroEnv, evalCtx)
@@ -743,6 +751,9 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, mode
 	}
 	msgs = applyDepthInjections(msgs, depthInjects, cfg.EnableZhuyinCodec)
 	msgs = applyPresetPostEntries(msgs, &dynamicContextBlock, activePreset, sessionID, macroEnv, evalCtx, cfg.EnableZhuyinCodec)
+	if dynamicContextBlock != tail.full {
+		tail.post = strings.TrimPrefix(dynamicContextBlock, strings.TrimSpace(tail.full))
+	}
 	if activePreset != nil && strings.TrimSpace(activePreset.Scripts.FinalRequestProcessing) != "" {
 		reqProc, reqErr := newPresetRequestProcessor(activePreset.Scripts.FinalRequestProcessing)
 		if reqErr != nil {
@@ -780,8 +791,45 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, mode
 			consumeCalls = activePreset.Scripts.ConsumeToolCalls
 		}
 	}
+	reportBudget := func(est contextbudget.Estimate) {
+		emit(StreamEvent{Type: "context_budget", ToolTitle: "上下文预算（估算）", ToolDetail: est.String()})
+	}
+	txCtx = context.WithValue(txCtx, estimateKey{}, reportBudget)
+	reduced := false
+	reduce := func(failure error) bool {
+		if !e.canReduce(txCtx, cfg, failure, reduced) {
+			return false
+		}
+		target := tail.required
+		dropFlashOnly := errors.Is(failure, contextbudget.ErrLocal) && tail.noFlash != ""
+		if dropFlashOnly {
+			target = tail.noFlash
+		}
+		smaller, required, ok := tail.shrink(msgs, target)
+		if !ok {
+			return false
+		}
+		msgs, dynamicContextBlock, reduced = smaller, required, !dropFlashOnly
+		tail.full, tail.noFlash = target, ""
+		title := "本地预算不足，已移除可选闪回和自动召回"
+		if dropFlashOnly {
+			title = "本地预算不足，先移除可选闪回，保留自动召回"
+		} else if errors.Is(failure, contextbudget.ErrProvider) {
+			title = "上游超窗，按授权移除可选闪回和自动召回后重试一次"
+		}
+		tr := TraceRecord{ToolName: "context_reduce", Title: title, Detail: "保留剧情、设定、输入和工具记录"}
+		traces = append(traces, tr)
+		emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: title, ToolDetail: tr.Detail})
+		return true
+	}
 	if usePi {
-		handled, err := e.runTurnViaPiRPC(txCtx, cfg, model, sess, isScratch, parsedCard, promptTurns, coldCutIdx, sysPrompt, dynamicContextBlock, msgs, &currVarsJSON, &varsDirty, &traces, &finalBuilder, lastUserMsg, outputScript, presetToolRuntimes, emit)
+		run := func() (bool, error) {
+			return e.runTurnViaPiRPC(txCtx, cfg, model, sess, isScratch, parsedCard, promptTurns, coldCutIdx, sysPrompt, dynamicContextBlock, msgs, &currVarsJSON, &varsDirty, &traces, &finalBuilder, lastUserMsg, outputScript, presetToolRuntimes, emit)
+		}
+		handled, err := run()
+		for err != nil && finalBuilder.Len() == 0 && reduce(err) {
+			handled, err = run()
+		}
 		if err != nil {
 			return err
 		}
@@ -834,7 +882,11 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, mode
 				}
 			}
 
+			sentOutput := false
 			onTextDelta := func(rawDelta string) {
+				if rawDelta != "" {
+					sentOutput = true
+				}
 				chunk := rawDelta
 				if decoder != nil {
 					chunk = decoder.Push(rawDelta)
@@ -856,21 +908,37 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, mode
 				callErr   error
 			)
 
+			// Retry only the selected protocol. Never return to a failed
+			// endpoint or chain an additional transport fallback after retry.
+			send := e.streamOpenAIOnce
 			if strings.EqualFold(cfg.ProviderType, "gemini") {
-				calls, promptTok, cachedTok, callErr = e.streamGeminiOnce(ctx, cfg, model, msgs, useTools, onTextDelta, extraToolDefs)
-			} else {
-				calls, promptTok, cachedTok, callErr = e.streamOpenAIOnce(ctx, cfg, model, msgs, useTools, onTextDelta, extraToolDefs)
-				// If an OpenAI Responses-only model (e.g. gpt-6.2-astra) requires /v1/responses for function tools, switch to /responses automatically!
-				if callErr != nil && useTools && stepBuilder.Len() == 0 && strings.Contains(strings.ToLower(callErr.Error()), "/v1/responses") {
-					calls, promptTok, cachedTok, callErr = e.streamOpenAIResponsesOnce(ctx, cfg, model, msgs, true, onTextDelta, extraToolDefs)
+				send = e.streamGeminiOnce
+			}
+			attempt := func() {
+				if txCtx.Err() != nil {
+					callErr = txCtx.Err()
+					return
 				}
-				// Graceful fallback if an upstream OpenAI-compatible channel does not support tools at all
-				if callErr != nil && useTools && step == 0 && stepBuilder.Len() == 0 && isToolUnsupportedErr(callErr) {
+				calls, promptTok, cachedTok, callErr = send(txCtx, cfg, model, msgs, useTools, onTextDelta, extraToolDefs)
+			}
+			attempt()
+			fallbackAllowed := func() bool {
+				return callErr != nil && !sentOutput && useTools && !errors.Is(callErr, contextbudget.ErrProvider) && !errors.Is(callErr, contextbudget.ErrLocal)
+			}
+			if !strings.EqualFold(cfg.ProviderType, "gemini") {
+				if fallbackAllowed() && strings.Contains(strings.ToLower(callErr.Error()), "/v1/responses") {
+					send = e.streamOpenAIResponsesOnce
+					attempt()
+				}
+				if step == 0 && fallbackAllowed() && isToolUnsupportedErr(callErr) {
+					send = e.streamOpenAIOnce
 					useTools = false
-					calls, promptTok, cachedTok, callErr = e.streamOpenAIOnce(ctx, cfg, model, msgs, false, onTextDelta, nil)
+					attempt()
 				}
 			}
-
+			for step == 0 && !sentOutput && callErr != nil && reduce(callErr) {
+				attempt()
+			}
 			if decoder != nil {
 				if tail := decoder.Flush(); tail != "" {
 					stepBuilder.WriteString(tail)
@@ -1532,6 +1600,7 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 		cfg.Temperature = *req.Temperature
 	}
 	model := resolveRequestedModel(cfg, req.Model, usePi)
+	scopeBudget(&cfg, model, usePi)
 
 	var msgs []chatMsg
 	if strings.TrimSpace(req.SystemPrompt) != "" {
@@ -1603,6 +1672,7 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 			userText = "请按指令直接输出结果。"
 		}
 		res, pErr := e.piClient.RunTurn(ctx, pirpc.TurnRequest{
+			ContextWindow:   cfg.ContextWindow,
 			Model:           model,
 			ThinkingLevel:   cfg.ThinkingLevel,
 			UserMessage:     userText,
@@ -2009,7 +2079,13 @@ func (e *Engine) streamOpenAIOnce(
 		payload["reasoning_effort"] = effort
 	}
 
-	rawBody, _ := json.Marshal(payload)
+	rawBody, marshalErr := json.Marshal(payload)
+	if marshalErr != nil {
+		return nil, 0, 0, marshalErr
+	}
+	if err := checkPayload(ctx, cfg, rawBody, useTools); err != nil {
+		return nil, 0, 0, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(rawBody))
 	if err != nil {
 		return nil, 0, 0, err
@@ -2028,6 +2104,9 @@ func (e *Engine) streamOpenAIOnce(
 
 	if resp.StatusCode >= 400 {
 		errBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		if explicitOverflow(resp.StatusCode, errBytes) {
+			return nil, 0, 0, contextbudget.ErrProvider
+		}
 		return nil, 0, 0, fmt.Errorf("上游 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errBytes)))
 	}
 
@@ -2333,7 +2412,13 @@ func (e *Engine) streamGeminiOnce(
 		payload["tools"] = []map[string]any{{"functionDeclarations": decls}}
 	}
 
-	rawBody, _ := json.Marshal(payload)
+	rawBody, marshalErr := json.Marshal(payload)
+	if marshalErr != nil {
+		return nil, 0, 0, marshalErr
+	}
+	if err := checkPayload(ctx, cfg, rawBody, useTools); err != nil {
+		return nil, 0, 0, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(rawBody))
 	if err != nil {
 		return nil, 0, 0, err
@@ -2352,6 +2437,9 @@ func (e *Engine) streamGeminiOnce(
 
 	if resp.StatusCode >= 400 {
 		errBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		if explicitOverflow(resp.StatusCode, errBytes) {
+			return nil, 0, 0, contextbudget.ErrProvider
+		}
 		return nil, 0, 0, fmt.Errorf("Gemini HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errBytes)))
 	}
 
@@ -2544,7 +2632,13 @@ func (e *Engine) streamOpenAIResponsesOnce(
 	if effort := thinking.Effort(model, cfg.ThinkingLevel); effort != "" {
 		payload["reasoning"] = map[string]any{"effort": effort}
 	}
-	rawBody, _ := json.Marshal(payload)
+	rawBody, marshalErr := json.Marshal(payload)
+	if marshalErr != nil {
+		return nil, 0, 0, marshalErr
+	}
+	if err := checkPayload(ctx, cfg, rawBody, useTools); err != nil {
+		return nil, 0, 0, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(rawBody))
 	if err != nil {
 		return nil, 0, 0, err
@@ -2563,6 +2657,9 @@ func (e *Engine) streamOpenAIResponsesOnce(
 
 	if resp.StatusCode >= 400 {
 		errBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		if explicitOverflow(resp.StatusCode, errBytes) {
+			return nil, 0, 0, contextbudget.ErrProvider
+		}
 		return nil, 0, 0, fmt.Errorf("Responses HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errBytes)))
 	}
 

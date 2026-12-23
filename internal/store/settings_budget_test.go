@@ -183,6 +183,7 @@ func TestSettingsBudgetClearsOnScopeSwitch(t *testing.T) {
 		{"model", func(c *AppSettings) { c.DefaultModel = "model-b" }},
 		{"endpoint", func(c *AppSettings) { c.BaseURL = "http://127.0.0.1:8792/v1" }},
 		{"protocol", func(c *AppSettings) { c.ProviderType = "gemini" }},
+		{"modelsSource", func(c *AppSettings) { c.ModelsSource = "upstream" }},
 		{"runtimeSource", func(c *AppSettings) { c.RuntimeSource = "external" }},
 		{"runtimeMode", func(c *AppSettings) { c.RuntimeMode = "pi_rpc" }},
 	}

@@ -10,6 +10,8 @@ const bridgeExtensionTemplate = `import type { ExtensionAPI } from "@earendil-wo
 import fs from "node:fs";
 
 interface BridgeTurnContext {
+	budgetTurn?: number;
+	defaultReplyLimit?: number;
 	active: boolean;
 	systemPrompt: string;
 	historyMessages: any[];
@@ -19,8 +21,8 @@ interface BridgeTurnContext {
 	hasRecall: boolean;
 	hasPresetTools: boolean;
 	providerParams?: {
-        reasoningEffort?: string;
-        thinkingConfig?: Record<string, unknown>;
+		reasoningEffort?: string;
+		thinkingConfig?: Record<string, unknown>;
 		temperature?: number;
 		top_p?: number;
 		top_k?: number;
@@ -79,9 +81,9 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 		];
 		for (const skill of skills) {
 			lines.push("  <skill>");
-			lines.push("    <name>" + escapeSkillXml(skill.name) + "</name>");
-			lines.push("    <description>" + escapeSkillXml(skill.description) + "</description>");
-			lines.push("    <location>" + escapeSkillXml(skill.filePath) + "</location>");
+			lines.push("	<name>" + escapeSkillXml(skill.name) + "</name>");
+			lines.push("	<description>" + escapeSkillXml(skill.description) + "</description>");
+			lines.push("	<location>" + escapeSkillXml(skill.filePath) + "</location>");
 			lines.push("  </skill>");
 		}
 		lines.push("</available_skills>");
@@ -176,56 +178,87 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 	// 1b. Apply the active preset/settings sampling controls to the real provider
 	// request (including tool-continuation rounds). Values are resolved per turn
 	// from the tavern turn context, never cached across turns or written to Pi config.
-	pi.on("before_provider_request", async (event: any) => {
+	pi.on("before_provider_request", async (event: any, extensionCtx: any) => {
 		const payload = event?.payload;
-		if (!payload || typeof payload !== "object") return payload;
-		const ctx = cachedTurnCtx ?? (await callBridge<BridgeTurnContext>("/turn-context").catch(() => null));
-		const params = ctx?.providerParams;
-		if (!params) return payload;
-		const isNum = (v: any) => typeof v === "number" && Number.isFinite(v);
-		// Google Generative AI (Pi's google-generative-ai payload shape): sampling
-		// belongs in config with the SDK's camelCase fields; top-level Chat
-		// Completions keys are ignored during HTTP serialization.
-		if (Array.isArray(payload.contents)) {
-			let cfg = payload.config && typeof payload.config === "object" ? payload.config : null;
-			if (!cfg && payload.generationConfig && typeof payload.generationConfig === "object") cfg = payload.generationConfig;
-			if (!cfg) return payload;
-			if (params.thinkingConfig) cfg.thinkingConfig = params.thinkingConfig;
-			if (isNum(params.temperature)) cfg.temperature = params.temperature;
-			if (isNum(params.top_p)) cfg.topP = params.top_p;
-			if (isNum(params.top_k) && params.top_k > 0) cfg.topK = params.top_k;
-			if (isNum(params.frequency_penalty)) cfg.frequencyPenalty = params.frequency_penalty;
-			if (isNum(params.presence_penalty)) cfg.presencePenalty = params.presence_penalty;
-			if (isNum(params.max_tokens) && params.max_tokens > 0) cfg.maxOutputTokens = params.max_tokens;
-			if (Array.isArray(params.stop) && params.stop.length > 0) cfg.stopSequences = params.stop.slice();
-			if (isNum(params.seed) && params.seed >= 0) cfg.seed = params.seed;
+		if (!payload || typeof payload !== "object") {
+			extensionCtx.abort();
 			return payload;
 		}
-		if (params.reasoningEffort) {
-			if (Array.isArray(payload.input) || typeof payload.input === "string") {
-				payload.reasoning = { ...payload.reasoning, effort: params.reasoningEffort };
-			} else if (Array.isArray(payload.messages)) {
-				payload.reasoning_effort = params.reasoningEffort;
+		const ctx = cachedTurnCtx ?? (await callBridge<BridgeTurnContext>("/turn-context").catch(() => null));
+		if (!ctx?.active) {
+			extensionCtx.abort();
+			return payload;
+		}
+		const params = ctx.providerParams;
+		try {
+			if (!params) return payload;
+			const isNum = (v: any) => typeof v === "number" && Number.isFinite(v);
+			// Google Generative AI (Pi's google-generative-ai payload shape): sampling
+			// belongs in config with the SDK's camelCase fields; top-level Chat
+			// Completions keys are ignored during HTTP serialization.
+			if (Array.isArray(payload.contents)) {
+				let cfg = payload.config && typeof payload.config === "object" ? payload.config : null;
+				if (!cfg && payload.generationConfig && typeof payload.generationConfig === "object") cfg = payload.generationConfig;
+				if (!cfg) return payload;
+				if (params.thinkingConfig) cfg.thinkingConfig = params.thinkingConfig;
+				if (isNum(params.temperature)) cfg.temperature = params.temperature;
+				if (isNum(params.top_p)) cfg.topP = params.top_p;
+				if (isNum(params.top_k) && params.top_k > 0) cfg.topK = params.top_k;
+				if (isNum(params.frequency_penalty)) cfg.frequencyPenalty = params.frequency_penalty;
+				if (isNum(params.presence_penalty)) cfg.presencePenalty = params.presence_penalty;
+				if (isNum(params.max_tokens) && params.max_tokens > 0) cfg.maxOutputTokens = params.max_tokens;
+				if (Array.isArray(params.stop) && params.stop.length > 0) cfg.stopSequences = params.stop.slice();
+				if (isNum(params.seed) && params.seed >= 0) cfg.seed = params.seed;
+				return payload;
+			}
+			if (params.reasoningEffort) {
+				if (Array.isArray(payload.input) || typeof payload.input === "string") {
+					payload.reasoning = { ...payload.reasoning, effort: params.reasoningEffort };
+				} else if (Array.isArray(payload.messages)) {
+					payload.reasoning_effort = params.reasoningEffort;
+				}
+			}
+			if (isNum(params.temperature)) payload.temperature = params.temperature;
+			if (isNum(params.top_p)) payload.top_p = params.top_p;
+			if (isNum(params.frequency_penalty)) payload.frequency_penalty = params.frequency_penalty;
+			if (isNum(params.presence_penalty)) payload.presence_penalty = params.presence_penalty;
+			if (isNum(params.max_tokens) && params.max_tokens > 0) {
+				if (Array.isArray(payload.input) || "max_output_tokens" in payload) {
+					delete payload.max_tokens;
+					delete payload.max_completion_tokens;
+					payload.max_output_tokens = params.max_tokens;
+				} else {
+					delete payload.max_completion_tokens;
+					delete payload.max_output_tokens;
+					payload.max_tokens = params.max_tokens;
+				}
+			}
+			if (Array.isArray(params.stop) && params.stop.length > 0) payload.stop = params.stop.slice();
+			if (isNum(params.seed) && params.seed >= 0) payload.seed = params.seed;
+			return payload;
+		} finally {
+			// Pi catches extension errors. Abort explicitly if the host refuses
+			// the final payload or the authenticated check cannot complete.
+			if (ctx?.budgetTurn) {
+				let allowed = false;
+				try {
+					const limit = ctx.defaultReplyLimit;
+					if (limit && limit > 0) {
+						for (const [obj, key] of [[payload, "max_completion_tokens"], [payload, "max_output_tokens"], [payload, "max_tokens"], [payload.config, "maxOutputTokens"], [payload.generationConfig, "maxOutputTokens"]]) {
+							if (obj && Number.isSafeInteger(obj[key]) && obj[key] >= limit) obj[key] = Math.floor(limit / 4);
+						}
+					}
+					const reply = payload.max_completion_tokens ?? payload.max_output_tokens ?? payload.max_tokens ?? payload.config?.maxOutputTokens ?? payload.generationConfig?.maxOutputTokens;
+					const result = await callBridge<{allow: boolean}>("/budget", {
+						turn: ctx.budgetTurn, bytes: Buffer.byteLength(JSON.stringify(payload), "utf8"),
+						reply: Number.isSafeInteger(reply) && reply > 0 ? reply : 0, tools: !!payload.tools?.length,
+					});
+					allowed = result?.allow === true;
+				} finally {
+					if (!allowed) extensionCtx.abort();
+				}
 			}
 		}
-		if (isNum(params.temperature)) payload.temperature = params.temperature;
-		if (isNum(params.top_p)) payload.top_p = params.top_p;
-		if (isNum(params.frequency_penalty)) payload.frequency_penalty = params.frequency_penalty;
-		if (isNum(params.presence_penalty)) payload.presence_penalty = params.presence_penalty;
-		if (isNum(params.max_tokens) && params.max_tokens > 0) {
-			if (Array.isArray(payload.input) || "max_output_tokens" in payload) {
-				delete payload.max_tokens;
-				delete payload.max_completion_tokens;
-				payload.max_output_tokens = params.max_tokens;
-			} else {
-				delete payload.max_completion_tokens;
-				delete payload.max_output_tokens;
-				payload.max_tokens = params.max_tokens;
-			}
-		}
-		if (Array.isArray(params.stop) && params.stop.length > 0) payload.stop = params.stop.slice();
-		if (isNum(params.seed) && params.seed >= 0) payload.seed = params.seed;
-		return payload;
 	});
 
 	// 2. Prepend authoritative Pi-Tavern turn/swipe history and append dynamic tail

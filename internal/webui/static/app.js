@@ -3099,7 +3099,7 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
                   } catch (_) {}
                 })();
               }
-            } else if (ev.type === 'tool_trace') {
+            } else if (ev.type === 'tool_trace' || ev.type === 'context_budget') {
               ensureAssistantRow();
               traceSlot.append(makeTraceNode(ev.toolTitle || ev.toolName, ev.toolDetail || ''));
               messageVirtual.updateExtent();

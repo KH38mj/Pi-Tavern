@@ -709,7 +709,7 @@ func validContextWindow(window int) bool {
 
 // settingsBudgetScope is the generation scope that owns a context budget authorization.
 type settingsBudgetScope struct {
-	model, endpoint, protocol, runtimeMode, runtimeSource string
+	model, endpoint, protocol, runtimeMode, runtimeSource, modelsSource string
 }
 
 func budgetScopeOf(cfg AppSettings) settingsBudgetScope {
@@ -719,6 +719,7 @@ func budgetScopeOf(cfg AppSettings) settingsBudgetScope {
 		protocol:      NormalizeCredentialProtocol(cfg.ProviderType),
 		runtimeMode:   cfg.RuntimeMode,
 		runtimeSource: cfg.RuntimeSource,
+		modelsSource:  cfg.ModelsSource,
 	}
 }
 

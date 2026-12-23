@@ -19,6 +19,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/pi-tavern/pi-tavern/internal/contextbudget"
 )
 
 // HistoryMsg matches Pi's AgentMessage wire format for user/assistant history injection.
@@ -179,15 +181,18 @@ func NewToolResultHistoryMsg(callID, toolName, text string, isError bool, tsMill
 }
 
 type TurnContext struct {
-	Active          bool            `json:"active"`
-	SystemPrompt    string          `json:"systemPrompt"`
-	HistoryMessages []HistoryMsg    `json:"historyMessages"`
-	TailContext     string          `json:"tailContext"`
-	HasCardLore     bool            `json:"hasCardLore"`
-	HasMVU          bool            `json:"hasMVU"`
-	HasRecall       bool            `json:"hasRecall"`
-	HasPresetTools  bool            `json:"hasPresetTools"`
-	ProviderParams  *ProviderParams `json:"providerParams,omitempty"`
+	DefaultReplyLimit int    `json:"defaultReplyLimit,omitempty"`
+	BudgetTurn        uint64 `json:"budgetTurn,omitempty"`
+	window            int
+	Active            bool            `json:"active"`
+	SystemPrompt      string          `json:"systemPrompt"`
+	HistoryMessages   []HistoryMsg    `json:"historyMessages"`
+	TailContext       string          `json:"tailContext"`
+	HasCardLore       bool            `json:"hasCardLore"`
+	HasMVU            bool            `json:"hasMVU"`
+	HasRecall         bool            `json:"hasRecall"`
+	HasPresetTools    bool            `json:"hasPresetTools"`
+	ProviderParams    *ProviderParams `json:"providerParams,omitempty"`
 }
 
 type ToolHandlers struct {
@@ -305,6 +310,8 @@ type ExtensionUIResponse struct {
 }
 
 type TurnRequest struct {
+	ContextWindow    int
+	OnEstimate       func(contextbudget.Estimate)
 	Model            string
 	ThinkingLevel    string
 	UserMessage      string
@@ -378,16 +385,18 @@ type rpcResponse struct {
 }
 
 type runStreamState struct {
-	mu               sync.Mutex
-	currentMsgText   strings.Builder
-	finalAssistant   string
-	thinkingBuf      strings.Builder
-	promptTokens     int
-	cachedTokens     int
-	completionTokens int
-	errMsg           string
-	recoveryArmed    bool
-	recoveryReady    bool
+	estimates           []contextbudget.Estimate
+	started, overBudget bool
+	mu                  sync.Mutex
+	currentMsgText      strings.Builder
+	finalAssistant      string
+	thinkingBuf         strings.Builder
+	promptTokens        int
+	cachedTokens        int
+	completionTokens    int
+	errMsg              string
+	recoveryArmed       bool
+	recoveryReady       bool
 }
 
 func NewClient(dataDir string) (*Client, error) {
@@ -469,6 +478,32 @@ func (c *Client) startBridgeHTTP() error {
 		_ = json.NewEncoder(w).Encode(tc)
 	}))
 
+	// Only byte counts cross this gate, never the provider payload itself.
+	mux.HandleFunc("/budget", authWrap(func(w http.ResponseWriter, r *http.Request) {
+		var v struct {
+			Turn  uint64
+			Bytes int
+			Reply int
+			Tools bool
+		}
+		if r.Method != "POST" || json.NewDecoder(http.MaxBytesReader(w, r.Body, 512)).Decode(&v) != nil || v.Bytes <= 0 || v.Bytes > 1<<31-1 || v.Reply < 0 {
+			http.Error(w, "invalid", 400)
+			return
+		}
+		c.turnMu.RLock()
+		defer c.turnMu.RUnlock()
+		if v.Turn == 0 || v.Turn != c.activeTurn.BudgetTurn || !c.streamActive {
+			http.Error(w, "stale", 409)
+			return
+		}
+		est := contextbudget.Measure(c.activeTurn.window, v.Bytes, v.Reply, v.Tools)
+		st := c.streamState
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		st.estimates = append(st.estimates, est)
+		st.overBudget = st.overBudget || est.Exceeded()
+		_ = json.NewEncoder(w).Encode(map[string]bool{"allow": !st.overBudget})
+	}))
 	// Pre-execution approval gate for every Pi tool call (native MCP, skills,
 	// host tools and proxy tools). Revocation is sticky for the turn snapshot.
 	mux.HandleFunc("/tool/approval", authWrap(func(w http.ResponseWriter, _ *http.Request) {
@@ -1240,6 +1275,7 @@ func (c *Client) dispatchLine(raw []byte) {
 		case "text_delta":
 			if ev.AssistantMessageEvent.Delta != "" {
 				st.mu.Lock()
+				st.started = true
 				st.currentMsgText.WriteString(ev.AssistantMessageEvent.Delta)
 				st.mu.Unlock()
 				if cb.OnTextDelta != nil {
@@ -1249,6 +1285,7 @@ func (c *Client) dispatchLine(raw []byte) {
 		case "thinking_delta":
 			if ev.AssistantMessageEvent.Delta != "" {
 				st.mu.Lock()
+				st.started = true
 				st.thinkingBuf.WriteString(ev.AssistantMessageEvent.Delta)
 				st.mu.Unlock()
 				if cb.OnThinkingDelta != nil {
@@ -1347,6 +1384,9 @@ func (c *Client) dispatchLine(raw []byte) {
 					default:
 						msg = fmt.Sprintf("pi assistant stopped unexpectedly (stopReason=%s)", stopReason)
 					}
+					if hasToolCalls || txt != "" {
+						st.started = true
+					}
 					st.errMsg = msg
 					st.recoveryArmed = hasToolCalls
 					st.recoveryReady = false
@@ -1367,6 +1407,9 @@ func (c *Client) dispatchLine(raw []byte) {
 		}
 
 	case "tool_execution_start":
+		st.mu.Lock()
+		st.started = true
+		st.mu.Unlock()
 		var ev struct {
 			ToolCallID string         `json:"toolCallId"`
 			ToolName   string         `json:"toolName"`
@@ -1765,13 +1808,26 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 			activeModel = resolved
 		}
 	}
+	// Tavern owns retry and history for its isolated runtime. Never change
+	// persistent settings of an external Pi installation.
+	src, err := c.resolveSource()
+	if err != nil {
+		return TurnResult{}, err
+	}
+	if src.Isolated {
+		for _, command := range []string{"set_auto_compaction", "set_auto_retry"} {
+			resp, err := c.sendCmd(ctx, map[string]any{"type": command, "enabled": false})
+			if err != nil {
+				return TurnResult{}, err
+			}
+			if !resp.Success {
+				return TurnResult{}, fmt.Errorf("Pi rejected %s", command)
+			}
+		}
+	}
 	// 3. Bind controls to this turn only. Never inject parameters into external Pi.
 	providerParams := req.ProviderParams
 	if providerParams != nil || req.ThinkingLevel != "" {
-		src, err := c.resolveSource()
-		if err != nil {
-			return TurnResult{}, err
-		}
 		if !src.Isolated {
 			providerParams = nil
 		}
@@ -1803,6 +1859,14 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 		HasRecall:       req.HasRecall,
 		HasPresetTools:  req.HasPresetTools,
 		ProviderParams:  providerParams,
+	}
+	if src.Isolated && req.ContextWindow > 0 && (providerParams == nil || providerParams.MaxTokens == nil) {
+		// Pi may set a 16K output default even for an explicitly smaller window.
+		c.activeTurn.DefaultReplyLimit = req.ContextWindow
+	}
+	if src.Isolated || req.ContextWindow > 0 {
+		c.activeTurn.BudgetTurn = turnGen
+		c.activeTurn.window = req.ContextWindow
 	}
 	c.activeApproval = req.ResourceApproval
 	c.activeTools = req.Handlers
@@ -1889,7 +1953,27 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 		return TurnResult{}, ctx.Err()
 	}
 
-	return finalizeRunResult(st, activeModel)
+	result, failure := finalizeRunResult(st, activeModel)
+	st.mu.Lock()
+	estimates := append([]contextbudget.Estimate(nil), st.estimates...)
+	blocked := st.overBudget
+	safe := !st.started && st.currentMsgText.Len() == 0 && st.finalAssistant == "" && st.thinkingBuf.Len() == 0 && len(estimates) == 1 && src.Isolated
+	st.mu.Unlock()
+	if req.OnEstimate != nil {
+		for _, est := range estimates {
+			req.OnEstimate(est)
+		}
+	}
+	if blocked {
+		if safe {
+			return result, contextbudget.ErrLocal
+		}
+		return result, errors.New(contextbudget.ErrLocal.Error())
+	}
+	if safe && failure != nil && piContextOverflow(failure.Error()) {
+		return result, contextbudget.ErrProvider
+	}
+	return result, failure
 }
 
 func finalizeRunResult(st *runStreamState, activeModel string) (TurnResult, error) {
@@ -1911,4 +1995,18 @@ func finalizeRunResult(st *runStreamState, activeModel string) (TurnResult, erro
 		return res, errors.New(errMsg)
 	}
 	return res, nil
+}
+
+// Only the explicit provider diagnostic is eligible for a paid retry.
+func piContextOverflow(message string) bool {
+	s := strings.TrimSpace(message)
+	status, raw, ok := strings.Cut(s, ": ")
+	if !ok || (status != "400" && status != "413" && status != "422") {
+		return false
+	}
+	var diag struct {
+		Code string
+		Type string
+	}
+	return json.Unmarshal([]byte(raw), &diag) == nil && (diag.Code == "context_length_exceeded" || diag.Type == "context_length_exceeded")
 }

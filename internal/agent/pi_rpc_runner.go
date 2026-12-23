@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
+	"github.com/pi-tavern/pi-tavern/internal/contextbudget"
 	"github.com/pi-tavern/pi-tavern/internal/gateway"
 	"github.com/pi-tavern/pi-tavern/internal/pirpc"
 	"github.com/pi-tavern/pi-tavern/internal/store"
@@ -338,6 +339,11 @@ func (e *Engine) runTurnViaPiRPC(
 		OnRecallHistoryCall: handleRecallHistory,
 	}
 	res, err := e.piClient.RunTurn(ctx, pirpc.TurnRequest{
+		ContextWindow: cfg.ContextWindow, OnEstimate: func(est contextbudget.Estimate) {
+			if report, ok := ctx.Value(estimateKey{}).(func(contextbudget.Estimate)); ok {
+				report(est)
+			}
+		},
 		Model:            model,
 		ThinkingLevel:    cfg.ThinkingLevel,
 		UserMessage:      userPrompt,
