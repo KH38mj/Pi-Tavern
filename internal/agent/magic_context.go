@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
@@ -181,11 +182,116 @@ func cleanHTMLForRollup(s string) string {
 	return strings.TrimSpace(s)
 }
 
-// RollupSessionChapter condenses the next unarchived slice of turns into a frozen SessionChapter.
-// When forceManual is false, it triggers only when unarchived turns >= HotWindowTurns + RollupChunkTurns.
-// When forceManual is true, it archives up to RollupChunkTurns from the oldest unarchived floors (keeping at least 2 live turns).
+// RollupSessionChapter condenses the earliest uncovered slice of turns into a
+// frozen SessionChapter. Selection starts at the earliest true gap (a floor
+// range no existing chapter covers) or the live tail, so refilling after a
+// chapter is deleted or invalidated never overlaps later complete chapters or
+// disabled chapters.
+// When forceManual is false, it triggers only when unarchived turns
+// (gaps plus tail) >= HotWindowTurns + RollupChunkTurns and keeps the hot
+// window verbatim.
+// When forceManual is true, it requires at least 3 unarchived floors and
+// archives up to RollupChunkTurns while keeping at least 2 live turns.
 func (e *Engine) RollupSessionChapter(ctx context.Context, sessionID string, forceManual bool) (*store.SessionChapter, error) {
 	return e.rollupSessionChapterLimited(ctx, sessionID, forceManual, 0)
+}
+
+// chapterRollupPlan is the 1-based inclusive floor slice chosen for archiving.
+type chapterRollupPlan struct {
+	StartFloor int
+	EndFloor   int
+}
+
+// validateRollupChapters sorts existing chapters by floor and fails closed on
+// invalid ranges, overlaps, out-of-range floors, or turn-ID misalignment so
+// gap filling never overwrites or guesses history.
+func validateRollupChapters(allTurns []store.Turn, chapters []store.SessionChapter) ([]store.SessionChapter, error) {
+	sorted := make([]store.SessionChapter, len(chapters))
+	copy(sorted, chapters)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		if sorted[i].StartFloor != sorted[j].StartFloor {
+			return sorted[i].StartFloor < sorted[j].StartFloor
+		}
+		if sorted[i].ChapterIndex != sorted[j].ChapterIndex {
+			return sorted[i].ChapterIndex < sorted[j].ChapterIndex
+		}
+		return sorted[i].ID < sorted[j].ID
+	})
+	prevEnd := 0
+	for _, c := range sorted {
+		if c.StartFloor < 1 || c.EndFloor < c.StartFloor {
+			return nil, fmt.Errorf("章节范围无效（第 %d 章 #%d~#%d 楼），已中止归档", c.ChapterIndex, c.StartFloor, c.EndFloor)
+		}
+		if c.StartFloor <= prevEnd {
+			return nil, fmt.Errorf("章节范围重叠（第 %d 章与前章重叠于 #%d 楼），已中止归档", c.ChapterIndex, c.StartFloor)
+		}
+		if c.EndFloor > len(allTurns) {
+			return nil, fmt.Errorf("章节超出当前楼层（第 %d 章结束于 #%d 楼，仅有 %d 楼），已中止归档", c.ChapterIndex, c.EndFloor, len(allTurns))
+		}
+		if c.StartTurnID > 0 && allTurns[c.StartFloor-1].ID != c.StartTurnID {
+			return nil, fmt.Errorf("章节起始楼错位（第 %d 章 #%d 楼），已中止归档", c.ChapterIndex, c.StartFloor)
+		}
+		if c.EndTurnID > 0 && allTurns[c.EndFloor-1].ID != c.EndTurnID {
+			return nil, fmt.Errorf("章节结束楼错位（第 %d 章 #%d 楼），已中止归档", c.ChapterIndex, c.EndFloor)
+		}
+		prevEnd = c.EndFloor
+	}
+	return sorted, nil
+}
+
+// planChapterRollup chooses the earliest uncovered floor slice in windowTurns.
+// Existing chapters (including disabled ones) own their floor ranges; a slice
+// never crosses into a later chapter and respects the hot-window reserve.
+func planChapterRollup(allTurns, windowTurns []store.Turn, chapters []store.SessionChapter, forceManual bool, hotWin, chunkSize int) (chapterRollupPlan, bool, error) {
+	sorted, err := validateRollupChapters(allTurns, chapters)
+	if err != nil {
+		return chapterRollupPlan{}, false, err
+	}
+	total := len(windowTurns)
+	covered := 0
+	cursor := 1
+	gapStart, gapEnd := 0, 0
+	for _, c := range sorted {
+		if c.StartFloor > total {
+			break
+		}
+		if c.EndFloor > total {
+			return chapterRollupPlan{}, false, fmt.Errorf("章节跨越归档窗口边界（第 %d 章 #%d~#%d 楼，窗口 %d 楼），已中止归档", c.ChapterIndex, c.StartFloor, c.EndFloor, total)
+		}
+		covered += c.EndFloor - c.StartFloor + 1
+		if gapStart == 0 && c.StartFloor > cursor {
+			gapStart, gapEnd = cursor, c.StartFloor-1
+		}
+		if c.EndFloor+1 > cursor {
+			cursor = c.EndFloor + 1
+		}
+	}
+	if gapStart == 0 {
+		if cursor > total {
+			return chapterRollupPlan{}, false, nil
+		}
+		gapStart, gapEnd = cursor, total
+	}
+	unarchived := total - covered
+	if !forceManual {
+		if unarchived < hotWin+chunkSize {
+			return chapterRollupPlan{}, false, nil
+		}
+	} else if unarchived < 3 {
+		return chapterRollupPlan{}, false, errors.New("未归档的新楼层不足 3 楼，暂时无需提炼新章节")
+	}
+	maxEnd := total - 2 // manual rollup always leaves the newest two floors live
+	if !forceManual {
+		maxEnd = total - hotWin
+	}
+	if gapEnd > maxEnd {
+		gapEnd = maxEnd
+	}
+	if gapEnd < gapStart {
+		return chapterRollupPlan{}, false, nil
+	}
+	sliceLen := min(chunkSize, gapEnd-gapStart+1)
+	return chapterRollupPlan{StartFloor: gapStart, EndFloor: gapStart + sliceLen - 1}, true, nil
 }
 
 func (e *Engine) rollupSessionChapterLimited(ctx context.Context, sessionID string, forceManual bool, maxTurns int) (*store.SessionChapter, error) {
@@ -201,10 +307,11 @@ func (e *Engine) rollupSessionChapterLimited(ctx context.Context, sessionID stri
 		return nil, nil
 	}
 
-	turns, err := e.store.ListTurns(ctx, sessionID)
+	allTurns, err := e.store.ListTurns(ctx, sessionID)
 	if err != nil {
 		return nil, err
 	}
+	turns := allTurns
 	if maxTurns > 0 && len(turns) > maxTurns {
 		turns = turns[:maxTurns]
 	}
@@ -213,42 +320,18 @@ func (e *Engine) rollupSessionChapterLimited(ctx context.Context, sessionID stri
 		return nil, err
 	}
 
-	prevEndFloor := 0
-	for _, c := range chapters {
-		if c.EndFloor > prevEndFloor {
-			prevEndFloor = c.EndFloor
-		}
-	}
-	unarchived := len(turns) - prevEndFloor
 	hotWin := max(6, cfg.HotWindowTurns)
 	chunkSize := max(4, cfg.RollupChunkTurns)
-
-	var sliceCount int
-	if !forceManual {
-		if unarchived < hotWin+chunkSize {
-			return nil, nil
-		}
-		sliceCount = chunkSize
-	} else {
-		if unarchived < 3 {
-			return nil, errors.New("未归档的新楼层不足 3 楼，暂时无需提炼新章节")
-		}
-		// Keep at least the newest 2 floors live in the hot window on manual rollup
-		avail := unarchived - 2
-		if avail < 1 {
-			avail = unarchived
-		}
-		sliceCount = min(chunkSize, avail)
+	plan, ok, err := planChapterRollup(allTurns, turns, chapters, forceManual, hotWin, chunkSize)
+	if err != nil {
+		return nil, err
 	}
-
-	startIdx := prevEndFloor
-	endIdx := startIdx + sliceCount // exclusive 0-based index
-	if endIdx > len(turns) {
-		endIdx = len(turns)
+	if !ok {
+		return nil, nil
 	}
-	targetTurns := turns[startIdx:endIdx]
-	startFloor := startIdx + 1
-	endFloor := endIdx
+	startFloor := plan.StartFloor
+	endFloor := plan.EndFloor
+	targetTurns := turns[startFloor-1 : endFloor]
 	// Freeze the generation-time source slice and old chapter list without
 	// holding store locks across the model call; CommitChapterRollup verifies
 	// them atomically before publishing the chapter and tail memories.
