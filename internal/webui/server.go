@@ -1201,7 +1201,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		cfg, _ := st.GetSettings(r.Context(), false)
 		coldCut := 0
 		if cfg.MagicContextEnabled {
-			coldCut = store.ComputeColdCutIndex(len(turns), chapters, cfg.HotWindowTurns)
+			_, coldCut = store.SelectChapterPrefix(turns, chapters)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"chapters":    chapters,
@@ -1284,12 +1284,18 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			return
 		}
 		chapters, _ := st.ListSessionChapters(r.Context(), req.SessionID)
-		coldCut := store.ComputeColdCutIndex(len(turns), chapters, 0)
-		if coldCut <= 0 {
-			// Allow testing BM25 retrieval across all turns even before first chapter freeze!
-			coldCut = len(turns)
+		cfg, _ := st.GetSettings(r.Context(), false)
+		coldCut := 0
+		if cfg.MagicContextEnabled {
+			_, coldCut = store.SelectChapterPrefix(turns, chapters)
 		}
-		hits := store.SearchColdTurns(turns, coldCut, req.Query, 3)
+		searchLimit := coldCut
+		if searchLimit <= 0 {
+			// Allow testing BM25 retrieval across all turns before the first chapter freeze;
+			// coldCutIdx still reports the real injected prefix (0).
+			searchLimit = len(turns)
+		}
+		hits := store.SearchColdTurns(turns, searchLimit, req.Query, 3)
 		writeJSON(w, http.StatusOK, map[string]any{"hits": hits, "coldCutIdx": coldCut})
 	})
 

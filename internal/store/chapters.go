@@ -304,36 +304,70 @@ func (s *Store) reindexSQLiteChapters(ctx context.Context, sessionID string) err
 	return nil
 }
 
-// ComputeColdCutIndex returns how many leading turns (0..N) are covered by pinned chapters
-// while guaranteeing at least minHotTurns remain in the live unarchived window.
+// chapterHotFloorReserve is the number of newest floors that must always stay
+// verbatim in the hot window; a chapter covering them is never injected.
+const chapterHotFloorReserve = 2
+
+// ComputeColdCutIndex returns how many leading turns (0..N) are covered by a
+// contiguous pinned chapter prefix that starts at floor 1 without gaps or
+// overlap and keeps at least the newest two floors hot. The legacy minHotTurns
+// argument is intentionally ignored: manual rollup may leave fewer than the
+// configured hot window live, but never fewer than two floors.
 func ComputeColdCutIndex(totalTurns int, chapters []SessionChapter, minHotTurns int) int {
-	if totalTurns <= 0 || len(chapters) == 0 {
-		return 0
+	_, cut := selectChapterPrefix(nil, totalTurns, chapters)
+	return cut
+}
+
+// SelectChapterPrefix returns the contiguous injectable chapter prefix that may
+// replace raw turns [0:cutIndex). Every chapter must be pinned (enabled), carry
+// a non-empty summary, start at floor 1, chain without gaps, overlap, or
+// misalignment, and match the actual turn IDs at both endpoints. The newest two
+// floors always remain hot, so callers either inject complete chapters that
+// replace their raw turns or fall back to raw history at any discontinuity.
+func SelectChapterPrefix(turns []Turn, chapters []SessionChapter) ([]SessionChapter, int) {
+	return selectChapterPrefix(turns, len(turns), chapters)
+}
+
+func selectChapterPrefix(turns []Turn, totalTurns int, chapters []SessionChapter) ([]SessionChapter, int) {
+	if totalTurns <= chapterHotFloorReserve || len(chapters) == 0 {
+		return nil, 0
 	}
-	maxCoveredFloor := 0
-	for _, c := range chapters {
-		if !c.Pinned {
-			continue
+	sorted := make([]SessionChapter, len(chapters))
+	copy(sorted, chapters)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		if sorted[i].StartFloor != sorted[j].StartFloor {
+			return sorted[i].StartFloor < sorted[j].StartFloor
 		}
-		if c.EndFloor > maxCoveredFloor {
-			maxCoveredFloor = c.EndFloor
+		if sorted[i].ChapterIndex != sorted[j].ChapterIndex {
+			return sorted[i].ChapterIndex < sorted[j].ChapterIndex
 		}
-	}
-	if maxCoveredFloor <= 0 {
-		return 0
-	}
-	if minHotTurns > 0 && totalTurns-maxCoveredFloor < minHotTurns {
-		// Never starve the hot window below minHotTurns unless user explicitly rolled up more
-		// Wait: if user explicitly rolled up up to EndFloor, respect EndFloor as long as at least 2 turns remain,
-		// so manual "立即归档" works even on short 8-turn sessions!
-		if maxCoveredFloor >= totalTurns {
-			maxCoveredFloor = max(0, totalTurns-2)
+		return sorted[i].ID < sorted[j].ID
+	})
+	maxUsableFloor := totalTurns - chapterHotFloorReserve
+	expectedStart := 1
+	var usable []SessionChapter
+	for _, c := range sorted {
+		if !c.Pinned || strings.TrimSpace(c.Summary) == "" {
+			break
 		}
+		if c.StartFloor != expectedStart || c.EndFloor < c.StartFloor || c.EndFloor > maxUsableFloor {
+			break
+		}
+		if turns != nil {
+			if c.StartTurnID <= 0 || c.EndTurnID <= 0 {
+				break
+			}
+			if turns[c.StartFloor-1].ID != c.StartTurnID || turns[c.EndFloor-1].ID != c.EndTurnID {
+				break
+			}
+		}
+		usable = append(usable, c)
+		expectedStart = c.EndFloor + 1
 	}
-	if maxCoveredFloor > totalTurns {
-		maxCoveredFloor = totalTurns
+	if len(usable) == 0 {
+		return nil, 0
 	}
-	return maxCoveredFloor
+	return usable, usable[len(usable)-1].EndFloor
 }
 
 // SearchColdTurns performs sub-millisecond pure-Go BM25 retrieval (CJK character bigrams + ASCII words)

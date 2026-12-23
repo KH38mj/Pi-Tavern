@@ -516,13 +516,14 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, mode
 	}
 
 	var (
-		chapters   []store.SessionChapter
-		coldCutIdx int
-		hasMVU     = CardHasMVU(parsedCard, varsMap)
+		chapters         []store.SessionChapter
+		injectedChapters []store.SessionChapter
+		coldCutIdx       int
+		hasMVU           = CardHasMVU(parsedCard, varsMap)
 	)
 	if cfg.MagicContextEnabled {
 		chapters, _ = e.store.ListSessionChapters(ctx, sessionID)
-		coldCutIdx = store.ComputeColdCutIndex(len(promptTurns), chapters, cfg.HotWindowTurns)
+		injectedChapters, coldCutIdx = store.SelectChapterPrefix(promptTurns, chapters)
 	}
 
 	var sysPrompt string
@@ -534,7 +535,7 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, mode
 			sysPrompt += "\n\n<session_scratch_note>\n" + strings.TrimSpace(macros.SubstituteParams(extra, macroEnv)) + "\n</session_scratch_note>"
 		}
 	}
-	if frozenBlock := FormatFrozenChaptersPrefix(chapters, hasMVU); frozenBlock != "" {
+	if frozenBlock := FormatFrozenChaptersPrefix(injectedChapters, hasMVU); frozenBlock != "" {
 		sysPrompt += "\n\n" + frozenBlock
 	}
 	if cfg.EnableZhuyinCodec {
