@@ -1,6 +1,7 @@
 package store
 
 import (
+	"sort"
 	"strings"
 )
 
@@ -52,6 +53,7 @@ type memoryQueryPlan struct {
 func planMemoryQuery(query string) memoryQueryPlan {
 	normalized := strings.ToLower(strings.TrimSpace(query))
 	plan := memoryQueryPlan{normalized: normalized}
+	seenTerms, seenPairs, seenPhrases := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	var latin strings.Builder
 	var cjk []rune
 	flushLatin := func() {
@@ -60,27 +62,23 @@ func planMemoryQuery(query string) memoryQueryPlan {
 		if len(tok) < 2 || memoryEnglishStopwords[tok] {
 			return
 		}
-		for _, existing := range plan.latinTerms {
-			if existing == tok {
-				return
-			}
+		if seenTerms[tok] {
+			return
 		}
+		seenTerms[tok] = true
 		plan.latinTerms = append(plan.latinTerms, tok)
 	}
 	flushCJK := func() {
 		if len(cjk) >= 2 {
 			phrase := string(cjk)
-			plan.cjkPhrases = append(plan.cjkPhrases, phrase)
+			if !seenPhrases[phrase] {
+				plan.cjkPhrases = append(plan.cjkPhrases, phrase)
+				seenPhrases[phrase] = true
+			}
 			for i := 0; i+1 < len(cjk); i++ {
 				bg := string(cjk[i : i+2])
-				seen := false
-				for _, existing := range plan.cjkBigrams {
-					if existing == bg {
-						seen = true
-						break
-					}
-				}
-				if !seen {
+				if !seenPairs[bg] {
+					seenPairs[bg] = true
 					plan.cjkBigrams = append(plan.cjkBigrams, bg)
 				}
 			}
@@ -131,8 +129,8 @@ func containsWholeLatinToken(content, token string) bool {
 		}
 		abs := start + idx
 		end := abs + len(token)
-		beforeOK := abs == 0 || !isLatinWordByte(content[abs-1])
-		afterOK := end >= len(content) || !isLatinWordByte(content[end])
+		beforeOK := !isLatinWordByte(token[0]) || abs == 0 || !isLatinWordByte(content[abs-1])
+		afterOK := !isLatinWordByte(token[len(token)-1]) || end >= len(content) || !isLatinWordByte(content[end])
 		if beforeOK && afterOK {
 			return true
 		}
@@ -150,9 +148,8 @@ func rankMemoryCandidates(all []MemoryItem, query string, limit int) []MemoryIte
 		return []MemoryItem{}
 	}
 	type scored struct {
-		item   MemoryItem
-		score  int
-		reason string
+		item  MemoryItem
+		score int
 	}
 	ranked := make([]scored, 0)
 	for _, m := range all {
@@ -163,7 +160,7 @@ func rankMemoryCandidates(all []MemoryItem, query string, limit int) []MemoryIte
 		matchedTerm := false
 		matchedBigram := false
 		matchedCategory := false
-		if plan.hasCJK && plan.normalized != "" && strings.Contains(content, plan.normalized) {
+		if plan.hasCJK && plan.normalized != "" && containsWholeLatinToken(content, plan.normalized) {
 			lexical += 12
 			matchedPhrase = true
 		}
@@ -210,22 +207,18 @@ func rankMemoryCandidates(all []MemoryItem, query string, limit int) []MemoryIte
 		if imp <= 0 {
 			imp = 50
 		}
-		final += imp / 25
+		final += min(imp, 100) / 25
 		if m.Confidence > 0 {
-			final += int(m.Confidence * 2)
+			final += int(min(m.Confidence, 1) * 2)
 		}
 		ranked = append(ranked, scored{item: m, score: final})
 	}
-	// Stable insertion sort: higher score first, newer memory id wins ties.
-	for i := 1; i < len(ranked); i++ {
-		for j := i; j > 0; j-- {
-			if ranked[j].score > ranked[j-1].score || (ranked[j].score == ranked[j-1].score && ranked[j].item.ID > ranked[j-1].item.ID) {
-				ranked[j], ranked[j-1] = ranked[j-1], ranked[j]
-			} else {
-				break
-			}
+	sort.Slice(ranked, func(i, j int) bool {
+		if ranked[i].score == ranked[j].score {
+			return ranked[i].item.ID > ranked[j].item.ID
 		}
-	}
+		return ranked[i].score > ranked[j].score
+	})
 	if limit > 0 && len(ranked) > limit {
 		ranked = ranked[:limit]
 	}

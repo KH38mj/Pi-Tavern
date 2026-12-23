@@ -1904,7 +1904,7 @@
           "in": "query",
           "type": "string",
           "required": false,
-          "description": "全文检索关键词，空则列可见记忆"
+          "description": "英文整词或中文短语检索，允许零结果；命中条目可带 matchReason（phrase/term/cjk_bigram/category），空查询列可见记忆"
         },
         {
           "name": "limit",

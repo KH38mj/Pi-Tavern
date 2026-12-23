@@ -195,3 +195,18 @@ func TestMemoryEmptyQueryManagementListUnchanged(t *testing.T) {
 		t.Fatalf("blank query should keep management list: %+v err=%v", items, err)
 	}
 }
+
+func TestMemoryRankAuditNegatives(t *testing.T) {
+	rows := []MemoryItem{{ID: 1, Content: "The complicated device"}, {ID: 2, Content: "A black cat waits here"}, {ID: 3, Content: "我们约定去钟楼"}, {ID: 4, Content: "我们明天去港口"}, {ID: 5, Content: "bobcat吗"}}
+	for _, q := range []string{"cat", "Is the cat here?", "cat吗"} {
+		got := rankMemoryCandidates(rows, q, 5)
+		if len(got) != 1 || got[0].ID != 2 {
+			t.Errorf("%q: unexpected recall: %v", q, got)
+		}
+	}
+	for _, q := range []string{"我们接下来该做什么", "a", "Is he here?"} {
+		if got := rankMemoryCandidates(rows, q, 5); len(got) != 0 {
+			t.Errorf("%q: wanted zero, got %v", q, got)
+		}
+	}
+}
