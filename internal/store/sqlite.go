@@ -292,6 +292,9 @@ func (s *Store) migrate() error {
 	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN confidence REAL NOT NULL DEFAULT 0.8`)
 	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN source_swipe_index INTEGER NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN active INTEGER NOT NULL DEFAULT 1`)
+	if _, err := s.db.Exec(revisionSchema); err != nil {
+		return err
+	}
 	if _, err := s.db.Exec(usageSchema); err != nil {
 		return err
 	}
@@ -1041,12 +1044,23 @@ func (s *Store) SearchMemoriesVisibleExcludingTurn(ctx context.Context, cardID, 
 }
 
 func (s *Store) searchMemories(ctx context.Context, cardID, sessionID string, excludeTurnID int64, scoped bool, query string, limit int) ([]MemoryItem, error) {
+	return searchMemoryRows(ctx, s.db, cardID, sessionID, excludeTurnID, scoped, query, limit, false)
+}
+func searchMemoryRows(ctx context.Context, db interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, cardID, sessionID string, excludeTurnID int64, scoped bool, query string, limit int, showHidden bool) ([]MemoryItem, error) {
 	if limit <= 0 {
 		limit = 10
 	}
 	query = strings.TrimSpace(query)
 	where := `m.card_id = ? AND m.active = 1`
-	args := []any{cardID}
+	if !scoped {
+		sessionID = ""
+	}
+	args := []any{sessionID, cardID}
+	if !showHidden {
+		where += " AND COALESCE(h.hidden,0)=0"
+	}
 	if scoped {
 		// source_turn_id = 0 memories are explicit card-level facts (legacy data
 		// included) and stay shared; floor-owned memories are session-scoped.
@@ -1068,9 +1082,9 @@ func (s *Store) searchMemories(ctx context.Context, cardID, sessionID string, ex
 	where += ` AND NOT EXISTS (SELECT 1 FROM memory_forgets f WHERE ` + forgetWhere + `)`
 	args = append(args, forgetArgs...)
 	if query == "" {
-		rows, err := s.db.QueryContext(ctx, `
-			SELECT m.id, m.card_id, m.category, m.content, m.source_session_id, m.source_turn_id, COALESCE(m.source_swipe_index,0), m.importance, m.confidence, m.created_at, m.updated_at, COALESCE(o.chapter_id,0), o.memory_id IS NULL AND m.source_turn_id>0
-			FROM memories m LEFT JOIN memory_origins o ON o.memory_id=m.id WHERE `+where+` ORDER BY m.id DESC LIMIT ?
+		rows, err := db.QueryContext(ctx, `
+			SELECT m.id, m.card_id, m.category, COALESCE(h.content,m.content), m.source_session_id, m.source_turn_id, COALESCE(m.source_swipe_index,0), m.importance, m.confidence, m.created_at, m.updated_at, COALESCE(o.chapter_id,0), o.memory_id IS NULL AND m.source_turn_id>0
+			FROM memories m LEFT JOIN memory_heads h ON h.session_id=? AND h.memory_id=m.id LEFT JOIN memory_origins o ON o.memory_id=m.id WHERE `+where+` ORDER BY m.id DESC LIMIT ?
 		`, append(args, limit)...)
 		if err != nil {
 			return nil, err
@@ -1088,9 +1102,9 @@ func (s *Store) searchMemories(ctx context.Context, cardID, sessionID string, ex
 	}
 	// Relevance-scored retrieval in Go: exact phrase > term hits > CJK bigram overlap.
 	// This keeps Chinese multi-keyword recall working without requiring an FTS tokenizer.
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT m.id, m.card_id, m.category, m.content, m.source_session_id, m.source_turn_id, COALESCE(m.source_swipe_index,0), m.importance, m.confidence, m.created_at, m.updated_at, COALESCE(o.chapter_id,0), o.memory_id IS NULL AND m.source_turn_id>0
-		FROM memories m LEFT JOIN memory_origins o ON o.memory_id=m.id WHERE `+where+` ORDER BY m.id DESC
+	rows, err := db.QueryContext(ctx, `
+		SELECT m.id, m.card_id, m.category, COALESCE(h.content,m.content), m.source_session_id, m.source_turn_id, COALESCE(m.source_swipe_index,0), m.importance, m.confidence, m.created_at, m.updated_at, COALESCE(o.chapter_id,0), o.memory_id IS NULL AND m.source_turn_id>0
+		FROM memories m LEFT JOIN memory_heads h ON h.session_id=? AND h.memory_id=m.id LEFT JOIN memory_origins o ON o.memory_id=m.id WHERE `+where+` ORDER BY m.id DESC
 	`, args...)
 	if err != nil {
 		return nil, err
@@ -1118,6 +1132,10 @@ func (s *Store) DeleteMemory(ctx context.Context, cardID string, id int64) (bool
 		return false, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	var protected int
+	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM memory_heads WHERE memory_id=? AND (locked=1 OR previous>=0 OR hidden=1)`, id).Scan(&protected); err != nil || protected > 0 {
+		return false, err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM memory_forgets WHERE memory_id = ? AND card_id = ?`, id, cardID); err != nil {
 		return false, err
 	}
@@ -1141,9 +1159,9 @@ func (s *Store) MemoryVisibleToSession(ctx context.Context, cardID, sessionID st
 	var count int
 	err := s.db.QueryRowContext(ctx, `
 		SELECT COUNT(1) FROM memories
-		WHERE id = ? AND card_id = ? AND active = 1
+		WHERE id = ? AND card_id = ? AND active = 1 AND NOT EXISTS(SELECT 1 FROM memory_heads WHERE session_id=? AND memory_id=memories.id AND (locked=1 OR hidden=1))
 		  AND (source_session_id = '' OR source_turn_id = 0 OR source_session_id = ?)
-	`, id, cardID, sessionID).Scan(&count)
+	`, id, cardID, sessionID, sessionID).Scan(&count)
 	if err != nil {
 		return false, err
 	}
@@ -1162,6 +1180,10 @@ func (s *Store) DeleteMemoryForSession(ctx context.Context, cardID, sessionID st
 		return false, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	var protected int
+	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM memory_heads WHERE memory_id=? AND (locked=1 OR previous>=0 OR hidden=1)`, id).Scan(&protected); err != nil || protected > 0 {
+		return false, err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM memory_forgets WHERE memory_id = ? AND card_id = ?`, id, cardID); err != nil {
 		return false, err
 	}
@@ -2076,6 +2098,9 @@ func (s *Store) ForkSession(ctx context.Context, newID, srcSessionID string, upT
 		if _, err := tx.ExecContext(ctx, `INSERT INTO memory_forgets (card_id, memory_id, source_session_id, source_turn_id, source_swipe_index, active, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`, src.CardID, targetMemoryID, newID, forgetTurnID, f.swipeIndex, f.active, f.created); err != nil {
 			return nil, err
 		}
+	}
+	if err = forkMemoryChanges(ctx, tx, srcSessionID, newID, memoryIDMap, turnIDMap); err != nil {
+		return nil, err
 	}
 	// Copy the source session's variable ledger so the fork remains auditable.
 	evRows, err := tx.QueryContext(ctx, `SELECT session_id, turn_id, source, reason, patch_json, before_json, after_json, created_at FROM session_var_events WHERE session_id = ? ORDER BY id ASC`, srcSessionID)

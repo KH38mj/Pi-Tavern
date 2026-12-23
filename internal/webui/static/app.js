@@ -56,7 +56,6 @@ import {
     let sessionChapters = [], expandedChapterIds = new Set(), rollupBusy = false;
     let longTermMemories = [], longTermEphemeral = false, memoryRefreshSeq = 0, memoryEditId = null;
     const memoryActionBusy = new Set();
-    const hiddenMemoryIds = new Map();
     let varsLedger = [], ledgerRefreshSeq = 0;
     let usageAttempts = [], usageEphemeral = false, usageError = '', usageMeta = null, usageRefreshSeq = 0;
     const expandedUsageRuns = new Set(), seenUsageRuns = new Set();
@@ -2051,7 +2050,6 @@ import {
         return;
       }
       const session = active;
-      const hiddenSet = hiddenMemoryIds.get(session.id);
       const visible = longTermMemories.filter(m => m && typeof m === 'object');
       if (!visible.length) {
         listEl.append(node('div', 'empty-hint', '尚无长期记忆。Agent 可调用 memory_store 主动记录。'));
@@ -2069,7 +2067,7 @@ import {
         const memoryId = Number(m.id);
         const revision = memoryRevision(m);
         const locked = isMemoryLocked(m);
-        const hidden = isMemoryHidden(m) || !!(hiddenSet && hiddenSet.has(memoryId));
+        const hidden = isMemoryHidden(m);
         const history = memoryHistory(m);
         const busy = memoryActionBusy.has(`${session.id}:${memoryId}`);
         const item = node('div', `mem-longterm-item${locked ? ' is-locked' : ''}${hidden ? ' is-hidden' : ''}`);
@@ -2124,17 +2122,18 @@ import {
             const when = h.createdAt ? new Date(h.createdAt).toLocaleString() : '时间未知';
             const head = node('div', 'mem-history-head');
             head.append(node('span', '', range), node('span', '', when));
-            row.append(head, node('div', 'mem-history-reason', `变化依据：${h.reason || '未注明'}`), node('div', 'mem-history-content', h.content || '（无历史内容记录）'));
+            row.append(head, node('div', 'mem-history-reason', `变更原因：${h.reason || '未注明'}`), node('div', 'mem-history-content', h.content || '（无历史内容记录）'));
             histList.append(row);
           }
           det.append(histList);
           item.append(det);
         }
-        if (!locked && memoryEditId === memoryId) {
+        if (!locked && !hidden && memoryEditId === memoryId) {
           const form = node('div', 'mem-edit-form');
           const contentInput = document.createElement('textarea');
           contentInput.className = 'mem-edit-content';
           contentInput.rows = 3;
+          contentInput.maxLength = 4096;
           contentInput.value = m.content || '';
           contentInput.placeholder = '更正后的记忆内容';
           contentInput.setAttribute('aria-label', `记忆 #${memoryId} 更正后的内容`);
@@ -2147,7 +2146,7 @@ import {
           reasonInput.setAttribute('aria-label', `记忆 #${memoryId} 变化依据`);
           const formActions = node('div', 'mem-edit-actions');
           formActions.append(
-            memoryActionButton('保存更正', () => performMemoryAction(session, m, 'replace', { content: contentInput.value, reason: reasonInput.value }), busy, '提交更正并记录变化依据'),
+            memoryActionButton('保存更正', () => contentInput.value.trim() === m.content.trim() ? showToast('内容没有变化') : performMemoryAction(session, m, 'replace', { content: contentInput.value, reason: reasonInput.value }), busy, '提交更正并记录变化依据'),
             memoryActionButton('取消', () => { memoryEditId = null; if (active === session) renderLongTermMemories(); }, busy, '收起更正表单')
           );
           form.append(contentInput, reasonInput, formActions);
@@ -2157,8 +2156,10 @@ import {
         if (locked) {
           actions.append(
             memoryActionButton('解锁', () => performMemoryAction(session, m, 'unlock'), busy, '解锁后可再次更正或隐藏'),
-            node('span', 'mem-lock-note', '已锁定：仅可解锁')
+            node('span', 'mem-lock-note', '本局防改写；来源失效时随之失效')
           );
+        } else if (hidden) {
+          actions.append(memoryActionButton('恢复召回', () => performMemoryAction(session, m, 'undo'), busy));
         } else {
           actions.append(
             memoryActionButton(memoryEditId === memoryId ? '收起更正' : '确认更正', () => {
@@ -2168,7 +2169,7 @@ import {
             }, busy, '编辑内容并填写变化依据'),
             memoryActionButton('锁定', () => performMemoryAction(session, m, 'lock'), busy, '锁定后只允许解锁'),
             memoryActionButton(hidden ? '已隐藏' : '本局隐藏', () => performMemoryAction(session, m, 'hide'), busy || hidden, hidden ? '本局已隐藏，不再参与召回' : '本局不再召回该记忆，不影响其它会话'),
-            memoryActionButton('撤销', () => performMemoryAction(session, m, 'undo'), busy || (!history.length && !hidden), (history.length || hidden) ? '撤销上次修订或恢复召回' : '没有可撤销的修订')
+            memoryActionButton('撤销', () => performMemoryAction(session, m, 'undo'), busy || !m.canUndo, m.canUndo ? '撤销上次修订或恢复召回' : '没有可撤销的修订')
           );
         }
         item.append(actions);
@@ -2210,13 +2211,6 @@ import {
           throw err;
         }
         if (active !== session) return;
-        if (action === 'hide') {
-          let set = hiddenMemoryIds.get(session.id);
-          if (!set) { set = new Set(); hiddenMemoryIds.set(session.id, set); }
-          set.add(Number(memory.id));
-        } else if (action === 'undo') {
-          hiddenMemoryIds.get(session.id)?.delete(Number(memory.id));
-        }
         memoryEditId = null;
         const labels = { replace: '已确认更正', lock: '已锁定', unlock: '已解锁', hide: '已在本局隐藏，本局不再召回', undo: '已撤销上次修订' };
         showToast(`记忆 #${memory.id}：${labels[action] || '已更新'}`);
@@ -2264,7 +2258,7 @@ import {
         usageMeta = { window: res?.window, estimate: res?.estimate, reserve: res?.reserve };
         if (usageAttempts.length) {
           for (const group of groupAttempts(usageAttempts)) {
-            if (!seenUsageRuns.has(group.runId)) {
+            if (group.runId === usageAttempts[0].runId && !seenUsageRuns.has(group.runId)) {
               seenUsageRuns.add(group.runId);
               expandedUsageRuns.add(group.runId);
             }
@@ -2311,7 +2305,7 @@ import {
       const budget = budgetSummary(budgetSource);
       budgetEl.dataset.tone = budget.tone;
       budgetEl.classList.add(`is-${budget.tone}`);
-      budgetEl.textContent = `剩余预算估算：${budget.text}（预估用量非账单；分词与图片可能带来误差）`;
+      budgetEl.textContent = `最近请求：${budget.text}（预估用量非账单；分词与图片可能带来误差）`;
       if (!usageAttempts.length) {
         listEl.append(node('div', 'empty-hint', '尚无请求账本记录。发起一次生成后，这里按运行分组显示主请求、工具续轮、重试与归档用量。'));
         return;
@@ -2335,7 +2329,7 @@ import {
         }
         if (sum.statuses.other) statusParts.push(`其它 ${sum.statuses.other}`);
         summary.append(
-          node('span', 'mem-usage-run', group.runId ? `运行 ${formatRunId(group.runId)}` : '未知运行'),
+          node('span', 'mem-usage-run', new Date(group.attempts[0].createdAt).toLocaleString()),
           node('span', 'mem-usage-count', `${sum.count} 次尝试`),
           node('span', `mem-usage-state${sum.statuses.error ? ' is-error' : ''}`, statusParts.join(' · ') || '状态未知'),
           node('span', 'mem-usage-totals', `输入 ${formatCount(sum.input)} · 输出 ${formatCount(sum.output)} · 费用 ${formatCost(sum.costUsd, sum.priceVersions)}`),

@@ -1984,7 +1984,87 @@
         }
       ],
       "sideEffects": [
-        "只读；无痕局或灵感卡直接返回空列表并带 ephemeral=true；条目可含 sourceChapterId（归档章 ID）或 needsReview（旧楼记忆来源待复核）"
+        "只读；无痕局或灵感卡直接返回空列表并带 ephemeral=true；条目可含 sourceChapterId（归档章 ID）或 needsReview（旧楼记忆来源待复核）",
+        "返回 revision、history、locked、hidden、canUndo；空查询可见本局手动隐藏结果，召回不注入隐藏内容。"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/memories",
+      "group": "记忆与楼层",
+      "summary": "仅本局；修订、锁定、隐藏与撤销。重复版本或来源失效返回冲突",
+      "mutating": true,
+      "params": [
+        {
+          "name": "sessionId",
+          "type": "string",
+          "required": true,
+          "description": "正式会话",
+          "in": "body"
+        },
+        {
+          "name": "id",
+          "type": "integer",
+          "required": true,
+          "description": "可见记忆",
+          "in": "body"
+        },
+        {
+          "name": "revision",
+          "type": "integer",
+          "required": true,
+          "description": "当前版本",
+          "in": "body"
+        },
+        {
+          "name": "action",
+          "type": "string",
+          "required": true,
+          "description": "replace/lock/unlock/hide/undo",
+          "in": "body"
+        },
+        {
+          "name": "content",
+          "type": "string",
+          "required": false,
+          "description": "更正必填",
+          "in": "body"
+        },
+        {
+          "name": "reason",
+          "type": "string",
+          "required": false,
+          "description": "更正依据必填",
+          "in": "body"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "ok",
+          "revision"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "无效的记忆修订",
+          "when": "无效请求"
+        },
+        {
+          "status": 409,
+          "error": "请刷新后确认记忆版本、状态及内容",
+          "when": "版本、作用域或动作冲突"
+        },
+        {
+          "status": 500,
+          "error": "记忆修订失败",
+          "when": "写入错误"
+        }
+      ],
+      "sideEffects": [
+        "仅本局；修订、锁定、隐藏与撤销。重复版本或来源失效返回冲突"
       ]
     },
     {

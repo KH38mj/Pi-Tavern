@@ -3908,3 +3908,17 @@ body {
 @media (pointer: coarse) {
   .story-tools button, #readingPanel button, .reading-field input[type="range"] { min-height: 40px; }
 }
+
+/* The inspector is narrow even in a desktop window. */
+.mem-longterm-box, .mem-usage-box {
+  --muted: color-mix(in srgb, var(--text) 78%, transparent);
+  overflow-wrap: anywhere;
+}
+.mem-longterm-head { align-items: stretch; flex-direction: column; }
+.mem-longterm-tools input { flex: 1; min-width: 0; max-width: none; background: var(--active); }
+.mem-longterm-tools button { flex: none; white-space: nowrap; }
+.mem-longterm-meta { color: var(--muted); opacity: 1; }
+.mem-longterm-item .mem-floor-jump { opacity: 1; color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
+.mem-longterm-item, .mem-usage-group { flex-shrink: 0; }
+.mem-longterm-list { max-height: min(48vh, 470px); }
+.mem-usage-metric { white-space: normal; }

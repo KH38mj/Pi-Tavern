@@ -50,7 +50,7 @@ export function formatCount(value) {
 export function formatUsd(value) {
   if (typeof value !== 'number' || !Number.isFinite(value)) return '未知';
   if (value === 0) return '$0.00';
-  const fixed = Math.abs(value) >= 0.01 ? value.toFixed(2) : value.toFixed(4);
+  const fixed = String(value);
   return `$${fixed}`;
 }
 

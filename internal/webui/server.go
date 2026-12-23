@@ -1474,7 +1474,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 				limit = parsed
 			}
 		}
-		items, err := st.SearchMemoriesVisible(r.Context(), sess.CardID, sess.ID, strings.TrimSpace(r.URL.Query().Get("query")), limit)
+		items, err := st.ManagedMemories(r.Context(), sess.CardID, sess.ID, strings.TrimSpace(r.URL.Query().Get("query")), limit)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
@@ -1482,6 +1482,25 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"memories": items, "ephemeral": false, "cardId": sess.CardID})
 	})
 
+	mux.HandleFunc("POST /api/memories", func(w http.ResponseWriter, r *http.Request) {
+		var input store.MemoryChange
+		input.Revision = -1
+		d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32768))
+		d.DisallowUnknownFields()
+		if d.Decode(&input) != nil || d.Decode(new(any)) != io.EOF || input.Revision < 0 || input.SessionID == "" || input.ID <= 0 {
+			writeJSON(w, 400, map[string]string{"error": "无效的记忆修订"})
+			return
+		}
+		if err := st.ReviseMemory(r.Context(), input); err != nil {
+			if errors.Is(err, store.ErrTurnConflict) {
+				writeJSON(w, 409, map[string]string{"error": "请刷新后确认记忆版本、状态及内容"})
+			} else {
+				writeJSON(w, 500, map[string]string{"error": "记忆修订失败"})
+			}
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "revision": input.Revision + 1})
+	})
 	mux.HandleFunc("DELETE /api/memories", func(w http.ResponseWriter, r *http.Request) {
 		sessionID := strings.TrimSpace(r.URL.Query().Get("sessionId"))
 		id, _ := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("id")), 10, 64)
