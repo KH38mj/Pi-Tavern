@@ -709,7 +709,7 @@
       "sideEffects": [
         "按设置刷新内存运行时策略；未带 startup=1 且 piCli 可用时探测 Pi 状态"
       ],
-      "notes": "返回的 settings 不含明文 apiKey，只含 hasApiKey。"
+      "notes": "返回的 settings 不含明文 apiKey，只含 hasApiKey，并含 contextWindow（0 未知或 1024..10000000）与 contextRetry（默认 false）。"
     },
     {
       "method": "POST",
@@ -723,7 +723,21 @@
           "in": "body",
           "type": "object",
           "required": true,
-          "description": "store.AppSettings JSON：runtimeMode, runtimeSource, providerType, baseUrl, apiKey, defaultModel, models, modelsSource, userName, userPersona, stylePrompt, activePresetName, thinkingLevel, enableZhuyinCodec, cardScriptPolicy, temperature, constantLoreMaxChars, magicContextEnabled, hotWindowTurns, rollupChunkTurns, cacheTtlSeconds, summaryModel 等"
+          "description": "store.AppSettings JSON：runtimeMode, runtimeSource, providerType, baseUrl, apiKey, defaultModel, models, modelsSource, userName, userPersona, stylePrompt, activePresetName, thinkingLevel, enableZhuyinCodec, cardScriptPolicy, temperature, constantLoreMaxChars, magicContextEnabled, hotWindowTurns, rollupChunkTurns, cacheTtlSeconds, summaryModel, contextWindow, contextRetry 等"
+        },
+        {
+          "name": "contextWindow",
+          "in": "body",
+          "type": "integer",
+          "required": false,
+          "description": "上下文窗口 token 数：0 表示未知，或 1024..10000000；越界/非法值归一为 0"
+        },
+        {
+          "name": "contextRetry",
+          "in": "body",
+          "type": "boolean",
+          "required": false,
+          "description": "是否显式允许一次可能付费的明确超窗重试，默认 false"
         }
       ],
       "success": {
@@ -758,7 +772,8 @@
       "sideEffects": [
         "保存到 SQLite app_settings；刷新内存运行时策略",
         "当 effectiveRuntimeMode=pi_rpc 时同步 <data-dir>/pi/models.json（手工维护的文件不覆盖，返回 notice）",
-        "piCli 可用时探测 Pi 状态"
+        "piCli 可用时探测 Pi 状态",
+        "defaultModel、baseUrl、providerType、runtimeMode 或 runtimeSource 实际变化时清除 contextWindow 与 contextRetry（同一次请求携带也清除，需在新范围再次显式保存）"
       ]
     },
     {

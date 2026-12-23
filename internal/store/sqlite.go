@@ -693,7 +693,33 @@ type AppSettings struct {
 	RollupChunkTurns     int                  `json:"rollupChunkTurns"`
 	CacheTTLSeconds      int                  `json:"cacheTtlSeconds"`
 	SummaryModel         string               `json:"summaryModel,omitempty"`
+	ContextWindow        int                  `json:"contextWindow"` // 0 = unknown; otherwise 1024..10000000
+	ContextRetry         bool                 `json:"contextRetry"`  // explicit opt-in for one paid retry on a confirmed overflow
 	Sampling             *card.PresetSampling `json:"-"`
+}
+
+const (
+	minContextWindow = 1024
+	maxContextWindow = 10000000
+)
+
+func validContextWindow(window int) bool {
+	return window == 0 || (window >= minContextWindow && window <= maxContextWindow)
+}
+
+// settingsBudgetScope is the generation scope that owns a context budget authorization.
+type settingsBudgetScope struct {
+	model, endpoint, protocol, runtimeMode, runtimeSource string
+}
+
+func budgetScopeOf(cfg AppSettings) settingsBudgetScope {
+	return settingsBudgetScope{
+		model:         strings.TrimSpace(cfg.DefaultModel),
+		endpoint:      NormalizeCredentialEndpoint(cfg.BaseURL),
+		protocol:      NormalizeCredentialProtocol(cfg.ProviderType),
+		runtimeMode:   cfg.RuntimeMode,
+		runtimeSource: cfg.RuntimeSource,
+	}
 }
 
 func DefaultAppSettings() AppSettings {
@@ -750,6 +776,9 @@ func (s *Store) GetSettings(ctx context.Context, includeSecret bool) (AppSetting
 	}
 	if cfg.CacheTTLSeconds <= 0 {
 		cfg.CacheTTLSeconds = 3600
+	}
+	if !validContextWindow(cfg.ContextWindow) {
+		cfg.ContextWindow = 0
 	}
 	if cfg.Temperature <= 0 {
 		cfg.Temperature = 0.85
@@ -860,6 +889,15 @@ func (s *Store) SaveSettings(ctx context.Context, next AppSettings) (AppSettings
 	}
 	if next.CacheTTLSeconds <= 0 {
 		next.CacheTTLSeconds = 3600
+	}
+	if budgetScopeOf(next) != budgetScopeOf(curr) {
+		// Budget authorization belongs to one model/endpoint/protocol/runtime scope;
+		// never carry it across a scope switch, even when sent in the same save.
+		next.ContextWindow = 0
+		next.ContextRetry = false
+	}
+	if !validContextWindow(next.ContextWindow) {
+		next.ContextWindow = 0
 	}
 	b, err := json.Marshal(next)
 	if err != nil {
