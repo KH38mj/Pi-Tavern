@@ -255,12 +255,17 @@ func applyRegenerateTurnTx(ctx context.Context, tx *sql.Tx, sessionID string, pa
 }
 
 func addMemoryTx(ctx context.Context, tx *sql.Tx, cardID, category, content, sourceSessionID string, sourceTurnID int64, sourceSwipeIndex int, importance int, confidence float64, setMeta bool, now int64) (*MemoryItem, error) {
+	return writeMemoryTx(ctx, tx, cardID, category, content, sourceSessionID, sourceTurnID, sourceSwipeIndex, importance, confidence, setMeta, now, 0)
+}
+
+func writeMemoryTx(ctx context.Context, tx *sql.Tx, cardID, category, content, sourceSessionID string, sourceTurnID int64, sourceSwipeIndex int, importance int, confidence float64, setMeta bool, now, chapterID int64) (*MemoryItem, error) {
 	content = strings.TrimSpace(content)
 	if category == "" {
 		category = "story"
 	}
 	var existing MemoryItem
-	err := tx.QueryRowContext(ctx, `SELECT id, card_id, category, content, source_session_id, source_turn_id, importance, confidence, created_at, updated_at FROM memories WHERE card_id=? AND content=? AND source_session_id=? AND source_turn_id=? AND COALESCE(source_swipe_index,0)=? ORDER BY id ASC LIMIT 1`, cardID, content, sourceSessionID, sourceTurnID, sourceSwipeIndex).
+	err := tx.QueryRowContext(ctx, `SELECT id, card_id, category, content, source_session_id, source_turn_id, importance, confidence, created_at, updated_at FROM memories WHERE card_id=? AND content=? AND source_session_id=? AND source_turn_id=? AND COALESCE(source_swipe_index,0)=?
+ AND COALESCE((SELECT chapter_id FROM memory_origins WHERE memory_id=memories.id),CASE WHEN source_turn_id=0 THEN 0 ELSE -1 END)=? ORDER BY id ASC LIMIT 1`, cardID, content, sourceSessionID, sourceTurnID, sourceSwipeIndex, chapterID).
 		Scan(&existing.ID, &existing.CardID, &existing.Category, &existing.Content, &existing.SourceSessionID, &existing.SourceTurnID, &existing.Importance, &existing.Confidence, &existing.CreatedAt, &existing.UpdatedAt)
 	if err == nil {
 		if setMeta {
@@ -284,7 +289,13 @@ func addMemoryTx(ctx context.Context, tx *sql.Tx, cardID, category, content, sou
 	if err != nil {
 		return nil, err
 	}
-	id, _ := res.LastInsertId()
+	id, err := res.LastInsertId()
+	if err != nil {
+		return nil, err
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO memory_origins(memory_id,chapter_id) VALUES(?,?)`, id, chapterID); err != nil {
+		return nil, err
+	}
 	return &MemoryItem{ID: id, CardID: cardID, Category: category, Content: content, SourceSessionID: sourceSessionID, SourceTurnID: sourceTurnID, SourceSwipeIdx: sourceSwipeIndex, Importance: importance, Confidence: confidence, CreatedAt: now, UpdatedAt: now}, nil
 }
 

@@ -2006,6 +2006,8 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list
         const item = node('div', 'mem-longterm-item');
         const meta = node('div', 'mem-longterm-meta');
         meta.append(node('span', '', `#${m.id} · ${m.category || 'story'}`));
+        if (m.needsReview) meta.append(node('span', '', '旧记忆 · 来源待复核'));
+        if (m.sourceChapterId) meta.append(node('span', '', `归档来源 · 章节 ID ${m.sourceChapterId}`));
         if (m.importance || m.confidence) meta.append(node('span', '', `重要度 ${m.importance ?? 50} · 置信 ${Math.round((m.confidence ?? 0.8) * 100)}%`));
         if (m.sourceSessionId) meta.append(node('span', '', `来源 ${String(m.sourceSessionId).slice(0, 14)}${m.sourceTurnId ? ` · 回合 #${m.sourceTurnId}` : ''}`));
         if (m.updatedAt) meta.append(node('span', '', new Date(m.updatedAt).toLocaleString()));

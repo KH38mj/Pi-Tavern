@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -292,6 +293,9 @@ func (s *Store) migrate() error {
 	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN confidence REAL NOT NULL DEFAULT 0.8`)
 	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN source_swipe_index INTEGER NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN active INTEGER NOT NULL DEFAULT 1`)
+	if err := s.installChapterOrigins(); err != nil {
+		return err
+	}
 	// A process crash/forced termination cannot leave a prior turn in staging:
 	// no external side effects may be replayed after restart. Mark leftovers
 	// revoked and keep their audit trail for inspection.
@@ -600,6 +604,9 @@ func (s *Store) DeleteSession(ctx context.Context, sessionID string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM turn_transactions WHERE session_id = ?`, sessionID); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM session_chapters WHERE session_id=?`, sessionID); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM turns WHERE session_id = ?`, sessionID); err != nil {
 		return err
 	}
@@ -869,6 +876,8 @@ func (s *Store) SaveSettings(ctx context.Context, next AppSettings) (AppSettings
 }
 
 type MemoryItem struct {
+	SourceChapterID int64   `json:"sourceChapterId,omitempty"`
+	NeedsReview     bool    `json:"needsReview,omitempty"`
 	ID              int64   `json:"id"`
 	CardID          string  `json:"cardId"`
 	Category        string  `json:"category"`
@@ -1015,8 +1024,8 @@ func (s *Store) searchMemories(ctx context.Context, cardID, sessionID string, ex
 	args = append(args, forgetArgs...)
 	if query == "" {
 		rows, err := s.db.QueryContext(ctx, `
-			SELECT m.id, m.card_id, m.category, m.content, m.source_session_id, m.source_turn_id, COALESCE(m.source_swipe_index,0), m.importance, m.confidence, m.created_at, m.updated_at
-			FROM memories m WHERE `+where+` ORDER BY m.id DESC LIMIT ?
+			SELECT m.id, m.card_id, m.category, m.content, m.source_session_id, m.source_turn_id, COALESCE(m.source_swipe_index,0), m.importance, m.confidence, m.created_at, m.updated_at, COALESCE(o.chapter_id,0), o.memory_id IS NULL AND m.source_turn_id>0
+			FROM memories m LEFT JOIN memory_origins o ON o.memory_id=m.id WHERE `+where+` ORDER BY m.id DESC LIMIT ?
 		`, append(args, limit)...)
 		if err != nil {
 			return nil, err
@@ -1025,7 +1034,7 @@ func (s *Store) searchMemories(ctx context.Context, cardID, sessionID string, ex
 		out := make([]MemoryItem, 0, limit)
 		for rows.Next() {
 			var m MemoryItem
-			if err := rows.Scan(&m.ID, &m.CardID, &m.Category, &m.Content, &m.SourceSessionID, &m.SourceTurnID, &m.SourceSwipeIdx, &m.Importance, &m.Confidence, &m.CreatedAt, &m.UpdatedAt); err != nil {
+			if err := rows.Scan(&m.ID, &m.CardID, &m.Category, &m.Content, &m.SourceSessionID, &m.SourceTurnID, &m.SourceSwipeIdx, &m.Importance, &m.Confidence, &m.CreatedAt, &m.UpdatedAt, &m.SourceChapterID, &m.NeedsReview); err != nil {
 				return nil, err
 			}
 			out = append(out, m)
@@ -1035,8 +1044,8 @@ func (s *Store) searchMemories(ctx context.Context, cardID, sessionID string, ex
 	// Relevance-scored retrieval in Go: exact phrase > term hits > CJK bigram overlap.
 	// This keeps Chinese multi-keyword recall working without requiring an FTS tokenizer.
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT m.id, m.card_id, m.category, m.content, m.source_session_id, m.source_turn_id, COALESCE(m.source_swipe_index,0), m.importance, m.confidence, m.created_at, m.updated_at
-		FROM memories m WHERE `+where+` ORDER BY m.id DESC
+		SELECT m.id, m.card_id, m.category, m.content, m.source_session_id, m.source_turn_id, COALESCE(m.source_swipe_index,0), m.importance, m.confidence, m.created_at, m.updated_at, COALESCE(o.chapter_id,0), o.memory_id IS NULL AND m.source_turn_id>0
+		FROM memories m LEFT JOIN memory_origins o ON o.memory_id=m.id WHERE `+where+` ORDER BY m.id DESC
 	`, args...)
 	if err != nil {
 		return nil, err
@@ -1045,7 +1054,7 @@ func (s *Store) searchMemories(ctx context.Context, cardID, sessionID string, ex
 	var all []MemoryItem
 	for rows.Next() {
 		var m MemoryItem
-		if err := rows.Scan(&m.ID, &m.CardID, &m.Category, &m.Content, &m.SourceSessionID, &m.SourceTurnID, &m.SourceSwipeIdx, &m.Importance, &m.Confidence, &m.CreatedAt, &m.UpdatedAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.CardID, &m.Category, &m.Content, &m.SourceSessionID, &m.SourceTurnID, &m.SourceSwipeIdx, &m.Importance, &m.Confidence, &m.CreatedAt, &m.UpdatedAt, &m.SourceChapterID, &m.NeedsReview); err != nil {
 			return nil, err
 		}
 		all = append(all, m)
@@ -1306,9 +1315,17 @@ func (s *Store) UpdateTurnContent(ctx context.Context, turnID int64, content str
 	if IsEphemeralTurn(turnID) {
 		return s.updateEphemeralTurnContent(turnID, content)
 	}
-	t, err := s.GetTurn(ctx, turnID)
+	tx, err := s.beginMemoryWrite(ctx)
 	if err != nil {
 		return nil, err
+	}
+	defer tx.Rollback()
+	t := &Turn{ID: turnID}
+	if err = tx.QueryRowContext(ctx, `SELECT session_id,role,content,state_json,created_at FROM turns WHERE id=?`, turnID).Scan(&t.SessionID, &t.Role, &t.Content, &t.StateJSON, &t.CreatedAt); err != nil {
+		return nil, err
+	}
+	if t.Content == content {
+		return t, nil
 	}
 	var st TurnState
 	if t.StateJSON != "" {
@@ -1321,13 +1338,16 @@ func (s *Store) UpdateTurnContent(ctx context.Context, turnID int64, content str
 		}
 	}
 	now := time.Now().UnixMilli()
-	_, err = s.db.ExecContext(ctx, `UPDATE turns SET content = ?, state_json = ? WHERE id = ?`, content, t.StateJSON, turnID)
+	_, err = tx.ExecContext(ctx, `UPDATE turns SET content = ?, state_json = ? WHERE id = ?`, content, t.StateJSON, turnID)
 	if err == nil {
 		// Editing content is an explicit state mutation: serialize it with any
 		// in-flight turn transaction so stale snapshots cannot commit over it.
-		_, err = s.db.ExecContext(ctx, `UPDATE sessions SET updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, now, t.SessionID)
+		_, err = tx.ExecContext(ctx, `UPDATE sessions SET updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, now, t.SessionID)
 	}
 	if err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(); err != nil {
 		return nil, err
 	}
 	t.Content = content
@@ -1875,7 +1895,10 @@ func (s *Store) ForkSession(ctx context.Context, newID, srcSessionID string, upT
 	if err != nil {
 		return nil, err
 	}
-	srcChapters, _ := s.ListSessionChapters(ctx, srcSessionID)
+	srcChapters, err := s.ListSessionChapters(ctx, srcSessionID)
+	if err != nil {
+		return nil, err
+	}
 	// A fork inherits the facts visible at the branch point, not the current
 	// (possibly future) state of the source session. When the branch point is a
 	// user floor with no snapshot, read the pre snapshot of the first pruned floor.
@@ -1916,6 +1939,18 @@ func (s *Store) ForkSession(ctx context.Context, newID, srcSessionID string, upT
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// Verify the precomputed fork snapshots before remapping any IDs.
+	actual, err := listTurnsTx(ctx, tx, srcSessionID)
+	if err != nil {
+		return nil, err
+	}
+	current, err := listChaptersTx(ctx, tx, srcSessionID)
+	if err != nil {
+		return nil, err
+	}
+	if !slices.Equal(actual, turns) || !slices.Equal(current, srcChapters) {
+		return nil, ErrTurnConflict
+	}
 	loreOverrides := src.LoreOverridesJSON
 	if strings.TrimSpace(loreOverrides) == "" {
 		loreOverrides = "{}"
@@ -1949,6 +1984,7 @@ func (s *Store) ForkSession(ctx context.Context, newID, srcSessionID string, upT
 		turnIDMap[t.ID] = newTID
 		keptCount++
 	}
+	chapterMap := make(map[int64]int64)
 	for _, ch := range srcChapters {
 		if ch.EndFloor > keptCount {
 			continue
@@ -1957,7 +1993,7 @@ func (s *Store) ForkSession(ctx context.Context, newID, srcSessionID string, upT
 		if ch.Pinned {
 			pinnedInt = 1
 		}
-		_, err = tx.ExecContext(ctx, `
+		res, err := tx.ExecContext(ctx, `
 			INSERT INTO session_chapters (
 				session_id, chapter_index, start_turn_id, end_turn_id, start_floor, end_floor,
 				title, summary, state_note, hooks, pinned, created_at, updated_at
@@ -1967,15 +2003,20 @@ func (s *Store) ForkSession(ctx context.Context, newID, srcSessionID string, upT
 		if err != nil {
 			return nil, err
 		}
+		chapterMap[ch.ID], err = res.LastInsertId()
+		if err != nil {
+			return nil, err
+		}
 	}
 	// Copy session-owned memories up to the fork point and remap their provenance
 	// to the new session/turns. Explicit card-level facts (source_session_id = '')
 	// stay shared and are not duplicated.
-	memRows, err := tx.QueryContext(ctx, `SELECT id, category, content, source_turn_id, importance, confidence, COALESCE(source_swipe_index,0), active, created_at, updated_at FROM memories WHERE card_id = ? AND source_session_id = ? ORDER BY id ASC`, src.CardID, srcSessionID)
+	memRows, err := tx.QueryContext(ctx, `SELECT id, category, content, source_turn_id, importance, confidence, COALESCE(source_swipe_index,0), active, created_at, updated_at, (SELECT chapter_id FROM memory_origins WHERE memory_id=memories.id) FROM memories WHERE card_id = ? AND source_session_id = ? ORDER BY id ASC`, src.CardID, srcSessionID)
 	if err != nil {
 		return nil, err
 	}
 	type rawMemory struct {
+		chapter                       sql.NullInt64
 		id, sourceTurnID              int64
 		category, content             string
 		importance, confidence        float64
@@ -1985,7 +2026,7 @@ func (s *Store) ForkSession(ctx context.Context, newID, srcSessionID string, upT
 	var memories []rawMemory
 	for memRows.Next() {
 		var m rawMemory
-		if err := memRows.Scan(&m.id, &m.category, &m.content, &m.sourceTurnID, &m.importance, &m.confidence, &m.swipeIndex, &m.active, &m.createdAt, &m.updatedAt); err != nil {
+		if err := memRows.Scan(&m.id, &m.category, &m.content, &m.sourceTurnID, &m.importance, &m.confidence, &m.swipeIndex, &m.active, &m.createdAt, &m.updatedAt, &m.chapter); err != nil {
 			_ = memRows.Close()
 			return nil, err
 		}
@@ -2015,6 +2056,19 @@ func (s *Store) ForkSession(ctx context.Context, newID, srcSessionID string, upT
 		newMemoryID, err := res.LastInsertId()
 		if err != nil {
 			return nil, err
+		}
+		if m.chapter.Valid {
+			target := int64(0)
+			if m.chapter.Int64 > 0 {
+				var ok bool
+				target, ok = chapterMap[m.chapter.Int64]
+				if !ok {
+					return nil, ErrTurnConflict
+				}
+			}
+			if _, err = tx.ExecContext(ctx, `INSERT INTO memory_origins(memory_id,chapter_id) VALUES(?,?)`, newMemoryID, target); err != nil {
+				return nil, err
+			}
 		}
 		memoryIDMap[m.id] = newMemoryID
 	}

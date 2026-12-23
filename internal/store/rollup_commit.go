@@ -112,19 +112,14 @@ func verifyChapterRollupSnapshot(snapshot ChapterRollupSnapshot, turns []Turn, c
 	return nil
 }
 
-func nextChapterIndex(chapters []SessionChapter) int {
-	maxIdx := 0
-	for _, c := range chapters {
-		if c.ChapterIndex > maxIdx {
-			maxIdx = c.ChapterIndex
-		}
-	}
-	return maxIdx + 1
-}
-
 func prepareRollupChapter(ch SessionChapter, sessionID string, snapshot ChapterRollupSnapshot, chapters []SessionChapter, now int64) SessionChapter {
 	ch.SessionID = sessionID
-	ch.ChapterIndex = nextChapterIndex(chapters)
+	ch.ChapterIndex = 1
+	for _, prior := range chapters {
+		if prior.StartFloor < snapshot.Turns[0].Floor {
+			ch.ChapterIndex = max(ch.ChapterIndex, prior.ChapterIndex+1)
+		}
+	}
 	ch.StartTurnID = snapshot.Turns[0].ID
 	ch.EndTurnID = snapshot.Turns[len(snapshot.Turns)-1].ID
 	ch.StartFloor = snapshot.Turns[0].Floor
@@ -244,7 +239,13 @@ func (s *Store) CommitChapterRollup(ctx context.Context, commit ChapterRollupCom
 	if err != nil {
 		return nil, err
 	}
-	ch.ID, _ = res.LastInsertId()
+	ch.ID, err = res.LastInsertId()
+	if err != nil {
+		return nil, err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE session_chapters SET chapter_index=chapter_index+1 WHERE session_id=? AND id<>? AND chapter_index>=?`, ch.SessionID, ch.ID, ch.ChapterIndex); err != nil {
+		return nil, err
+	}
 
 	if cardID != "" && cardID != ScratchCardID {
 		tail := commit.Snapshot.Turns[len(commit.Snapshot.Turns)-1]
@@ -252,7 +253,7 @@ func (s *Store) CommitChapterRollup(ctx context.Context, commit ChapterRollupCom
 			if strings.TrimSpace(mi.Content) == "" {
 				continue
 			}
-			if _, err := addMemoryTx(ctx, tx, cardID, mi.Category, mi.Content, commit.SessionID, tail.ID, tail.SwipeIndex, 50, 0.8, false, now); err != nil {
+			if _, err := writeMemoryTx(ctx, tx, cardID, mi.Category, mi.Content, commit.SessionID, tail.ID, tail.SwipeIndex, 50, 0.8, false, now, ch.ID); err != nil {
 				return nil, err
 			}
 		}
@@ -280,7 +281,15 @@ func (s *Store) commitEphemeralChapterRollup(ctx context.Context, commit Chapter
 		return nil, err
 	}
 	ch.ID = s.allocEphemeralTurnIDLocked(commit.SessionID)
+	pos := 0
+	for pos < len(entry.chapters) && entry.chapters[pos].StartFloor < ch.StartFloor {
+		pos++
+	}
+	ch.ChapterIndex = pos + 1
 	entry.chapters = append(entry.chapters, ch)
+	copy(entry.chapters[pos+1:], entry.chapters[pos:])
+	entry.chapters[pos] = ch
+	reindexEphemeralChapters(entry.chapters)
 	cp := ch
 	return &cp, nil
 }

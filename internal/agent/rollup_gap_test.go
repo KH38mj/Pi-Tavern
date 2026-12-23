@@ -162,7 +162,7 @@ func TestRollupSessionChapterFillsEarliestGapWithoutOverlappingNextChapter(t *te
 	if ch.StartFloor != 5 || ch.EndFloor != 8 || ch.StartTurnID != env.turns[4].ID || ch.EndTurnID != env.turns[7].ID {
 		t.Fatalf("committed gap chapter has wrong source range: %+v", ch)
 	}
-	if got := strings.Join(env.floorRanges(), ","); got != "1-4,9-12,5-8" {
+	if got := strings.Join(env.floorRanges(), ","); got != "1-4,5-8,9-12" || ch.ChapterIndex != 2 {
 		t.Fatalf("expected existing chapters preserved plus inserted gap chapter, got %s", got)
 	}
 }

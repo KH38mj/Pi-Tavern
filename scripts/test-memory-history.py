@@ -6,7 +6,7 @@ server so only markers emitted by the test are compared. No personal Pi config,
 real cards, real chats, credentials or non-loopback endpoints are touched.
 """
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import http.server
 import json
 import os
@@ -29,6 +29,12 @@ CHAPTER_RANGES = {(1, 20): 1, (21, 40): 2, (41, 60): 3}
 FLOOR_MARKERS = {n: f"PTMEMF{n:03d}" for n in range(1, 66)}
 SUM_MARKERS = {1: "PTMEMC1SUM", 2: "PTMEMC2SUM", 3: "PTMEMC3SUM"}
 MEM_MARKERS = {1: "PTMEMM1SAME", 2: "PTMEMM2SAME", 3: "PTMEMM3SAME"}
+EDIT_TAG = "PTMEMEDTAG"
+EDIT_KEY = "PTMEMEDKEY"
+EDIT_SUM = {1: "PTMEMEDC1SUM", 2: "PTMEMEDC2SUM", 3: "PTMEMEDC3SUM"}
+EDIT_MEM = {1: "PTMEMEDKEYM1", 2: "PTMEMEDKEYM2", 3: "PTMEMEDKEYM3"}
+EDIT_SOURCE_TEXT = "PTMEMEDSOURCEEDIT 第20楼已由源局改写。"
+EDIT_BRANCH_TEXT = "PTMEMEDBRANCHEDIT 第20楼已由分支改写。"
 
 
 def flatten_text(value):
@@ -107,14 +113,24 @@ class CaptureHandler(http.server.BaseHTTPRequestHandler):
             match = re.search(r"第 #(\d+) ~ #(\d+) 楼", combined)
             start, end = (int(match.group(1)), int(match.group(2))) if match else (0, 0)
             idx = CHAPTER_RANGES.get((start, end), 0)
-            content = (
-                f"<chapter_card><title>PTMEMC{idx}TITLE</title>"
-                f"<summary>PTMEMC{idx}SUM</summary>"
-                f"<state>PTMEMC{idx}STATE</state>"
-                f"<hooks>PTMEMC{idx}HOOK</hooks>"
-                f"<memories><item category=\"fact\">PTMEMM{idx}SAME</item></memories>"
-                "</chapter_card>"
-            )
+            if EDIT_TAG in combined:
+                content = (
+                    f"<chapter_card><title>PTMEMEDC{idx}TITLE</title>"
+                    f"<summary>{EDIT_SUM.get(idx, '')}</summary>"
+                    f"<state>PTMEMEDC{idx}STATE</state>"
+                    f"<hooks>PTMEMEDC{idx}HOOK</hooks>"
+                    f"<memories><item category=\"fact\">{EDIT_MEM.get(idx, '')}</item></memories>"
+                    "</chapter_card>"
+                )
+            else:
+                content = (
+                    f"<chapter_card><title>PTMEMC{idx}TITLE</title>"
+                    f"<summary>PTMEMC{idx}SUM</summary>"
+                    f"<state>PTMEMC{idx}STATE</state>"
+                    f"<hooks>PTMEMC{idx}HOOK</hooks>"
+                    f"<memories><item category=\"fact\">PTMEMM{idx}SAME</item></memories>"
+                    "</chapter_card>"
+                )
         else:
             content = self.server.answer
         with self.server.lock:
@@ -174,13 +190,6 @@ def api(lab, path, data=None, method=None, timeout=60):
 
 
 @contextmanager
-def start_lab(binary, runtime):
-    with tempfile.TemporaryDirectory(prefix="ptmem-") as tmp:
-        with open_fixture_db(binary, Path(tmp), runtime) as lab:
-            yield lab
-
-
-@contextmanager
 def capture_server():
     server = CaptureServer()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -233,7 +242,7 @@ def make_card(lab):
     return found["id"]
 
 
-def create_session(lab, card_id, title, floors, temporary=False):
+def create_session(lab, card_id, title, floors, temporary=False, tag=""):
     result = api(lab, "sessions", {
         "cardId": card_id,
         "title": title,
@@ -248,7 +257,7 @@ def create_session(lab, card_id, title, floors, temporary=False):
         api(lab, "sessions/turn", {
             "sessionId": sid,
             "role": role,
-            "content": FLOOR_MARKERS[floor] + " 合成咖啡馆剧情推进。",
+            "content": FLOOR_MARKERS[floor] + (f" {tag}" if tag else "") + " 合成咖啡馆剧情推进。",
         })
     return sid
 
@@ -268,10 +277,11 @@ def verify_stream(raw, terminal):
         raise RuntimeError("chat_not_committed")
 
 
-def chat_probe(lab, capture, sid, tag):
+def chat_probe(lab, capture, sid, tag, extra=""):
     capture.clear()
     marker = f"PTMEMPROBE{tag}"
-    raw = http_raw(lab, "chat/stream", {"sessionId": sid, "content": marker + " 请继续。"}, timeout=180)
+    content = marker + (" " + extra if extra else "") + " 请继续。"
+    raw = http_raw(lab, "chat/stream", {"sessionId": sid, "content": content}, timeout=180)
     verify_stream(raw, "done")
     turns = api(lab, "sessions/detail?id=" + sid)["turns"]
     if (turns[-1]["role"] != "assistant" or turns[-1]["content"] != "PTMEMCHATREPLY"
@@ -296,12 +306,29 @@ def raw_41_60_present(text):
     return sum(1 for floor in range(41, 61) if count(text, FLOOR_MARKERS[floor]) == 1)
 
 
-def memories_by_marker(lab, sid):
+def memories_by_marker(lab, sid, markers=MEM_MARKERS):
     data = api(lab, f"memories?sessionId={sid}&limit=100").get("memories", [])
     by_marker = {}
-    for idx, marker in MEM_MARKERS.items():
+    for marker in markers.values():
         by_marker[marker] = [m for m in data if m.get("content") == marker]
     return data, by_marker
+
+
+def session_turns(lab, sid):
+    return api(lab, "sessions/detail?id=" + sid)["turns"]
+
+
+def chapter_ranges(lab, sid):
+    chapters = api(lab, "sessions/chapters?id=" + sid).get("chapters", [])
+    return [(c.get("startFloor"), c.get("endFloor")) for c in chapters]
+
+
+def edit_floor(lab, sid, floor, content):
+    turn = session_turns(lab, sid)[floor - 1]
+    updated = api(lab, "turns", {"id": turn["id"], "content": content}, method="PUT")
+    if (updated.get("turn") or {}).get("content") != content:
+        raise RuntimeError("turn_edit_not_saved")
+    return turn["id"]
 
 
 def run_mode(binary, runtime, mode):
@@ -311,7 +338,9 @@ def run_mode(binary, runtime, mode):
     def check(name, ok):
         checks.append({"name": name, "ok": bool(ok)})
 
-    with capture_server() as capture, start_lab(binary, runtime) as lab:
+    with capture_server() as capture, ExitStack() as outer, ExitStack() as lab_stack:
+        root = Path(outer.enter_context(tempfile.TemporaryDirectory(prefix="ptmem-")))
+        lab = lab_stack.enter_context(open_fixture_db(binary, root, runtime))
         saved = configure(lab, mode, capture.endpoint())
         effective = saved.get("effectiveRuntimeMode")
         pi_status = saved.get("pi") or {}
@@ -337,6 +366,8 @@ def run_mode(binary, runtime, mode):
               and len(b_mem[MEM_MARKERS[1]]) == 1)
 
         a_m1_ids = [m["id"] for m in a_mem[MEM_MARKERS[1]]]
+        a_m2_ids = [m["id"] for m in a_mem[MEM_MARKERS[2]]]
+        a_m3_ids = [m["id"] for m in a_mem[MEM_MARKERS[3]]]
         b_m1_ids = [m["id"] for m in b_mem[MEM_MARKERS[1]]]
         a_ids = {m["id"] for m in a_all}
         b_ids = {m["id"] for m in b_all}
@@ -374,6 +405,10 @@ def run_mode(binary, runtime, mode):
             "pinned": False,
         }
         api(lab, "sessions/chapters/update", ch2_payload)
+        a_disabled_all, a_disabled_mem = memories_by_marker(lab, sid_a)
+        check("disable_ch2_keeps_memories",
+              all(len(a_disabled_mem[MEM_MARKERS[i]]) == 1 for i in (1, 2, 3))
+              and a_disabled_all == a_all)
         probe2 = chat_probe(lab, capture, sid_a, "P2")
         s2 = summary_counts(probe2)
         raw25_2 = count(probe2, FLOOR_MARKERS[25])
@@ -389,6 +424,13 @@ def run_mode(binary, runtime, mode):
         ch2_payload["pinned"] = True
         api(lab, "sessions/chapters/update", ch2_payload)
         api(lab, "sessions/chapters/delete", {"sessionId": sid_a, "chapterId": ch2["id"]})
+        a_del_all, a_del_mem = memories_by_marker(lab, sid_a)
+        expected_remaining = [m for m in a_all if m["id"] not in a_m2_ids]
+        check("delete_ch2_removes_derived_memory",
+              len(a_del_mem[MEM_MARKERS[2]]) == 0
+              and [m["id"] for m in a_del_mem[MEM_MARKERS[1]]] == a_m1_ids
+              and [m["id"] for m in a_del_mem[MEM_MARKERS[3]]] == a_m3_ids
+              and a_del_all == expected_remaining)
         probe3 = chat_probe(lab, capture, sid_a, "P3")
         s3 = summary_counts(probe3)
         raw25_3 = count(probe3, FLOOR_MARKERS[25])
@@ -405,7 +447,7 @@ def run_mode(binary, runtime, mode):
         first = chat_probe(lab, capture, temp, "TEMP")
         check("temporary_archive", summary_counts(first) == [1, 0, 0])
         check("temporary_no_formal_memories", memories_by_marker(lab, temp)[0] == [])
-        check("formal_intact", memories_by_marker(lab, sid_a)[0] == a_all)
+        check("formal_intact", memories_by_marker(lab, sid_a)[0] == expected_remaining)
         for sid, title in ((sid_a, "formal"), (temp, "temporary")):
             def history():
                 return api(lab, "sessions/detail?id=" + sid)["turns"]
@@ -425,6 +467,104 @@ def run_mode(binary, runtime, mode):
                 else:
                     check(title + "_regen_success", after[:-1] == before[:-1]
                           and after[-1]["id"] == before[-1]["id"] and after[-1]["content"] == capture.answer)
+        capture.answer, capture.finish = "PTMEMCHATREPLY", "stop"
+        sid_edit = create_session(lab, card_id, "合成咖啡馆编辑独立回归", 65, tag=EDIT_TAG)
+        edit_chapters = rollup_chapters(lab, sid_edit, 3)
+        edit_ranges = [(c.get("startFloor"), c.get("endFloor")) for c in edit_chapters]
+        check("edit_session_three_chapters", edit_ranges == [(1, 20), (21, 40), (41, 60)])
+        _, edit_mem = memories_by_marker(lab, sid_edit, EDIT_MEM)
+        edit_mem_ids = {i: [m["id"] for m in edit_mem[EDIT_MEM[i]]] for i in (1, 2, 3)}
+        check("edit_session_distinct_memories",
+              all(len(edit_mem_ids[i]) == 1 for i in (1, 2, 3))
+              and len({edit_mem_ids[1][0], edit_mem_ids[2][0], edit_mem_ids[3][0]}) == 3)
+
+        edit_turns = session_turns(lab, sid_edit)
+        fork_resp = api(lab, "sessions/fork", {
+            "sessionId": sid_edit,
+            "upToTurnId": edit_turns[-1]["id"],
+        })
+        sid_branch = fork_resp["session"]["id"]
+        check("branch_forked", sid_branch != sid_edit and len(fork_resp.get("turns", [])) == 65)
+        _, branch_mem = memories_by_marker(lab, sid_branch, EDIT_MEM)
+        branch_mem_ids = {i: [m["id"] for m in branch_mem[EDIT_MEM[i]]] for i in (1, 2, 3)}
+        check("branch_inherits_chapters_and_memories",
+              chapter_ranges(lab, sid_branch) == [(1, 20), (21, 40), (41, 60)]
+              and all(len(branch_mem_ids[i]) == 1 for i in (1, 2, 3))
+              and all(branch_mem_ids[i][0] != edit_mem_ids[i][0] for i in (1, 2, 3)))
+        branch_base = chat_probe(lab, capture, sid_branch, "EDITBR0", extra=EDIT_KEY)
+        check("branch_before_edit_has_all_chapters_and_memories",
+              all(count(branch_base, EDIT_SUM[i]) == 1 for i in (1, 2, 3))
+              and all(count(branch_base, EDIT_MEM[i]) == 1 for i in (1, 2, 3)))
+
+        edit_floor(lab, sid_edit, 20, EDIT_SOURCE_TEXT)
+        check("edit_floor_removes_first_chapter",
+              not any(start <= 20 <= end for start, end in chapter_ranges(lab, sid_edit)))
+        _, src_after_edit = memories_by_marker(lab, sid_edit, EDIT_MEM)
+        check("edit_floor_keeps_ch2_ch3_memories",
+              len(src_after_edit[EDIT_MEM[1]]) == 0
+              and [m["id"] for m in src_after_edit[EDIT_MEM[2]]] == edit_mem_ids[2]
+              and [m["id"] for m in src_after_edit[EDIT_MEM[3]]] == edit_mem_ids[3])
+        _, branch_after_source_edit = memories_by_marker(lab, sid_branch, EDIT_MEM)
+        check("source_edit_does_not_touch_branch",
+              chapter_ranges(lab, sid_branch) == [(1, 20), (21, 40), (41, 60)]
+              and all([m["id"] for m in branch_after_source_edit[EDIT_MEM[i]]] == branch_mem_ids[i]
+                      for i in (1, 2, 3)))
+        source_probe = chat_probe(lab, capture, sid_edit, "EDITSRC", extra=EDIT_KEY)
+        check("source_edit_upstream_new_text",
+              count(source_probe, EDIT_SOURCE_TEXT) == 1
+              and count(source_probe, FLOOR_MARKERS[20]) == 0
+              and count(source_probe, EDIT_BRANCH_TEXT) == 0
+              and all(count(source_probe, FLOOR_MARKERS[f]) == 1
+                      for f in range(1, 61) if f != 20))
+        check("source_edit_upstream_no_ch1_summary_or_memory",
+              count(source_probe, EDIT_SUM[1]) == 0
+              and count(source_probe, EDIT_MEM[1]) == 0
+              and all(count(source_probe, EDIT_MEM[i]) == 1 for i in (2, 3)))
+        facts["edit_source"] = {
+            "summaries": [count(source_probe, EDIT_SUM[i]) for i in (1, 2, 3)],
+            "memories": [count(source_probe, EDIT_MEM[i]) for i in (1, 2, 3)],
+            "old_floor": count(source_probe, FLOOR_MARKERS[20]),
+            "new_text": count(source_probe, EDIT_SOURCE_TEXT),
+        }
+
+        _, src_before_branch_edit = memories_by_marker(lab, sid_edit, EDIT_MEM)
+        src_before_branch_ids = {i: [m["id"] for m in src_before_branch_edit[EDIT_MEM[i]]] for i in (1, 2, 3)}
+        edit_floor(lab, sid_branch, 20, EDIT_BRANCH_TEXT)
+        check("branch_edit_removes_branch_first_chapter",
+              not any(start <= 20 <= end for start, end in chapter_ranges(lab, sid_branch)))
+        _, branch_after_edit = memories_by_marker(lab, sid_branch, EDIT_MEM)
+        check("branch_edit_keeps_branch_ch2_ch3_memories",
+              len(branch_after_edit[EDIT_MEM[1]]) == 0
+              and [m["id"] for m in branch_after_edit[EDIT_MEM[2]]] == branch_mem_ids[2]
+              and [m["id"] for m in branch_after_edit[EDIT_MEM[3]]] == branch_mem_ids[3])
+        _, src_after_branch_edit = memories_by_marker(lab, sid_edit, EDIT_MEM)
+        src_after_branch_ids = {i: [m["id"] for m in src_after_branch_edit[EDIT_MEM[i]]] for i in (1, 2, 3)}
+        check("branch_edit_does_not_touch_source",
+              src_after_branch_ids == src_before_branch_ids
+              and len(src_after_branch_ids[1]) == 0
+              and src_after_branch_ids[2] == edit_mem_ids[2]
+              and src_after_branch_ids[3] == edit_mem_ids[3])
+        branch_probe = chat_probe(lab, capture, sid_branch, "EDITBR", extra=EDIT_KEY)
+        check("branch_edit_upstream_isolated",
+              count(branch_probe, EDIT_BRANCH_TEXT) == 1
+              and count(branch_probe, EDIT_SOURCE_TEXT) == 0
+              and count(branch_probe, FLOOR_MARKERS[20]) == 0
+              and count(branch_probe, EDIT_SUM[1]) == 0
+              and count(branch_probe, EDIT_MEM[1]) == 0
+              and all(count(branch_probe, EDIT_MEM[i]) == 1 for i in (2, 3)))
+        source_probe_after_branch = chat_probe(lab, capture, sid_edit, "EDITSRC2", extra=EDIT_KEY)
+        check("source_probe_after_branch_edit_isolated",
+              count(source_probe_after_branch, EDIT_SOURCE_TEXT) == 1
+              and count(source_probe_after_branch, EDIT_BRANCH_TEXT) == 0
+              and count(source_probe_after_branch, EDIT_SUM[1]) == 0
+              and count(source_probe_after_branch, EDIT_MEM[1]) == 0
+              and all(count(source_probe_after_branch, EDIT_MEM[i]) == 1 for i in (2, 3)))
+        facts["edit_branch"] = {
+            "summaries": [count(branch_probe, EDIT_SUM[i]) for i in (1, 2, 3)],
+            "memories": [count(branch_probe, EDIT_MEM[i]) for i in (1, 2, 3)],
+            "source_leak": count(branch_probe, EDIT_SOURCE_TEXT),
+            "new_text": count(branch_probe, EDIT_BRANCH_TEXT),
+        }
         facts["memories"] = {
             "a": len(a_all),
             "b": len(b_all),
@@ -432,6 +572,41 @@ def run_mode(binary, runtime, mode):
             "b_m1": len(b_mem[MEM_MARKERS[1]]),
             "a_after": len(a_after[MEM_MARKERS[1]]),
         }
+
+        lab_stack.close()
+        lab = lab_stack.enter_context(open_fixture_db(binary, root, runtime))
+        a_restart_all, a_restart_mem = memories_by_marker(lab, sid_a)
+        check("restart_formal_memories",
+              a_restart_all == expected_remaining
+              and len(a_restart_mem[MEM_MARKERS[2]]) == 0
+              and [m["id"] for m in a_restart_mem[MEM_MARKERS[1]]] == a_m1_ids
+              and [m["id"] for m in a_restart_mem[MEM_MARKERS[3]]] == a_m3_ids)
+        _, edit_restart_mem = memories_by_marker(lab, sid_edit, EDIT_MEM)
+        check("restart_edit_memories",
+              len(edit_restart_mem[EDIT_MEM[1]]) == 0
+              and [m["id"] for m in edit_restart_mem[EDIT_MEM[2]]] == edit_mem_ids[2]
+              and [m["id"] for m in edit_restart_mem[EDIT_MEM[3]]] == edit_mem_ids[3])
+        check("restart_edit_chapters",
+              not any(start <= 20 <= end for start, end in chapter_ranges(lab, sid_edit)))
+        restart_source_probe = chat_probe(lab, capture, sid_edit, "EDITRST", extra=EDIT_KEY)
+        check("restart_edit_upstream_consistent",
+              count(restart_source_probe, EDIT_SOURCE_TEXT) == 1
+              and count(restart_source_probe, FLOOR_MARKERS[20]) == 0
+              and count(restart_source_probe, EDIT_SUM[1]) == 0
+              and count(restart_source_probe, EDIT_MEM[1]) == 0
+              and all(count(restart_source_probe, EDIT_MEM[i]) == 1 for i in (2, 3)))
+        _, branch_restart_mem = memories_by_marker(lab, sid_branch, EDIT_MEM)
+        check("restart_branch_memories",
+              len(branch_restart_mem[EDIT_MEM[1]]) == 0
+              and [m["id"] for m in branch_restart_mem[EDIT_MEM[2]]] == branch_mem_ids[2]
+              and [m["id"] for m in branch_restart_mem[EDIT_MEM[3]]] == branch_mem_ids[3])
+        restart_branch_probe = chat_probe(lab, capture, sid_branch, "EDITBRRST", extra=EDIT_KEY)
+        check("restart_branch_upstream_consistent",
+              count(restart_branch_probe, EDIT_BRANCH_TEXT) == 1
+              and count(restart_branch_probe, EDIT_SOURCE_TEXT) == 0
+              and count(restart_branch_probe, EDIT_SUM[1]) == 0
+              and count(restart_branch_probe, EDIT_MEM[1]) == 0
+              and all(count(restart_branch_probe, EDIT_MEM[i]) == 1 for i in (2, 3)))
 
     red = [c["name"] for c in checks if not c["ok"]]
     return {
@@ -475,14 +650,24 @@ def verify_reopen(previous, current):
                 rows[sid] = saved
         if len({items[0]["id"] for items in rows.values()}) != 2:
             raise RuntimeError("old_source_reused")
-        for exe in (current, previous):
+        for exe in (current, previous, current):
             with open_fixture_db(exe, root) as lab:
                 for sid, expected in rows.items():
-                    if memories_by_marker(lab, sid)[0] != expected:
+                    actual = memories_by_marker(lab, sid)[0]
+                    target = [dict(m) for m in expected]
+                    if exe == previous:
+                        target[0].pop('sourceChapterId', None)
+                    elif sid == next(iter(rows)):
+                        target[0]['needsReview'] = True
+                    elif not target[0].get('sourceChapterId'):
+                        raise RuntimeError("missing_chapter_link")
+                    if actual != target:
                         raise RuntimeError("reopen_source_drift")
                     detail = api(lab, "sessions/detail?id=" + sid)
                     if len(detail["turns"]) != 25 or len(detail["chapters"]) != 1:
                         raise RuntimeError("reopen_history_drift")
+                    if exe == current and sid != next(iter(rows)) and target[0]['sourceChapterId'] != detail['chapters'][0]['id']:
+                        raise RuntimeError("wrong_chapter_link")
         db = sqlite3.connect((root / "data" / "pi-tavern.db").as_uri() + "?mode=ro", uri=True)
         try:
             if (db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]

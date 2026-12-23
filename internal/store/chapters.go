@@ -218,7 +218,7 @@ func (s *Store) DeleteSessionChapter(ctx context.Context, sessionID string, chap
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM session_chapters WHERE id = ? AND session_id = ?`, chapterID, sessionID); err != nil {
 		return err
 	}
-	return s.reindexSQLiteChapters(ctx, sessionID)
+	return nil // origin_drop_chapter reindexes in the DELETE statement.
 }
 
 // SyncChaptersWithTurns ensures that whenever floors are deleted or rolled back,
