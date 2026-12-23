@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -60,6 +61,14 @@ def normalize_messages(body):
 class CaptureHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
 
+    def handle_one_request(self):
+        # A runtime availability probe can disconnect before sending HTTP.
+        try:
+            super().handle_one_request()
+        except ConnectionResetError:
+            if getattr(self, "raw_requestline", b""):
+                raise
+
     def log_message(self, *args):
         pass
 
@@ -107,7 +116,7 @@ class CaptureHandler(http.server.BaseHTTPRequestHandler):
                 "</chapter_card>"
             )
         else:
-            content = "PTMEMCHATREPLY"
+            content = self.server.answer
         with self.server.lock:
             self.server.records.append({
                 "rollup": is_rollup,
@@ -119,7 +128,7 @@ class CaptureHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         chunks = [
             {"choices": [{"index": 0, "delta": {"role": "assistant", "content": content}, "finish_reason": None}]},
-            {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": self.server.finish}],
              "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}},
         ]
         for chunk in chunks:
@@ -131,6 +140,8 @@ class CaptureHandler(http.server.BaseHTTPRequestHandler):
 class CaptureServer(http.server.ThreadingHTTPServer):
     def __init__(self):
         super().__init__((HOST, 0), CaptureHandler)
+        self.answer = "PTMEMCHATREPLY"
+        self.finish = "stop"
         self.records = []
         self.lock = threading.Lock()
 
@@ -164,23 +175,9 @@ def api(lab, path, data=None, method=None, timeout=60):
 
 @contextmanager
 def start_lab(binary, runtime):
-    original = labmod.isolation_env
-    if runtime is not None:
-        runtime_path = str(Path(runtime).resolve())
-        def isolated(root):
-            env = original(root)
-            env["PI_TAVERN_PI_RUNTIME"] = runtime_path
-            return env
-        labmod.isolation_env = isolated
-    try:
-        lab = labmod.Lab(binary)
-        lab.__enter__()
-    finally:
-        labmod.isolation_env = original
-    try:
-        yield lab
-    finally:
-        lab.__exit__(None, None, None)
+    with tempfile.TemporaryDirectory(prefix="ptmem-") as tmp:
+        with open_fixture_db(binary, Path(tmp), runtime) as lab:
+            yield lab
 
 
 @contextmanager
@@ -236,12 +233,12 @@ def make_card(lab):
     return found["id"]
 
 
-def create_session(lab, card_id, title, floors):
+def create_session(lab, card_id, title, floors, temporary=False):
     result = api(lab, "sessions", {
         "cardId": card_id,
         "title": title,
         "greetingIndex": 0,
-        "ephemeral": False,
+        "ephemeral": temporary,
     })
     sid = result["session"]["id"]
     if len(result.get("turns", [])) != 1:
@@ -262,13 +259,29 @@ def rollup_chapters(lab, sid, rounds):
     return api(lab, "sessions/chapters?id=" + sid).get("chapters", [])
 
 
+def verify_stream(raw, terminal):
+    events = [line[6:].strip() for line in raw.splitlines() if line.startswith(b"data: ")]
+    if not events or events[-1] != b"[DONE]":
+        raise RuntimeError("missing_sse_terminator")
+    types = [json.loads(event)["type"] for event in events[:-1]]
+    if not types or types[-1] != terminal or types.count("done") + types.count("error") != 1:
+        raise RuntimeError("chat_not_committed")
+
+
 def chat_probe(lab, capture, sid, tag):
     capture.clear()
     marker = f"PTMEMPROBE{tag}"
-    http_raw(lab, "chat/stream", {"sessionId": sid, "content": marker + " 请继续。"}, timeout=180)
+    raw = http_raw(lab, "chat/stream", {"sessionId": sid, "content": marker + " 请继续。"}, timeout=180)
+    verify_stream(raw, "done")
+    turns = api(lab, "sessions/detail?id=" + sid)["turns"]
+    if (turns[-1]["role"] != "assistant" or turns[-1]["content"] != "PTMEMCHATREPLY"
+            or marker not in turns[-2]["content"]):
+        raise RuntimeError("reply_not_saved")
     snapshot = capture.snapshot()
     hits = [r for r in snapshot if not r["rollup"] and marker in r["text"]]
-    return hits[-1]["text"] if hits else ""
+    if len(hits) != 1:
+        raise RuntimeError("unexpected_request_count")
+    return hits[0]["text"]
 
 
 def count(text, marker):
@@ -369,6 +382,8 @@ def run_mode(binary, runtime, mode):
         check("disable_ch2_restores_raw41_60", raw41_2 == 20)
         check("disable_ch2_no_duplicate_summary",
               all(x <= 1 for x in s2) and s2[1] == 0 and s2[2] == 0)
+        check("gap2_whole_suffix", s2 == [1, 0, 0] and all(
+            count(probe2, FLOOR_MARKERS[i]) == 1 for i in range(21, 61)))
         facts["probe2"] = s2 + [raw25_2, raw41_2]
 
         ch2_payload["pinned"] = True
@@ -382,7 +397,34 @@ def run_mode(binary, runtime, mode):
         check("delete_ch2_restores_raw41_60", raw41_3 == 20)
         check("delete_ch2_no_duplicate_summary",
               all(x <= 1 for x in s3) and s3[1] == 0 and s3[2] == 0)
+        check("gap3_whole_suffix", s3 == [1, 0, 0] and all(
+            count(probe3, FLOOR_MARKERS[i]) == 1 for i in range(21, 61)))
         facts["probe3"] = s3 + [raw25_3, raw41_3]
+        temp = create_session(lab, card_id, "无痕", 25, temporary=True)
+        rollup_chapters(lab, temp, 1)
+        first = chat_probe(lab, capture, temp, "TEMP")
+        check("temporary_archive", summary_counts(first) == [1, 0, 0])
+        check("temporary_no_formal_memories", memories_by_marker(lab, temp)[0] == [])
+        check("formal_intact", memories_by_marker(lab, sid_a)[0] == a_all)
+        for sid, title in ((sid_a, "formal"), (temp, "temporary")):
+            def history():
+                return api(lab, "sessions/detail?id=" + sid)["turns"]
+
+            before = history()
+            for terminal, reason in (("error", "length"), ("done", "stop")):
+                capture.answer, capture.finish = "PTMEMREGEN" + terminal, reason
+                capture.clear()
+                raw = http_raw(lab, "chat/stream", {"sessionId": sid, "regenerate": True}, timeout=180)
+                verify_stream(raw, terminal)
+                after = history()
+                records = capture.snapshot()
+                check(title + "_regen_payload_" + terminal,
+                      len(records) == 1 and summary_counts(records[0]["text"]) == [1, 0, 0])
+                if terminal == "error":
+                    check(title + "_regen_failure", after == before)
+                else:
+                    check(title + "_regen_success", after[:-1] == before[:-1]
+                          and after[-1]["id"] == before[-1]["id"] and after[-1]["content"] == capture.answer)
         facts["memories"] = {
             "a": len(a_all),
             "b": len(b_all),
@@ -398,6 +440,56 @@ def run_mode(binary, runtime, mode):
         "red": red,
         "facts": facts,
     }
+
+
+@contextmanager
+def open_fixture_db(binary, root, runtime=None):
+    # Each process opens the same disposable database, without starting a browser.
+    lab = labmod.Lab(binary)
+    lab.tmp = root
+    lab.env = labmod.isolation_env(root)
+    if runtime is not None:
+        lab.env["PI_TAVERN_PI_RUNTIME"] = str(runtime)
+    port = labmod.free_port()
+    lab.origin = f"http://{HOST}:{port}"
+    with lab.stack:
+        lab.proc = lab.launch(lab.binary, "--data-dir", root / "data", "--web", f"{HOST}:{port}")
+        labmod.wait_for(lab.proc, lambda: labmod.owns_port(lab.proc, port), "missing fixture server")
+        yield lab
+
+
+def verify_reopen(previous, current):
+    with tempfile.TemporaryDirectory(prefix="ptmem-reopen-") as tmp, capture_server() as capture:
+        root = Path(tmp)
+        rows = {}
+        for exe, title in ((previous, "旧局"), (current, "新局")):
+            with open_fixture_db(exe, root) as lab:
+                if not rows:
+                    configure(lab, "direct", capture.endpoint())
+                    card = make_card(lab)
+                sid = create_session(lab, card, title, 25)
+                rollup_chapters(lab, sid, 1)
+                saved = memories_by_marker(lab, sid)[0]
+                if len(saved) != 1 or saved[0]["content"] != MEM_MARKERS[1]:
+                    raise RuntimeError("missing_memory")
+                rows[sid] = saved
+        if len({items[0]["id"] for items in rows.values()}) != 2:
+            raise RuntimeError("old_source_reused")
+        for exe in (current, previous):
+            with open_fixture_db(exe, root) as lab:
+                for sid, expected in rows.items():
+                    if memories_by_marker(lab, sid)[0] != expected:
+                        raise RuntimeError("reopen_source_drift")
+                    detail = api(lab, "sessions/detail?id=" + sid)
+                    if len(detail["turns"]) != 25 or len(detail["chapters"]) != 1:
+                        raise RuntimeError("reopen_history_drift")
+        db = sqlite3.connect((root / "data" / "pi-tavern.db").as_uri() + "?mode=ro", uri=True)
+        try:
+            if (db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]
+                    or db.execute("PRAGMA foreign_key_check").fetchone()):
+                raise RuntimeError("invalid_fixture_db")
+        finally:
+            db.close()
 
 
 @contextmanager
@@ -417,6 +509,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", default="", help="isolated pi-tavern exe; builds temp exe when omitted")
     parser.add_argument("--runtime", default="", help="bundled Pi runtime dir; enables real pi_rpc run")
+    parser.add_argument("--previous-binary", help="trusted old exe for synthetic old/new/new/old DB check")
     args = parser.parse_args()
 
     runtime = None
@@ -431,6 +524,8 @@ def main():
     paths = []
     try:
         with resolve_binary(args.binary) as binary:
+            if args.previous_binary:
+                verify_reopen(args.previous_binary, binary)
             for mode in modes:
                 try:
                     paths.append(run_mode(binary, runtime, mode))
@@ -441,7 +536,7 @@ def main():
         return 2
 
     ok = bool(paths) and all(p.get("ok") for p in paths) and len(paths) == len(modes)
-    print(json.dumps({"ok": ok, "paths": paths}, ensure_ascii=False, separators=(",", ":")))
+    print(json.dumps({"ok": ok, "paths": paths, "reopen": True if args.previous_binary else None}, ensure_ascii=False, separators=(",", ":")))
     return 0 if ok else 1
 
 
