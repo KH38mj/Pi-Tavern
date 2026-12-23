@@ -249,6 +249,16 @@ func (e *Engine) rollupSessionChapterLimited(ctx context.Context, sessionID stri
 	targetTurns := turns[startIdx:endIdx]
 	startFloor := startIdx + 1
 	endFloor := endIdx
+	// Freeze the generation-time source slice and old chapter list without
+	// holding store locks across the model call; CommitChapterRollup verifies
+	// them atomically before publishing the chapter and tail memories.
+	rollupSnapshot := store.CaptureChapterRollupSnapshot(targetTurns, startFloor, chapters)
+	nextChapterIdx := 1
+	for _, c := range chapters {
+		if c.ChapterIndex >= nextChapterIdx {
+			nextChapterIdx = c.ChapterIndex + 1
+		}
+	}
 
 	var parsedCard *card.ParsedCard
 	if sess.CardID != store.ScratchCardID {
@@ -326,40 +336,30 @@ func (e *Engine) rollupSessionChapterLimited(ctx context.Context, sessionID stri
 		return nil, err
 	}
 
-	title, summary, stateNote, hooks := parseChapterCardXML(rawOut, len(chapters)+1, startFloor, endFloor)
+	title, summary, stateNote, hooks := parseChapterCardXML(rawOut, nextChapterIdx, startFloor, endFloor)
 	if hooks == "暂无" || hooks == "无" {
 		hooks = ""
 	}
 	ch := store.SessionChapter{
-		SessionID:    sessionID,
-		ChapterIndex: len(chapters) + 1,
-		StartTurnID:  targetTurns[0].ID,
-		EndTurnID:    targetTurns[len(targetTurns)-1].ID,
-		StartFloor:   startFloor,
-		EndFloor:     endFloor,
+		ChapterIndex: nextChapterIdx,
 		Title:        title,
 		Summary:      summary,
 		StateNote:    stateNote,
 		Hooks:        hooks,
 		Pinned:       true,
 	}
-	chapter, err := e.store.AppendSessionChapter(ctx, ch)
-	if err != nil {
-		return nil, err
-	}
-	if sess.CardID != store.ScratchCardID && !store.IsEphemeralSession(sessionID) {
-		sourceTurnID := targetTurns[len(targetTurns)-1].ID
-		for _, mi := range parseChapterMemories(rawOut) {
-			_, _ = e.store.AddMemoryWithSource(ctx, sess.CardID, mi.Category, mi.Content, sessionID, sourceTurnID)
-		}
-	}
-	return chapter, nil
+	return e.store.CommitChapterRollup(ctx, store.ChapterRollupCommit{
+		SessionID: sessionID,
+		Snapshot:  rollupSnapshot,
+		Chapter:   ch,
+		Memories:  parseChapterMemories(rawOut),
+	})
 }
 
 // parseChapterMemories extracts long-term memory items the archiver distilled
 // from an archived chapter slice. Missing/malformed tags gracefully yield nil.
-func parseChapterMemories(raw string) []struct{ Category, Content string } {
-	var out []struct{ Category, Content string }
+func parseChapterMemories(raw string) []store.ChapterRollupMemory {
+	var out []store.ChapterRollupMemory
 	for _, m := range reChapterMemItem.FindAllStringSubmatch(raw, -1) {
 		if len(m) < 3 {
 			continue
@@ -378,7 +378,7 @@ func parseChapterMemories(raw string) []struct{ Category, Content string } {
 		if len([]rune(content)) > 400 {
 			content = string([]rune(content)[:400])
 		}
-		out = append(out, struct{ Category, Content string }{cat, content})
+		out = append(out, store.ChapterRollupMemory{Category: cat, Content: content})
 		if len(out) >= 8 {
 			break
 		}
