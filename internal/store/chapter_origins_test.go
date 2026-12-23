@@ -113,6 +113,15 @@ func TestOriginMigrationAndEditFailureAreAtomic(t *testing.T) {
 	if err != nil || len(ms) != 2 || ms[0].SourceChapterID != ch.ID || ms[0].NeedsReview || !ms[1].NeedsReview {
 		t.Fatalf("unexpected provenance %+v %v", ms, err)
 	}
+	for _, m := range ms {
+		if m.MatchReason != MemoryMatchTerm {
+			t.Fatalf("expected term match reason for query same, got %+v", ms)
+		}
+	}
+	// Management list (empty query) carries no matchReason, so clear the query
+	// reason before comparing whole MemoryItem values against it.
+	ms[0].MatchReason = ""
+	ms[1].MatchReason = ""
 	if _, err = s.db.Exec(`CREATE TRIGGER stop_edit BEFORE UPDATE OF state_revision ON sessions BEGIN SELECT RAISE(ABORT,'injected'); END`); err != nil {
 		t.Fatal(err)
 	}

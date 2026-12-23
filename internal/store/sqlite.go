@@ -13,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
 	"github.com/pi-tavern/pi-tavern/internal/thinking"
@@ -929,6 +928,7 @@ type MemoryItem struct {
 	SourceSwipeIdx  int     `json:"sourceSwipeIndex,omitempty"`
 	Importance      int     `json:"importance,omitempty"`
 	Confidence      float64 `json:"confidence,omitempty"`
+	MatchReason     string  `json:"matchReason,omitempty"`
 	CreatedAt       int64   `json:"createdAt"`
 	UpdatedAt       int64   `json:"updatedAt,omitempty"`
 }
@@ -1104,102 +1104,7 @@ func (s *Store) searchMemories(ctx context.Context, cardID, sessionID string, ex
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	qLower := strings.ToLower(query)
-	terms := memoryQueryTerms(qLower)
-	bigrams := memoryCJKBigrams(query)
-	type scored struct {
-		item  MemoryItem
-		score int
-	}
-	ranked := make([]scored, 0, len(all))
-	for _, m := range all {
-		content := strings.ToLower(m.Content)
-		category := strings.ToLower(m.Category)
-		score := 0
-		if strings.Contains(content, qLower) {
-			score += 12
-		}
-		if category != "" && strings.Contains(category, qLower) {
-			score += 4
-		}
-		for _, term := range terms {
-			if term != "" && strings.Contains(content, term) {
-				score += 4
-			}
-			if term != "" && strings.Contains(category, term) {
-				score += 2
-			}
-		}
-		for _, bg := range bigrams {
-			if strings.Contains(content, bg) {
-				score++
-			}
-		}
-		if score > 0 {
-			// Importance/confidence gently break ties without overriding lexical relevance.
-			imp := m.Importance
-			if imp <= 0 {
-				imp = 50
-			}
-			score += imp / 25
-			if m.Confidence > 0 {
-				score += int(m.Confidence * 2)
-			}
-			ranked = append(ranked, scored{item: m, score: score})
-		}
-	}
-	// Stable insertion sort: higher score first, newer memory id wins ties.
-	for i := 1; i < len(ranked); i++ {
-		for j := i; j > 0; j-- {
-			if ranked[j].score > ranked[j-1].score || (ranked[j].score == ranked[j-1].score && ranked[j].item.ID > ranked[j-1].item.ID) {
-				ranked[j], ranked[j-1] = ranked[j-1], ranked[j]
-			} else {
-				break
-			}
-		}
-	}
-	if len(ranked) > limit {
-		ranked = ranked[:limit]
-	}
-	out := make([]MemoryItem, 0, len(ranked))
-	for _, r := range ranked {
-		out = append(out, r.item)
-	}
-	return out, nil
-}
-
-func memoryQueryTerms(q string) []string {
-	raw := strings.FieldsFunc(q, func(r rune) bool {
-		return unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r)
-	})
-	seen := make(map[string]bool)
-	out := make([]string, 0, len(raw))
-	for _, t := range raw {
-		if t == "" || seen[t] {
-			continue
-		}
-		seen[t] = true
-		out = append(out, t)
-	}
-	return out
-}
-
-func memoryCJKBigrams(q string) []string {
-	runes := []rune(strings.ToLower(q))
-	seen := make(map[string]bool)
-	out := make([]string, 0)
-	for i := 0; i+1 < len(runes); i++ {
-		r0, r1 := runes[i], runes[i+1]
-		if r0 < 0x4E00 || r0 > 0x9FFF || r1 < 0x4E00 || r1 > 0x9FFF {
-			continue
-		}
-		bg := string([]rune{r0, r1})
-		if !seen[bg] {
-			seen[bg] = true
-			out = append(out, bg)
-		}
-	}
-	return out
+	return rankMemoryCandidates(all, query, limit), nil
 }
 
 // DeleteMemory removes one memory only when it belongs to the given card, so
