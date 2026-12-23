@@ -59,6 +59,9 @@ func TestComputeColdCutIndexRejectsGapsOutOfRangeAndOverlap(t *testing.T) {
 		want        int
 	}{
 		{
+			name: "corrupt leading range prevents skipping history", turns: turns10,
+			chapters: []SessionChapter{covChapter(1, 1, 0, 2, turns10, true, "invalid"), covChapter(2, 2, 1, 4, turns10, true, "valid")}, want: 0,
+		}, {
 			name:  "normal contiguous prefix keeps two hot floors",
 			turns: turns10,
 			chapters: []SessionChapter{

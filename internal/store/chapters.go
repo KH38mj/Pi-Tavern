@@ -313,6 +313,8 @@ const chapterHotFloorReserve = 2
 // overlap and keeps at least the newest two floors hot. The legacy minHotTurns
 // argument is intentionally ignored: manual rollup may leave fewer than the
 // configured hot window live, but never fewer than two floors.
+//
+// Deprecated: use SelectChapterPrefix to verify the actual floor IDs.
 func ComputeColdCutIndex(totalTurns int, chapters []SessionChapter, minHotTurns int) int {
 	_, cut := selectChapterPrefix(nil, totalTurns, chapters)
 	return cut

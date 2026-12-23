@@ -209,7 +209,10 @@ func TestChaptersAPIColdCutMatchesInjectedPrefixCoverage(t *testing.T) {
 		if total != 12 || cut != 0 || hot != 12 {
 			t.Fatalf("GET chapters got total=%d cut=%d hot=%d, want 12/0/12", total, cut, hot)
 		}
-		cut, _ = f.flashback(t, "alpha")
+		cut, hits := f.flashback(t, "alpha")
+		if len(hits) == 0 || hits[0].Floor != 1 {
+			t.Fatal("zero cold prefix should still allow manual preview across all floors")
+		}
 		if cut != 0 {
 			t.Fatalf("flashback must report coldCutIdx 0 when no chapter is injected, got %d", cut)
 		}
@@ -242,7 +245,10 @@ func TestChaptersAPIColdCutMatchesInjectedPrefixCoverage(t *testing.T) {
 		if total != 12 || cut != 0 || hot != 12 {
 			t.Fatalf("GET chapters got total=%d cut=%d hot=%d, want 12/0/12", total, cut, hot)
 		}
-		cut, _ = f.flashback(t, "alpha")
+		cut, hits := f.flashback(t, "alpha")
+		if len(hits) == 0 || hits[0].Floor != 1 {
+			t.Fatal("zero cold prefix should still allow manual preview across all floors")
+		}
 		if cut != 0 {
 			t.Fatalf("flashback must report coldCutIdx 0 when magic context disabled, got %d", cut)
 		}
