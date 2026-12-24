@@ -369,4 +369,23 @@ for (const [error, pattern, keepsScope] of [
   assert.match(ui2.recent.children[0].textContent, /信件送达 信0 · 第 0 分钟 · \+1/);
 }
 
+// A stale status must not reach the single-scope host after a newer session.
+{
+  let sid = 's1', release;
+  const ui = await boot({ session: () => sid, request: body => {
+    ui.calls.push(body.sessionId);
+    if (body.sessionId === 's1') return new Promise(resolve => { release = () => resolve(statusOf('s1')); });
+    return Promise.resolve(statusOf(body.sessionId));
+  }});
+  const first = ui.panel.refresh();
+  const stale = ui.panel.refresh();
+  ui.panel.reset(); sid = 's2';
+  const next = ui.panel.refresh();
+  assert.deepEqual(ui.calls, ['s1']);
+  release();
+  await Promise.all([first, stale, next]);
+  assert.deepEqual(ui.calls, ['s1', 's2']);
+  assert.equal(ui.apply.disabled, false);
+}
+
 console.log('PASS world panel status, six apply actions, validation, busy, races and reset');

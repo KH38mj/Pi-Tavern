@@ -2222,7 +2222,7 @@
           "in": "body",
           "type": "string",
           "required": false,
-          "description": "apply 必填；由 status 响应提供，绑定当前局与版本，一次意图；重传同参不重执行"
+          "description": "apply 必填；由 status 或成功的 apply 响应提供，绑定当前局与版本；同一锚点重复 status 保留有效 scope 与上一笔成功回执，一次意图；重传同参不重执行"
         },
         {
           "name": "rule",

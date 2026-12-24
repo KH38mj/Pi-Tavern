@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -122,7 +123,13 @@ func (c *worldChannel) serve(w http.ResponseWriter, r *http.Request, db *store.S
 	}
 	writeJSON(w, 200, out)
 }
-func (c *worldChannel) run(r *http.Request, db *store.Store, q worldRequest) (map[string]any, string) {
+
+type worldStore interface {
+	WorldView(context.Context, string) (store.WorldView, error)
+	ApplyWorldView(context.Context, store.WorldWrite) (store.WorldView, error)
+}
+
+func (c *worldChannel) run(r *http.Request, db worldStore, q worldRequest) (map[string]any, string) {
 	const stale = "stale_target"
 	ctx := r.Context()
 	if q.Action == "apply" && (c.anchor.SessionID != q.SessionID || q.Scope != c.scope && q != c.last) {
@@ -139,6 +146,8 @@ func (c *worldChannel) run(r *http.Request, db *store.Store, q worldRequest) (ma
 		if q == c.last {
 			return worldResponse(v, c.scope), stale
 		}
+	} else if c.scope != "" && c.anchor == v.WorldAnchor {
+		return worldResponse(v, c.scope), stale
 	} else {
 		c.last = worldRequest{}
 	}
@@ -149,20 +158,19 @@ func (c *worldChannel) run(r *http.Request, db *store.Store, q worldRequest) (ma
 	if q.Action == "apply" {
 		c.scope = ""
 		c.last = worldRequest{}
+		if worldResponse(v, c.scope) == nil || v.Version >= safeWorldInt {
+			return nil, "rule_conflict"
+		}
 		if q.Amount > 0 && ((q.Rule == world.ChangeItem && v.Items[q.Subject] > safeWorldInt-q.Amount) || (q.Rule != world.ChangeItem && v.Minute > safeWorldInt-q.Amount)) || q.Rule == world.LeaveLetter && v.Minute > safeWorldInt-2880 {
 			return nil, "rule_conflict"
 		}
 		id := store.NewWorldOperation(q.SessionID)
-		receipt, err := db.ApplyWorld(ctx, store.WorldWrite{Base: v.WorldAnchor, Actor: "desktop", Command: world.Command{OperationID: id, TriggerID: id, TurnID: v.TurnID, CandidateID: v.CandidateID, Rule: q.Rule, Subject: q.Subject, Amount: q.Amount}})
+		v, err = db.ApplyWorldView(ctx, store.WorldWrite{Base: v.WorldAnchor, Actor: "desktop", Command: world.Command{OperationID: id, TriggerID: id, TurnID: v.TurnID, CandidateID: v.CandidateID, Rule: q.Rule, Subject: q.Subject, Amount: q.Amount}})
 		if err != nil {
 			if errors.Is(err, store.ErrTurnConflict) {
 				return nil, stale
 			}
 			return nil, "rule_conflict"
-		}
-		v, err = db.WorldView(ctx, q.SessionID)
-		if err != nil || v.Head != receipt.EventID || v.Version != receipt.Version || v.CandidateID != c.anchor.CandidateID || v.SelectionEpoch != c.anchor.SelectionEpoch {
-			return nil, stale
 		}
 		c.last = q
 	}

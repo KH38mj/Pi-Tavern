@@ -284,6 +284,33 @@ func (l *worldLedger) prepare(w WorldWrite, prior worldReceiptRecord) (world.Eve
 // ApplyWorld handles an already authorized, independent player action. It must
 // never be called by a model tool or used to stage a change to a pending turn.
 func (s *Store) ApplyWorld(ctx context.Context, w WorldWrite) (WorldReceipt, error) {
+	return s.applyWorld(ctx, w, nil)
+}
+
+// ApplyWorldView materializes the selected projection under the same write lock
+// as the receipt. A failed read after commit must never masquerade as a rejected
+// command. An exact replay returns the live view without a second mutation.
+func (s *Store) ApplyWorldView(ctx context.Context, w WorldWrite) (WorldView, error) {
+	var v WorldView
+	if _, err := s.applyWorld(ctx, w, &v); err != nil {
+		return WorldView{}, err
+	}
+	return v, nil
+}
+
+func (l worldLedger) prepareAction(w WorldWrite, prior worldReceiptRecord, out *WorldView) (world.Event, worldReceiptRecord, error) {
+	event, rec, err := l.prepare(w, prior)
+	if err == nil && out != nil {
+		if event.ID != "" {
+			l.events = append(l.events, event)
+			l.revision++
+		}
+		*out, err = l.view()
+	}
+	return event, rec, err
+}
+
+func (s *Store) applyWorld(ctx context.Context, w WorldWrite, out *WorldView) (WorldReceipt, error) {
 	var zero WorldReceipt
 	sid, op := w.Base.SessionID, w.Command.OperationID
 	if !validMessageID(w.Actor) || !validWorldOperation(sid, op) {
@@ -300,7 +327,7 @@ func (s *Store) ApplyWorld(ctx context.Context, w WorldWrite) (WorldReceipt, err
 		if err != nil {
 			return zero, err
 		}
-		event, rec, err := l.prepare(w, e.world.receipts[op])
+		event, rec, err := l.prepareAction(w, e.world.receipts[op], out)
 		if err != nil {
 			return zero, err
 		}
@@ -332,7 +359,7 @@ func (s *Store) ApplyWorld(ctx context.Context, w WorldWrite) (WorldReceipt, err
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return zero, err
 	}
-	event, rec, err := l.prepare(w, prior)
+	event, rec, err := l.prepareAction(w, prior, out)
 	if err != nil {
 		return zero, err
 	}

@@ -34,7 +34,7 @@ const ERRORS = Object.freeze({
   stale_target: '世界状态已变化，本次未执行；请手动刷新后重试。',
   rule_conflict: '规则冲突，本次未执行；请手动刷新后检查状态。',
   busy: '当前正忙，请稍后再试。',
-  default: '世界状态请求失败，请手动刷新后重试。'
+  default: '世界状态请求失败，请刷新核对结果，避免重复操作。'
 });
 
 function errorText(err) {
@@ -169,6 +169,16 @@ export function setupWorld({ root, request, current, busy } = {}) {
   });
   let state = emptyState('');
   let seq = 0;
+  // One desktop channel has one active scope. Serialize actual requests, not
+  // just rendering, and discard superseded reads before they reach the host.
+  let inFlight = null;
+  async function exchange(body, ticket) {
+    while (inFlight) await inFlight;
+    if (seq !== ticket || session() !== body.sessionId) return null;
+    const result = Promise.resolve(request(body));
+    inFlight = result.then(() => {}, () => {}).finally(() => { inFlight = null; });
+    return result;
+  }
   let applying = false;
   const session = () => {
     try { const value = current?.(); return typeof value === 'string' ? value : ''; } catch { return ''; }
@@ -244,7 +254,7 @@ export function setupWorld({ root, request, current, busy } = {}) {
     state = { ...emptyState(s), kind: 'loading' };
     render();
     try {
-      const parsed = normalize(await request({ action: 'status', sessionId: s }), s);
+      const parsed = normalize(await exchange({ action: 'status', sessionId: s }, ticket), s);
       if (ticket !== seq || session() !== s) return null;
       state = { ...parsed, kind: 'ready', error: '' };
       render();
@@ -283,9 +293,9 @@ export function setupWorld({ root, request, current, busy } = {}) {
     applying = true;
     render();
     try {
-      const raw = await request({
+      const raw = await exchange({
         action: 'apply', sessionId: s, scope, rule: action.rule, subject: action.subject, amount: action.amount
-      });
+      }, ticket);
       if (ticket !== seq || session() !== s) return;
       state = { ...normalize(raw, s), kind: 'ready', error: '' };
     } catch (err) {

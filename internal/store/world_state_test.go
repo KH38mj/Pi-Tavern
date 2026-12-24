@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"testing"
 
@@ -232,5 +233,34 @@ func TestWorldCopyChecksSelectedAndHidden(t *testing.T) {
 	replay.Command.OperationID = w.Command.OperationID
 	if _, err = db.ApplyWorld(ctx, replay); err == nil {
 		t.Fatal("borrowed source operation")
+	}
+}
+
+func TestWorldCommittedView(t *testing.T) {
+	ctx := context.Background()
+	for _, sid := range []string{"story", "tmp_trial"} {
+		t.Run(sid, func(t *testing.T) {
+			db := openWorldJournalStore(t, filepath.Join(t.TempDir(), "world.db"))
+			v := worldFixture(t, db, sid)
+			for _, rule := range []string{world.LeaveLetter, world.AdvanceClock} {
+				w := worldInput(v, rule, "mail", 0)
+				if rule == world.AdvanceClock {
+					w = worldInput(v, rule, "", 4320)
+				}
+				for i := 0; i < 2; i++ {
+					got, err := db.ApplyWorldView(ctx, w)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !reflect.DeepEqual(got, worldRead(t, db, sid)) || got.Version != w.Base.Version+1 || got.Revision != w.Base.Revision+1 {
+						t.Fatal("commit projection differs from stored version")
+					}
+					v = got
+				}
+			}
+			if v.Minute != 4320 || v.Recent[1].Minute != 2880 {
+				t.Fatal("unexpected settlement")
+			}
+		})
 	}
 }

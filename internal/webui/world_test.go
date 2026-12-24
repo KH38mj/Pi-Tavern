@@ -1,12 +1,15 @@
 package webui
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/pi-tavern/pi-tavern/internal/store"
 )
 
 func TestWorldDesktop(t *testing.T) {
@@ -40,6 +43,9 @@ func TestWorldDesktop(t *testing.T) {
 	command := func(s, rule, name string, n int) string {
 		return fmt.Sprintf(`{"action":"apply","sessionId":%q,"scope":%q,"rule":%q,"subject":%q,"amount":%d}`, f.sid, s, rule, name, n)
 	}
+	if post(status, 200, true)["scope"] != scope {
+		t.Error("repeat status invalidated unchanged scope")
+	}
 	letter := command(scope, "letter.left", "密信", 0)
 	for _, raw := range []string{letter + `{}`, strings.Replace(letter, "{", `{"candidateId":"PRIVATE",`, 1), strings.Replace(letter, `"密信"`, `null`, 1), command(scope, "item.changed", "a", 0), command(scope, "clock.advance", "", 525601), command(scope, "task.scheduled", "bad/key", 5), command(scope, "other", "a", 1)} {
 		post(raw, 400, true)
@@ -47,6 +53,9 @@ func TestWorldDesktop(t *testing.T) {
 	post(letter, 403, false)
 	post(strings.Replace(letter, f.sid, f.otherSID, 1), 409, true)
 	out := post(letter, 200, true)
+	if post(status, 200, true)["scope"] != out["scope"] {
+		t.Error("status discarded committed scope")
+	}
 	post(letter, 200, true)
 	post(command(scope, "clock.advance", "", 60), 409, true)
 	out = post(command(out["scope"].(string), "clock.advance", "", 4320), 200, true)
@@ -78,4 +87,36 @@ func TestWorldDesktop(t *testing.T) {
 		}
 	}
 	post(command(out["scope"].(string), "clock.advance", "", 60), 409, true)
+}
+
+// Emulate losing the HTTP request immediately after the write commits.
+type cancelOnCommit struct {
+	*store.Store
+	cancel context.CancelFunc
+}
+
+func (s cancelOnCommit) ApplyWorldView(ctx context.Context, w store.WorldWrite) (store.WorldView, error) {
+	v, err := s.Store.ApplyWorldView(ctx, w)
+	s.cancel()
+	return v, err
+}
+func TestWorldCommitSurvivesLostResponse(t *testing.T) {
+	f := newMessageStateFixture(t)
+	r := operatorRequest(f.op, "POST", "/api/sessions/world")
+	var c worldChannel
+	status := worldRequest{Action: "status", SessionID: f.sid}
+	out, _ := c.run(r, f.st, status)
+	q := worldRequest{Action: "apply", SessionID: f.sid, Scope: out["scope"].(string), Rule: "clock.advance", Amount: 17}
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	committed, _ := c.run(r.WithContext(ctx), cancelOnCommit{f.st, cancel}, q)
+	if ctx.Err() == nil || committed["minute"] != int64(17) || committed["version"] != int64(1) {
+		t.Fatal("lost commit evidence")
+	}
+	for _, query := range []worldRequest{status, q, q} {
+		again, _ := c.run(r, f.st, query)
+		if again["minute"] != int64(17) || again["version"] != int64(1) || again["scope"] != committed["scope"] {
+			t.Fatal("missing or repeated commit")
+		}
+	}
 }
