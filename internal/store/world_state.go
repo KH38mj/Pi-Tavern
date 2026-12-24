@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"strings"
 	"time"
 
 	"github.com/pi-tavern/pi-tavern/internal/world"
@@ -261,7 +260,7 @@ func (l *worldLedger) prepare(w WorldWrite, prior worldReceiptRecord) (world.Eve
 func (s *Store) ApplyWorld(ctx context.Context, w WorldWrite) (WorldReceipt, error) {
 	var zero WorldReceipt
 	sid, op := w.Base.SessionID, w.Command.OperationID
-	if !validMessageID(w.Actor) || !validMessageID(op) || !strings.HasPrefix(op, worldDigest(sid)+":w_") {
+	if !validMessageID(w.Actor) || !validWorldOperation(sid, op) {
 		return zero, world.ErrInvalidCommand
 	}
 	if err := ctx.Err(); err != nil {
@@ -324,7 +323,7 @@ func (s *Store) ApplyWorld(ctx context.Context, w WorldWrite) (WorldReceipt, err
 	if n, err := res.RowsAffected(); err != nil || n != 1 {
 		return zero, ErrTurnConflict
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO world_receipt(session_id,operation_id,event_id,version,digest) VALUES(?,?,?,?,?)`, sid, op, event.ID, rec.Version, rec.digest); err != nil {
+	if err = recordWorldReceipt(ctx, tx, sid, op, rec); err != nil {
 		return zero, err
 	}
 	if err = tx.Commit(); err != nil {

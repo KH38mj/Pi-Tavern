@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/pi-tavern/pi-tavern/internal/activity"
+	"github.com/pi-tavern/pi-tavern/internal/world"
 )
 
 var (
@@ -76,6 +77,7 @@ type StagedMemoryPayload struct {
 }
 
 type TurnCommitPayload struct {
+	WorldCommands   []world.Command `json:"-"`
 	Message         MessageCommit   `json:"-"`
 	Content         string          `json:"content"`
 	StateJSON       string          `json:"stateJson"`

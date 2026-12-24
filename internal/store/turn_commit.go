@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 )
@@ -17,7 +18,7 @@ func (s *Store) CommitTurnTransaction(ctx context.Context, tx *TurnTransaction, 
 		return nil, ErrTurnRevoked
 	}
 	if IsEphemeralSession(tx.SessionID) {
-		return s.commitEphemeralTurnTransaction(tx, payload)
+		return s.commitEphemeralTurnTransaction(ctx, tx, payload)
 	}
 
 	sqlTx, err := s.db.BeginTx(ctx, nil)
@@ -31,8 +32,9 @@ func (s *Store) CommitTurnTransaction(ctx context.Context, tx *TurnTransaction, 
 		}
 	}()
 
+	var baseRevision int64
 	var sessionID, status string
-	err = sqlTx.QueryRowContext(ctx, `SELECT session_id, status FROM turn_transactions WHERE run_id=?`, tx.RunID).Scan(&sessionID, &status)
+	err = sqlTx.QueryRowContext(ctx, `SELECT session_id, status, base_revision FROM turn_transactions WHERE run_id=?`, tx.RunID).Scan(&sessionID, &status, &baseRevision)
 	if err != nil || sessionID != tx.SessionID || status != "staging" {
 		return nil, ErrTurnRevoked
 	}
@@ -43,7 +45,7 @@ func (s *Store) CommitTurnTransaction(ctx context.Context, tx *TurnTransaction, 
 	if err != nil {
 		return nil, err
 	}
-	if curRevision != tx.BaseRevision {
+	if curRevision != tx.BaseRevision || curRevision != baseRevision {
 		now := time.Now().UnixMilli()
 		if err := rejectStoryCommitTx(ctx, sqlTx, tx, now); err != nil {
 			return nil, err
@@ -95,6 +97,11 @@ func (s *Store) CommitTurnTransaction(ctx context.Context, tx *TurnTransaction, 
 		}
 		if n, e := res.RowsAffected(); e != nil || n != 1 {
 			return nil, ErrTurnConflict
+		}
+	}
+	if len(payload.WorldCommands) > 0 {
+		if err = commitWorldTx(ctx, sqlTx, tx.RunID, saved, payload.WorldCommands); err != nil {
+			return nil, err
 		}
 	}
 	if err := appendStoryCommitForTurn(ctx, sqlTx, tx.SessionID, tx.RunID, saved.ID, swipeIndex); err != nil {
@@ -361,7 +368,7 @@ func writeMemoryTx(ctx context.Context, tx *sql.Tx, cardID, category, content, s
 	return &MemoryItem{ID: id, SourceChapterID: chapterID, CardID: cardID, Category: category, Content: content, SourceSessionID: sourceSessionID, SourceTurnID: sourceTurnID, SourceSwipeIdx: sourceSwipeIndex, Importance: importance, Confidence: confidence, CreatedAt: now, UpdatedAt: now}, nil
 }
 
-func (s *Store) commitEphemeralTurnTransaction(tx *TurnTransaction, payload TurnCommitPayload) (*Turn, error) {
+func (s *Store) commitEphemeralTurnTransaction(ctx context.Context, tx *TurnTransaction, payload TurnCommitPayload) (*Turn, error) {
 	s.ephMu.Lock()
 	defer s.ephMu.Unlock()
 	entry, ok := s.ephSessions[tx.SessionID]
@@ -372,7 +379,7 @@ func (s *Store) commitEphemeralTurnTransaction(tx *TurnTransaction, payload Turn
 	if !ok || st.tx.Status != "staging" {
 		return nil, ErrTurnRevoked
 	}
-	if entry.revision != tx.BaseRevision {
+	if entry.revision != tx.BaseRevision || entry.revision != st.tx.BaseRevision {
 		entry.turnAudit = append(entry.turnAudit, TurnAudit{RunID: tx.RunID, SessionID: tx.SessionID, Action: "commit_rejected", Allowed: false, Detail: "version conflict", CreatedAt: time.Now().UnixMilli()})
 		return nil, ErrTurnConflict
 	}
@@ -384,24 +391,17 @@ func (s *Store) commitEphemeralTurnTransaction(tx *TurnTransaction, payload Turn
 			return nil, ErrTurnTransaction
 		}
 	}
-	// Snapshot for rollback on any error.
-	oldTurns := cloneTurns(entry.turns)
-	oldChapters := cloneChapters(entry.chapters)
-	oldSession := entry.session
-	oldWI := entry.wiStateJSON
-	oldEvLen := len(entry.varEvents)
-	oldRev := entry.revision
-	oldAuditLen := len(entry.turnAudit)
-	restore := func() {
-		entry.turns = oldTurns
-		entry.chapters = oldChapters
-		entry.session = oldSession
-		entry.wiStateJSON = oldWI
-		entry.varEvents = entry.varEvents[:oldEvLen]
-		entry.revision = oldRev
-		entry.turnAudit = entry.turnAudit[:oldAuditLen]
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-
+	// Work on a private copy until the prospective page and world events have
+	// both passed validation. No fallible operation follows publication.
+	live := entry
+	draft := *live
+	draft.turns = cloneTurns(live.turns)
+	draft.chapters = cloneChapters(live.chapters)
+	draft.messages.pages = maps.Clone(live.messages.pages)
+	entry = &draft
 	now := time.Now().UnixMilli()
 	var saved *Turn
 	if payload.Regenerate {
@@ -448,6 +448,15 @@ func (s *Store) commitEphemeralTurnTransaction(tx *TurnTransaction, payload Turn
 		saved = &Turn{ID: tid, SessionID: tx.SessionID, Role: "assistant", Content: payload.Content, StateJSON: publicTurnState(payload.StateJSON), CreatedAt: now}
 		entry.turns = append(entry.turns, *saved)
 	}
+	entry.syncPages(*saved, "append", payload.Message.Initial)
+	if len(payload.WorldCommands) > 0 {
+		if err := entry.commitWorldRAM(ctx, tx.RunID, saved.ID, payload.WorldCommands); err != nil {
+			if len(entry.turns) > len(live.turns) {
+				delete(s.ephTurnToSess, saved.ID)
+			}
+			return nil, err
+		}
+	}
 	finalVars := payload.VarsJSON
 	if finalVars == "" {
 		finalVars = entry.session.VarsJSON
@@ -479,11 +488,7 @@ func (s *Store) commitEphemeralTurnTransaction(tx *TurnTransaction, payload Turn
 	tx.Status = "committed"
 	tx.TurnID = saved.ID
 	tx.UpdatedAt = now
-	if len(entry.turns) < len(oldTurns) {
-		restore()
-		return nil, fmt.Errorf("ephemeral commit invariant failed")
-	}
-	entry.syncPages(*saved, "append", payload.Message.Initial)
+	*live = *entry
 	return saved, nil
 }
 
