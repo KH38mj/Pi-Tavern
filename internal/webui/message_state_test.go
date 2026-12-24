@@ -20,6 +20,7 @@ const (
 )
 
 type messageStateReply struct {
+	Views       []store.MessageView   `json:"views"`
 	OK          bool                  `json:"ok"`
 	Error       string                `json:"error"`
 	GrantID     string                `json:"grantId"`
@@ -510,4 +511,31 @@ func TestMessageStateRouteStaleFrameDenied(t *testing.T) {
 	}
 	requireReceipt(t, reply, "op_current_frame", 2)
 	requirePageValue(t, f.st, f.sid, f.turnID, f.page.CandidateID, 2, value)
+}
+
+func TestMessageStateProjectionOnlyAfterBind(t *testing.T) {
+	f := newMessageStateFixture(t)
+	code, g := f.post(t, f.op, grantBody(t, f.sid, f.turnID, f.source))
+	if code != 200 || g.Views != nil {
+		t.Fatal("projection leaked on grant")
+	}
+	code, v := f.post(t, f.op, bindBody(t, f.sid, f.turnID, g.GrantID, f.source))
+	if code != 200 || len(v.Views) != 2 {
+		t.Fatalf("want two bound candidates, status %d count %d", code, len(v.Views))
+	}
+	for i, p := range v.Views {
+		if p.TurnID != f.turnID || p.Slot != i || p.Revision != 1 || string(p.Value) != "{}" {
+			t.Fatalf("unexpected view at %d", i)
+		}
+	}
+	writeSyntheticScriptCard(t, f.cardPath, "console.log('changed')")
+	code, _ = f.post(t, f.op, bindBody(t, f.sid, f.turnID, g.GrantID, f.source))
+	if code != 403 {
+		t.Fatal("changed source allowed")
+	}
+	writeSyntheticScriptCard(t, f.cardPath, "console.log('v1')")
+	code, _ = f.post(t, f.op, bindBody(t, f.sid, f.turnID, g.GrantID, f.source))
+	if code != 403 {
+		t.Fatal("retired grant revived after restore")
+	}
 }

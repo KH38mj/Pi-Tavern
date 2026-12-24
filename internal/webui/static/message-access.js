@@ -53,13 +53,13 @@ export function setupMessageAccess({ current, mount, notice, redraw }) {
     const { turnId } = current(), ticket = ++epoch;
     bound = null;
     try {
-      const { frameHandle, page } = await request({ action: 'bind', grantId: l.grantId,
+      const { frameHandle, page, views } = await request({ action: 'bind', grantId: l.grantId,
         sessionId: l.sessionId, sourceVersion: l.sourceVersion, turnId });
       if (epoch !== ticket) return;
       if (!matches(l) || turnId !== current().turnId) return drop(true);
       // A navigation can keep the same WindowProxy. Bind to this document, not just the iframe.
       const documentId = crypto.randomUUID();
-      const frame = mount(page, documentId);
+      const frame = mount(page, documentId, views);
       bound = { page, frameHandle, frame, documentId, refreshes: new Map() };
     } catch (err) {
       if (ticket === epoch) { drop(true); notice(err.message); }

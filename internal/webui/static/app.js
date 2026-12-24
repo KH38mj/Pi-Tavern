@@ -1181,7 +1181,7 @@ import {
         renderMessageWindow(true);
       }
     });
-    function mountScriptHost(messagePage = null, messageDocument = null) {
+    function mountScriptHost(messagePage = null, messageDocument = null, messageViews = []) {
       const oldHost = $('scriptHostFrame');
       if (!oldHost) return;
       const host = oldHost.cloneNode(false);
@@ -1204,7 +1204,7 @@ import {
       const hostHtml = `<!doctype html><html><head><meta charset="utf-8"></head><body>${chunks}</body></html>`;
       const iframeName = `TH-script--global--${active?.id || 'standby'}`;
       bindFrame(host, { iframeName });
-      host.srcdoc = withBridge(hostHtml, { isHost: true, iframeName, messagePage, messageDocument });
+      host.srcdoc = withBridge(hostHtml, { isHost: true, iframeName, messagePage, messageDocument, messageViews });
       renderScriptButtonsBar();
       return host;
     }

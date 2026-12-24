@@ -66,6 +66,12 @@ SCRIPT_JS = r"""
     const report = (p) => parent.postMessage(Object.assign({type:'pt-test-result', id: d.id}, p), '*');
     try {
       if (d.op === 'ping') { report({value: 'pong'}); return; }
+      if (d.op === 'history') {
+        const options = {type:'message', message_id:-2};
+        report({value:[window.getVariables(options),window.Mvu.getMvuData(options),
+            window.getChatMessages(-2,{include_swipes:true})[0].swipes_data[0]]});
+        return;
+      }
       if (d.op === 'writeMessage') {
         const value = d.arg && typeof d.arg === 'object' && 'value' in d.arg ? d.arg.value : d.arg;
         const opt = {type:'message', message_id:'latest'};
@@ -169,7 +175,8 @@ def prepare_session(lab, card_id, title):
     session_vars = {"stat_data": {"sessionOnly": SESSION_SENTINEL}}
     snapshot = {"stat_data": {"snapshotOnly": SNAPSHOT_SENTINEL}}
     lab.api("sessions/vars", {"sessionId": sid, "varsJson": json.dumps(session_vars), "source": "fixture"})
-    lab.api("sessions/turn", {"sessionId": sid, "role": "user", "content": "Synthetic setup turn"})
+    lab.api("sessions/turn", {"sessionId": sid, "role": "user", "content": "Synthetic setup turn",
+               "stateJson": json.dumps({"postVarsJson": json.dumps({"legacyOnly": 123})})})
     body = MARKER + " synthetic latest reply\n\n```html\n" + PANEL_HTML + "\n```"
     state_json = json.dumps({"postVarsJson": json.dumps(snapshot)})
     appended = lab.api("sessions/turn", {"sessionId": sid, "role": "assistant", "content": body, "stateJson": state_json})
@@ -541,7 +548,13 @@ def run_desktop(lab, card_id):
     attempt(fails, "desktop unauthorized host write rejected", lambda: assert_write_rejected(
         browser, "host", sid, tid, TARGET_VALUE, "desktop unauthorized", lab))
     attempt(fails, "desktop open settings (trusted click)", lambda: open_settings_trusted(browser, lab))
+    def history_check(expected):
+        result = run_frame_raw(browser, "host", "history")
+        if result.get("value") != [expected] * 3:
+            raise AssertionError("wrong historical message view")
+    attempt(fails, "legacy read before grant", lambda: history_check({"legacyOnly": 123}))
     attempt(fails, "desktop authorize click enables/remounts", lambda: toggle_message_write(browser, True, True))
+    attempt(fails, "stored empty history shadows snapshot", lambda: history_check({}))
     attempt(fails, "desktop clear probe events after mount", lambda: browser.js(
         "window.__ptMsgLive.events.length = 0; window.__ptMsgLive.started = {}; "
         "window.__ptMsgLive.delayed = {}; true"))

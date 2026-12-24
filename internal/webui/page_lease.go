@@ -274,3 +274,19 @@ func (b *pageLeaseBook) write(frameHandle, sourceVersion string, m store.Message
 	}
 	return commit(current, current)
 }
+
+// checkGrant avoids constructing a history projection for an invalid lease.
+// bind checks it again after the read, before handing anything to the host.
+func (b *pageLeaseBook) checkGrant(id, sid, version string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	g := b.lease
+	if g == nil || g.id != id || g.sessionID != sid || g.sourceVersion != version {
+		return store.ErrMessageDenied
+	}
+	if g.expiresAt <= time.Now().UnixMilli() {
+		b.retireLocked("expired")
+		return store.ErrMessageDenied
+	}
+	return nil
+}

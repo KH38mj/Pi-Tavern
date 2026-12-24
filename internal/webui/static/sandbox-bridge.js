@@ -107,6 +107,8 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         messageId: typeof opts.messageId === 'number' && Number.isFinite(opts.messageId) ? opts.messageId : -1,
         iframeName: typeof opts.iframeName === 'string' ? opts.iframeName : '',
         messagePage: normalizeMessagePage(opts.messagePage),
+        messageViews: opts.isHost && opts.messagePage && Array.isArray(opts.messageViews)
+          ? opts.messageViews.map(({turnId,slot,value})=>({turnId,slot,value})) : [],
         messageDocument: opts.messageDocument || null,
         roleName: opts.isHost ? 'script-host' : (opts.isInline ? 'inline-frame' : 'canvas-frame')
       };
@@ -135,6 +137,7 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
       window.__ptScriptId=cfg.scriptId;
       window.__ptButtons=cfg.buttons;
       let pageState=cfg.messagePage?{turnId:cfg.messagePage.turnId,slot:cfg.messagePage.slot,revision:cfg.messagePage.revision,origin:cfg.messagePage.origin,value:structuredClone(cfg.messagePage.value??{})}:null;
+      const storedPages=new Map(cfg.messageViews.map(p=>[p.turnId+':'+p.slot,p.value]));
       const pageValueCopy=()=>structuredClone(pageState?.value??{});
       let reqSeq=0;
       const pending=new Map();
@@ -259,13 +262,18 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         return {index,slot};
       };
       const isFrozenPage=(turn,slot)=>!!pageState&&turn!=null&&String(turn.id)===String(pageState.turnId)&&slot===pageState.slot;
+      const readPage=(turn,st,selected,slot)=>{
+        if(isFrozenPage(turn,slot))return pageValueCopy();
+        const key=turn.id+':'+slot;
+        if(pageState&&storedPages.has(key))return structuredClone(storedPages.get(key));
+        return swipeVars(st,selected,slot);
+      };
       const snapshotVarsForMessage=(option)=>{
         const target=resolveMessageTarget(option);
         if(target.index<0)return{};
         const turn=window.__ptTurns[target.index];
-        if(pageState&&isFrozenPage(turn,target.slot))return pageValueCopy();
         const st=parseTurnState(turn);
-        return swipeVars(st,messageSwipeIndex(st,st.swipes||[]),target.slot);
+        return readPage(turn,st,messageSwipeIndex(st,st.swipes||[]),target.slot);
       };
       const messageWriteError=()=>new Error('消息和候选的历史变量只读，不能直接修改剧情快照。');
       const invalidVarScopeError=()=>new Error('变量作用域或候选索引无效或不支持。');
@@ -431,7 +439,7 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
           let swipes=Array.isArray(st.swipes)?st.swipes.map(sc=>String(sc?.content??'')):[];
           if(!swipes.length)swipes=[t.content||''];
           const swipeId=messageSwipeIndex(st,swipes);
-          const swipesData=swipes.map((_,j)=>isFrozenPage(t,j)?pageValueCopy():swipeVars(st,swipeId,j));
+          const swipesData=swipes.map((_,j)=>readPage(t,st,swipeId,j));
           const base={message_id:i,id:t.id,name:t.role==='user'?window.__ptMeta.user:window.__ptMeta.char,role:t.role,is_user:t.role==='user',is_hidden:false,swipe_id:swipeId,swipes,swipes_data:swipesData,variables:structuredClone(swipesData)};
           if(includeSwipes)return base;
           return Object.assign(base,{message:t.content||'',data:structuredClone(swipesData[swipeId]||{})});
@@ -807,7 +815,7 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
           if(Number.isFinite(d.msgCount))window.__ptMsgCount=d.msgCount;
           if(Array.isArray(d.turns)){
             window.__ptTurns=d.turns;
-            if(pageState&&!activeFrozenTarget())pageState=null;
+            if(pageState&&!activeFrozenTarget()){pageState=null;storedPages.clear()}
           }
           const emitLocal=(ev,...args)=>{for(const fn of [...(listeners.get(ev)||[])]){try{fn(...args)}catch(err){console.error(err)}}};
           if(!varsEqual(prev,committedVars)){

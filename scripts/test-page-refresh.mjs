@@ -259,5 +259,21 @@ await testRefreshPoliciesAndAckOrder();
 await testRejectionsAndOriginalPolicy();
 await testLateAckAndRemoteSync();
 await testScopeAndCopyIsolation();
-console.log('all page-refresh tests passed');
 // __APPEND_TESTS__
+
+{
+  const history = [{turnId:1,slot:0,revision:4,value:{}},
+    {turnId:2,slot:0,revision:2,value:{stat_data:{coins:118}}}];
+  const h=createHost(baseTurns(),storedPage(),{bridge:{messageViews:history}});
+  const read=(message_id,swipe_id)=>plain(h.win.getVariables({type:'message',message_id,swipe_id}));
+  assert.deepEqual(read(0,0),{},'stored empty page must not fall through to root');
+  assert.equal(read(1,0).stat_data.coins,118);
+  assert.equal(h.win.Mvu.getMvuVariable('coins',{type:'message',message_id:-1,swipe_id:0}),118);
+  const pages=h.win.getChatMessages(1,{include_swipes:true})[0];
+  assert.deepEqual(plain(pages.swipes_data),[history[1].value,pageValue]);
+  pages.variables[0].stat_data.coins=0;pages.swipes_data[0].stat_data.coins=1;
+  assert.equal(read(1,0).stat_data.coins,118);
+  const h2=createHost(baseTurns(),null,{bridge:{messageViews:history}});
+  assert.equal(h2.win.getvar('coins',{message_id:0}),1,'unbound frame cannot see projection');
+  console.log('PASS stored historical empty, non-selected candidate, copies and unbound frame');
+}

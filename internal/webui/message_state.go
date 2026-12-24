@@ -111,8 +111,7 @@ func (b *pageLeaseBook) apply(ctx context.Context, st *store.Store, p leaseReque
 		receipt, err := b.write(p.frameHandle, p.source, p.write, func(current, presented store.MessageBinding) (store.MessageReceipt, error) {
 			if err := verifyScriptSource(ctx, st, p.write.SessionID, p.source); err != nil {
 				// A version change is sticky even if the old file is restored later.
-				b.lease = nil
-				b.frame = nil
+				b.retireLocked("source_changed")
 				return store.MessageReceipt{}, err
 			}
 			return st.WriteMessage(ctx, p.write, current, presented)
@@ -121,9 +120,25 @@ func (b *pageLeaseBook) apply(ctx context.Context, st *store.Store, p leaseReque
 		return result, err
 	case "grant", "bind":
 		if err := verifyScriptSource(ctx, st, p.sessionID, p.source); err != nil {
+			// Never let a stale request retire an unrelated or newer grant.
+			b.mu.Lock()
+			if g := b.lease; g != nil && g.sessionID == p.sessionID && g.sourceVersion == p.source && (p.action == "grant" || g.id == p.grantID) {
+				b.retireLocked("source_changed")
+			}
+			b.mu.Unlock()
 			return nil, err
 		}
-		page, slot, err := st.SelectedMessageTail(ctx, p.sessionID, p.turnID)
+		var page store.MessagePage
+		var slot int
+		var err error
+		if p.action == "bind" {
+			if err = b.checkGrant(p.grantID, p.sessionID, p.source); err != nil {
+				return nil, err
+			}
+			page, slot, result["views"], err = st.BoundMessageView(ctx, p.sessionID, p.turnID)
+		} else {
+			page, slot, err = st.SelectedMessageTail(ctx, p.sessionID, p.turnID)
+		}
 		if err != nil {
 			return nil, err
 		}
