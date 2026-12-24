@@ -1,0 +1,575 @@
+#!/usr/bin/env python3
+"""W7 sealed-letter end-to-end matrix over an isolated ptdev Lab.
+
+Each round uses a fresh --data-dir, imports the synthetic
+scripts/fixtures/w7_sealed_letter_card.json card and a loopback synthetic
+upstream that records every HTTP request body and total request count. The
+matrix covers minute 1440 A/B branching, local settlement with zero model
+requests, restarting the same database without duplicate delivery, and strict
+view /api/chat/stream capture on direct and optional bundled Pi paths.
+"""
+import argparse
+from contextlib import contextmanager
+import http.server
+import json
+from pathlib import Path
+import sqlite3
+import sys
+import threading
+from urllib.parse import urlsplit
+import urllib.error
+import urllib.request
+
+import ptdev.lab as labmod
+from ptdev.lab import (
+    HOST, Lab, _terminate, discover, free_port, owns_port, wait_for
+)
+
+HERE = Path(__file__).resolve().parent
+FIXTURE = HERE / "fixtures" / "w7_sealed_letter_card.json"
+CARD_NAME = "雾港杂货铺"
+DEFAULT_MODEL = "ptdev"
+ROUNDS = 3
+LETTER_SUBJECT = "sealed-letter"
+SENTINEL = "W7-SEALED-LETTER-INNER-SENTINEL-9c41"
+PUBLIC_PAIR = ["player", "clerk"]
+PUBLIC_MESSENGER = ["messenger"]
+PUBLIC_NONE = []
+PUBLIC_DELIVERY_MARKERS = ("letter.delivered", "信件送达", "已送达", "delivered")
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def flatten_text(value):
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "\n".join(flatten_text(item) for item in value)
+    if isinstance(value, dict):
+        for key in ("text", "content", "value"):
+            if key in value:
+                return flatten_text(value[key])
+    return ""
+
+
+def request_text(body):
+    messages = body.get("messages")
+    parts = [flatten_text(m.get("content")) for m in messages if isinstance(m, dict)] if isinstance(messages, list) else []
+    if isinstance(body.get("prompt"), str):
+        parts.append(body["prompt"])
+    return "\n".join(parts)
+
+
+class W7Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+
+    def log_message(self, *args):
+        pass
+
+    def _record(self, method, raw):
+        with self.server.lock:
+            self.server.totalRequests += 1
+            body = None
+            if raw is not None:
+                try:
+                    body = json.loads(raw.decode("utf-8"))
+                except Exception:
+                    body = {}
+            self.server.records.append({
+                "index": len(self.server.records),
+                "method": method,
+                "path": self.path.split("?", 1)[0],
+                "raw": raw.decode("utf-8", "replace") if raw is not None else "",
+                "body": body,
+                "text": request_text(body) if isinstance(body, dict) else "",
+                "stream": bool(isinstance(body, dict) and body.get("stream")),
+            })
+
+    def _json(self, status, payload):
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        self._record("GET", None)
+        if self.path.split("?", 1)[0] != "/v1/models":
+            self.send_error(404)
+            return
+        self._json(200, {"object": "list", "data": [{"id": DEFAULT_MODEL, "object": "model"}]})
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        raw = self.rfile.read(length)
+        self._record("POST", raw)
+        if self.path.split("?", 1)[0] != "/v1/chat/completions":
+            self.send_error(404)
+            return
+        content = "W7 合成回环回复：公开状态已记录。"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        chunks = [
+            {"id": "chatcmpl-ptw7", "object": "chat.completion.chunk", "created": 0, "model": DEFAULT_MODEL,
+             "choices": [{"index": 0, "delta": {"role": "assistant", "content": content}, "finish_reason": None}]},
+            {"id": "chatcmpl-ptw7", "object": "chat.completion.chunk", "created": 0, "model": DEFAULT_MODEL,
+             "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+             "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}},
+        ]
+        for chunk in chunks:
+            self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8"))
+            self.wfile.flush()
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+
+
+class W7Server(http.server.ThreadingHTTPServer):
+    def __init__(self):
+        super().__init__((HOST, 0), W7Handler)
+        self.lock = threading.Lock()
+        self.records = []
+        self.totalRequests = 0
+
+    def endpoint(self):
+        return f"http://{HOST}:{self.server_port}"
+
+    def count(self):
+        with self.lock:
+            return self.totalRequests
+
+    def snapshot(self):
+        with self.lock:
+            return list(self.records)
+
+
+def api(lab, path, data=None, method=None, timeout=120):
+    raw = None
+    headers = {}
+    if data is not None:
+        raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(lab.origin + "/api/" + path, data=raw, headers=headers, method=method)
+    with OPENER.open(request, timeout=timeout) as response:
+        body = response.read()
+    return json.loads(body.decode("utf-8")) if body else {}
+
+
+def configure(lab, mode, endpoint):
+    payload = {
+        "runtimeMode": mode,
+        "runtimePolicyVersion": 1,
+        "runtimeSource": "bundled" if mode == "pi_rpc" else "auto",
+        "providerType": "openai",
+        "apiKey": "fixture-only",
+        "baseUrl": endpoint + "/v1",
+        "defaultModel": DEFAULT_MODEL,
+        "models": [DEFAULT_MODEL],
+        "userName": "Tester",
+        "magicContextEnabled": False,
+        "cacheTtlSeconds": 3600,
+        "contextWindow": 65536,
+        "contextRetry": False,
+    }
+    return api(lab, "settings", payload)
+
+
+def import_card(lab):
+    raw = FIXTURE.read_text(encoding="utf-8")
+    cards_dir = lab.tmp / "cards"
+    cards_dir.mkdir(parents=True, exist_ok=True)
+    (cards_dir / "w7_sealed_letter_card.json").write_text(raw, encoding="utf-8")
+    api(lab, "cards/scan", {"dir": str(cards_dir)})
+    cards = api(lab, "cards").get("cards", [])
+    found = next((card for card in cards if card.get("name") == CARD_NAME), None)
+    if not found:
+        raise RuntimeError("fixture_card_missing")
+    return found["id"]
+
+
+def create_session(lab, card_id):
+    result = api(lab, "sessions", {
+        "cardId": card_id, "title": "W7 限时信主局", "greetingIndex": 0, "ephemeral": False,
+    })
+    return result["session"]["id"]
+
+
+def world_status(lab, session_id):
+    return api(lab, "sessions/world", {"action": "status", "sessionId": session_id})
+
+
+def world_apply(lab, session_id, rule, subject, amount):
+    status = world_status(lab, session_id)
+    return api(lab, "sessions/world", {
+        "action": "apply", "sessionId": session_id, "scope": status["scope"],
+        "rule": rule, "subject": subject, "amount": amount,
+    })
+
+
+def knowledge_action(lab, session_id, action, present, **fields):
+    payload = {"action": action, "sessionId": session_id, "present": list(present)}
+    payload.update(fields)
+    return api(lab, "sessions/world/knowledge", payload)
+
+
+def fork_session(lab, session_id):
+    detail = api(lab, "sessions/detail?id=" + session_id)
+    turns = detail.get("turns", [])
+    if not turns:
+        raise RuntimeError("missing_greeting_turn")
+    result = api(lab, "sessions/fork", {"sessionId": session_id, "upToTurnId": turns[-1]["id"]})
+    return result["session"]["id"]
+
+
+def restart_same_db(lab):
+    args = [lab.binary, "--data-dir", lab.tmp / "data"]
+    if lab.desktop:
+        lab.browser.close()
+        _terminate(lab.proc)
+        port = free_port()
+        lab.env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
+            f"--remote-debugging-port={port} --remote-debugging-address={HOST} --no-first-run "
+            "--disable-background-networking --no-proxy-server")
+        lab.proc = lab.viewer = lab.launch(*args)
+        ws, lab.origin = wait_for(lab.proc, lambda: discover(lab.proc, port, True), "desktop restart")
+        from ptdev.cdp import Browser
+        lab.browser = lab.stack.enter_context(Browser(ws))
+    else:
+        port = urlsplit(lab.origin).port
+        _terminate(lab.proc)
+        lab.proc = lab.launch(*args, "--web", f"{HOST}:{port}")
+        wait_for(lab.proc, lambda: owns_port(lab.proc, port), "web restart")
+        lab.browser.call("Page.reload", ignoreCache=True)
+    lab.browser.until(
+        "document.readyState==='complete' && !!document.querySelector('#appShell')?.dataset.theme",
+        "shell restored after restart", 40)
+
+
+def query_rows(lab, sql, params=()):
+    conn = sqlite3.connect((lab.tmp / "data" / "pi-tavern.db").as_uri() + "?mode=ro", uri=True)
+    try:
+        return conn.execute(sql, params).fetchall()
+    finally:
+        conn.close()
+
+
+def world_events(lab, session_id):
+    rows = query_rows(lab, "SELECT event_json FROM world_event WHERE session_id=? ORDER BY seq", (session_id,))
+    return [json.loads(row[0]) for row in rows]
+
+
+def delivered_effects(events):
+    found = []
+    for event in events:
+        for effect in event.get("Effects") or []:
+            if effect.get("Kind") == "letter.delivered":
+                found.append({"subject": effect.get("Subject"), "minute": effect.get("Minute")})
+    return found
+
+
+def event_rules(events):
+    return [event.get("Command", {}).get("Rule") for event in events]
+
+
+def parse_sse(raw):
+    events = []
+    for line in raw.splitlines():
+        if not line.startswith(b"data: "):
+            continue
+        item = line[6:].strip()
+        if item == b"[DONE]":
+            continue
+        try:
+            events.append(json.loads(item.decode("utf-8")))
+        except Exception:
+            continue
+    types = [str(event.get("type", "")) for event in events]
+    errors = [event for event in events if event.get("type") == "error"]
+    return {"types": types, "hasDone": "done" in types, "hasError": bool(errors)}
+
+
+def strict_chat(lab, server, session_id, present, marker):
+    before = len(server.snapshot())
+    payload = {
+        "sessionId": session_id,
+        "content": marker,
+        "strictView": True,
+        "present": list(present),
+    }
+    request = urllib.request.Request(
+        lab.origin + "/api/chat/stream",
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with OPENER.open(request, timeout=180) as response:
+            status, raw = response.status, response.read()
+    except urllib.error.HTTPError as exc:
+        status, raw = exc.code, exc.read()
+    trailing = server.snapshot()[before:]
+    posts = [record for record in trailing if record["method"] == "POST" and record["path"] == "/v1/chat/completions"]
+    final = posts[-1] if posts else {"raw": "", "text": ""}
+    return {
+        "status": status,
+        "sse": parse_sse(raw),
+        "requestCount": len(posts),
+        "rawBody": final["raw"],
+        "text": final["text"],
+        "allBodies": "\n".join(record["raw"] for record in trailing),
+    }
+
+
+def has_public_delivery(text):
+    return any(marker in text for marker in PUBLIC_DELIVERY_MARKERS)
+
+
+def snapshot_trajectory(lab, sid_a, sid_b, server_before, server_after, strict_results):
+    status_a = world_status(lab, sid_a)
+    status_b = world_status(lab, sid_b)
+    events_a = world_events(lab, sid_a)
+    events_b = world_events(lab, sid_b)
+    return {
+        "branchA": {
+            "minute": status_a.get("minute"),
+            "delivered": len(delivered_effects(events_a)),
+            "returned": event_rules(events_a).count("letter.returned"),
+            "jobs": [(job.get("id"), job.get("status")) for job in sorted(status_a.get("jobs", []), key=lambda j: j.get("id", ""))],
+        },
+        "branchB": {
+            "minute": status_b.get("minute"),
+            "delivered": delivered_effects(events_b),
+            "deliveredRules": [event.get("Command", {}).get("Rule") for event in events_b],
+            "jobs": [(job.get("id"), job.get("status")) for job in sorted(status_b.get("jobs", []), key=lambda j: j.get("id", ""))],
+        },
+        "localModelRequests": server_after - server_before,
+        "strict": {
+            "playerClerk": {
+                "sentinelHit": SENTINEL in strict_results["playerClerk"]["rawBody"],
+                "requestCount": strict_results["playerClerk"]["requestCount"],
+            },
+            "messenger": {
+                "sentinelHit": SENTINEL in strict_results["messenger"]["allBodies"],
+                "publicStatus": has_public_delivery(strict_results["messenger"]["rawBody"]),
+                "requestCount": strict_results["messenger"]["requestCount"],
+            },
+            "public": {
+                "sentinelHit": SENTINEL in strict_results["public"]["allBodies"],
+                "publicStatus": has_public_delivery(strict_results["public"]["rawBody"]),
+                "requestCount": strict_results["public"]["requestCount"],
+            },
+        },
+    }
+
+
+class Checks:
+    def __init__(self):
+        self.items = []
+
+    def add(self, name, ok, detail=None):
+        item = {"name": name, "ok": bool(ok)}
+        if detail is not None:
+            item["detail"] = detail
+        self.items.append(item)
+
+    def red(self):
+        return [item["name"] for item in self.items if not item["ok"]]
+
+
+@contextmanager
+def w7_lab(binary, desktop, runtime):
+    lab = Lab(binary, desktop=desktop)
+    if runtime is None:
+        with lab:
+            yield lab
+        return
+    original = labmod.isolation_env
+
+    def patched(root):
+        env = original(root)
+        env["PI_TAVERN_PI_RUNTIME"] = str(runtime)
+        return env
+
+    labmod.isolation_env = patched
+    try:
+        with lab:
+            yield lab
+    finally:
+        labmod.isolation_env = original
+
+
+def completion_count(server):
+    return sum(1 for record in server.snapshot()
+               if record["method"] == "POST" and record["path"] == "/v1/chat/completions")
+
+
+def run_round(binary, runtime, mode, desktop, round_index):
+    checks = Checks()
+    facts = {"round": round_index, "mode": mode}
+    server = W7Server()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with w7_lab(binary, desktop, runtime) as lab:
+            saved = configure(lab, mode, server.endpoint())
+            if mode == "pi_rpc":
+                pi = saved.get("pi") or {}
+                checks.add("runtime_bundled_pi_rpc",
+                           saved.get("effectiveRuntimeMode") == "pi_rpc"
+                           and pi.get("source") == "bundled" and pi.get("available") is True,
+                           {"effective": saved.get("effectiveRuntimeMode"),
+                            "pi": {key: pi.get(key) for key in ("source", "available")}})
+            else:
+                checks.add("runtime_direct", saved.get("effectiveRuntimeMode") == "direct",
+                           {"effective": saved.get("effectiveRuntimeMode")})
+            card_id = import_card(lab)
+            sid = create_session(lab, card_id)
+            facts["card"] = CARD_NAME
+
+            completions_before = completion_count(server)
+            total_before = server.count()
+            world_apply(lab, sid, "letter.left", LETTER_SUBJECT, 0)
+            knowledge_action(lab, sid, "recordFact", PUBLIC_PAIR,
+                             factId="letter.sealed.content", subject="letter",
+                             predicate="sealedContent", value=SENTINEL)
+            status0 = world_status(lab, sid)
+            checks.add("minute0_letter_pending",
+                       status0.get("minute") == 0
+                       and any(job.get("id") == LETTER_SUBJECT and job.get("status") == "pending"
+                               and job.get("dueAt") == 2880 for job in status0.get("jobs", [])),
+                       {"minute": status0.get("minute"), "jobs": status0.get("jobs")})
+            sealed = knowledge_action(lab, sid, "inspect", PUBLIC_PAIR)
+            hidden = knowledge_action(lab, sid, "inspect", PUBLIC_MESSENGER)
+            checks.add("sealed_sentinel_only_pair",
+                       any(fact.get("value") == SENTINEL for fact in sealed.get("facts", []))
+                       and not any(SENTINEL in json.dumps(hidden, ensure_ascii=False)),
+                       {"pairFacts": len(sealed.get("facts", [])), "messengerFacts": len(hidden.get("facts", []))})
+
+            world_apply(lab, sid, "clock.advance", "", 1440)
+            status1 = world_status(lab, sid)
+            checks.add("minute1440_pending", status1.get("minute") == 1440 and not delivered_effects(world_events(lab, sid)),
+                       {"minute": status1.get("minute")})
+            sid_a = fork_session(lab, sid)
+            sid_b = fork_session(lab, sid)
+            checks.add("branches_are_distinct", sid_a != sid_b and sid_a != sid and sid_b != sid,
+                       {"distinct": len({sid, sid_a, sid_b}) == 3})
+
+            world_apply(lab, sid_a, "letter.returned", LETTER_SUBJECT, 0)
+            world_apply(lab, sid_a, "clock.advance", "", 2880)
+            world_apply(lab, sid_b, "clock.advance", "", 2880)
+            completions_before_restart = completion_count(server)
+            total_before_restart = server.count()
+            checks.add("world_actions_zero_model_requests",
+                       completions_before_restart == completions_before,
+                       {"completions": completions_before_restart - completions_before,
+                        "totalRequests": total_before_restart - total_before})
+            checks.add("world_actions_zero_http_requests",
+                       total_before_restart == total_before,
+                       {"totalRequests": total_before_restart - total_before})
+
+            events_a = world_events(lab, sid_a)
+            events_b = world_events(lab, sid_b)
+            status_a = world_status(lab, sid_a)
+            status_b = world_status(lab, sid_b)
+            checks.add("branch_a_recalled_no_delivery",
+                       status_a.get("minute") == 4320
+                       and len(delivered_effects(events_a)) == 0
+                       and event_rules(events_a).count("letter.returned") == 1,
+                       {"minute": status_a.get("minute"), "events": event_rules(events_a)})
+            checks.add("branch_b_single_delivery_at_2880",
+                       status_b.get("minute") == 4320
+                       and delivered_effects(events_b) == [{"subject": LETTER_SUBJECT, "minute": 2880}],
+                       {"minute": status_b.get("minute"), "delivered": delivered_effects(events_b)})
+
+            restart_same_db(lab)
+            completions_after_restart = completion_count(server)
+            events_b_after = world_events(lab, sid_b)
+            status_b_after = world_status(lab, sid_b)
+            checks.add("restart_same_db_delivers_once",
+                       completions_after_restart == completions_before
+                       and delivered_effects(events_b_after) == [{"subject": LETTER_SUBJECT, "minute": 2880}]
+                       and status_b_after.get("minute") == 4320,
+                       {"minute": status_b_after.get("minute"),
+                        "delivered": delivered_effects(events_b_after),
+                        "newCompletions": completions_after_restart - completions_before})
+
+            strict_results = {}
+            for key, present, marker in [
+                ("playerClerk", PUBLIC_PAIR, "W7-STRICT-PAIR"),
+                ("messenger", PUBLIC_MESSENGER, "W7-STRICT-MESSENGER"),
+                ("public", PUBLIC_NONE, "W7-STRICT-PUBLIC"),
+            ]:
+                result = strict_chat(lab, server, sid_b, present, marker)
+                strict_results[key] = result
+                checks.add(f"strict_{key}_done",
+                           result["status"] == 200 and result["requestCount"] >= 1 and not result["sse"]["hasError"],
+                           {"status": result["status"], "posts": result["requestCount"], "types": result["sse"]["types"]})
+            checks.add("strict_pair_hits_sentinel",
+                       SENTINEL in strict_results["playerClerk"]["rawBody"],
+                       {"hit": SENTINEL in strict_results["playerClerk"]["rawBody"]})
+            for key in ("messenger", "public"):
+                result = strict_results[key]
+                checks.add(f"strict_{key}_no_sentinel",
+                           SENTINEL not in result["allBodies"] and SENTINEL not in result["rawBody"],
+                           {"hit": SENTINEL in result["allBodies"]})
+                checks.add(f"strict_{key}_public_delivery",
+                           has_public_delivery(result["rawBody"]) and has_public_delivery(result["text"]),
+                           {"markers": [marker for marker in PUBLIC_DELIVERY_MARKERS if marker in result["rawBody"]]})
+
+            facts["trajectory"] = snapshot_trajectory(
+                lab, sid_a, sid_b, completions_before, completions_after_restart, strict_results)
+            facts["requests"] = len(server.snapshot())
+    except Exception as exc:
+        return {"round": round_index, "mode": mode, "ok": False,
+                "red": checks.red() + ["runtime_error"], "error": type(exc).__name__,
+                "checks": checks.items, "facts": facts}
+    finally:
+        server.shutdown()
+        server.server_close()
+    red = checks.red()
+    return {"round": round_index, "mode": mode, "ok": not red, "red": red,
+            "checks": checks.items, "facts": facts}
+
+
+def resolve_runtime(raw):
+    if not raw:
+        return None
+    path = Path(raw).resolve()
+    if not path.is_dir():
+        raise RuntimeError("runtime_dir_missing")
+    return path
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", required=True, help="isolated pi-tavern executable path")
+    parser.add_argument("--runtime", default="", help="optional bundled Pi runtime directory; adds the local pi_rpc path")
+    parser.add_argument("--desktop", action="store_true", help="drive WebView2 desktop instead of headless Edge")
+    args = parser.parse_args()
+    try:
+        runtime = resolve_runtime(args.runtime)
+    except Exception:
+        print(json.dumps({"ok": False, "error": "runtime_dir_missing"}, separators=(",", ":")))
+        return 2
+    if not FIXTURE.is_file():
+        print(json.dumps({"ok": False, "error": "fixture_missing"}, separators=(",", ":")))
+        return 2
+    modes = ["direct"] + (["pi_rpc"] if runtime is not None else [])
+    results = []
+    try:
+        for mode in modes:
+            rounds = [run_round(args.binary, runtime, mode, args.desktop, index)
+                      for index in range(1, ROUNDS + 1)]
+            trajectories = [item["facts"].get("trajectory") for item in rounds]
+            consistent = trajectories[0] is not None and all(item == trajectories[0] for item in trajectories)
+            results.append({"mode": mode, "ok": all(item["ok"] for item in rounds) and consistent,
+                            "consistent": consistent, "rounds": rounds})
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": type(exc).__name__}, separators=(",", ":")))
+        return 2
+    ok = bool(results) and all(item["ok"] for item in results) and len(results) == len(modes)
+    print(json.dumps({"ok": ok, "rounds": ROUNDS, "paths": results}, ensure_ascii=False, separators=(",", ":")))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
