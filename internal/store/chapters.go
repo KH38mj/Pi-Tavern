@@ -107,7 +107,7 @@ func (s *Store) AppendSessionChapter(ctx context.Context, ch SessionChapter) (*S
 		if ch.ChapterIndex <= 0 {
 			ch.ChapterIndex = len(entry.chapters) + 1
 		}
-		ch.ID = s.allocEphemeralTurnIDLocked(ch.SessionID)
+		ch.ID = s.nextEphemeralIDLocked()
 		entry.chapters = append(entry.chapters, ch)
 		cp := ch
 		return &cp, nil

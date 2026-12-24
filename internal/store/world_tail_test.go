@@ -64,3 +64,34 @@ func TestWorldDiscardChapterHandles(t *testing.T) {
 		})
 	}
 }
+
+func TestChapterIDsNeverRouteAsTurns(t *testing.T) {
+	ctx := context.Background()
+	for _, mode := range []string{"edit", "truncate", "remove"} {
+		t.Run(mode, func(t *testing.T) {
+			db := openWorldJournalStore(t, filepath.Join(t.TempDir(), "story.db"))
+			v := worldFixture(t, db, "tmp_story")
+			ch, err := db.AppendSessionChapter(ctx, SessionChapter{SessionID: v.SessionID, StartFloor: 1, EndFloor: 1, StartTurnID: v.TurnID, EndTurnID: v.TurnID, Summary: "chapter"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch mode {
+			case "edit":
+				_, err = db.UpdateTurnContent(ctx, v.TurnID, "edited")
+			case "truncate":
+				err = db.DeleteTurn(ctx, v.TurnID, true)
+			case "remove":
+				err = db.DeleteSessionChapter(ctx, v.SessionID, ch.ID)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if chapters, err := db.ListSessionChapters(ctx, v.SessionID); err != nil || len(chapters) != 0 {
+				t.Fatal("chapter not removed", err)
+			}
+			if _, ok := db.ephTurnToSess[ch.ID]; ok {
+				t.Fatal("removed chapter still registered as a turn")
+			}
+		})
+	}
+}

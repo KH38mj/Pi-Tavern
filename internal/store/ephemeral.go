@@ -52,10 +52,16 @@ func (s *Store) ensureEphemeralLocked() {
 	}
 }
 
-func (s *Store) allocEphemeralTurnIDLocked(sessionID string) int64 {
+// Chapters share the monotonic ID space but are always addressed by session.
+// Only actual turns belong in the reverse lookup used by turn mutation APIs.
+func (s *Store) nextEphemeralIDLocked() int64 {
 	s.ensureEphemeralLocked()
 	s.ephNextTurnID++
-	id := s.ephNextTurnID
+	return s.ephNextTurnID
+}
+
+func (s *Store) allocEphemeralTurnIDLocked(sessionID string) int64 {
+	id := s.nextEphemeralIDLocked()
 	s.ephTurnToSess[id] = sessionID
 	return id
 }
@@ -772,8 +778,7 @@ func (s *Store) forkEphemeralSession(newID, srcSessionID string, upToTurnID int6
 			continue
 		}
 		cp := ch
-		cp.ID = s.allocEphemeralTurnIDLocked(newID)
-		newHandles = append(newHandles, cp.ID)
+		cp.ID = s.nextEphemeralIDLocked()
 		cp.SessionID = newID
 		cp.StartTurnID = startID
 		cp.EndTurnID = endID

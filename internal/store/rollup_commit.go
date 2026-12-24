@@ -296,7 +296,7 @@ func (s *Store) commitEphemeralChapterRollup(ctx context.Context, commit Chapter
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	ch.ID = s.allocEphemeralTurnIDLocked(commit.SessionID)
+	ch.ID = s.nextEphemeralIDLocked()
 	pos := 0
 	for pos < len(entry.chapters) && entry.chapters[pos].StartFloor < ch.StartFloor {
 		pos++
