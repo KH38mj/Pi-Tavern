@@ -2453,7 +2453,7 @@ import {
             if (active !== session || !change.isConnected) return;
             const event = result.events?.find(e => e.id === act.varEventId && e.turnId === act.turnId);
             content.textContent = event ? event.changes.map(c =>
-              `${c.path}：${c.before ?? '未设置'} → ${c.after ?? '已删除'}`).join('\n') || '变量值未变化' : '找不到对应的变量记录';
+              `${c.path || '变量根值'}：${c.before ?? '未设置'} → ${c.after ?? '已删除'}`).join('\n') || '变量值未变化' : '找不到对应的变量记录';
           } catch { content.textContent = '读取失败，请收起后重试'; }
         });
         box.append(change);

@@ -42,7 +42,7 @@ func (s *Store) CommittedVariableChanges(ctx context.Context, sid, run string) (
 	if err != nil {
 		return nil, err
 	}
-	var roots [2]map[string]any
+	var roots [2]any
 	for i, text := range []string{before, after} {
 		if !json.Valid([]byte(text)) {
 			return nil, errors.New("invalid variable snapshot")
@@ -53,7 +53,14 @@ func (s *Store) CommittedVariableChanges(ctx context.Context, sid, run string) (
 			return nil, err
 		}
 	}
-	appendVariableChanges(&event.Changes, "", roots[0], roots[1], 0)
+	a, aOK := roots[0].(map[string]any)
+	b, bOK := roots[1].(map[string]any)
+	if aOK && bOK {
+		appendVariableChanges(&event.Changes, "", a, b, 0)
+	} else if !reflect.DeepEqual(roots[0], roots[1]) {
+		// The empty JSON Pointer denotes the root; never invent keys for a scalar/array.
+		event.Changes = append(event.Changes, VariableChange{Path: "", Before: before, After: after})
+	}
 	return []VariableChanges{event}, nil
 }
 

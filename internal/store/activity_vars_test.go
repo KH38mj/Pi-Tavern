@@ -297,6 +297,13 @@ func TestPlayerChangesBoundToRun(t *testing.T) {
 	if c[0].Path != "/a~1b/hp" || c[0].Before != "1" || c[0].After != "9007199254740993" || c[1].Before != "null" || c[1].After != "" || c[2].After != "null" {
 		t.Fatal(c)
 	}
+	if _, err := st.db.Exec(`UPDATE session_var_events SET before_json='[]',after_json='{"hp":2}' WHERE session_id='s_diff'`); err != nil {
+		t.Fatal(err)
+	}
+	rows, err = st.CommittedVariableChanges(ctx, "s_diff", run)
+	if err != nil || len(rows) != 1 || len(rows[0].Changes) != 1 || rows[0].Changes[0] != (VariableChange{Path: "", Before: "[]", After: `{"hp":2}`}) {
+		t.Fatal(rows, err)
+	}
 	other, err := st.CommittedVariableChanges(ctx, "other", run)
 	if err != nil || len(other) != 0 {
 		t.Fatal(other, err)
