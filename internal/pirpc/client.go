@@ -194,6 +194,7 @@ type TurnContext struct {
 	HasRecall         bool            `json:"hasRecall"`
 	HasPresetTools    bool            `json:"hasPresetTools"`
 	ProviderParams    *ProviderParams `json:"providerParams,omitempty"`
+	SingleBatchInput  int             `json:"singleBatchInput,omitempty"`
 }
 
 type ToolHandlers struct {
@@ -344,6 +345,7 @@ type TurnRequest struct {
 	HasRecall        bool
 	HasPresetTools   bool
 	ProviderParams   *ProviderParams
+	SingleBatchInput int
 	ResourceApproval *ResourceApproval
 	Handlers         ToolHandlers
 	Callbacks        StreamCallbacks
@@ -528,6 +530,7 @@ type runStreamState struct {
 	errMsg              string
 	recoveryArmed       bool
 	recoveryReady       bool
+	singleBatchConsumed bool
 }
 
 func NewClient(dataDir string) (*Client, error) {
@@ -627,11 +630,26 @@ func (c *Client) startBridgeHTTP() error {
 			http.Error(w, "stale", 409)
 			return
 		}
-		est := contextbudget.Measure(c.activeTurn.window, v.Bytes, v.Reply, v.Tools)
+		active := c.activeTurn
+		est := contextbudget.Measure(active.window, v.Bytes, v.Reply, v.Tools)
 		st := c.streamState
 		cb := c.streamCB
+		singleBatch := active.SingleBatchInput > 0
+		maxOut, maxOutSet := 0, active.ProviderParams != nil && active.ProviderParams.MaxTokens != nil
+		if maxOutSet {
+			maxOut = *active.ProviderParams.MaxTokens
+		}
 		st.mu.Lock()
 		st.estimates = append(st.estimates, est)
+		if singleBatch {
+			badMeter := v.Reply <= 0 || v.Tools || (maxOutSet && (maxOut <= 0 || v.Reply != maxOut))
+			if st.singleBatchConsumed || badMeter || est.Input > active.SingleBatchInput {
+				st.overBudget = true
+			}
+			// Consume on every gate call so a rejected or failed first attempt
+			// can never be followed by a retry or a second provider dispatch.
+			st.singleBatchConsumed = true
+		}
 		st.overBudget = st.overBudget || est.Exceeded()
 		allow := !st.overBudget
 		st.mu.Unlock()
@@ -655,11 +673,15 @@ func (c *Client) startBridgeHTTP() error {
 		c.turnMu.RLock()
 		approval := c.activeApproval
 		active := c.activeTurn.Active
+		singleBatch := c.activeTurn.SingleBatchInput > 0
 		beforeTool := c.streamCB.OnBeforeTool
 		c.turnMu.RUnlock()
 		allowed := true
 		reason := ""
-		if approval != nil {
+		if singleBatch {
+			allowed = false
+			reason = "单批请求不允许工具调用"
+		} else if approval != nil {
 			if err := approval.Revoked(); err != nil {
 				allowed = false
 				reason = err.Error()
@@ -2062,11 +2084,14 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 		HasPresetTools:  req.HasPresetTools,
 		ProviderParams:  providerParams,
 	}
-	if src.Isolated && req.ContextWindow > 0 && (providerParams == nil || providerParams.MaxTokens == nil) {
+	if req.SingleBatchInput > 0 {
+		c.activeTurn.SingleBatchInput = req.SingleBatchInput
+	}
+	if src.Isolated && req.ContextWindow > 0 && req.SingleBatchInput <= 0 && (providerParams == nil || providerParams.MaxTokens == nil) {
 		// Pi may set a 16K output default even for an explicitly smaller window.
 		c.activeTurn.DefaultReplyLimit = req.ContextWindow
 	}
-	if src.Isolated || req.ContextWindow > 0 {
+	if src.Isolated || req.ContextWindow > 0 || req.SingleBatchInput > 0 {
 		c.activeTurn.BudgetTurn = turnGen
 		c.activeTurn.window = req.ContextWindow
 	}

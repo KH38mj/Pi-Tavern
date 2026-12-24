@@ -12,6 +12,7 @@ import fs from "node:fs";
 interface BridgeTurnContext {
 	budgetTurn?: number;
 	defaultReplyLimit?: number;
+	singleBatchInput?: number;
 	active: boolean;
 	systemPrompt: string;
 	historyMessages: any[];
@@ -117,6 +118,7 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 	pi.on("before_agent_start", async (event: any) => {
 		try {
 			cachedTurnCtx = await callBridge<BridgeTurnContext>("/turn-context");
+			const singleBatch = !!(cachedTurnCtx?.active && (cachedTurnCtx.singleBatchInput ?? 0) > 0);
 			const skills = Array.isArray(event?.systemPromptOptions?.skills)
 				? event.systemPromptOptions.skills.filter((s: any) => s && !s.disableModelInvocation)
 				: [];
@@ -137,14 +139,15 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 				} else {
 					active.delete("skill_read");
 				}
-				const desired = Array.from(active);
+				// Single-batch catch-up turns must never open any tool.
+				const desired = singleBatch ? [] : Array.from(active);
 				const changed = desired.length !== currentTools.length || desired.some((name) => !currentTools.includes(name));
 				if (changed) {
 					pi.setActiveTools(desired);
 				}
 			}
 			if (cachedTurnCtx && cachedTurnCtx.active && typeof cachedTurnCtx.systemPrompt === "string") {
-				const catalog = formatSkillCatalog(skills);
+				const catalog = singleBatch ? "" : formatSkillCatalog(skills);
 				return { systemPrompt: catalog ? cachedTurnCtx.systemPrompt + "\n\n" + catalog : cachedTurnCtx.systemPrompt };
 			}
 		} catch (_err) {
@@ -157,6 +160,9 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 	// tool (native MCP, skills, host tools, proxy tools). Checks fail closed and
 	// revocation is sticky for this turn. Tool results stay path-free.
 	pi.on("tool_call", async (event: any) => {
+		if (cachedTurnCtx?.active && (cachedTurnCtx.singleBatchInput ?? 0) > 0) {
+			return { block: true, reason: "单批请求不允许工具调用", terminate: true };
+		}
 		let decision: { allowed?: boolean; reason?: string } | null = null;
 		try {
 			decision = await callBridge<{ allowed?: boolean; reason?: string }>("/tool/approval", {
@@ -190,6 +196,7 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 			extensionCtx.abort();
 			return payload;
 		}
+		const singleBatch = (ctx.singleBatchInput ?? 0) > 0;
 		const params = ctx.providerParams;
 		try {
 			if (!params) return payload;
@@ -240,11 +247,11 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 		} finally {
 			// Pi catches extension errors. Abort explicitly if the host refuses
 			// the final payload or the authenticated check cannot complete.
-			if (ctx?.budgetTurn) {
+			if (ctx?.budgetTurn || singleBatch) {
 				let allowed = false;
 				try {
 					const limit = ctx.defaultReplyLimit;
-					if (limit && limit > 0) {
+					if (!singleBatch && limit && limit > 0) {
 						for (const [obj, key] of [[payload, "max_completion_tokens"], [payload, "max_output_tokens"], [payload, "max_tokens"], [payload.config, "maxOutputTokens"], [payload.generationConfig, "maxOutputTokens"]]) {
 							if (obj && Number.isSafeInteger(obj[key]) && obj[key] >= limit) obj[key] = Math.floor(limit / 4);
 						}
