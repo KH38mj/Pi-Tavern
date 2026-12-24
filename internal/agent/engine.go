@@ -732,7 +732,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			// covered floor removes its role and message envelope too. Never
 			// credit media bytes; those floors are pinned by the planner.
 			row, _ := json.Marshal(chatMsg{Role: role, Content: cleaned})
-			recovery.costs[i+coldCutIdx] = (len(row) + 1) / 3
+			recovery.costs[i+coldCutIdx] = contextbudget.TokensForBytes(len(row))
 		}
 		msgs = append(msgs, chatMsg{Role: role, Content: cleaned, Images: turnImgs})
 	}
@@ -2217,6 +2217,9 @@ func (e *Engine) streamOpenAIOnce(
 		req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
 	}
 
+	if err := e.reserveArchive(ctx); err != nil {
+		return nil, 0, 0, err
+	}
 	ledger := account(ctx)
 	defer ledger.direct(ctx, "chat", &sendErr, &usedInput, &usedRead)()
 	resp, err := e.httpClient.Do(req)
@@ -2561,6 +2564,9 @@ func (e *Engine) streamGeminiOnce(
 		req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
 	}
 
+	if err := e.reserveArchive(ctx); err != nil {
+		return nil, 0, 0, err
+	}
 	ledger := account(ctx)
 	defer ledger.direct(ctx, "gemini", &sendErr, &usedInput, &usedRead)()
 	resp, err := e.httpClient.Do(req)

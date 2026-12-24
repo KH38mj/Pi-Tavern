@@ -103,7 +103,10 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sid, model string, reg
 	}
 }
 
-func textCost(s string) int { b, _ := json.Marshal(s); return max(1, (len(b)-2)/3) }
+func textCost(s string) int {
+	b, _ := json.Marshal(s)
+	return max(1, contextbudget.TokensForBytes(len(b)-2))
+}
 func chapterCost(c store.SessionChapter, mvu bool) int {
 	// Count the common container once in fixed overhead, not once per chapter.
 	block := FormatFrozenChaptersPrefix([]store.SessionChapter{c}, mvu)

@@ -253,6 +253,10 @@ const (
 )
 
 type StreamCallbacks struct {
+	// ReserveBatch is required only for single-batch archives. It atomically
+	// reserves quota after the final payload checks. Do not reenter Client:
+	// the turn remains read-locked until the metering handoff is complete.
+	ReserveBatch    func() error
 	OnTextDelta     func(delta string)
 	OnThinkingDelta func(delta string)
 	OnToolStart     func(callID, name string, args map[string]any)
@@ -653,8 +657,19 @@ func (c *Client) startBridgeHTTP() error {
 		st.overBudget = st.overBudget || est.Exceeded()
 		allow := !st.overBudget
 		st.mu.Unlock()
+		if singleBatch {
+			if allow && (cb.ReserveBatch == nil || cb.ReserveBatch() != nil) {
+				allow = false
+				st.mu.Lock()
+				st.overBudget = true
+				st.mu.Unlock()
+			}
+			if allow {
+				st.meter.start(cb)
+			}
+		}
 		c.turnMu.RUnlock()
-		if allow {
+		if allow && !singleBatch {
 			// The approved budget gate is the authoritative request start when
 			// budgeting is on, even if message_start arrived earlier.
 			st.meter.start(cb)

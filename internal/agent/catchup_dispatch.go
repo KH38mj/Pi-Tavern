@@ -3,15 +3,30 @@ package agent
 import (
 	"context"
 	"errors"
+	"net/http"
+	"strings"
+
 	"github.com/pi-tavern/pi-tavern/internal/card"
 	"github.com/pi-tavern/pi-tavern/internal/pirpc"
 	"github.com/pi-tavern/pi-tavern/internal/store"
-	"net/http"
-	"strings"
-	"time"
 )
 
-type batchInputKey struct{}
+type archiveChargeKey struct{}
+
+// Never infer that a failed transport did not send. Reserve only once the
+// serialized request has passed its final local checks, before handing it off.
+func (e *Engine) reserveArchive(ctx context.Context) error {
+	c, ok := ctx.Value(archiveChargeKey{}).(store.CatchupCharge)
+	if !ok {
+		return nil
+	}
+	// Pi may have waited for an earlier run to finish before this gate.
+	_, proto, scope := e.CatchupScope(ctx, c.SessionID)
+	if scope == "" || scope != c.Scope || proto != c.Protocol || ctx.Err() != nil || e.store.ReserveCatchup(ctx, c) != nil {
+		return store.ErrCatchupDenied
+	}
+	return nil
+}
 
 // Exactly one transport, no fallback, tool loop, redirects or protocol retry.
 func (e *Engine) dispatchArchive(ctx context.Context, c store.CatchupCharge, sys, user string) (string, error) {
@@ -27,17 +42,17 @@ func (e *Engine) dispatchArchive(ctx context.Context, c store.CatchupCharge, sys
 	if model == "" {
 		return "", store.ErrCatchupDenied
 	}
-	if err = e.store.ReserveCatchup(ctx, c); err != nil {
-		return "", store.ErrCatchupDenied
-	}
 	ctx = withAccounting(ctx, e.store, c.SessionID, c.RunID, "rollup")
 	ledger := account(ctx)
 	ctx = context.WithValue(ctx, estimateKey{}, ledger.setEstimate)
-	ctx = context.WithValue(ctx, batchInputKey{}, c.Input)
+	ctx = context.WithValue(ctx, archiveChargeKey{}, c)
 	var raw string
 	if proto == "pi" {
 		var result pirpc.TurnResult
-		result, err = e.piClient.RunTurn(ctx, pirpc.TurnRequest{ContextWindow: cfg.ContextWindow, Model: model, SingleBatchInput: c.Input, ProviderParams: &pirpc.ProviderParams{MaxTokens: &c.Output}, SystemPrompt: sys, UserMessage: user, OnEstimate: ledger.setEstimate, Callbacks: pirpc.StreamCallbacks{OnMeter: ledger.piEvent}})
+		result, err = e.piClient.RunTurn(ctx, pirpc.TurnRequest{ContextWindow: cfg.ContextWindow, Model: model, SingleBatchInput: c.Input, ProviderParams: &pirpc.ProviderParams{MaxTokens: &c.Output}, SystemPrompt: sys, UserMessage: user, OnEstimate: ledger.setEstimate, Callbacks: pirpc.StreamCallbacks{
+			ReserveBatch: func() error { return e.reserveArchive(ctx) },
+			OnMeter:      ledger.piEvent,
+		}})
 		ledger.piFinish(ctx, err)
 		raw = result.FinalText
 	} else {
@@ -61,11 +76,6 @@ func (e *Engine) dispatchArchive(ctx context.Context, c store.CatchupCharge, sys
 			err = store.ErrCatchupDenied
 		}
 		raw = out.String()
-	}
-	if ledger.attempt == 0 {
-		end, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_ = e.store.RecordUsage(end, c.SessionID, store.UsageAttempt{RunID: c.RunID, Attempt: 1, Purpose: "rollup", Protocol: c.Protocol, Status: "error", CreatedAt: time.Now().UnixMilli()})
 	}
 	if err != nil || ctx.Err() != nil || ledger.attempt != 1 {
 		return "", errors.New("本批未正常完成，已停止且不会自动重发")

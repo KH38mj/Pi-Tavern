@@ -5,7 +5,10 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
+
+	"github.com/pi-tavern/pi-tavern/internal/meter"
 )
 
 func singleBatchBudgetClient(t *testing.T, singleBatch int, maxTokens *int) (*Client, *runStreamState) {
@@ -26,6 +29,7 @@ func singleBatchBudgetClient(t *testing.T, singleBatch int, maxTokens *int) (*Cl
 	if maxTokens != nil {
 		c.activeTurn.ProviderParams = &ProviderParams{MaxTokens: maxTokens}
 	}
+	c.streamCB.ReserveBatch = func() error { return nil }
 	c.streamActive = true
 	c.streamState = st
 	c.turnMu.Unlock()
@@ -140,5 +144,47 @@ func TestSingleBatchRejectsToolApprovalAndIsSerializedToBridge(t *testing.T) {
 	}
 	if !strings.Contains(BridgeExtensionTS, "singleBatchInput") {
 		t.Fatal("bridge extension does not enforce single-batch mode")
+	}
+}
+
+func TestSingleBatchRequiresReservationAfterBudget(t *testing.T) {
+	for _, mode := range []string{"absent", "refused", "oversize", "ok"} {
+		t.Run(mode, func(t *testing.T) {
+			c, _ := singleBatchBudgetClient(t, 1000, intPtr(200))
+			var reserved, started atomic.Int32
+			c.turnMu.Lock()
+			c.streamCB.ReserveBatch = nil
+			if mode != "absent" {
+				c.streamCB.ReserveBatch = func() error {
+					reserved.Add(1)
+					if mode == "refused" {
+						return io.ErrClosedPipe
+					}
+					return nil
+				}
+			}
+			c.streamCB.OnMeter = func(stage string, _ meter.Usage) {
+				if stage == MeterStageStart {
+					if reserved.Load() != 1 {
+						t.Error("meter started before quota")
+					}
+					started.Add(1)
+				}
+			}
+			c.turnMu.Unlock()
+			for i := 0; i < 2; i++ {
+				size := 900
+				if mode == "oversize" && i == 0 {
+					size = 3001
+				}
+				status, allow := postBudgetGate(t, c, map[string]any{"Turn": 7, "Bytes": size, "Reply": 200})
+				if status != http.StatusOK || allow != (mode == "ok" && i == 0) {
+					t.Fatalf("gate %d status %d allowed %t", i, status, allow)
+				}
+			}
+			if reserved.Load() > 1 || (reserved.Load() == 1) != (mode == "ok" || mode == "refused") || started.Load() > 1 || (started.Load() == 1) != (mode == "ok") {
+				t.Fatalf("reserved %d started %d", reserved.Load(), started.Load())
+			}
+		})
 	}
 }
