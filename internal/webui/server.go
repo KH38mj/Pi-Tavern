@@ -1407,14 +1407,32 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		}
 		txs, err := st.ListTurnTransactions(r.Context(), sessionID, limit)
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "turn diagnostics unavailable"})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"transactions": txs})
+		// Explicit projection: a transaction also holds full recovery state,
+		// arbitrary preset bindings and potentially raw legacy errors.
+		items := make([]map[string]any, 0, len(txs))
+		for _, tx := range txs {
+			kind := tx.Kind
+			if kind != "send" && kind != "regenerate" {
+				kind = "other"
+			}
+			items = append(items, map[string]any{
+				"runId": tx.RunID, "sessionId": tx.SessionID, "kind": kind, "status": tx.Status,
+				"baseRevision": tx.BaseRevision, "turnId": tx.TurnID, "createdAt": tx.CreatedAt,
+				"updatedAt": tx.UpdatedAt, "revokedAt": tx.RevokedAt,
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"transactions": items})
 	})
 
 	mux.HandleFunc("GET /api/turn/audit", func(w http.ResponseWriter, r *http.Request) {
 		sessionID := strings.TrimSpace(r.URL.Query().Get("sessionId"))
+		if sessionID == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing sessionId"})
+			return
+		}
 		limit := 100
 		if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
 			if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 && parsed <= 500 {
@@ -1423,7 +1441,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		}
 		audits, err := st.ListTurnAudit(r.Context(), sessionID, limit)
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "turn diagnostics unavailable"})
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"audit": audits})

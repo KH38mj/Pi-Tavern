@@ -109,7 +109,7 @@ func appendToolTerminalTx(ctx context.Context, tx *sql.Tx, sessionID, runID, cal
 func insertTurnAuditTx(ctx context.Context, tx *sql.Tx, sessionID, runID, callID, toolName, action string, allowed bool, detail string, now int64) error {
 	a, _ := boolInt(allowed)
 	_, err := tx.ExecContext(ctx, `INSERT INTO turn_audit(run_id,session_id,call_id,tool_name,action,allowed,detail,created_at) VALUES(?,?,?,?,?,?,?,?)`,
-		runID, sessionID, callID, toolName, action, a, detail, now)
+		runID, sessionID, auditReference(callID), auditTool(toolName), action, a, auditDetail(action, detail), now)
 	return err
 }
 

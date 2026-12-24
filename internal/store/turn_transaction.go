@@ -225,7 +225,7 @@ func (s *Store) BeginTurnTransaction(ctx context.Context, sessionID, kind string
 		return nil, err
 	}
 	if _, err := dbtx.ExecContext(ctx, `INSERT INTO turn_audit(run_id,session_id,call_id,tool_name,action,allowed,detail,created_at) VALUES(?,?,?,?,?,?,?,?)`,
-		tx.RunID, sessionID, "", "", "begin", 1, string(allowedJSON), now); err != nil {
+		tx.RunID, sessionID, "", "", "begin", 1, "", now); err != nil {
 		return nil, err
 	}
 	if err := appendStoryStage(ctx, dbtx, sessionID, tx.RunID); err != nil {
@@ -243,13 +243,13 @@ func (s *Store) recordTurnAudit(ctx context.Context, sessionID, runID, callID, t
 		s.ephMu.Lock()
 		defer s.ephMu.Unlock()
 		if entry, ok := s.ephSessions[sessionID]; ok {
-			entry.turnAudit = append(entry.turnAudit, TurnAudit{RunID: runID, SessionID: sessionID, CallID: callID, ToolName: toolName, Action: action, Allowed: allowed, Detail: detail, CreatedAt: now})
+			entry.turnAudit = append(entry.turnAudit, TurnAudit{RunID: runID, SessionID: sessionID, CallID: auditReference(callID), ToolName: auditTool(toolName), Action: action, Allowed: allowed, Detail: auditDetail(action, detail), CreatedAt: now})
 		}
 		return nil
 	}
 	a, _ := boolInt(allowed)
 	_, err := s.db.ExecContext(ctx, `INSERT INTO turn_audit(run_id,session_id,call_id,tool_name,action,allowed,detail,created_at) VALUES(?,?,?,?,?,?,?,?)`,
-		runID, sessionID, callID, toolName, action, a, detail, now)
+		runID, sessionID, auditReference(callID), auditTool(toolName), action, a, auditDetail(action, detail), now)
 	return err
 }
 
@@ -282,23 +282,23 @@ func (s *Store) AuthorizeTurnToolCall(ctx context.Context, tx *TurnTransaction, 
 		}
 		st, ok := entry.turnTxs[tx.RunID]
 		if !ok || st.tx.Status != "staging" {
-			entry.turnAudit = append(entry.turnAudit, TurnAudit{RunID: tx.RunID, SessionID: tx.SessionID, CallID: callID, ToolName: toolName, Action: "tool_denied", Allowed: false, Detail: "transaction not staging", CreatedAt: time.Now().UnixMilli()})
+			entry.turnAudit = append(entry.turnAudit, TurnAudit{RunID: tx.RunID, SessionID: tx.SessionID, CallID: auditReference(callID), ToolName: auditTool(toolName), Action: "tool_denied", Allowed: false, Detail: "transaction not staging", CreatedAt: time.Now().UnixMilli()})
 			return ToolCallAuthorization{}, ErrTurnRevoked
 		}
 		if !toolAllowed(&st.tx, toolName) {
-			st.audits = append(st.audits, TurnAudit{RunID: tx.RunID, SessionID: tx.SessionID, CallID: callID, ToolName: toolName, Action: "tool_denied", Allowed: false, Detail: "not allowed", CreatedAt: time.Now().UnixMilli()})
+			st.audits = append(st.audits, TurnAudit{RunID: tx.RunID, SessionID: tx.SessionID, CallID: auditReference(callID), ToolName: auditTool(toolName), Action: "tool_denied", Allowed: false, Detail: "not allowed", CreatedAt: time.Now().UnixMilli()})
 			return ToolCallAuthorization{}, ErrToolNotAllowed
 		}
 		now := time.Now().UnixMilli()
 		if prev, exists := st.calls[callID]; exists {
 			if prev.ArgsHash != hash || prev.ToolName != toolName {
-				st.audits = append(st.audits, TurnAudit{RunID: tx.RunID, SessionID: tx.SessionID, CallID: callID, ToolName: toolName, Action: "call_id_conflict", Allowed: false, Detail: "different args for duplicate call id", CreatedAt: now})
+				st.audits = append(st.audits, TurnAudit{RunID: tx.RunID, SessionID: tx.SessionID, CallID: auditReference(callID), ToolName: auditTool(toolName), Action: "call_id_conflict", Allowed: false, Detail: "different args for duplicate call id", CreatedAt: now})
 				return ToolCallAuthorization{}, ErrCallIDConflict
 			}
 			return ToolCallAuthorization{Replayed: true, Result: prev.Result}, nil
 		}
 		st.calls[callID] = &ephemeralToolCall{ToolName: toolName, ArgsHash: hash, ArgsJSON: argsJSON, Status: "running", CreatedAt: now, UpdatedAt: now}
-		st.audits = append(st.audits, TurnAudit{RunID: tx.RunID, SessionID: tx.SessionID, CallID: callID, ToolName: toolName, Action: "tool_allowed", Allowed: true, CreatedAt: now})
+		st.audits = append(st.audits, TurnAudit{RunID: tx.RunID, SessionID: tx.SessionID, CallID: auditReference(callID), ToolName: auditTool(toolName), Action: "tool_allowed", Allowed: true, CreatedAt: now})
 		return ToolCallAuthorization{}, nil
 	}
 
@@ -395,7 +395,7 @@ func (s *Store) CompleteTurnToolCall(ctx context.Context, tx *TurnTransaction, c
 			} else {
 				return ErrTurnTransaction
 			}
-			st.audits = append(st.audits, TurnAudit{RunID: tx.RunID, SessionID: tx.SessionID, CallID: callID, ToolName: "", Action: "tool_complete", Allowed: true, Detail: status, CreatedAt: now})
+			st.audits = append(st.audits, TurnAudit{RunID: tx.RunID, SessionID: tx.SessionID, CallID: auditReference(callID), ToolName: "", Action: "tool_complete", Allowed: true, Detail: status, CreatedAt: now})
 		}
 		return nil
 	}
@@ -469,7 +469,7 @@ func (s *Store) StageTurnOperation(ctx context.Context, tx *TurnTransaction, cal
 			return ErrTurnRevoked
 		}
 		st.ops = append(st.ops, TurnOperation{RunID: tx.RunID, CallID: callID, OpType: opType, PayloadJSON: string(raw), CreatedAt: now})
-		st.audits = append(st.audits, TurnAudit{RunID: tx.RunID, SessionID: tx.SessionID, CallID: callID, ToolName: opType, Action: "stage", Allowed: true, CreatedAt: now})
+		st.audits = append(st.audits, TurnAudit{RunID: tx.RunID, SessionID: tx.SessionID, CallID: auditReference(callID), ToolName: auditTool(opType), Action: "stage", Allowed: true, CreatedAt: now})
 		return nil
 	}
 	var status string
@@ -488,6 +488,7 @@ func (s *Store) StageTurnOperation(ctx context.Context, tx *TurnTransaction, cal
 
 // RevokeTurnTransaction aborts a staged transaction and leaves an audit record. Facts are never applied.
 func (s *Store) RevokeTurnTransaction(ctx context.Context, runID, reason string) error {
+	reason = auditReason(reason)
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -606,7 +607,7 @@ func (s *Store) ListTurnAudit(ctx context.Context, sessionID string, limit int) 
 			for i := start; i < len(entry.turnAudit); i++ {
 				a := entry.turnAudit[i]
 				a.ID = int64(i + 1)
-				out = append(out, a)
+				out = append(out, a.public())
 			}
 		}
 		s.ephMu.RUnlock()
@@ -632,7 +633,7 @@ func (s *Store) ListTurnAudit(ctx context.Context, sessionID string, limit int) 
 			return nil, err
 		}
 		a.Allowed = allowed != 0
-		out = append(out, a)
+		out = append(out, a.public())
 	}
 	return out, rows.Err()
 }
