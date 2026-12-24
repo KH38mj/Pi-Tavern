@@ -44,13 +44,23 @@ func (s *Store) CommitTurnTransaction(ctx context.Context, tx *TurnTransaction, 
 		return nil, err
 	}
 	if curRevision != tx.BaseRevision {
-		_ = sqlTx.Rollback()
+		now := time.Now().UnixMilli()
+		if err := rejectStoryCommitTx(ctx, sqlTx, tx, now); err != nil {
+			return nil, err
+		}
 		committed = true
-		_ = s.recordTurnAudit(context.Background(), tx.SessionID, tx.RunID, "", "", "commit_rejected", false, "version conflict")
 		return nil, ErrTurnConflict
 	}
 
 	if err = payload.Message.validateTx(ctx, sqlTx, tx.SessionID); err != nil {
+		if errors.Is(err, ErrTurnConflict) {
+			now := time.Now().UnixMilli()
+			if rejectErr := rejectStoryCommitTx(ctx, sqlTx, tx, now); rejectErr != nil {
+				return nil, rejectErr
+			}
+			committed = true
+			return nil, ErrTurnConflict
+		}
 		return nil, err
 	}
 	now := time.Now().UnixMilli()
