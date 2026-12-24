@@ -669,6 +669,29 @@
           </details>
         </div>
 
+        <section id="catchupPanel" class="mem-catchup-box" aria-labelledby="catchupHeading" hidden>
+          <div class="mem-catchup-head">
+            <span id="catchupHeading">长聊追赶授权（默认关闭）</span>
+          </div>
+          <p class="mem-cfg-note">请先保存上方窗口与归档策略，再检查本局资格。授权后整理出的摘要是<strong>有损提要</strong>，可能产生<strong>额外费用</strong>；不保证金额上限，只限制最坏额外调用次数、单次/总输入额度与时限。授权默认关闭，仅当前桌面窗口进程、当前策略与本正式存档有效，重启或切换配置后失效，已产生费用保留。</p>
+          <div class="mem-catchup-grid">
+            <label><span>最坏额外调用次数（1–64）</span><input id="catchupCallsInput" type="number" min="1" max="64" step="1" value="8" inputmode="numeric"></label>
+            <label><span>单批输入上限 tokens（256–100000）</span><input id="catchupBatchInputInput" type="number" min="256" max="100000" step="1" value="8192" inputmode="numeric"></label>
+            <label><span>单批输出上限 tokens（128–2048）</span><input id="catchupBatchOutputInput" type="number" min="128" max="2048" step="1" value="512" inputmode="numeric"></label>
+            <label><span>总输入上限 tokens（256–2000000）</span><input id="catchupTotalInputInput" type="number" min="256" max="2000000" step="1" value="65536" inputmode="numeric"></label>
+            <label><span>单批最长等待秒（5–600）</span><input id="catchupWallSecondsInput" type="number" min="5" max="600" step="1" value="120" inputmode="numeric"></label>
+            <label><span>授权时限分钟（1–1440）</span><input id="catchupMinutesInput" type="number" min="1" max="1440" step="1" value="30" inputmode="numeric"></label>
+          </div>
+          <label class="mem-cfg-wide mem-cfg-check"><input id="catchupTier2Input" type="checkbox"><span>允许二级提要合并（默认不勾；只合并同可见范围内的相邻一级章，不重复提取记忆）</span></label>
+          <div id="catchupSummary" class="mem-cfg-note" aria-live="polite"></div>
+          <div id="catchupStatus" class="mem-catchup-status" aria-live="polite">正在读取本局追赶授权…</div>
+          <div class="mem-catchup-actions">
+            <button type="button" id="btnCatchupCheck">检查资格</button>
+            <button type="button" id="btnCatchupGrant">授权追赶</button>
+            <button type="button" id="btnCatchupRevoke">撤销授权</button>
+          </div>
+        </section>
+
         <div class="mem-flashback-box">
           <div class="mem-flash-bar">
             <input id="memFlashQuery" type="search" placeholder="测试毫秒级远古原文闪回：输入台词 / 信物 / 地名…" autocomplete="off">

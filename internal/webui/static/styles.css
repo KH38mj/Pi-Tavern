@@ -2488,8 +2488,78 @@ body {
   overflow-wrap: anywhere;
 }
 
+.mem-catchup-box {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 10px;
+  border: 1px solid var(--hairline);
+  border-radius: 9px;
+  background: var(--bg);
+}
+
+.mem-catchup-box[hidden] {
+  display: none !important;
+}
+
+.mem-catchup-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.mem-catchup-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 7px;
+}
+
+.mem-catchup-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  font-size: 0.7rem;
+  color: var(--muted);
+}
+
+.mem-catchup-grid input {
+  min-width: 0;
+  padding: 4px 7px;
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.75rem;
+}
+
+.mem-catchup-status {
+  font-size: 0.73rem;
+  line-height: 1.45;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.mem-catchup-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.mem-catchup-actions button {
+  min-height: 27px !important;
+  padding: 3px 10px !important;
+  font-size: 0.73rem;
+}
+
 @media (max-width: 480px) {
-  .mem-cfg-grid {
+  .mem-cfg-grid,
+  .mem-catchup-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 }
