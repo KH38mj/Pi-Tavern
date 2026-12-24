@@ -24,11 +24,13 @@ def run(args):
             server.reset_count()
             b = lab.browser
             open_fixture(b, dict(title='活动面板', name='activity', marker='PTACTFAIL'))
-            b.js("if(appShell.classList.contains('right-collapsed'))btnToggleRight.click();document.querySelector('.tab-btn[data-tab=memory]').click();btnRefreshLongTerm.click();true")
+            b.js("if(appShell.classList.contains('right-collapsed'))btnToggleRight.click();document.querySelector('.tab-btn[data-tab=memory]').click();true")
             b.until("memUsageList.querySelectorAll('.mem-activity-tool').length===2", 'tools in two groups')
             for width in (1440, 360):
                 b.call('Emulation.setDeviceMetricsOverride', width=width, height=870, deviceScaleFactor=1, mobile=False)
-                b.js("if(appShell.classList.contains('right-collapsed'))btnToggleRight.click();for(const d of memUsageList.querySelectorAll('details'))d.open=true;memUsageList.scrollIntoView({block:'center'});true")
+                b.js("if(appShell.classList.contains('right-collapsed'))btnToggleRight.click();for(const d of memUsageList.querySelectorAll('details'))d.open=true;window.__oldUsage = memUsageList.firstElementChild;btnRefreshUsage.click();memUsageList.scrollIntoView({block:'center'});true")
+                # Wait for the explicit refresh to replace the DOM before testing its state.
+                b.until("memUsageList.firstElementChild!==window.__oldUsage", 'usage refresh')
                 b.until("Array.from(memUsageList.querySelectorAll('.mem-activity-tool-status')).filter(e=>e.checkVisibility()&&e.innerText.includes('已返回')).length===2", 'open tool result')
                 rows = b.js("Array.from(memUsageList.querySelectorAll('.mem-activity'), e=>e.innerText)")
                 assert len(rows) == 2 and all('已返回' in r for r in rows)

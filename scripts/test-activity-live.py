@@ -349,6 +349,39 @@ def run_mode(binary, runtime, mode):
                       and pa1.get("activity") == pa2.get("activity")
                       and pa1.get("attempts") == pa2.get("attempts"))
 
+                # Scope assertions to diagnostics, not player-owned story/state.
+                traces = [e for res in (res_ok, res_other, res_fail) for e in res['events']
+                          if e['type'] == 'tool_trace']
+                def clean(value):
+                    text = json.dumps(value, ensure_ascii=False)
+                    return not any(secret in text for secret in SENSITIVE)
+                check('sse_projected', clean(traces) and {'card_lore','update_vars'}.issubset(
+                    {e.get('toolName') for e in traces}))
+                check('story_preserved', any(ROOT_MARKER in e.get('delta','') for e in res_ok['events']))
+                audit = MH.api(lab, 'turn/audit?sessionId=' + sid_a)['audit']
+                txs = MH.api(lab, 'turn/transactions?sessionId=' + sid_a)['transactions']
+                check('audit_projected', clean(audit) and any(a.get('callId','').startswith('call:') for a in audit))
+                check('tx_projected', clean(txs) and len(txs)==3 and all(
+                    not {'baseVarsJson','baseWiStateJson','allowedTools','reason'}.intersection(t) for t in txs))
+                for path in ('audit','transactions'):
+                    try:
+                        with OPENER.open(lab.origin + '/api/turn/' + path, timeout=10) as reply:
+                            code = reply.status
+                    except urllib.error.HTTPError as exc:
+                        code = exc.code
+                    check(path + '_requires_scope', code == 400)
+                db = sqlite3.connect((lab.tmp / 'data' / 'pi-tavern.db').as_uri() + '?mode=ro', uri=True)
+                try:
+                    db_audit = db.execute('SELECT * FROM turn_audit WHERE session_id IN (?,?)', (sid_a,sid_c)).fetchall()
+                    check('audit_storage_clean', bool(db_audit) and clean(db_audit))
+                    states = [json.loads(r[0] or '{}') for r in db.execute(
+                        "SELECT state_json FROM turns WHERE session_id=? AND role='assistant'", (sid_a,))]
+                    saved = [v['traces'] for st in states for v in [st, *st.get('swipes', [])] if v.get('traces')]
+                    check('saved_traces_clean', bool(saved) and clean(saved))
+                finally:
+                    db.close()
+                check('diagnostics_no_extra_requests', server.count()==0)
+
                 # Another formal session only sees its own runs.
                 sid_b = MH.create_session(lab, card_id, "活动账本隔离局", 1)
                 res_b = chat(lab, server, sid_b, "PTACTISOLATE")
