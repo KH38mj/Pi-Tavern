@@ -1234,6 +1234,9 @@ func (s *Store) DeleteLastAssistantTurn(ctx context.Context, sessionID string) e
 		}
 		return err
 	}
+	if err := guardWorldEventsAtOrAfterTx(ctx, tx, sessionID, turnID); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM turns WHERE id = ?`, turnID); err != nil {
 		return err
 	}
@@ -1303,6 +1306,9 @@ func (s *Store) UpdateTurnContent(ctx context.Context, turnID int64, content str
 	if t.Content == content {
 		return t, nil
 	}
+	if err = guardWorldEventsAtOrAfterTx(ctx, tx, t.SessionID, t.ID); err != nil {
+		return nil, err
+	}
 	var st TurnState
 	if t.StateJSON != "" {
 		_ = json.Unmarshal([]byte(t.StateJSON), &st)
@@ -1349,6 +1355,9 @@ func (s *Store) DeleteTurn(ctx context.Context, turnID int64, truncateAfter bool
 	if err := tx.QueryRowContext(ctx, `
 		SELECT id, session_id, role, content, state_json, created_at FROM turns WHERE id = ?
 	`, turnID).Scan(&t.ID, &t.SessionID, &t.Role, &t.Content, &t.StateJSON, &t.CreatedAt); err != nil {
+		return err
+	}
+	if err := guardWorldEventsAtOrAfterTx(ctx, tx, t.SessionID, turnID); err != nil {
 		return err
 	}
 	rows, err := tx.QueryContext(ctx, `
@@ -1656,6 +1665,9 @@ func guardHistoricalSwipeTx(ctx context.Context, tx *sql.Tx, turnID int64, sessi
 	if later == 0 {
 		return nil
 	}
+	if err := guardWorldEventsAtOrAfterTx(ctx, tx, sessionID, turnID); err != nil {
+		return err
+	}
 	side, err := turnSwipeSideStateTx(ctx, tx, sessionID, turnID, st, cands)
 	if err != nil {
 		return err
@@ -1803,6 +1815,9 @@ func (s *Store) ReplaceTurnSwipes(ctx context.Context, turnID int64, swipes []st
 	var st TurnState
 	if t.StateJSON != "" {
 		_ = json.Unmarshal([]byte(t.StateJSON), &st)
+	}
+	if err := guardWorldEventsAtOrAfterTx(ctx, tx, t.SessionID, t.ID); err != nil {
+		return nil, nil, err
 	}
 	now := time.Now().UnixMilli()
 	n := len(swipes)
@@ -1987,6 +2002,13 @@ func (s *Store) ForkSession(ctx context.Context, newID, srcSessionID string, upT
 		}
 		turnIDMap[t.ID] = newTID
 		keptCount++
+	}
+	worldThrough := int64(0)
+	if upToTurnID > 0 {
+		worldThrough = upToTurnID
+	}
+	if err = copyWorldPrefixTx(ctx, tx, srcSessionID, newID, worldThrough, turnIDMap); err != nil {
+		return nil, err
 	}
 	chapterMap := make(map[int64]int64)
 	for _, ch := range srcChapters {
