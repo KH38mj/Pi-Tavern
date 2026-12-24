@@ -200,8 +200,19 @@ func (r *Reducer) applyStory(ev Event) error {
 	if !ok {
 		return fmt.Errorf("%w: story action has no staged operation", ErrInvalidTransition)
 	}
-	if rec.RunID != ev.RunID || rec.TurnID != ev.TurnID || rec.CandidateID != ev.CandidateID {
+	if rec.RunID != ev.RunID {
 		return fmt.Errorf("%w: story target changed", ErrIdentityMismatch)
+	}
+	if rec.TurnID != 0 && ev.TurnID != 0 && rec.TurnID != ev.TurnID {
+		return fmt.Errorf("%w: story target changed", ErrIdentityMismatch)
+	}
+	if rec.CandidateID != "" && ev.CandidateID != "" && rec.CandidateID != ev.CandidateID {
+		return fmt.Errorf("%w: story target changed", ErrIdentityMismatch)
+	}
+	// Staging before the reply exists leaves the target unbound (zero); the
+	// first event that carries a target binds it for the rest of the run.
+	if rec.TurnID == 0 && ev.TurnID != 0 {
+		rec.TurnID, rec.CandidateID = ev.TurnID, ev.CandidateID
 	}
 	grantID := rec.GrantID
 	if ev.GrantID != "" {

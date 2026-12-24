@@ -212,12 +212,24 @@ func (s *Store) BeginTurnTransaction(ctx context.Context, sessionID, kind string
 		UpdatedAt:    now,
 	}
 	allowedJSON, _ := json.Marshal(allowed)
-	_, err = s.db.ExecContext(ctx, `INSERT INTO turn_transactions(run_id,session_id,kind,status,base_revision,base_vars_json,base_wi_state_json,allowed_tools_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+	dbtx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = dbtx.Rollback() }()
+	_, err = dbtx.ExecContext(ctx, `INSERT INTO turn_transactions(run_id,session_id,kind,status,base_revision,base_vars_json,base_wi_state_json,allowed_tools_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
 		tx.RunID, tx.SessionID, tx.Kind, tx.Status, tx.BaseRevision, tx.BaseVarsJSON, tx.BaseWIState, string(allowedJSON), now, now)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.recordTurnAudit(ctx, sessionID, tx.RunID, "", "", "begin", true, string(allowedJSON)); err != nil {
+	if _, err := dbtx.ExecContext(ctx, `INSERT INTO turn_audit(run_id,session_id,call_id,tool_name,action,allowed,detail,created_at) VALUES(?,?,?,?,?,?,?,?)`,
+		tx.RunID, sessionID, "", "", "begin", 1, string(allowedJSON), now); err != nil {
+		return nil, err
+	}
+	if err := appendStoryStage(ctx, dbtx, sessionID, tx.RunID); err != nil {
+		return nil, err
+	}
+	if err := dbtx.Commit(); err != nil {
 		return nil, err
 	}
 	return tx, nil
@@ -404,11 +416,36 @@ func (s *Store) RevokeTurnTransaction(ctx context.Context, runID, reason string)
 		if status == "committed" {
 			return nil
 		}
-		_, err = s.db.ExecContext(ctx, `UPDATE turn_transactions SET status='revoked', reason=?, revoked_at=?, updated_at=? WHERE run_id=? AND status='staging'`, reason, now, now, runID)
-		if err == nil {
-			_ = s.recordTurnAudit(ctx, sessionID, runID, "", "", "revoke", true, reason)
+		dbtx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
 		}
-		return err
+		defer func() { _ = dbtx.Rollback() }()
+		var cur string
+		if err := dbtx.QueryRowContext(ctx, `SELECT status FROM turn_transactions WHERE run_id=?`, runID).Scan(&cur); err != nil {
+			return err
+		}
+		if cur == "committed" {
+			return nil
+		}
+		if cur == "staging" {
+			res, err := dbtx.ExecContext(ctx, `UPDATE turn_transactions SET status='revoked', reason=?, revoked_at=?, updated_at=? WHERE run_id=? AND status='staging'`, reason, now, now, runID)
+			if err != nil {
+				return err
+			}
+			if n, err := res.RowsAffected(); err != nil {
+				return err
+			} else if n == 1 {
+				if _, err := dbtx.ExecContext(ctx, `INSERT INTO turn_audit(run_id,session_id,call_id,tool_name,action,allowed,detail,created_at) VALUES(?,?,?,?,?,?,?,?)`,
+					runID, sessionID, "", "", "revoke", 1, reason, now); err != nil {
+					return err
+				}
+			}
+		}
+		if err := appendStoryRevoke(ctx, dbtx, sessionID, runID); err != nil {
+			return err
+		}
+		return dbtx.Commit()
 	}
 	// Ephemeral transaction lookup.
 	isEph := false

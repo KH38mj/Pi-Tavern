@@ -55,10 +55,20 @@ func TestEventValidateAndWhitelists(t *testing.T) {
 			e.Action, e.ResultClass = ActionExternalDispatch, ResultPending
 			e.ExternalOpID = "e1"
 		}},
-		{"story missing target", func(e *Event) {
+		{"story partial target turn", func(e *Event) {
 			e.Action, e.ResultClass = ActionStage, ResultStaging
 			e.CallID, e.ArgsDigest, e.Attempt = "", "", 0
-			e.TurnID, e.CandidateID = 0, ""
+			e.CandidateID, e.EndedAt = "", 101
+		}},
+		{"story partial target candidate", func(e *Event) {
+			e.Action, e.ResultClass = ActionStage, ResultStaging
+			e.CallID, e.ArgsDigest, e.Attempt = "", "", 0
+			e.TurnID, e.EndedAt = 0, 101
+		}},
+		{"story commit missing target", func(e *Event) {
+			e.Action, e.ResultClass = ActionCommit, ResultCommitted
+			e.CallID, e.ArgsDigest, e.Attempt = "", "", 0
+			e.TurnID, e.CandidateID, e.EndedAt = 0, "", 101
 		}},
 		{"grant missing id", func(e *Event) {
 			e.Action, e.ResultClass = ActionGrantRevoke, ResultRevoked
@@ -78,6 +88,26 @@ func TestEventValidateAndWhitelists(t *testing.T) {
 				t.Fatalf("want ErrInvalidShape, got %v", err)
 			}
 		})
+	}
+}
+
+func TestStoryStageRejectRevokeAllowUnboundTarget(t *testing.T) {
+	for _, tc := range []struct {
+		action Action
+		result ResultClass
+	}{
+		{ActionStage, ResultStaging},
+		{ActionReject, ResultRejected},
+		{ActionRevoke, ResultRevoked},
+	} {
+		ev := validEvent()
+		ev.Action, ev.ResultClass = tc.action, tc.result
+		ev.CallID, ev.ArgsDigest, ev.Attempt = "", "", 0
+		ev.TurnID, ev.CandidateID = 0, ""
+		ev.EndedAt = 101
+		if err := ev.Validate(); err != nil {
+			t.Fatalf("%s without target must be valid: %v", tc.action, err)
+		}
 	}
 }
 

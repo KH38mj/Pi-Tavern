@@ -189,6 +189,43 @@ func TestThreeAxesCommitRejectAndPostCommitRevocation(t *testing.T) {
 	mustErr(t, r, storyEv("s1", "r6", "op6", "", 1, ActionCommit, ResultCommitted), ErrInvalidTransition)
 }
 
+func TestStoryUnboundStageBindsOnCommitAndRevokeReplay(t *testing.T) {
+	r := NewReducer()
+	stage := storyEv("s1", "r1", "op1", "", 1, ActionStage, ResultStaging)
+	stage.TurnID, stage.CandidateID = 0, ""
+	mustApply(t, r, stage)
+	commit := storyEv("s1", "r1", "op1", "", 2, ActionCommit, ResultCommitted)
+	commit.TurnID, commit.CandidateID = 77, "cReal"
+	mustApply(t, r, commit)
+	bad := storyEv("s1", "r1", "op1", "", 3, ActionRevoke, ResultRevoked)
+	bad.TurnID, bad.CandidateID = 78, "cReal"
+	mustErr(t, r, bad, ErrIdentityMismatch)
+	zeroRevoke := storyEv("s1", "r1", "op1", "", 3, ActionRevoke, ResultRevoked)
+	zeroRevoke.TurnID, zeroRevoke.CandidateID = 0, ""
+	mustApply(t, r, zeroRevoke)
+	v1 := runView(t, r.Snapshot(), "r1")
+	if len(v1.Stories) != 1 || v1.Stories[0].TurnID != 77 || v1.Stories[0].CandidateID != "cReal" || !v1.Stories[0].AuthInvalidated {
+		t.Fatalf("commit must bind the real target: %+v", v1.Stories)
+	}
+
+	// Unbound stage revoked without ever creating a reply target; replay is idempotent.
+	r2 := NewReducer()
+	stage2 := storyEv("s1", "r2", "op2", "", 1, ActionStage, ResultStaging)
+	stage2.TurnID, stage2.CandidateID = 0, ""
+	mustApply(t, r2, stage2)
+	rev2 := storyEv("s1", "r2", "op2", "", 2, ActionRevoke, ResultRevoked)
+	rev2.TurnID, rev2.CandidateID = 0, ""
+	mustApply(t, r2, rev2)
+	res, err := r2.Apply(rev2)
+	if err != nil || !res.Duplicate {
+		t.Fatalf("replayed revoke must be an idempotent duplicate: res=%+v err=%v", res, err)
+	}
+	v2 := runView(t, r2.Snapshot(), "r2")
+	if len(v2.Stories) != 1 || v2.Stories[0].State != StoryRevoked || v2.Stories[0].TurnID != 0 {
+		t.Fatalf("unbound revoke must stay targetless: %+v", v2.Stories)
+	}
+}
+
 func TestGrantRevocationOrdering(t *testing.T) {
 	r := NewReducer()
 	// Grant revoked before commit blocks the commit.

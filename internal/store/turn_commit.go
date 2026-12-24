@@ -80,6 +80,9 @@ func (s *Store) CommitTurnTransaction(ctx context.Context, tx *TurnTransaction, 
 			return nil, ErrTurnConflict
 		}
 	}
+	if err := appendStoryCommitForTurn(ctx, sqlTx, tx.SessionID, tx.RunID, saved.ID, swipeIndex); err != nil {
+		return nil, err
+	}
 	if err := syncMemoriesActiveForTurnTx(ctx, sqlTx, tx.SessionID, saved.ID, swipeIndex); err != nil {
 		return nil, err
 	}

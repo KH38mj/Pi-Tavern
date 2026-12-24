@@ -304,8 +304,11 @@ func (e Event) validateActionFields() error {
 			return fmt.Errorf("%w: external identity fields are required", ErrInvalidShape)
 		}
 	case ActionStage, ActionCommit, ActionReject, ActionRevoke:
-		if e.TurnID == 0 || e.CandidateID == "" {
-			return fmt.Errorf("%w: turnId and candidateId are required for story actions", ErrInvalidShape)
+		if (e.TurnID == 0) != (e.CandidateID == "") {
+			return fmt.Errorf("%w: turnId and candidateId must be set together for story actions", ErrInvalidShape)
+		}
+		if e.Action == ActionCommit && e.TurnID == 0 {
+			return fmt.Errorf("%w: turnId and candidateId are required for story commit", ErrInvalidShape)
 		}
 		if e.CallID != "" || e.Attempt != 0 || e.ArgsDigest != "" || e.ExternalOpID != "" {
 			return fmt.Errorf("%w: story actions carry only operation identity", ErrInvalidShape)
