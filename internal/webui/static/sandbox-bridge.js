@@ -388,7 +388,52 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
       window.getVariables=option=>resolveVarScope(option)==='message'?snapshotVarsForMessage(option):structuredClone(window.__ptVars||{});
       // postVarsJson is a complete historical chat snapshot, not TH per-message
       // overrides. Merging it would resurrect deleted fields and mask live edits.
-      window.getAllVariables=option=>window.getVariables(option);
+      const mergeForbiddenKeys=new Set(['__proto__','constructor','prototype']);
+      const mergePlainObject=value=>value!==null&&typeof value==='object'&&!Array.isArray(value);
+      const safeDeepMerge=(target,source)=>{
+        if(!mergePlainObject(source))return target;
+        for(const key of Object.keys(source)){
+          if(mergeForbiddenKeys.has(key))continue;
+          const item=source[key];
+          if(item===undefined)continue;
+          if(mergePlainObject(item)){
+            const base=mergePlainObject(target[key])?target[key]:{};
+            const next={};
+            for(const k of Object.keys(base)){if(!mergeForbiddenKeys.has(k))next[k]=base[k]}
+            safeDeepMerge(next,item);
+            target[key]=next;
+          }else target[key]=structuredClone(item);
+        }
+        return target;
+      };
+      const mergedStoredVars=(active)=>{
+        const merged=structuredClone(window.__ptVars||{});
+        const list=Array.isArray(window.__ptTurns)?window.__ptTurns:[];
+        const limit=Math.min(active.index,list.length-1);
+        for(let i=0;i<=limit;i++){
+          const turn=list[i];
+          if(!turn||turn.role==='system')continue;
+          const st=parseTurnState(turn);
+          const slot=messageSwipeIndex(st,st.swipes||[]);
+          let value;
+          if(pageState&&String(turn.id)===String(pageState.turnId)&&slot===pageState.slot){
+            if(pageState.origin!=='stored')continue;
+            value=pageValueCopy();
+          }else if(storedPages.has(turn.id+':'+slot)){
+            value=storedPages.get(turn.id+':'+slot);
+          }else continue;
+          safeDeepMerge(merged,value);
+        }
+        return merged;
+      };
+      // Merged read view: chat copy plus selected independent stored pages up to
+      // the bound tail page, only for an authorized script host with a live page.
+      window.getAllVariables=option=>{
+        if(option!==undefined||cfg.roleName!=='script-host')return window.getVariables(option);
+        const active=activeFrozenTarget();
+        if(!active)return window.getVariables();
+        return mergedStoredVars(active);
+      };
       window.getVariable=(k,o)=>window.getvar(k,o);
       window.replaceVariables=(next,option)=>{
         if(pageState&&resolveVarScope(option)==='message')return new Promise((resolve,reject)=>{
