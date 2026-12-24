@@ -1,12 +1,12 @@
 # Pi-Tavern 近期路线：世界状态与 Agent
 
-**当前顺序：World State & Agent 1.0（W1–W8）。** 公开发行及版权补证暂缓。**W1 宿主存储已通过专项，下一项为 W2 可信授权与脚本桥、W3 计量和 W4 执行对账。** 不自动推送、发版或更新玩家程序。
+**当前顺序：World State & Agent 1.0（W1–W8）。** 公开发行及版权补证暂缓。**W1 宿主存储已通过专项，W2–W4 已接入实际回合，仍需逐项签收。** 不自动推送、发版或更新玩家程序。
 
 这是任务顺序，不是开工、访问私人数据、付费、委派或发布授权。运行时继续走 B 路线；本页不替代[实施依赖](IMPLEMENTATION_PLAN.md)、[架构决策](DECISIONS.md)或[验收门禁](ACCEPTANCE.md)。
 
 ## World State & Agent 1.0
 
-[调研与来源](qa/WORLD_STATE_RESEARCH.md) → [架构与协议 v1](WORLD_STATE.md) → [任务依赖与写入边界](IMPLEMENTATION_PLAN.md) → [W 验收矩阵](ACCEPTANCE.md)。见[阶段实测](WORLD_STATE.md)。W3 只有纯规划器，W4 只有事件归约与回放夹具；两者都未接入实际回合。
+[调研与来源](qa/WORLD_STATE_RESEARCH.md) → [架构与协议 v1](WORLD_STATE.md) → [任务依赖与写入边界](IMPLEMENTATION_PLAN.md) → [W 验收矩阵](ACCEPTANCE.md)。见[阶段实测](WORLD_STATE.md)。桌面单局授权的追赶归档已通过直连与随包 Pi 的 601 楼合成场景；不默认开启。下一项为 MVU 派生字段、追赶授权复审与活动回放缺口。
 
 - [x] **W1** 给每个候选独立身份和消息变量。换页、重开、分支和无痕转正不混值，不改恢复快照。
 - [ ] **W2** 接入 TavernHelper / MVU 消息生命周期。新增写权限默认关闭，支持范围与拒绝路径分别验。
