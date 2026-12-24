@@ -30,6 +30,9 @@ func rejectStoryCommitTx(ctx context.Context, tx *sql.Tx, turn *TurnTransaction,
 		turn.RunID, turn.SessionID, "", "", "commit_rejected", 0, storyRejectConflictDetail, now); err != nil {
 		return err
 	}
+	if err := interruptExternalEffects(ctx, tx, turn.SessionID, turn.RunID); err != nil {
+		return err
+	}
 	if err := interruptLocalToolsTx(ctx, tx, turn.SessionID, turn.RunID, activity.ResultRevoked, now); err != nil {
 		return err
 	}

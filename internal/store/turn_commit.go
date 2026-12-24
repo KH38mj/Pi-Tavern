@@ -65,7 +65,7 @@ func (s *Store) CommitTurnTransaction(ctx context.Context, tx *TurnTransaction, 
 	}
 	now := time.Now().UnixMilli()
 	var running bool
-	if err = sqlTx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM turn_tool_calls WHERE run_id=? AND status='running')`, tx.RunID).Scan(&running); err != nil {
+	if err = sqlTx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM turn_tool_calls WHERE run_id=? AND status='running') OR EXISTS(SELECT 1 FROM external_effect WHERE run_id=? AND status='pending')`, tx.RunID, tx.RunID).Scan(&running); err != nil {
 		return nil, err
 	}
 	if running {

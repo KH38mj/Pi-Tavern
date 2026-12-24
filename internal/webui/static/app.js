@@ -2436,6 +2436,10 @@ import {
       );
       if (act.startedAt) head.append(node('span', 'mem-activity-time', new Date(act.startedAt).toLocaleString()));
       box.append(head);
+      if (act.externalPending || act.externalReturned || act.externalUnknown) {
+        const counts = [`已返回 ${act.externalReturned || 0}`, `等待回执 ${act.externalPending || 0}`, `结果未知 ${act.externalUnknown || 0}`];
+        box.append(node('div', 'mem-activity-truncated', `外部操作：${counts.join(' · ')}。剧情回滚不会撤销外部操作，结果未知时不会自动重试。`));
+      }
       if (act.truncated) box.append(node('div', 'mem-activity-truncated', '工具记录已截断：每次运行最多显示前 100 条'));
       const tools = node('div', 'mem-activity-tools');
       if (!act.tools.length) {

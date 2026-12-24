@@ -130,7 +130,7 @@
 
 `GET /api/usage` 的 `activity` 按本局 `story.stage` 从新到旧列出 `{runId,story,turnId,candidateId,startedAt,endedAt,tools,truncated}`。`story` 为 `staging/committed/rejected/revoked`，未绑定的 `turnId` 为 0、`candidateId` 为空；`turnId` 是存储键，不是楼号。时间为毫秒，结束未知为 0。与 `attempts` 依 `runId` 关联，两列可独立缺项，只按请求计量。
 
-`tools` 最多 100 项，超限 `truncated=true`。每项 `{seq,kind,permission,status,startedAt,endedAt}`，按开始或拒绝游标排列。`kind` 为 `card_lore/recall_history/memory_store/update_vars/other`，`permission` 为 `read/write`，`status` 为 `running/returned/failed/cancelled/denied`。工具返回不代表剧情已提交。不返回外部 MCP、调用 ID、工具参数、结果或未知工具名。
+`tools` 最多 100 项，超限 `truncated=true`。每项 `{seq,kind,permission,status,startedAt,endedAt}`，按开始或拒绝游标排列。`kind` 为 `card_lore/recall_history/memory_store/update_vars/other`，`permission` 为 `read/write`，`status` 为 `running/returned/failed/cancelled/denied`。工具返回不代表剧情已提交。不返回外部 MCP 明细、调用 ID、工具参数、结果或未知工具名。运行另附非零计数 `externalPending`（等待回执）、`externalReturned`（工具报告成功，不等于剧情提交）、`externalUnknown`（未获可靠确认，不自动重放）。
 
 ## SSE 终态约定（`POST /api/chat/stream`）
 

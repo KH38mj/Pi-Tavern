@@ -523,6 +523,9 @@ func (s *Store) RevokeTurnTransaction(ctx context.Context, runID, reason string)
 				}
 			}
 		}
+		if err := interruptExternalEffects(ctx, dbtx, sessionID, runID); err != nil {
+			return err
+		}
 		if err := interruptLocalToolsTx(ctx, dbtx, sessionID, runID, activity.ResultCancelled, now); err != nil {
 			return err
 		}

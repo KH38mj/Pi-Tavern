@@ -137,3 +137,7 @@ assert.match(cssSource, /\.mem-activity-story/);
 assert.match(cssSource, /\.mem-activity-tool/);
 assert.match(cssSource, /\.mem-activity-candidate/);
 console.log('PASS activity view: labels, whitelist redaction, duration, merge, stale response and static hygiene');
+const [external] = view.normalizeActivityList([{runId:'e', externalPending: -1, externalReturned: 2, externalUnknown: 1, rawCall: 'secret'}]);
+assert.equal(external.externalReturned, 2);
+assert.equal(external.externalUnknown, 1);
+assert.ok(!('rawCall' in external || 'externalPending' in external));

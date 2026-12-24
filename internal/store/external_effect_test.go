@@ -217,3 +217,45 @@ func TestExternalEffectRecoveryEphemeralAndCleanup(t *testing.T) {
 		t.Fatalf("schema must be idempotent: %v", err)
 	}
 }
+
+func TestExternalInterruptionAtStoryBoundary(t *testing.T) {
+	for _, op := range []string{"cancel", "recover", "conflict"} {
+		t.Run(op, func(t *testing.T) {
+			st, ctx := newExternalEffectStore(t)
+			const sid = "fx"
+			if _, err := st.CreateSession(ctx, sid, "card", "test", "", "{}"); err != nil {
+				t.Fatal(err)
+			}
+			tx := extStageRun(t, ctx, st, sid)
+			if _, err := st.BeginExternalEffect(ctx, sid, tx.RunID, "secret-call", "example", map[string]any{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.CommitTurnTransaction(ctx, tx, TurnCommitPayload{Content: "unfinished"}); !errors.Is(err, ErrTurnTransaction) {
+				t.Fatalf("pending commit: %v", err)
+			}
+			var err error
+			switch op {
+			case "cancel":
+				err = st.RevokeTurnTransaction(ctx, tx.RunID, "cancel")
+			case "recover":
+				err = st.recoverStagedTurns(ctx)
+			case "conflict":
+				extAppendTurn(t, ctx, st, sid, "user")
+				_, err = st.CommitTurnTransaction(ctx, tx, TurnCommitPayload{Content: "stale"})
+				if !errors.Is(err, ErrTurnConflict) {
+					t.Fatalf("conflict: %v", err)
+				}
+				err = nil
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p, c, u := extCounts(t, ctx, st, sid, tx.RunID); p != 0 || c != 0 || u != 1 {
+				t.Fatalf("unresolved: %d/%d/%d", p, c, u)
+			}
+			if err := st.FinishExternalEffect(ctx, sid, tx.RunID, "secret-call", true); !errors.Is(err, ErrExternalEffectTransition) {
+				t.Fatalf("late: %v", err)
+			}
+		})
+	}
+}

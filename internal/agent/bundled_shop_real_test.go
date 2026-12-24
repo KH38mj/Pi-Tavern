@@ -183,6 +183,10 @@ rl.on('line', (line) => {
 	if got, _ := vars["balance"].(float64); int(got) != wantBalance {
 		t.Fatalf("balance=%v want %d vars=%s", vars["balance"], wantBalance, updated.VarsJSON)
 	}
+	runs, err := st.ListRunActivity(ctx, sess.ID)
+	if err != nil || len(runs) != 1 || runs[0].ExternalReturned != 1 || runs[0].ExternalUnknown != 0 || runs[0].ExternalPending != 0 {
+		t.Fatalf("expected one confirmed MCP dispatch: %+v %v", runs, err)
+	}
 	events, err := st.ListVariableEvents(ctx, sess.ID, 10)
 	if err != nil || len(events) == 0 {
 		t.Fatalf("variable ledger missing: %v %v", events, err)

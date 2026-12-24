@@ -153,7 +153,7 @@ func (e *Engine) runTurnViaPiRPC(
 	var (
 		stateMu        sync.Mutex
 		varsUpdateMu   sync.Mutex
-		pendingArgs    = make(map[string]map[string]any)
+		externalCalls  = make(map[string]string)
 		decoder        *gateway.StreamDecoder
 		committedFinal string
 	)
@@ -380,47 +380,49 @@ func (e *Engine) runTurnViaPiRPC(
 					emit(StreamEvent{Type: "delta", Delta: chunk})
 				}
 			},
-			OnToolStart: func(callID, name string, args map[string]any) {
-				if ctx.Err() != nil {
-					return
+			OnBeforeTool: func(callID, name string, args map[string]any) error {
+				if err := ctx.Err(); err != nil {
+					return err
 				}
-				// Tavern bridge tools already emit rich traces inside their Handlers above
-				if isHostToolName(name) {
-					return
+				// Host calls already have a transactional gate. Built-in skill_read
+				// only reads approved local resources. Other Pi tools may act externally.
+				if isHostToolName(name) || name == "preset_tool" || name == "skill_read" {
+					return nil
+				}
+				tx := store.TurnTransactionFromContext(ctx)
+				if tx == nil || tx.SessionID != sess.ID {
+					return store.ErrExternalEffectInvalid
+				}
+				if _, err := e.store.BeginExternalEffect(ctx, sess.ID, tx.RunID, callID, name, args); err != nil {
+					return err
 				}
 				stateMu.Lock()
-				pendingArgs[callID] = args
+				externalCalls[callID] = name
 				stateMu.Unlock()
+				return ctx.Err()
 			},
 			OnToolEnd: func(callID, name, resultText string, isErr bool) {
-				if ctx.Err() != nil {
-					return
-				}
-				if isHostToolName(name) {
+				if ctx.Err() != nil || isHostToolName(name) {
 					return
 				}
 				stateMu.Lock()
-				args := pendingArgs[callID]
-				delete(pendingArgs, callID)
+				bound, dispatched := externalCalls[callID]
+				delete(externalCalls, callID)
 				stateMu.Unlock()
-
-				argBrief := summarizePiToolArgs(name, args)
-				title := "Pi 扩展 · " + name
-				if argBrief != "" {
-					title += " · " + argBrief
-				}
+				detail := "工具已返回"
 				if isErr {
-					title += " (异常)"
+					detail = "工具执行失败"
 				}
-				detail := resultText
-				if len([]rune(detail)) > 3000 {
-					detail = string([]rune(detail)[:3000]) + "…"
+				if dispatched {
+					tx := store.TurnTransactionFromContext(ctx)
+					confirmed := !isErr && name == bound
+					if err := e.store.FinishExternalEffect(ctx, sess.ID, tx.RunID, callID, confirmed); err != nil || !confirmed {
+						detail = "外部结果未知，禁止自动重放"
+					}
+				} else if isErr && (strings.Contains(resultText, "approval revoked") || strings.Contains(resultText, "批准已撤销")) {
+					detail = "运行时资源批准已撤销"
 				}
-				tr := TraceRecord{
-					ToolName: "pi_" + name,
-					Title:    title,
-					Detail:   detail,
-				}
+				tr := TraceRecord{ToolName: "pi_" + name, Title: "Pi 扩展工具", Detail: detail}
 				stateMu.Lock()
 				*traces = append(*traces, tr)
 				stateMu.Unlock()
@@ -579,36 +581,4 @@ func piProviderParamsFromConfig(cfg store.AppSettings) *pirpc.ProviderParams {
 		params.Stop = append([]string(nil), s.Stop...)
 	}
 	return params
-}
-
-func summarizePiToolArgs(name string, args map[string]any) string {
-	if len(args) == 0 {
-		return ""
-	}
-	for _, k := range []string{"query", "url", "prompt", "topic"} {
-		if v, ok := args[k]; ok {
-			s := strings.TrimSpace(fmt.Sprint(v))
-			if s != "" {
-				r := []rune(s)
-				if len(r) > 36 {
-					s = string(r[:36]) + "…"
-				}
-				return s
-			}
-		}
-	}
-	if qs, ok := args["queries"].([]any); ok && len(qs) > 0 {
-		s := strings.TrimSpace(fmt.Sprint(qs[0]))
-		r := []rune(s)
-		if len(r) > 36 {
-			s = string(r[:36]) + "…"
-		}
-		return fmt.Sprintf("%s (+%d)", s, len(qs))
-	}
-	b, _ := json.Marshal(args)
-	r := []rune(string(b))
-	if len(r) > 40 {
-		return string(r[:40]) + "…"
-	}
-	return string(r)
 }

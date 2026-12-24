@@ -2052,7 +2052,7 @@
         }
       ],
       "sideEffects": [
-        "只读；无痕/草稿两数组均为空。attempts 最近 100 次请求，未知金额、计数为 null；recalls 只有记忆编号和固定匹配类别。activity 最近 100 个剧情运行，每个最多 100 个本地工具，按 runId 关联，不重复计费，不含工具参数、结果或调用 ID。"
+        "只读；无痕/草稿两数组均为空。attempts 最近 100 次请求，未知金额、计数为 null；recalls 只有记忆编号和固定匹配类别。activity 最近 100 个剧情运行，每个最多 100 个本地工具、可选的 externalPending/externalReturned/externalUnknown 外部操作计数，按 runId 关联，不重复计费，不含工具参数、结果或调用 ID。"
       ]
     },
     {

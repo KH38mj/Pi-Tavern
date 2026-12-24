@@ -93,6 +93,8 @@ function normalizeActivity(raw) {
     startedAt: toTimestamp(src.startedAt),
     endedAt: toTimestamp(src.endedAt),
     tools,
+    ...Object.fromEntries(['externalPending', 'externalReturned', 'externalUnknown']
+      .filter(key => toCount(src[key]) > 0).map(key => [key, src[key]])),
     truncated: src.truncated === true
   };
 }

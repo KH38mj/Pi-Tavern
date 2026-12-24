@@ -32,14 +32,17 @@ var runActivityToolKinds = map[string]string{
 // RunActivity is one story.stage run projected for the usage activity panel.
 // It never carries usage counters, call IDs, arguments or tool results.
 type RunActivity struct {
-	RunID       string            `json:"runId"`
-	Story       string            `json:"story"`
-	TurnID      int64             `json:"turnId"`
-	CandidateID string            `json:"candidateId"`
-	StartedAt   int64             `json:"startedAt"`
-	EndedAt     int64             `json:"endedAt"`
-	Tools       []RunActivityTool `json:"tools"`
-	Truncated   bool              `json:"truncated"`
+	ExternalPending  int               `json:"externalPending,omitempty"`
+	ExternalReturned int               `json:"externalReturned,omitempty"`
+	ExternalUnknown  int               `json:"externalUnknown,omitempty"`
+	RunID            string            `json:"runId"`
+	Story            string            `json:"story"`
+	TurnID           int64             `json:"turnId"`
+	CandidateID      string            `json:"candidateId"`
+	StartedAt        int64             `json:"startedAt"`
+	EndedAt          int64             `json:"endedAt"`
+	Tools            []RunActivityTool `json:"tools"`
+	Truncated        bool              `json:"truncated"`
 }
 
 // RunActivityTool is a sanitized view of one local tool attempt in a run.
@@ -132,7 +135,9 @@ func (s *Store) loadRunActivity(ctx context.Context, sid, runID string) (RunActi
 	if err := s.loadRunActivityTools(ctx, sid, runID, &item); err != nil {
 		return RunActivity{}, err
 	}
-	return item, nil
+	var err error
+	item.ExternalPending, item.ExternalReturned, item.ExternalUnknown, err = s.ExternalEffectCounts(ctx, sid, runID)
+	return item, err
 }
 
 func (s *Store) loadRunActivityStory(ctx context.Context, sid, runID string, item *RunActivity) error {

@@ -97,7 +97,7 @@ func (s *Store) BeginExternalEffect(ctx context.Context, sid, runID, callID, too
 	if err != nil {
 		return "", err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginMemoryWrite(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -125,7 +125,7 @@ func (s *Store) BeginExternalEffect(ctx context.Context, sid, runID, callID, too
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id),0) FROM turns WHERE session_id=? AND role='user'`, sid).Scan(&lastUser); err != nil {
 		return "", err
 	}
-	err = tx.QueryRowContext(ctx, `SELECT 1 FROM external_effect WHERE session_id=? AND run_id=? AND call_id=?`, sid, runID, callID).Scan(&exists)
+	err = tx.QueryRowContext(ctx, `SELECT 1 FROM external_effect WHERE session_id=? AND run_id=? AND call_id=?`, sid, runID, toolActivityCallID(callID)).Scan(&exists)
 	if err == nil {
 		return "", fmt.Errorf("%w: run and call already dispatched", ErrExternalEffectReplay)
 	}
@@ -148,7 +148,7 @@ func (s *Store) BeginExternalEffect(ctx context.Context, sid, runID, callID, too
 	}
 	opID := newExternalOpID()
 	if _, err := tx.ExecContext(ctx, `INSERT INTO external_effect(session_id,run_id,call_id,external_op_id,intent_digest,user_turn_id,status,created_at,finished_at) VALUES(?,?,?,?,?,?,'pending',?,0)`,
-		sid, runID, callID, opID, intent, lastUser, time.Now().UnixMilli()); err != nil {
+		sid, runID, toolActivityCallID(callID), opID, intent, lastUser, time.Now().UnixMilli()); err != nil {
 		return "", err
 	}
 	if err := tx.Commit(); err != nil {
@@ -181,7 +181,7 @@ func (s *Store) FinishExternalEffect(ctx context.Context, sid, runID, callID str
 	}
 	defer tx.Rollback()
 	res, err := tx.ExecContext(ctx, `UPDATE external_effect SET status=?, finished_at=? WHERE session_id=? AND run_id=? AND call_id=? AND status='pending'`,
-		target, time.Now().UnixMilli(), sid, runID, callID)
+		target, time.Now().UnixMilli(), sid, runID, toolActivityCallID(callID))
 	if err != nil {
 		return err
 	}
@@ -191,7 +191,7 @@ func (s *Store) FinishExternalEffect(ctx context.Context, sid, runID, callID str
 	}
 	if affected == 0 {
 		var status string
-		err = tx.QueryRowContext(ctx, `SELECT status FROM external_effect WHERE session_id=? AND run_id=? AND call_id=?`, sid, runID, callID).Scan(&status)
+		err = tx.QueryRowContext(ctx, `SELECT status FROM external_effect WHERE session_id=? AND run_id=? AND call_id=?`, sid, runID, toolActivityCallID(callID)).Scan(&status)
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("%w: no pending dispatch for run and call", ErrExternalEffectInvalid)
 		}
@@ -206,6 +206,11 @@ func (s *Store) FinishExternalEffect(ctx context.Context, sid, runID, callID str
 // recoverExternalEffects runs inside the mainline restart transaction. Any
 // dispatch that was still pending when the process stopped has an unknowable
 // external outcome, so it becomes unknown and is never replayed automatically.
+func interruptExternalEffects(ctx context.Context, tx *sql.Tx, sid, runID string) error {
+	_, err := tx.ExecContext(ctx, `UPDATE external_effect SET status='unknown',finished_at=? WHERE session_id=? AND run_id=? AND status='pending'`, time.Now().UnixMilli(), sid, runID)
+	return err
+}
+
 func recoverExternalEffects(ctx context.Context, tx *sql.Tx) error {
 	if ctx == nil {
 		ctx = context.Background()

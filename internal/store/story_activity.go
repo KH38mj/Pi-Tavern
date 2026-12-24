@@ -127,6 +127,9 @@ func (s *Store) recoverStagedTurns(ctx context.Context) error {
 		return err
 	}
 	defer tx.Rollback()
+	if err := recoverExternalEffects(ctx, tx); err != nil {
+		return err
+	}
 	const reason = "interrupted: process restarted before commit"
 	now := time.Now().UnixMilli()
 	rows, err := tx.QueryContext(ctx, `UPDATE turn_transactions SET status='revoked',reason=?,revoked_at=?,updated_at=? WHERE status='staging' RETURNING run_id,session_id`, reason, now, now)
