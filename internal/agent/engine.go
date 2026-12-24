@@ -507,11 +507,13 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, mode
 	}
 	macroEnv.Outlets = wiRes.Outlets
 
+	pages := newFrozenPages(ctx, e.store, sessionID, promptTurns)
 	evalCtx := &lorevm.EvalContext{
 		Vars:            varsMap,
 		Define:          make(map[string]any),
 		Entries:         parsedCard.LoreEntries,
 		Messages:        chatItems,
+		MessagePage:     pages.read,
 		LastUserMessage: lastUserMsg,
 		LastCharMessage: lastCharMsg,
 		UserName:        userName,
@@ -805,6 +807,9 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, mode
 		}
 	}
 
+	if pages.err != nil {
+		return fmt.Errorf("冻结消息变量失败: %w", pages.err)
+	}
 	checkPrefix := func() {
 		if store.IsEphemeralSession(sessionID) || isScratch {
 			return
@@ -1136,6 +1141,7 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, mode
 		stateJSON = string(stateBytes)
 	}
 	payload := store.TurnCommitPayload{
+		Message:         pages.commit,
 		Content:         finalText,
 		StateJSON:       stateJSON,
 		Regenerate:      regenerate,
