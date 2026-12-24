@@ -528,6 +528,14 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, mode
 	if cfg.MagicContextEnabled {
 		chapters, _ = e.store.ListSessionChapters(ctx, sessionID)
 		injectedChapters, coldCutIdx = store.SelectChapterPrefix(promptTurns, chapters)
+		// Project only an already validated player prefix. A missing, invalid or
+		// unreadable tier two must never displace raw turns or tier-one coverage.
+		if len(injectedChapters) >= digestPrefixMinSources && !isScratch && !store.IsEphemeralSession(sessionID) {
+			const view, policy = "player", "v1"
+			if digests, err := e.store.ListDigests(ctx, sessionID, view, policy); err == nil && len(digests) > 0 {
+				injectedChapters = projectDigestPrefix(injectedChapters, digests, sessionID, view, policy, hasMVU)
+			}
+		}
 	}
 
 	var sysPrompt string
