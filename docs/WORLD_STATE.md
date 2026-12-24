@@ -10,14 +10,15 @@
 - `9cd26f0` 新构建、隔离 Windows x64 测试：Go 311 项，另跑首次跳过的外部 Pi 4 项；Edge 浏览器 33 项，Edge/WebView2 脚本桥策略及直连/随包 Pi 回环历史专项通过。[程序迁移](../scripts/test-message-migration.py) 96 项（旧 M8 合成局→新程序→独立恢复升级前备份→旧程序验证→新版），没有用旧程序写升级后的库。[故障注入](../internal/store/message_migration_test.go)覆盖建表中断、缺页、序号断档、代次不一、悬空行、版本及触发器缺失；另验转正失败仍能使用原无痕局。不是日用升级或 W8 验收。
 - `88829d8`：[W3 纯规划](../internal/contextbudget/catchup.go)通过 65/101/601 楼、超限拒绝和逐步重算，Go 基线 316 项，四项外部专项本次未重跑。35 步是合成算例，实际发送 0 次。`0e3c9e4`：[W4 归约器](../internal/activity/reducer.go)只验证事件回放。当时尚无追赶派发或活动面板。
 
-### W2–W4 已接入的范围（截至 `23a887d`，非整阶段签收）
+### W2–W4 已接入的范围（截至 `a3bc5ae`，非整阶段签收）
 
-- **W2**：[双端消息桥](../scripts/test-message-live.py)覆盖授权、三种刷新、400 ms 旧回调、跨帧、撤销与重新授权。本地 Zod 范例中，250 被拒、120 写入一次；Web 不可提权。授权脚本的 `getAllVariables()` 合并会话和选中独立页，不提供完整角色及全局层。显式 EJS 读取与 `card_lore` 共享[冻结读集](../internal/agent/frozen_tool_test.go)，仅旧档缺页允许快照只读回退。未签收社区事件全序、schema 版本与展示/差量派生。
+- **W2**：[双端消息桥](../scripts/test-message-live.py)覆盖授权、三种刷新、400 ms 旧回调、跨帧、撤销与重新授权。本地 Zod 范例中，250 被拒、120 写入一次；Web 不可提权。授权脚本的 `getAllVariables()` 合并会话和选中独立页，不提供完整角色及全局层。显式 EJS 读取与 `card_lore` 共享[冻结读集](../internal/agent/frozen_tool_test.go)，仅旧档缺页允许快照只读回退。[解析与保存](../scripts/test-mvu-schema.mjs)分开：按序等待监听器，草稿不落库，显式保存才更新选中独立页。旧档无独立页时须完整替换并显式传 `initialize:true`，不自动提升快照。基础版按命令派生展示与差量；注册本地 schema 后去掉旧版两字段。已测合成卡与本地 Zod，不代表已运行第三方社区插件或兼容所有版本。
 - **W3**：仅桌面可信发送、正式非草稿局、已知窗口、同模型、显式授权。外部 Pi 无法保证输出上限，禁用追赶。使用 WebView2 真实点击与回环合成上游，在直连和随包 Pi 上分别跑[65 楼](../scripts/test-catchup-live.py)：3 批各 12 楼，自动回复一次，撤权后超窗发送新增请求 0。[601 楼](../scripts/test-catchup-long.py)窗口 8192，授权 8 次时两路均在规划阶段拒绝，实际请求 0；授权 40 次并允许二级时均为 29 次一级、2 次二级、1 次主回复。核对原文、提要与尾部覆盖。此处用的是合成楼长和可变长度摘要，不能替代下文的 35 次固定算例或真实费用。预估按序列化字节计算，未验真实分词和账单。等待中的批次不可覆盖授权，仍可撤销。第二批期间编辑源楼只保留第一批；超长用户输入、超限回复与撤权见[入口回归](../internal/webui/catchup_test.go)。
-- **W4**：[活动面板](../scripts/test-activity-panel.py)在 Edge 和 WebView2 的 1440/360 宽度展示已提交和已撤销回合，刷新新增请求 0。[双路径对账](../scripts/test-activity-live.py)各 46 项；[进程中断测试](../internal/store/crash_activity_test.go)在合成接收端已接受、尚无回执时退出测试进程，两次开库仍保留先前提交，未确认动作显示未知并拒绝重放。不是对外部服务恰好执行一次的承诺。仍需核对流式重连、业务差异展示和诊断导出的完整脱敏范围。
+- **W4**：[活动面板](../scripts/test-activity-panel.py)在 Edge 和 WebView2 的 1440/360 宽度展示已提交和已撤销回合，刷新新增请求 0。[双路径对账](../scripts/test-activity-live.py)各 46 项；[进程中断测试](../internal/store/crash_activity_test.go)在合成接收端已接受、尚无回执时退出测试进程，两次开库仍保留先前提交，未确认动作显示未知并拒绝重放。不是对外部服务恰好执行一次的承诺。变量差异只按已提交运行的真实事件关联读取，旧档不猜测映射；诊断导出按白名单匿名汇总。面板测试在下载前读取生成的 Blob 并检查隐私哨兵，不写用户下载目录。
 - **W3 扣额**：[最终请求校验](../internal/agent/catchup_dispatch_test.go)覆盖 OpenAI 兼容直连、Gemini 直连与随包 Pi。缺少有效输出上限或序列化后超出单批输入上限：请求、扣额、用量行均为 0，同一批号仍可使用。允许派发前先原子占额；回环上游返回 400 后保留 1 次扣额与失败记录，重放不增加请求。这是授权次数，不代表真实费用。
 - **W4 旧档**：[追踪回写](../internal/store/legacy_trace_write_test.go)覆盖分支、换序、切换、重生成及无痕转正。只读查看不改旧库；写回时过滤追踪，换序时未知扩展随候选移动，不把旧页快照补给缺失该字段的新页。[提交审计](../internal/store/audit_commit_test.go)仅放行规范的楼层 ID 与操作计数，不返回自由文本。
-- Windows x64，隔离合成存档。Go 全量通过 443 个顶层测试（含 `TestLivePiRPCListModelsAndBridge`），4 项外部 Pi 在独立配置下另跑通过；浏览器 33 项，HTTP 合同 67 路。未替换日用版本，未迁移真实库。
+- **W3/W4 断流**：追赶的 `run_started` 对应一次发送，不随预算重算更换。只读[进度查询](../internal/store/catchup_cursor.go)区分占额、归档已提交、剧情已提交。第二批在途[强停并重启](../scripts/test-catchup-crash.py)：两笔占额、一章提交、一个待核对批次，主回复未提交，重发 0 次。[双端丢终态](../scripts/test-disconnect-live.py)并使前五次补读失败，核对期间再次提交不派发，恢复后分别核到已提交和已撤销。前端凭已收到的游标在当前页面内补读，不承诺在收到游标前断开或整个页面重载后自动找回发送。
+- Windows x64，隔离合成存档。Go 全量通过 453 个顶层测试（含 `TestLivePiRPCListModelsAndBridge`），4 项外部 Pi 在独立配置下另跑通过；浏览器 33 项，HTTP 合同 67 路。未替换日用版本，未迁移真实库。
 
 ## 现有边界与新增责任
 
