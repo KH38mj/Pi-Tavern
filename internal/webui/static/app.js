@@ -2880,6 +2880,11 @@ import {
       const gList = groupedOverride || piModels;
       if (useGrouped) {
         const groups = new Map();
+        // Match Pi's short-name resolver. An asynchronously loaded model list
+        // must not change the saved default's identity (and lose its window).
+        const saved = settings?.defaultModel;
+        const shortDefault = saved && !saved.includes('/') && settings?.modelsSource !== 'upstream' &&
+          gList.filter(m => m?.modelId === saved).length === 1 ? saved : '';
         const allIds = [];
         for (const m of gList) {
           const fullKey = m?.fullId || m?.id;
@@ -2889,7 +2894,8 @@ import {
           // tavern provider; expose the original id as the option value so both
           // chat and re-save never persist Pi's internal `tavern/<id>` key.
           const opaqueTavern = settings?.modelsSource === 'upstream' && p === 'tavern';
-          const optionKey = opaqueTavern ? (m.modelId || fullKey) : fullKey;
+          const optionKey = shortDefault && m.modelId === shortDefault ? shortDefault
+            : opaqueTavern ? (m.modelId || fullKey) : fullKey;
           allIds.push(optionKey);
           if (!groups.has(p)) groups.set(p, []);
           groups.get(p).push({ ...m, _key: optionKey, _short: m.modelId || m.id });
