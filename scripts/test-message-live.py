@@ -22,8 +22,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from ptdev import fixtures  # noqa: E402
-from ptdev.cdp import redact  # noqa: E402
-from ptdev.lab import Lab  # noqa: E402
+from ptdev.cdp import Browser, redact  # noqa: E402
+from ptdev.lab import EDGE, Lab, discover, free_port, wait_for  # noqa: E402
 
 CARD_NAME = "PTDev Message Live"
 MARKER = "PTDEV_MSGLIVE_CARD_GREETING"
@@ -778,6 +778,28 @@ def verify_desktop_mvu_save(browser, lab, sid, tid, baseline):
     return True
 
 
+def verify_other_window(lab, session):
+    # Join the running desktop service from a second isolated browser, without
+    # the native operator preload. A new Lab would test a different grant store.
+    port = free_port()
+    proc = lab.launch(EDGE, '--headless=new', '--no-first-run', '--no-default-browser-check',
+                      '--disable-background-networking', '--no-proxy-server',
+                      '--remote-debugging-address=127.0.0.1', f'--remote-debugging-port={port}',
+                      f'--user-data-dir={lab.tmp / "second-window"}', 'about:blank')
+    ws, _ = wait_for(proc, lambda: discover(proc, port, False), 'isolated peer unavailable')
+    sid, tid = session['sessionId'], session['turnId']
+    before = read_db_state(lab, sid, tid)
+    with Browser(ws) as peer:
+        peer.call('Page.navigate', url=lab.origin + '/?ptdev=peer')
+        peer.until("location.search==='?ptdev=peer' && document.readyState==='complete'", 'peer ready', 25)
+        fixtures.open_fixture(peer, dict(name='msg', title=session['title'], marker=MARKER))
+        install_probe(peer)
+        wait_host_ping(peer)
+        assert_write_rejected(peer, 'host', sid, tid, BLOCKED_VALUES[0], 'second window', lab)
+        if read_db_state(lab, sid, tid) != before or read_host_events(peer):
+            raise AssertionError('second window changed the authorized page')
+
+
 def run_desktop(lab, card_id):
     browser = lab.browser
     fails = []
@@ -814,6 +836,7 @@ def run_desktop(lab, card_id):
         return assert_row_value(lab, sid, tid, TARGET_VALUE, "desktop cross-frame kept host value")
 
     attempt(fails, "desktop cross-frame write rejected", cross_frame_check)
+    attempt(fails, "second window on same desktop server denied", lambda: verify_other_window(lab, session))
     attempt(fails, "desktop refresh none/affected/all commit once", lambda: verify_refresh_writes(
         browser, sid, tid, lab))
     attempt(fails, "desktop delayed 400ms callback revoked regranted no write", lambda: (
