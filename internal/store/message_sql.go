@@ -9,10 +9,11 @@ import (
 )
 
 type messageTarget struct {
-	pages  []MessagePage
-	state  TurnState
-	tail   bool
-	system bool
+	rawState string
+	pages    []MessagePage
+	state    TurnState
+	tail     bool
+	system   bool
 }
 
 // resolveMessagePage is the shared explicit-read rule for independent pages. A
@@ -50,6 +51,7 @@ func readMessageTarget(ctx context.Context, tx *sql.Tx, sid string, tid int64) (
 	if err != nil {
 		return x, err
 	}
+	x.rawState = raw
 	if raw != "" && json.Unmarshal([]byte(raw), &x.state) != nil {
 		return x, ErrMessageStale
 	}

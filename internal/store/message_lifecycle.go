@@ -149,11 +149,11 @@ func (s *Store) ReorderMessagePages(ctx context.Context, sid string, tid, epoch 
 		if json.Unmarshal([]byte(t.StateJSON), &st) != nil {
 			return ErrMessageShape
 		}
-		raw, pages, _, err := permutePages(st, e.messages.pages[tid], epoch, ids)
+		raw, pages, order, err := permutePages(st, e.messages.pages[tid], epoch, ids)
 		if err != nil {
 			return err
 		}
-		t.StateJSON = raw
+		t.StateJSON = projectStoredTurnState(t.StateJSON, raw, order...)
 		e.messages.pages[tid] = pages
 		e.revision++
 		return nil
@@ -177,6 +177,7 @@ func (s *Store) ReorderMessagePages(ctx context.Context, sid string, tid, epoch 
 	if err != nil {
 		return err
 	}
+	raw = projectStoredTurnState(x.rawState, raw, order...)
 	if _, err = tx.ExecContext(ctx, `INSERT INTO message_reordering VALUES(?,?)`, sid, tid); err != nil {
 		return err
 	}

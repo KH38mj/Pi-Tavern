@@ -307,8 +307,10 @@ func (s *Store) updateEphemeralTurnContent(turnID int64, content string) (*Turn,
 			if len(st.Swipes) > 0 && st.SwipeIndex >= 0 && st.SwipeIndex < len(st.Swipes) {
 				st.Swipes[st.SwipeIndex].Content = content
 				if b, err := json.Marshal(st); err == nil {
-					entry.turns[i].StateJSON = string(b)
+					entry.turns[i].StateJSON = projectStoredTurnState(entry.turns[i].StateJSON, string(b))
 				}
+			} else {
+				entry.turns[i].StateJSON = publicTurnState(entry.turns[i].StateJSON)
 			}
 			entry.turns[i].Content = content
 			entry.syncPages(entry.turns[i], "edit", nil)
@@ -498,7 +500,7 @@ func (s *Store) appendEphemeralTurnSwipe(sessionID, content string, tracesRaw js
 			SessionID: sessionID,
 			Role:      "assistant",
 			Content:   content,
-			StateJSON: string(stBytes),
+			StateJSON: publicTurnState(string(stBytes)),
 			CreatedAt: now,
 		}
 		entry.turns = append(entry.turns, t)
@@ -558,7 +560,7 @@ func (s *Store) appendEphemeralTurnSwipe(sessionID, content string, tracesRaw js
 	st.PostWIStateJSON = postWI
 	stateBytes, _ := json.Marshal(st)
 	last.Content = content
-	last.StateJSON = string(stateBytes)
+	last.StateJSON = projectStoredTurnState(last.StateJSON, string(stateBytes))
 	entry.syncPages(*last, "append", nil)
 	if postVars != "" {
 		entry.session.VarsJSON = postVars
@@ -615,7 +617,7 @@ func (s *Store) switchEphemeralTurnSwipe(turnID int64, targetIdx int) (*Turn, *S
 		st.PostWIStateJSON = cand.PostWIStateJSON
 		stateBytes, _ := json.Marshal(st)
 		t.Content = cand.Content
-		t.StateJSON = string(stateBytes)
+		t.StateJSON = projectStoredTurnState(t.StateJSON, string(stateBytes))
 		entry.syncPages(*t, "switch", nil)
 		beforeVars := entry.session.VarsJSON
 		if cand.PostVarsJSON != "" {
@@ -710,7 +712,7 @@ func (s *Store) forkEphemeralSession(newID, srcSessionID string, upToTurnID int6
 			SessionID: newID,
 			Role:      t.Role,
 			Content:   t.Content,
-			StateJSON: t.StateJSON,
+			StateJSON: publicTurnState(t.StateJSON),
 			CreatedAt: t.CreatedAt,
 		})
 	}
@@ -840,7 +842,7 @@ func (s *Store) replaceEphemeralTurnSwipes(turnID int64, swipes []string, swipeI
 		st.PostWIStateJSON = cand.PostWIStateJSON
 		stateBytes, _ := json.Marshal(st)
 		t.Content = cand.Content
-		t.StateJSON = string(stateBytes)
+		t.StateJSON = projectStoredTurnState(t.StateJSON, string(stateBytes))
 		entry.syncPages(*t, "replace", nil)
 		beforeVars := entry.session.VarsJSON
 		if cand.PostVarsJSON != "" {
@@ -1024,7 +1026,7 @@ func (s *Store) PromoteSession(ctx context.Context, tmpSessionID, permID, custom
 		res, err := tx.ExecContext(ctx, `
 			INSERT INTO turns (session_id, role, content, state_json, created_at)
 			VALUES (?, ?, ?, ?, ?)
-		`, permID, t.Role, t.Content, t.StateJSON, t.CreatedAt)
+		`, permID, t.Role, t.Content, publicTurnState(t.StateJSON), t.CreatedAt)
 		if err != nil {
 			return nil, nil, err
 		}

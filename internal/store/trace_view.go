@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/json"
+	"reflect"
 	"regexp"
 	"strings"
 )
@@ -107,6 +108,56 @@ func publicTurnState(state string) string {
 	}
 	b, _ := json.Marshal(obj)
 	return string(b)
+}
+
+// A missing typed field (e.g. postVarsJson on a newly selected swipe)
+// is an intentional omission, never an invitation to restore the old value.
+func stateKeys[T any]() map[string]bool {
+	fields := make(map[string]bool)
+	for _, field := range reflect.VisibleFields(reflect.TypeFor[T]()) {
+		name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+		fields[strings.ToLower(name)] = true
+	}
+	return fields
+}
+
+var turnKeys = stateKeys[TurnState]()
+var swipeKeys = stateKeys[SwipeCandidate]()
+
+func preserveExtensions(old, next map[string]json.RawMessage, known map[string]bool) {
+	for key, value := range old {
+		if !known[strings.ToLower(key)] && next[key] == nil {
+			next[key] = value
+		}
+	}
+}
+
+// Keep opaque extensions with their original candidate. Only explicit page
+// reordering changes the old slot associated with a surviving candidate.
+func projectStoredTurnState(prior, next string, order ...int) string {
+	var old, updated map[string]json.RawMessage
+	if prior == "" || json.Unmarshal([]byte(prior), &old) != nil || old == nil || json.Unmarshal([]byte(next), &updated) != nil || updated == nil {
+		return publicTurnState(next)
+	}
+	preserveExtensions(old, updated, turnKeys)
+	var prev struct {
+		Swipes []map[string]json.RawMessage `json:"swipes"`
+	}
+	var slots []map[string]json.RawMessage
+	if updated["swipes"] != nil && json.Unmarshal([]byte(prior), &prev) == nil && len(prev.Swipes) > 0 && json.Unmarshal(updated["swipes"], &slots) == nil {
+		for i, slot := range slots {
+			j := i
+			if len(order) > 0 {
+				j = order[i]
+			}
+			if j >= 0 && j < len(prev.Swipes) && slot != nil {
+				preserveExtensions(prev.Swipes[j], slot, swipeKeys)
+			}
+		}
+		updated["swipes"], _ = json.Marshal(slots)
+	}
+	raw, _ := json.Marshal(updated)
+	return publicTurnState(string(raw))
 }
 
 func projectTraces(obj map[string]json.RawMessage) bool {

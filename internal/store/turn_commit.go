@@ -231,6 +231,7 @@ func loadTurnOpsTx(ctx context.Context, tx *sql.Tx, runID string) ([]TurnOperati
 }
 
 func insertAssistantTurnTx(ctx context.Context, tx *sql.Tx, sessionID, content, stateJSON string, now int64) (*Turn, error) {
+	stateJSON = publicTurnState(stateJSON)
 	res, err := tx.ExecContext(ctx, `INSERT INTO turns(session_id,role,content,state_json,created_at) VALUES(?, 'assistant', ?, ?, ?)`, sessionID, content, stateJSON, now)
 	if err != nil {
 		return nil, err
@@ -285,14 +286,15 @@ func applyRegenerateTurnTx(ctx context.Context, tx *sql.Tx, sessionID string, pa
 	st.PostVarsJSON = payload.PostVarsJSON
 	st.PostWIStateJSON = payload.PostWIStateJSON
 	stateBytes, _ := json.Marshal(st)
+	stateJSON := projectStoredTurnState(last.StateJSON, string(stateBytes))
 	if err = changePages(ctx, tx, sessionID, last.ID, "append", st.SwipeIndex, len(st.Swipes)); err != nil {
 		return nil, err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE turns SET content=?, state_json=? WHERE id=?`, payload.Content, string(stateBytes), last.ID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE turns SET content=?, state_json=? WHERE id=?`, payload.Content, stateJSON, last.ID); err != nil {
 		return nil, err
 	}
 	last.Content = payload.Content
-	last.StateJSON = string(stateBytes)
+	last.StateJSON = stateJSON
 	return &last, nil
 }
 
@@ -420,20 +422,22 @@ func (s *Store) commitEphemeralTurnTransaction(tx *TurnTransaction, payload Turn
 			ts.PostVarsJSON = payload.PostVarsJSON
 			ts.PostWIStateJSON = payload.PostWIStateJSON
 			stateBytes, _ := json.Marshal(ts)
+			stateJSON := projectStoredTurnState(last.StateJSON, string(stateBytes))
 			last.Content = payload.Content
-			last.StateJSON = string(stateBytes)
+			last.StateJSON = stateJSON
 			removeEphemeralChaptersCoveringFloorLocked(entry, len(entry.turns))
 			cp := *last
 			saved = &cp
 		} else {
 			stBytes, _ := json.Marshal(TurnState{Traces: payload.TracesRaw, PreVarsJSON: payload.PreVarsJSON, PreWIStateJSON: payload.PreWIStateJSON, PostVarsJSON: payload.PostVarsJSON, PostWIStateJSON: payload.PostWIStateJSON})
+			stBytes = []byte(publicTurnState(string(stBytes)))
 			tid := s.allocEphemeralTurnIDLocked(tx.SessionID)
 			saved = &Turn{ID: tid, SessionID: tx.SessionID, Role: "assistant", Content: payload.Content, StateJSON: string(stBytes), CreatedAt: now}
 			entry.turns = append(entry.turns, *saved)
 		}
 	} else {
 		tid := s.allocEphemeralTurnIDLocked(tx.SessionID)
-		saved = &Turn{ID: tid, SessionID: tx.SessionID, Role: "assistant", Content: payload.Content, StateJSON: payload.StateJSON, CreatedAt: now}
+		saved = &Turn{ID: tid, SessionID: tx.SessionID, Role: "assistant", Content: payload.Content, StateJSON: publicTurnState(payload.StateJSON), CreatedAt: now}
 		entry.turns = append(entry.turns, *saved)
 	}
 	finalVars := payload.VarsJSON
