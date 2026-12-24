@@ -10,6 +10,7 @@
 - 跨源保护：所有 /api/* 请求 中，浏览器 Origin 非空且不等于当前 scheme://Host，或 Sec-Fetch-Site 为 cross-site/same-site 时拒绝，返回 HTTP 403 `{"error":"cross-origin browser API access denied"}`。
 - 静态路由：GET /（含 /vendor/* 静态资源）由嵌入前端提供，不属于业务 API；/vendor/* 响应带 Access-Control-Allow-Origin: *。
 - 读写标记：mutating=true 表示调用会修改服务端持久化或会话状态（包括 GET /api/sessions/detail 的变量自动回填）；false 表示只读查询、探测或纯外部生成调用。
+- 桌面操作者凭证：`POST /api/sessions/message-state` 仅桌面顶层可信窗口可用，请求须预载每进程凭证头 `X-PT-Operator`；该凭证不可从任何接口获取，Web/LAN 模式一律禁用。`GET /api/cards/detail` 的可选 `scriptSourceVersion` 仅作版本标识，不是授权凭证。
 - 带 `?` 的 query 参数不出现在路由路径中；路径均为 `server.go` 实际注册的 `METHOD /path` 模式。
 
 ## 路由总表
@@ -27,7 +28,7 @@
 | `POST /api/cards/upload` | 写 | `files`（multipart, file[], 必填）：表单字段 files，可多个；仅接收 .png/.json/.charx | 200 `application/json; charset=utf-8`；字段：`imported`, `count` | 400 `<multipart 解析错误>`：请求不是合法 multipart/form-data 或超过 64 MiB<br>500 `managed cards dir unavailable`：未配置托管卡目录<br>500 `<err.Error()>`：写卡片索引失败 | 把有效文件写入 <data-dir>/cards/（同名自动加随机后缀），解析成功才入库索引；无效文件从托管目录删除 |
 | `POST /api/cards/scan` | 写 | `dir`（body, string, 必填）：要扫描的目录路径 | 200 `application/json; charset=utf-8`；字段：`stats`, `indexed` | 400 `missing dir`：请求 JSON 非法或 dir 为空<br>500 `<err.Error()>`：目录扫描或索引写入失败 | 递归扫描目录、Upsert 卡片摘要并把目录记录进 watched_dirs |
 | `GET /api/cards/avatar` | 读/探针 | `id`（query, string, 必填）：卡片 ID | 200 `image/png` | 404 `404 page not found`：缺少 id、卡片不存在或文件不是 .png（text/plain） | 无持久化副作用；成功响应带 Cache-Control: public, max-age=86400；失败走 http.NotFound，非 JSON。 |
-| `GET /api/cards/detail` | 读/探针 | `id`（query, string, 必填）：卡片 ID；`__scratch__` 返回内置灵感卡占位 | 200 `application/json; charset=utf-8`；字段：`card`, `greetings`, `worldbookEntries`, `hasAvatar`, `isScratch` | 400 `missing id`：缺少 id 参数<br>404 `card not found`：GetCardPath 找不到卡片<br>500 `<err.Error()>`：解析卡片文件失败 | 无持久化副作用；响应中 card.loreEntries[].content 被清空，完整词条在 worldbookEntries 中返回。 |
+| `GET /api/cards/detail` | 读/探针 | `id`（query, string, 必填）：卡片 ID；`__scratch__` 返回内置灵感卡占位 | 200 `application/json; charset=utf-8`；字段：`card`, `greetings`, `worldbookEntries`, `hasAvatar`, `scriptSourceVersion`, `isScratch` | 400 `missing id`：缺少 id 参数<br>404 `card not found`：GetCardPath 找不到卡片<br>500 `<err.Error()>`：解析卡片文件失败 | 无持久化副作用；响应中 card.loreEntries[].content 被清空，完整词条在 worldbookEntries 中返回。 |
 
 ### Pi 与设置
 
@@ -72,6 +73,7 @@
 | `GET /api/turn/transactions` | 读/探针 | `sessionId`（query, string, 必填）：会话 id<br>`limit`（query, integer, 可选）：返回条数，1..200，缺省 50；非法值回退默认 | 200 `application/json; charset=utf-8`；字段：`transactions` | 400 `missing sessionId`：缺少 sessionId<br>500 `<err.Error()>`：读取事务失败 | 只读查询 |
 | `GET /api/turn/audit` | 读/探针 | `sessionId`（query, string, 可选）：会话 id；空时查全部正式局审计，无痕局返回空数组<br>`limit`（query, integer, 可选）：返回条数，1..500，缺省 100；非法值回退默认 | 200 `application/json; charset=utf-8`；字段：`audit` | 500 `<err.Error()>`：读取审计失败 | 只读查询；含无痕局内存审计 |
 | `POST /api/sessions/vars/rollback` | 写 | `sessionId`（body, string, 必填）：会话 id<br>`eventId`（body, integer, 必填）：账本事件 id，>0<br>`useAfter`（body, boolean, 可选）：false 取事件 beforeJson，true 取 afterJson | 200 `application/json; charset=utf-8`；字段：`ok`, `event`, `varsJson`, `session` | 400 `missing sessionId or eventId`：JSON 非法、缺少 sessionId 或 eventId<=0<br>400 `<err.Error()>`：事件不存在、快照非合法 JSON 对象或更新失败 | 把会话 vars_json 设为目标快照，并追加一条 source=ledger_rollback 的新变量事件（回滚本身也记账） |
+| `POST /api/sessions/message-state` | 写 | `X-PT-Operator`（header, string, 必填）：桌面顶层可信窗口预载的每进程操作者凭证（不可从接口获取，Web/LAN 禁用）<br>`action`（body, string, 必填）：grant、bind、write 或 revoke<br>`sessionId`（body, string, 可选）：grant/bind 必填，目标会话 id<br>`sourceVersion`（body, string, 可选）：grant/bind/write 必填，卡片脚本来源版本（仅版本标识，非授权）<br>`turnId`（body, integer, 可选）：grant/bind 必填，宿主选中的非系统末页楼层 id<br>`grantId`（body, string, 可选）：bind/revoke 必填，grant 返回的授权引用<br>`frameHandle`（body, string, 可选）：write 必填，bind 返回的短期帧句柄<br>`write`（body, object, 可选）：write 必填，store.MessageWrite 请求体 | 200 `application/json; charset=utf-8`；grant 字段：`ok`, `grantId`, `expiresAt`, `page`；bind 字段：`ok`, `frameHandle`, `page`；write 字段：`ok`, `receipt`；revoke 字段：`ok` | 400 `invalid_shape`：action/必填字段缺失、类型非法、未知 action 或 write 不符合 store.MessageWrite<br>403 `denied`：缺少/无效 X-PT-Operator、非桌面顶层可信窗口、Web/LAN 请求，或授权/帧/来源失效、跨局<br>409 `stale_target`：目标页非当前选中非系统末页或帧/页代次失配<br>409 `revision_conflict`：baseRevision 与当前页版本冲突<br>409 `operation_conflict`：同 sessionId+operationId 绑定不同动作/目标/参数<br>409 `needs_fork`：目标为有后续剧情的历史楼<br>409 `init_required`：旧档无行，普通补丁前需显式 initialize<br>500 `unavailable`：无法生成不透明句柄或存储写入不可用 | 仅桌面顶层可信窗口携带 X-PT-Operator 且内嵌卡脚本宿主选中非系统末页时可用；grant 替换旧授权并作废旧帧，bind 派生短期帧并退休上一帧，write 按 store.MessageWrite 契约写独立消息状态并返回回执，revoke 仅撤销当前授权；不修改整局 vars_json、pre/post 快照或世界书计时，不授予 iframe 直调后端；GET /api/cards/detail 的 scriptSourceVersion 仅作版本标识，不构成授权。 |
 
 ### 记忆与楼层
 

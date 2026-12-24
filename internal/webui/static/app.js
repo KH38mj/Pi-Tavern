@@ -1,3 +1,4 @@
+import { setupMessageAccess } from './message-access.js';
 import { setupReading } from './reading.js';
 import { setupPalettes } from './palettes.js';
 import { setupUIHost } from './ui-host.js';
@@ -1165,7 +1166,13 @@ import {
       if (!host || !host.contentWindow || scriptHostActive) return;
       try { host.contentWindow.postMessage({ type: 'pi-tavern-host-probe', x, y }, '*'); } catch { /* ignore */ }
     }
-    function mountScriptHost() {
+    let scriptSourceVersion = '';
+    const messageAccess = setupMessageAccess({
+      current: () => ({ sessionId: active?.id, generation, sourceVersion: scriptSourceVersion,
+        turnId: bridgeTurns().findLast(t => t.role !== 'system')?.id, sending }),
+      mount: mountScriptHost, notice: showToast
+    });
+    function mountScriptHost(messagePage = null, messageDocument = null) {
       const oldHost = $('scriptHostFrame');
       if (!oldHost) return;
       const host = oldHost.cloneNode(false);
@@ -1188,8 +1195,9 @@ import {
       const hostHtml = `<!doctype html><html><head><meta charset="utf-8"></head><body>${chunks}</body></html>`;
       const iframeName = `TH-script--global--${active?.id || 'standby'}`;
       bindFrame(host, { iframeName });
-      host.srcdoc = withBridge(hostHtml, { isHost: true, iframeName });
+      host.srcdoc = withBridge(hostHtml, { isHost: true, iframeName, messagePage, messageDocument });
       renderScriptButtonsBar();
+      return host;
     }
     function renderMessageProse(container, row, text, blocks, isRecentTurn, turnKey, turnIndex = -1) {
       container.replaceChildren();
@@ -1858,6 +1866,7 @@ import {
       chrome();
     }
     function clear() {
+      messageAccess.drop();
       generation++;
       cancelSendForNavigation();
       activeGeneration = -1;
@@ -2586,6 +2595,7 @@ import {
 
     async function select(id, loaded, index, token = ++generation, opts = {}) {
       if (token !== generation) return;
+      if (!opts.keepScriptHost || id !== active?.id) messageAccess.drop();
       cancelSendForNavigation();
       const data = loaded || await api(`sessions/detail${query(id)}`);
       if (token !== generation) return;
@@ -2594,6 +2604,10 @@ import {
       cancelSendForNavigation();
       active = data.session;
       upsert(active);
+      const nextSource = result.scriptSourceVersion || '';
+      const sourceChanged = nextSource !== scriptSourceVersion;
+      if (sourceChanged) messageAccess.drop();
+      scriptSourceVersion = nextSource;
       detail = result.card;
       worldbookEntries = result.worldbookEntries || [];
       externalEntries = Array.isArray(data.externalEntries) ? data.externalEntries : [];
@@ -2647,7 +2661,10 @@ import {
         $('btnToggleScratchPrompt')?.setAttribute('aria-expanded', 'false');
       }
       resetMessageWindow({ stickToBottom: true });
-      if (!(opts.keepScriptHost && scriptHostSession === id && $('scriptHostFrame')?.isConnected)) mountScriptHost();
+      messageAccess.render();
+      if (messageAccess.enabled()) await messageAccess.bind();
+      else if (!(opts.keepScriptHost && !sourceChanged && scriptHostSession === id && $('scriptHostFrame')?.isConnected)) mountScriptHost();
+      if (token !== generation) return;
       renderTopbarPersona();
       renderPersonaChips();
       renderExternalWorldbooks();
@@ -3143,6 +3160,7 @@ import {
     function openSettings() {
       settingsFetchSeq++;
       snapshotChatModelSelect();
+      messageAccess.render();
       settingsModal.hidden = false;
       $('settingsStatusText').textContent = '';
       run(loadSettings);
@@ -3222,6 +3240,7 @@ import {
       };
       // Revoke scheduled actions immediately, including re-enable before 400ms.
       if (!isTrustedBridgePolicy(payload)) {
+        messageAccess.drop(true);
         ++policyRevision;
         clearTimeout(autoTriggerTimer);
         if (settings) settings.cardScriptPolicy = 'sandboxed';
@@ -3572,6 +3591,8 @@ import {
         }
         sending = false;
         abortCtrl = null;
+        if (messageAccess.enabled()) await messageAccess.bind();
+        messageAccess.render();
         chrome();
         loadUsage();
       }
@@ -3629,6 +3650,14 @@ import {
         denyBridge(capability, `payload>${maxBytes}`);
         return true;
       };
+      if (d.type === 'pi-tavern-page-write') {
+        if (sourceFrame !== hostFrame || !messageAccess.enabled() || typeof d.reqId !== 'string' || d.reqId.length > 100 || !bridgeRateAllow('message.write', 60)) {
+          denyBridge('message.write');
+        } else {
+          messageAccess.write(sourceFrame, d).then(ack, () => ack({ ok: false }));
+        }
+        return;
+      }
       if (type === 'pi-tavern-slash' && d.cmd?.length > 20000) {
         denyBridge('chat.slash', 'cmd>20000');
         return;

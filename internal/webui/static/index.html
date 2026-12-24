@@ -895,9 +895,13 @@
             <span>卡片脚本权限（隔离沙箱边界）</span>
             <select id="cfgCardScriptPolicy">
               <option value="sandboxed">受限沙箱（默认）：脚本宿主可读写变量、会话消息和本会话世界书覆盖；消息内嵌控件只能读写变量，不能改世界书/发消息/触发模型</option>
-              <option value="trusted">完全信任（兼容老卡）：允许卡片脚本调用全部桥接能力</option>
+              <option value="trusted">完全信任（兼容老卡）：允许脚本请求模型，消息页写入仍需单独授权</option>
             </select>
           </label>
+          <div class="field-item field-wide" data-message-access hidden>
+            <span id="messageWriteHint">仅允许本卡已启用的后台脚本修改当前选中的末条消息变量。授权持续 30 分钟，切换存档自动撤销。开启或撤销会重载脚本。</span>
+            <button type="button" class="btn" id="btnMessageWrite" aria-pressed="false" aria-describedby="messageWriteHint" hidden>允许本局写入消息页</button>
+          </div>
           <label class="field-item field-wide">
             <span>玩家人设 (Persona，注入固定缓存前缀)</span>
             <textarea id="cfgUserPersona" rows="2" placeholder="可选：简述你的外貌、身份或偏好设定"></textarea>

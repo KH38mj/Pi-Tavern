@@ -31,8 +31,65 @@ class HttpApiCheckerTests(unittest.TestCase):
 
     def test_real_spec_and_doc_pass(self):
         self.assertEqual(self.parse_issues, [])
-        self.assertEqual(len(self.go_routes), 65)
+        self.assertEqual(len(self.go_routes), 66)
         self.assertEqual(checker.validate_spec(self.spec, self.go_routes, self.doc), [])
+
+    def _message_state_route(self):
+        route = next(
+            (r for r in self.spec["routes"]
+             if r["method"] == "POST" and r["path"] == "/api/sessions/message-state"),
+            None,
+        )
+        self.assertIsNotNone(route, "POST /api/sessions/message-state 未登记")
+        return route
+
+    def test_message_state_route_contract(self):
+        route = self._message_state_route()
+        self.assertEqual(route["group"], "会话")
+        self.assertTrue(route["mutating"])
+        self.assertEqual(route["success"]["status"], 200)
+        self.assertIn("application/json", route["success"]["contentType"])
+        fields = set(route["success"]["fields"])
+        for field in ("ok", "grantId", "expiresAt", "page", "frameHandle", "receipt"):
+            self.assertIn(field, fields)
+        params = {(p["in"], p["name"]): p for p in route["params"]}
+        header = params.get(("header", "X-PT-Operator"))
+        self.assertIsNotNone(header, "缺少 X-PT-Operator 请求头参数")
+        self.assertTrue(header["required"])
+        self.assertIn("桌面", header["description"])
+        self.assertIn("Web/LAN", header["description"])
+        action = params.get(("body", "action"))
+        self.assertIsNotNone(action)
+        self.assertTrue(action["required"])
+        for value in ("grant", "bind", "write", "revoke"):
+            self.assertIn(value, action["description"])
+        for name in ("sessionId", "sourceVersion", "turnId", "grantId", "frameHandle", "write"):
+            self.assertIn(("body", name), params, f"缺少 body 参数 {name}")
+        self.assertIn("MessageWrite", params[("body", "write")]["description"])
+        errors = {(e["status"], e["error"]) for e in route["errors"]}
+        expected = {
+            (400, "invalid_shape"),
+            (403, "denied"),
+            (409, "stale_target"),
+            (409, "revision_conflict"),
+            (409, "operation_conflict"),
+            (409, "needs_fork"),
+            (409, "init_required"),
+            (500, "unavailable"),
+        }
+        self.assertEqual(errors, expected)
+        self.assertIn("`POST /api/sessions/message-state`", self.doc)
+        for marker in ("X-PT-Operator", "invalid_shape", "revision_conflict", "needs_fork", "init_required", "unavailable"):
+            self.assertIn(marker, self.doc)
+
+    def test_cards_detail_script_source_version_is_not_authorization(self):
+        route = next(r for r in self.spec["routes"]
+                     if r["method"] == "GET" and r["path"] == "/api/cards/detail")
+        params = {(p["in"], p["name"]): p for p in route["params"]}
+        self.assertNotIn(("query", "scriptSourceVersion"), params)
+        self.assertIn("scriptSourceVersion", route["success"]["fields"])
+        self.assertIn("仅作版本标识，不是授权凭证", self.doc)
+        self.assertIn("scriptSourceVersion", self.doc)
 
     def test_missing_route_is_rejected(self):
         broken = copy.deepcopy(self.spec)

@@ -93,10 +93,20 @@ func main() {
 	}
 
 	// Native MyGo Desktop Mode (system WebView + native Win32/AppKit/GTK folder & file dialogs!)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		log.Fatalf("bind loopback server: %v", err)
+	}
+	localURL := "http://" + ln.Addr().String()
+	operator, err := webui.NewDesktopOperator(localURL)
+	if err != nil {
+		log.Fatal("desktop initialization failed")
+	}
 	var mainWin atomic.Pointer[mygo.Window]
 
 	handler := webui.NewHandlerWithOptions(st, webui.Options{
-		DataDir: *dataDir,
+		DataDir:  *dataDir,
+		Operator: operator,
 		PickDirectory: func() (string, error) {
 			paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
 				Parent:      mainWin.Load(),
@@ -135,14 +145,9 @@ func main() {
 		},
 	})
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		log.Fatalf("bind loopback server: %v", err)
-	}
 	go func() {
 		_ = http.Serve(ln, handler)
 	}()
-	localURL := "http://" + ln.Addr().String()
 
 	mygo.App.SetName("Pi-Tavern")
 	mygo.App.SetVersion("0.1.0")
@@ -152,6 +157,7 @@ func main() {
 	mygo.App.WhenReady(func() {
 		defer prepareWebView()()
 		w := mygo.NewWindow(mygo.WindowOptions{
+			Page:            mygo.PageOptions{PreloadScript: operator.Preload()},
 			Title:           "Pi-Tavern",
 			URL:             localURL,
 			Width:           1480,

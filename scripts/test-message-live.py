@@ -194,11 +194,12 @@ def run_frame_raw(browser, kind, op, arg=None, timeout=15):
                 json.dumps(op), json.dumps(arg))
     deadline = time.time() + timeout
     while time.time() < deadline:
+        sent = False
         try:
-            browser.js(send)
+            sent = browser.js(send)
         except Exception:
             pass
-        poll_end = min(deadline, time.time() + 0.45)
+        poll_end = deadline if op != "ping" and sent else min(deadline, time.time() + 0.45)
         while time.time() < poll_end:
             try:
                 res = browser.js("window.__ptMsgLive?.results[%s] || null" % json.dumps(rid))
@@ -415,6 +416,7 @@ def run_web(lab, card_id):
         return True
 
     def post_no_grant():
+        before = read_db_state(lab, sid, tid)
         script = """(async () => {
           const res = await fetch('/api/sessions/message-state', {
             method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -425,12 +427,12 @@ def run_web(lab, card_id):
           return JSON.stringify({ok: res.ok, status: res.status, text: text.slice(0, 160)});
         })()""" % json.dumps(sid)
         resp = json.loads(browser.js(script))
-        if resp["ok"]:
+        if resp["ok"] or resp["status"] != 403:
             raise AssertionError("web POST message-state unexpectedly succeeded: " + redact(str(resp)))
         assert_write_rejected(browser, "host", sid, tid, TARGET_VALUE, "web after POST", lab)
         state = read_db_state(lab, sid, tid)
-        if turn_message_rows(state, tid):
-            raise AssertionError("web POST/authorize path created message_state rows")
+        if state != before:
+            raise AssertionError("web POST/authorize changed message state or snapshots")
         return resp["status"]
 
     attempt(fails, "web #btnMessageWrite hidden", hidden_button)

@@ -29,7 +29,7 @@ func handlePostPalettes(w http.ResponseWriter, r *http.Request, st *store.Store)
 		writePaletteError(w, http.StatusBadRequest, "invalid palette request")
 		return
 	}
-	request, err := decodeStrictPaletteRequestJSON(data)
+	request, err := decodeEnvelope(data, "pack")
 	if err != nil {
 		writePaletteError(w, http.StatusBadRequest, "invalid palette request")
 		return
@@ -175,7 +175,7 @@ func hasExactPaletteKeys(object map[string]any, keys ...string) bool {
 
 // Decode only the envelope. Keep the original pack bytes for the size limit
 // and for duplicate-key and literal version checks in store.ParsePalette.
-func decodeStrictPaletteRequestJSON(raw []byte) (map[string]any, error) {
+func decodeEnvelope(raw []byte, nested string) (map[string]any, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	if start, err := dec.Token(); err != nil || start != json.Delim('{') {
@@ -191,7 +191,7 @@ func decodeStrictPaletteRequestJSON(raw []byte) (map[string]any, error) {
 		if _, dup := request[key]; dup {
 			return nil, store.ErrInvalidPalette
 		}
-		if key == "pack" {
+		if key == nested {
 			var pack json.RawMessage
 			if err := dec.Decode(&pack); err != nil {
 				return nil, err

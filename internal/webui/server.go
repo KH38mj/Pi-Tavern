@@ -77,6 +77,7 @@ var ErrDialogUnavailable = errors.New("native dialog unavailable in headless mod
 
 // Options configures optional desktop native pickers and managed storage directory.
 type Options struct {
+	Operator      *DesktopOperator
 	DataDir       string
 	PickDirectory func() (string, error)
 	PickFiles     func() ([]string, error)
@@ -608,10 +609,11 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			parsed.LoreEntries[i].Content = ""
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"card":             parsed,
-			"greetings":        greetings,
-			"worldbookEntries": worldbookEntries,
-			"hasAvatar":        strings.ToLower(filepath.Ext(filePath)) == ".png",
+			"card":                parsed,
+			"scriptSourceVersion": scriptSourceVersion(id, parsed.TavernScripts),
+			"greetings":           greetings,
+			"worldbookEntries":    worldbookEntries,
+			"hasAvatar":           strings.ToLower(filepath.Ext(filePath)) == ".png",
 		})
 	})
 
@@ -1324,6 +1326,8 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"turn": turn})
 	})
 
+	var leases pageLeaseBook
+	mux.HandleFunc("POST /api/sessions/message-state", func(w http.ResponseWriter, r *http.Request) { leases.serve(w, r, st, opts.Operator) })
 	mux.HandleFunc("POST /api/sessions/vars", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			SessionID string `json:"sessionId"`

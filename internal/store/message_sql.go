@@ -244,3 +244,46 @@ func changePages(ctx context.Context, tx *sql.Tx, sid string, tid int64, kind st
 	}
 	return nil
 }
+
+// SelectedMessageTail binds a host frame to one committed page, never a
+// historical or system row. WriteMessage rechecks it inside the write lock.
+func (s *Store) SelectedMessageTail(ctx context.Context, sid string, tid int64) (MessagePage, int, error) {
+	var zero MessagePage
+	if err := ctx.Err(); err != nil {
+		return zero, 0, err
+	}
+	if IsEphemeralSession(sid) {
+		s.ephMu.Lock()
+		defer s.ephMu.Unlock()
+		e := s.ephSessions[sid]
+		if _, err := e.pageTarget(tid); err != nil {
+			return zero, 0, err
+		}
+		pages, err := e.messages.read(tid)
+		if err != nil {
+			return zero, 0, err
+		}
+		for i, p := range pages {
+			if p.Selected {
+				return p, i, nil
+			}
+		}
+		return zero, 0, ErrMessageStale
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return zero, 0, err
+	}
+	defer tx.Rollback()
+	x, err := readMessageTarget(ctx, tx, sid, tid)
+	if err != nil {
+		return zero, 0, err
+	}
+	if x.system {
+		return zero, 0, ErrMessageDenied
+	}
+	if !x.tail {
+		return zero, 0, ErrMessageFork
+	}
+	return x.pages[x.state.SwipeIndex], x.state.SwipeIndex, nil
+}

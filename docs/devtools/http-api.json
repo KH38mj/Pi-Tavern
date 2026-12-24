@@ -317,6 +317,7 @@
           "greetings",
           "worldbookEntries",
           "hasAvatar",
+          "scriptSourceVersion",
           "isScratch"
         ]
       },
@@ -1883,6 +1884,130 @@
       ],
       "sideEffects": [
         "把会话 vars_json 设为目标快照，并追加一条 source=ledger_rollback 的新变量事件（回滚本身也记账）"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/sessions/message-state",
+      "group": "会话",
+      "summary": "消息独立状态的授权、帧绑定、写入与撤销（仅桌面可信操作者）",
+      "mutating": true,
+      "params": [
+        {
+          "name": "X-PT-Operator",
+          "in": "header",
+          "type": "string",
+          "required": true,
+          "description": "桌面顶层可信窗口预载的每进程操作者凭证；不取凭证接口，Web/LAN 模式禁用"
+        },
+        {
+          "name": "action",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "操作：grant、bind、write 或 revoke"
+        },
+        {
+          "name": "sessionId",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "grant/bind 必填：目标会话 id"
+        },
+        {
+          "name": "sourceVersion",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "grant/bind/write 必填：卡片脚本来源版本；仅作版本标识校验，不是授权"
+        },
+        {
+          "name": "turnId",
+          "in": "body",
+          "type": "integer",
+          "required": false,
+          "description": "grant/bind 必填：目标楼层 id；须为内嵌卡脚本宿主选中的非系统末页"
+        },
+        {
+          "name": "grantId",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "bind/revoke 必填：grant 返回的授权引用"
+        },
+        {
+          "name": "frameHandle",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "write 必填：bind 返回的短期帧绑定句柄"
+        },
+        {
+          "name": "write",
+          "in": "body",
+          "type": "object",
+          "required": false,
+          "description": "write 必填：store.MessageWrite 写入请求（version/sessionId/turnId/candidateId/selectionEpoch/operationId/baseRevision/action/value）"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "ok",
+          "grantId",
+          "expiresAt",
+          "page",
+          "frameHandle",
+          "receipt"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "invalid_shape",
+          "when": "action/必填字段缺失、类型非法、未知 action 或 write 不符合 store.MessageWrite 契约"
+        },
+        {
+          "status": 403,
+          "error": "denied",
+          "when": "缺少或无效 X-PT-Operator、非桌面顶层可信窗口、Web/LAN 请求，或授权/帧/来源已失效与跨局"
+        },
+        {
+          "status": 409,
+          "error": "stale_target",
+          "when": "bind/write 目标页不是当前选中的非系统末页，或帧与页代次已失配"
+        },
+        {
+          "status": 409,
+          "error": "revision_conflict",
+          "when": "write 的 baseRevision 与当前页版本不一致"
+        },
+        {
+          "status": 409,
+          "error": "operation_conflict",
+          "when": "同一 sessionId+operationId 已绑定不同动作、目标或参数摘要"
+        },
+        {
+          "status": 409,
+          "error": "needs_fork",
+          "when": "write 目标为存在后续剧情的历史楼，需先分支"
+        },
+        {
+          "status": 409,
+          "error": "init_required",
+          "when": "目标页在旧档无行，普通补丁前需经授权的显式 initialize"
+        },
+        {
+          "status": 500,
+          "error": "unavailable",
+          "when": "服务端无法生成不透明句柄或存储写入不可用"
+        }
+      ],
+      "sideEffects": [
+        "仅桌面顶层可信窗口预载 X-PT-Operator 时可用；grant 返回 {ok,grantId,expiresAt,page} 并替换旧授权及旧帧，bind 返回 {ok,frameHandle,page} 并退休上一帧，write 返回 {ok,receipt}，revoke 返回 {ok}",
+        "write 仅写入内嵌卡脚本宿主选中、已提交的非系统末页独立消息状态；不修改整局 vars_json、pre/post 快照或世界书计时，不授予 iframe 直调后端或通用执行能力",
+        "GET /api/cards/detail 的 scriptSourceVersion 仅作版本标识，不构成授权"
       ]
     },
     {

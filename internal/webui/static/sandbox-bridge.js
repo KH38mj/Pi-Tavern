@@ -105,6 +105,7 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         messageId: typeof opts.messageId === 'number' && Number.isFinite(opts.messageId) ? opts.messageId : -1,
         iframeName: typeof opts.iframeName === 'string' ? opts.iframeName : '',
         messagePage: normalizeMessagePage(opts.messagePage),
+        messageDocument: opts.messageDocument || null,
         roleName: opts.isHost ? 'script-host' : (opts.isInline ? 'inline-frame' : 'canvas-frame')
       };
       return `<script>(()=>{
@@ -371,9 +372,9 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         if(!pageState||pageState.revision!==ctx.revision)return Promise.reject(new Error('消息页版本已变化，请重新读取后再写。'));
         const active=activeFrozenTarget();
         if(!active||String(active.turn.id)!==String(ctx.turnId)||ctx.slot!==pageState.slot)return Promise.reject(new Error('消息页已切换或失效，写入已取消。'));
-        return askParent({type:'pi-tavern-page-write',turnId:ctx.turnId,slot:ctx.slot,baseRevision:ctx.revision,action:ctx.action,value:structuredClone(cloned)}).then(res=>{
+        return askParent({type:'pi-tavern-page-write',documentId:cfg.messageDocument,turnId:ctx.turnId,slot:ctx.slot,baseRevision:ctx.revision,action:ctx.action,valueJSON:JSON.stringify(cloned)}).then(res=>{
           const current=activeFrozenTarget();
-          if(!res||res.ok!==true||!Number.isFinite(Number(res.revision)))throw new Error('消息页写入未获宿主确认。');
+          if(!res||res.ok!==true||res.revision!==ctx.revision+1||!res.operationId)throw new Error('消息页写入未获宿主确认。');
           if(!pageState||pageState.revision!==ctx.revision||!current||String(current.turn.id)!==String(ctx.turnId)||ctx.slot!==pageState.slot)throw new Error('消息页已切换，迟到的写入结果已丢弃。');
           pageState.revision=Number(res.revision);
           pageState.origin='stored';

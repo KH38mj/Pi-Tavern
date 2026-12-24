@@ -107,3 +107,21 @@ func (o *DesktopOperator) Allows(r *http.Request) bool {
 	}
 	return subtle.ConstantTimeCompare([]byte(creds[0]), []byte(o.token)) == 1
 }
+
+// Preload installs a one-shot channel on the main document only. Capture the
+// native transport before page scripts run; never follow a redirect with the
+// credential or expose a getter for it. The UI claims the channel at startup.
+func (o *DesktopOperator) Preload() string {
+	if o == nil || !validOperatorOrigin(o.origin) || len(o.token) != 64 {
+		return ""
+	}
+	return `(()=>{
+ if (window!==window.top || location.origin!=="` + o.origin + `" || location.pathname!=="/")return;
+ const send=window.fetch.bind(window), url=location.origin+'/api/sessions/message-state';
+ const key="` + o.token + `";
+ Object.defineProperty(window,'__ptClaimMessageChannel',{configurable:true,value:()=>{
+  delete window.__ptClaimMessageChannel;
+  return body=>send(url,{method:'POST',headers:{'Content-Type':'application/json','X-PT-Operator':key},body,redirect:'error',credentials:'omit',cache:'no-store',keepalive:body.length<4096});
+ }});
+ })();`
+}
