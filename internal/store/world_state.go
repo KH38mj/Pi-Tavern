@@ -19,7 +19,17 @@ type WorldAnchor struct {
 	SessionID, Head, CandidateID              string
 	TurnID, SelectionEpoch, Revision, Version int64
 }
+
+// WorldChange is the player-visible part of one selected event or settlement.
+type WorldChange struct {
+	Rule    string `json:"rule"`
+	Subject string `json:"subject"`
+	Minute  int64  `json:"minute"`
+	Amount  int64  `json:"amount"`
+}
+
 type WorldView struct {
+	Recent []WorldChange
 	WorldAnchor
 	world.Projection
 }
@@ -188,7 +198,23 @@ func (l *worldLedger) view() (WorldView, error) {
 	if err != nil {
 		return WorldView{}, err
 	}
-	return WorldView{a, p}, nil
+	// Replay already validated the selected chain. Walk only that branch,
+	// including effective settlement times, never the journal's global tail.
+	recent := make([]WorldChange, 0, 12)
+	id := a.Head
+	for i := len(l.events) - 1; i >= 0 && id != "" && len(recent) < 12; i-- {
+		e := l.events[i]
+		if e.ID != id {
+			continue
+		}
+		recent = append(recent, WorldChange{e.Command.Rule, e.Command.Subject, e.Minute, e.Command.Amount})
+		for j := len(e.Effects) - 1; j >= 0 && len(recent) < 12; j-- {
+			effect := e.Effects[j]
+			recent = append(recent, WorldChange{Rule: effect.Kind, Subject: effect.Subject, Minute: effect.Minute})
+		}
+		id = e.Parent
+	}
+	return WorldView{WorldAnchor: a, Projection: p, Recent: recent}, nil
 }
 func (s *Store) WorldView(ctx context.Context, sid string) (WorldView, error) {
 	if err := ctx.Err(); err != nil {

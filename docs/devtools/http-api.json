@@ -2190,6 +2190,106 @@
       ]
     },
     {
+      "method": "POST",
+      "path": "/api/sessions/world",
+      "group": "会话",
+      "summary": "世界状态查询与规则命令（仅桌面可信操作者）",
+      "mutating": true,
+      "params": [
+        {
+          "name": "X-PT-Operator",
+          "in": "header",
+          "type": "string",
+          "required": true,
+          "description": "桌面顶层可信窗口预载的每进程操作者凭证；不提供获取接口。DesktopOperator.Allows 必须验证同源且凭证有效；Web/LAN 模式、跨源与脚本调用一律拒绝"
+        },
+        {
+          "name": "action",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "操作：status 或 apply，精确字段，无其他；status 读取当前局世界状态与 scope，apply 按 scope 执行一条规则命令"
+        },
+        {
+          "name": "sessionId",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "目标会话 id；绑定当前局"
+        },
+        {
+          "name": "scope",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "apply 必填；由 status 响应提供，绑定当前局与版本，一次意图；重传同参不重执行"
+        },
+        {
+          "name": "rule",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "apply 必填；仅 clock.advance、letter.left、letter.returned、task.scheduled、task.cancelled、item.changed"
+        },
+        {
+          "name": "subject",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "apply 必填；clock.advance 时必须为空字符串 ''；非时钟 rule 为 1..48 个汉字、英文、数字、下划线或短横线"
+        },
+        {
+          "name": "amount",
+          "in": "body",
+          "type": "integer",
+          "required": false,
+          "description": "apply 必填；clock.advance 为 1..525600 分钟；task.scheduled 为 1..525600；letter.left、letter.returned、task.cancelled 为 0；item.changed 为 -1000000..1000000 的非零整数"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "sessionId",
+          "scope",
+          "minute",
+          "version",
+          "jobs",
+          "items",
+          "recent"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "invalid_shape",
+          "when": "请求 JSON 非法、action 未知、必填字段缺失、类型非法、出现其他字段，或 rule/subject/amount 约束不满足（clock.advance 的 subject='' 与 amount 1..525600；letter.left/letter.returned/task.cancelled 的 amount=0；task.scheduled 的 amount 1..525600；item.changed 的 amount -1000000..1000000 非零；非时钟 subject 1..48 个汉字、英文、数字、下划线或短横线）"
+        },
+        {
+          "status": 403,
+          "error": "denied",
+          "when": "缺少或无效 X-PT-Operator、非桌面顶层可信窗口、非同源、Web/LAN 或脚本请求"
+        },
+        {
+          "status": 409,
+          "error": "stale_target",
+          "when": "scope 未知或与当前会话/版本不符，非当前局或一次意图已失效"
+        },
+        {
+          "status": 409,
+          "error": "rule_conflict",
+          "when": "规则与当前世界状态冲突，拒绝本次命令"
+        }
+      ],
+      "sideEffects": [
+        "仅桌面顶层可信窗口预载 X-PT-Operator 且 DesktopOperator.Allows 同源、凭证校验通过时可用；Web/LAN、跨源与脚本调用拒绝",
+        "status 读取当前局世界状态并返回 scope；apply 按 scope 提交一条规则命令，同一事务内推进世界分钟/版本并结算到期任务与信件等",
+        "scope 绑定当前局与版本，一次意图；重传同参不重执行；不修改会话正文、vars_json 或设置",
+        "响应不含正文、操作号、候选ID"
+      ],
+      "notes": "响应字段：sessionId、scope、minute、version、jobs（[{id,dueAt,status}]）、items（[{id,count}]）、recent（[{rule,subject,minute,amount}]）；minute 与 count 等分钟和数量为安全整数；recent 为当前链最近至多 12 个事件，含结算如 letter.delivered，最新在前；不含正文、操作号、候选ID。"
+    },
+    {
       "method": "GET",
       "path": "/api/usage",
       "group": "记忆与楼层",

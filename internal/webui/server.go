@@ -367,6 +367,8 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 	}
 
 	mux := http.NewServeMux()
+	var worlds worldChannel
+	mux.HandleFunc("POST /api/sessions/world", func(w http.ResponseWriter, r *http.Request) { worlds.serve(w, r, st, opts.Operator) })
 	var catchups catchupBook
 	mux.HandleFunc("POST /api/sessions/catchup", func(w http.ResponseWriter, r *http.Request) { catchups.serve(w, r, st, eng, opts.Operator) })
 

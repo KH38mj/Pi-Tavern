@@ -31,7 +31,7 @@ class HttpApiCheckerTests(unittest.TestCase):
 
     def test_real_spec_and_doc_pass(self):
         self.assertEqual(self.parse_issues, [])
-        self.assertEqual(len(self.go_routes), 67)
+        self.assertEqual(len(self.go_routes), 68)
         self.assertEqual(checker.validate_spec(self.spec, self.go_routes, self.doc), [])
 
     def _message_state_route(self):
@@ -80,6 +80,58 @@ class HttpApiCheckerTests(unittest.TestCase):
         self.assertEqual(errors, expected)
         self.assertIn("`POST /api/sessions/message-state`", self.doc)
         for marker in ("X-PT-Operator", "invalid_shape", "revision_conflict", "needs_fork", "init_required", "unavailable"):
+            self.assertIn(marker, self.doc)
+
+    def _world_route(self):
+        route = next(
+            (r for r in self.spec["routes"]
+             if r["method"] == "POST" and r["path"] == "/api/sessions/world"),
+            None,
+        )
+        self.assertIsNotNone(route, "POST /api/sessions/world 未登记")
+        return route
+
+    def test_world_route_contract(self):
+        route = self._world_route()
+        self.assertEqual(route["group"], "会话")
+        self.assertTrue(route["mutating"])
+        self.assertEqual(route["success"]["status"], 200)
+        self.assertIn("application/json", route["success"]["contentType"])
+        self.assertEqual(
+            set(route["success"]["fields"]),
+            {"sessionId", "scope", "minute", "version", "jobs", "items", "recent"},
+        )
+        params = {(p["in"], p["name"]): p for p in route["params"]}
+        header = params.get(("header", "X-PT-Operator"))
+        self.assertIsNotNone(header, "缺少 X-PT-Operator 请求头参数")
+        self.assertTrue(header["required"])
+        for marker in ("桌面", "Web/LAN", "同源", "脚本"):
+            self.assertIn(marker, header["description"])
+        body_names = {name for loc, name in params if loc == "body"}
+        self.assertEqual(body_names, {"action", "sessionId", "scope", "rule", "subject", "amount"})
+        action = params.get(("body", "action"))
+        self.assertIsNotNone(action)
+        self.assertTrue(action["required"])
+        for value in ("status", "apply", "无其他"):
+            self.assertIn(value, action["description"])
+        description = "\n".join(p["description"] for p in route["params"])
+        for marker in ("clock.advance", "letter.left", "letter.returned", "task.scheduled",
+                       "task.cancelled", "item.changed", "1..525600", "-1000000..1000000",
+                       "非零", "1..48", "''", "scope", "版本", "重传"):
+            self.assertIn(marker, description)
+        notes = route.get("notes", "") + "\n" + "\n".join(route["sideEffects"])
+        for marker in ("id", "dueAt", "status", "count", "rule", "subject", "minute",
+                       "amount", "letter.delivered", "12", "安全整数", "操作号", "候选"):
+            self.assertIn(marker, notes)
+        errors = {(e["status"], e["error"]) for e in route["errors"]}
+        self.assertEqual(errors, {
+            (400, "invalid_shape"), (403, "denied"),
+            (409, "stale_target"), (409, "rule_conflict"),
+        })
+        self.assertIn("`POST /api/sessions/world`", self.doc)
+        for marker in ("X-PT-Operator", "DesktopOperator.Allows", "同源", "invalid_shape",
+                       "denied", "stale_target", "rule_conflict", "letter.delivered",
+                       "dueAt", "候选ID", "操作号", "安全整数"):
             self.assertIn(marker, self.doc)
 
     def _catchup_route(self):
