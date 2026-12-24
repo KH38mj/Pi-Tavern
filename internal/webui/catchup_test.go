@@ -6,21 +6,68 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 )
 
+// Capture only the first run_started. All subsequent SSE frames could be lost.
+type observedStream struct {
+	*httptest.ResponseRecorder
+	first atomic.Value
+	count atomic.Int32
+}
+
+func (s *observedStream) Flush() {
+	s.ResponseRecorder.Flush()
+	var ids []string
+	for _, line := range strings.Split(s.Body.String(), "\n") {
+		var ev struct{ Type, RunID string }
+		if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &ev) == nil && ev.Type == "run_started" {
+			ids = append(ids, ev.RunID)
+		}
+	}
+	if len(ids) > 0 {
+		s.first.Store(ids[0])
+		s.count.Store(int32(len(ids)))
+	}
+}
+
 func TestCatchupDesktopSend(t *testing.T) {
 	for _, mode := range []string{"success", "off", "insufficient", "revoked", "invalid", "cancel", "redirect", "switched", "revokeDuring", "editDuringSecond", "oversizeResponse", "oversizeUser"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newMessageStateFixture(t)
+			var stream observedStream
+			type progress struct {
+				Status                         string
+				Seq, TurnID, Batches, Archived int64
+			}
+			read := func(after int64) progress {
+				id, _ := stream.first.Load().(string)
+				req := httptest.NewRequest("GET", "/api/turn/transactions?sessionId="+url.QueryEscape(f.sid)+"&runId="+url.QueryEscape(id)+"&after="+strconv.FormatInt(after, 10), nil)
+				w := httptest.NewRecorder()
+				f.handler.ServeHTTP(w, req)
+				var resp struct{ Transactions []progress }
+				if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &resp) != nil || len(resp.Transactions) != 1 {
+					t.Errorf("missing operation receipt: %d", w.Code)
+					return progress{}
+				}
+				return resp.Transactions[0]
+			}
+			var observed atomic.Int64
 			post := func(path string, body map[string]any, op *DesktopOperator, code int) string {
 				raw, _ := json.Marshal(body)
 				r := operatorRequest(op, "POST", path)
 				r.Body = io.NopCloser(strings.NewReader(string(raw)))
 				w := httptest.NewRecorder()
-				f.handler.ServeHTTP(w, r)
+				if path == "/api/chat/stream" {
+					stream.ResponseRecorder = w
+					f.handler.ServeHTTP(&stream, r)
+				} else {
+					f.handler.ServeHTTP(w, r)
+				}
 				if w.Code != code {
 					t.Errorf("%s expected %d got %d", path, code, w.Code)
 				}
@@ -42,7 +89,13 @@ func TestCatchupDesktopSend(t *testing.T) {
 				}
 				text := "CONTINUED"
 				if strings.Contains(req.Messages[0].Content, "chapter_card") {
-					batches.Add(1)
+					if batches.Add(1) == 2 && (mode == "success" || mode == "editDuringSecond") {
+						row := read(0)
+						observed.Store(row.Seq)
+						if row.Status != "staging" || row.Batches != 2 || row.Archived != 1 || row.TurnID != 0 {
+							t.Errorf("second batch incorrectly attributed: %+v", row)
+						}
+					}
 					if req.Max <= 0 || req.Max > 512 || len(req.Tools) != 0 || strings.Contains(req.Messages[1].Content, "PENDING_USER") {
 						t.Errorf("bad batch max %d / tools %d", req.Max, len(req.Tools))
 					}
@@ -153,6 +206,12 @@ func TestCatchupDesktopSend(t *testing.T) {
 				t.Fatal(err)
 			}
 			used := int(batches.Load())
+			if mode == "success" || mode == "editDuringSecond" {
+				row := read(observed.Load())
+				if stream.count.Load() != 1 || row.Batches != int64(used) || row.Archived != int64(len(chapters)) || (mode == "success" && (row.Status != "committed" || row.TurnID <= 0)) || (mode != "success" && (row.Status != "revoked" || row.TurnID != 0)) {
+					t.Errorf("unstable or incorrect final receipt: %+v", row)
+				}
+			}
 			if mode == "success" {
 				if used < 2 || int(main.Load()) != 1 || !strings.Contains(body, "CONTINUED") || len(chapters) != used {
 					t.Fatalf("requests %d+%d chapters %d: %.520s", used, main.Load(), len(chapters), body[max(0, len(body)-520):])

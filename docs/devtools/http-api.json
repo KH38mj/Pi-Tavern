@@ -974,7 +974,7 @@
         "失败/取消/协议不完整时回滚回合事务，不落库半截回复",
         "可选 catchupScope 仅在桌面可信输入框通过同一预载通道携带相同 X-PT-Operator 时生效，按本窗口有效授权与限额执行追赶；未携带时关闭追赶且旧 API 行为不变"
       ],
-      "notes": "正式局 run_started 含 runId，新事务替换旧标识。tool_trace 仅返回分类和安全提示，不含原始参数、工具结果或扩展工具自定义名称。流式事件字段：type, delta, toolName, toolTitle, toolDetail, varsJson, chapter, turn, promptTokens, cachedTokens, cacheRatio, error, extensionUI。断开会取消 context，不撤销已提交结果。未携带 catchupScope 的请求保持旧 API 契约不变。",
+      "notes": "正式局 run_started 含 runId，追赶发送使用单一 send_ 游标，覆盖所有重算和批次。tool_trace 仅返回分类和安全提示，不含原始参数、工具结果或扩展工具自定义名称。流式事件字段：type, delta, toolName, toolTitle, toolDetail, varsJson, chapter, turn, promptTokens, cachedTokens, cacheRatio, error, extensionUI。断开会取消 context，不撤销已提交结果。未携带 catchupScope 的请求保持旧 API 契约不变。",
       "sse": {
         "contentType": "text/event-stream; charset=utf-8",
         "frameFormat": "每帧 data: <JSON>\n\n；终结后发送 data: [DONE]\n\n",
@@ -1837,7 +1837,7 @@
       "sideEffects": [
         "只读查询，限本局事务标识、状态、版本和时间；不含恢复快照、工具清单或原因原文"
       ],
-      "notes": "指定 runId 时 transactions 最多一条，仅含 runId、seq、status 与已提交时的 turnId。只读，不重发。"
+      "notes": "指定 runId 时 transactions 最多一条，含 runId、seq、status 与主剧情已提交时的 turnId。send_ 游标另含已占额批数 batches、已提交归档数 archived（零省略），临时计划撤销仍为 staging。只读，不重发。"
     },
     {
       "method": "GET",

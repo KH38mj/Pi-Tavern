@@ -75,6 +75,25 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sid, model string, reg
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return err
 	}
+	op := hex.EncodeToString(nonce[:])
+	ctx = store.WithCatchupCursor(ctx, op)
+	// A failed close must not emit an error after a successful done frame.
+	// The committed receipt remains authoritative; other cursors fail closed
+	// until startup recovery if the store is unavailable.
+	defer e.store.CloseCatchupCursor(sid, op)
+	// Expose one cursor before any model dispatch, even across replanning.
+	send := emit
+	var started bool
+	emit = func(ev StreamEvent) {
+		if ev.Type == "run_started" {
+			if started {
+				return
+			}
+			started = true
+			ev.RunID = "send_" + op
+		}
+		send(ev)
+	}
 	deadline := time.Now().Add(a.Wall)
 	if exp := time.UnixMilli(a.Grant.ExpiresAt); exp.Before(deadline) {
 		deadline = exp
@@ -95,7 +114,7 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sid, model string, reg
 		prev = r.estimate.Input
 		pinned = r.history
 		limited, cancel := context.WithDeadline(ctx, deadline)
-		err = e.recoverBatch(limited, a, r, proto, deadline, hex.EncodeToString(nonce[:]), n, emit)
+		err = e.recoverBatch(limited, a, r, proto, deadline, op, n, emit)
 		cancel()
 		if err != nil {
 			return fmt.Errorf("自动归档停止：%w", err)

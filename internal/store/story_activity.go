@@ -127,6 +127,9 @@ func (s *Store) recoverStagedTurns(ctx context.Context) error {
 		return err
 	}
 	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `UPDATE catchup_cursors SET closed=1 WHERE closed=0`); err != nil {
+		return err
+	}
 	if err := recoverExternalEffects(ctx, tx); err != nil {
 		return err
 	}

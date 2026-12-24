@@ -228,6 +228,9 @@ func (s *Store) BeginTurnTransaction(ctx context.Context, sessionID, kind string
 		tx.RunID, sessionID, "", "", "begin", 1, "", now); err != nil {
 		return nil, err
 	}
+	if err := linkCatchupPlan(ctx, dbtx, sessionID, tx.RunID); err != nil {
+		return nil, err
+	}
 	if err := appendStoryStage(ctx, dbtx, sessionID, tx.RunID); err != nil {
 		return nil, err
 	}

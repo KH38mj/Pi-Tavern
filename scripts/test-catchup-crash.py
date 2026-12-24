@@ -283,6 +283,12 @@ def run_direct(binary, server):
                   len(records) == 2 and all(r.get("kind") == "batch" for r in records),
                   {"kinds": [r.get("kind") for r in records]})
 
+            op = c.query_rows(db_path, 'SELECT operation_id FROM catchup_cursors WHERE session_id=?', (sid,))[0]['operation_id']
+            receipt = 'turn/transactions?sessionId=' + sid + '&runId=send_' + op
+            progress = c.api(lab, receipt)['transactions'][0]
+            check('cursor_still_pending', progress.get('status') == 'staging' and progress.get('archived') == 1
+                  and progress.get('batches') == 2 and 'turnId' not in progress, {})
+            check('cursor_wrong_session_hidden', not c.api(lab, receipt.replace(sid, 'unrelated', 1))['transactions'], {})
             pre = snapshot(db_path, sid)
             chapters_pre = pre["chapters"]
             check("first_chapter_committed_before_kill",
@@ -306,6 +312,10 @@ def run_direct(binary, server):
             lab = CrashLab(binary, root)
             lab.start_desktop()
             records_before_restart = server.snapshot()
+            final = c.api(lab, receipt + '&after=' + str(progress['seq']))['transactions'][0]
+            check('cursor_closed_on_restart', final.get('status') == 'revoked' and final.get('archived') == 1
+                  and final.get('batches') == 2 and 'turnId' not in final, {})
+            check('cursor_no_duplicate', not c.api(lab, receipt + '&after=' + str(final['seq']))['transactions'], {})
             detail_restart = c.api(lab, "sessions/detail?id=" + sid)
             check("restart_opens_same_session",
                   detail_restart.get("session", {}).get("id") == sid

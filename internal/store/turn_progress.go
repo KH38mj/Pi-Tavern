@@ -4,18 +4,24 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 )
 
 // TurnProgress is a read-only watermark, not a second delivery of tool events.
 // Only a committed transaction with its matching story receipt proves a save.
 type TurnProgress struct {
-	RunID  string `json:"runId"`
-	Seq    int64  `json:"seq"`
-	Status string `json:"status"`
-	TurnID int64  `json:"turnId,omitempty"`
+	Batches  int64  `json:"batches,omitempty"`
+	Archived int64  `json:"archived,omitempty"`
+	RunID    string `json:"runId"`
+	Seq      int64  `json:"seq"`
+	Status   string `json:"status"`
+	TurnID   int64  `json:"turnId,omitempty"`
 }
 
 func (s *Store) TurnProgressAfter(ctx context.Context, sid, run string, after int64) ([]TurnProgress, error) {
+	if op, ok := strings.CutPrefix(run, "send_"); ok {
+		return s.catchupProgress(ctx, sid, run, op, after)
+	}
 	out := []TurnProgress{}
 	var p TurnProgress
 	err := s.db.QueryRowContext(ctx, `SELECT t.run_id,a.seq,
