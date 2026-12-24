@@ -59,7 +59,7 @@ func TestStoryActivityRecoveryAtomic(t *testing.T) {
 		}
 		assert("revoked", "interrupted", 1)
 		events := storyEvents(t, st, ctx, sid, tx.RunID)
-		if len(events) != 2 || events[1].Action != activity.ActionRevoke {
+		if len(events) != 4 || events[0].Action != activity.ActionStage || events[1].Action != activity.ActionAuthorize || events[2].Action != activity.ActionStart || events[3].Action != activity.ActionRevoke || events[1].CallID == "" || events[1].CallID != events[2].CallID {
 			t.Fatalf("recovery events: %+v", events)
 		}
 		if err = st.Close(); err != nil {

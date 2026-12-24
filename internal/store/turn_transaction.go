@@ -300,9 +300,15 @@ func (s *Store) AuthorizeTurnToolCall(ctx context.Context, tx *TurnTransaction, 
 		return ToolCallAuthorization{}, nil
 	}
 
-	var status, allowedJSON string
-	err := s.db.QueryRowContext(ctx, `SELECT status, allowed_tools_json FROM turn_transactions WHERE run_id=?`, tx.RunID).Scan(&status, &allowedJSON)
-	if err != nil || status != "staging" {
+	dbtx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return ToolCallAuthorization{}, err
+	}
+	defer func() { _ = dbtx.Rollback() }()
+	var dbSession, status, allowedJSON string
+	err = dbtx.QueryRowContext(ctx, `SELECT session_id,status,allowed_tools_json FROM turn_transactions WHERE run_id=?`, tx.RunID).Scan(&dbSession, &status, &allowedJSON)
+	if err != nil || dbSession != tx.SessionID || status != "staging" {
+		_ = dbtx.Rollback()
 		return deny(ErrTurnRevoked, "transaction not staging")
 	}
 	var allowed []string
@@ -310,27 +316,42 @@ func (s *Store) AuthorizeTurnToolCall(ctx context.Context, tx *TurnTransaction, 
 	allowedTx := *tx
 	allowedTx.AllowedTools = allowed
 	if !toolAllowed(&allowedTx, toolName) {
+		_ = dbtx.Rollback()
 		return deny(ErrToolNotAllowed, "tool not in allowed list")
 	}
 	var prevTool, prevHash, prevResult string
-	err = s.db.QueryRowContext(ctx, `SELECT tool_name,args_hash,result_json FROM turn_tool_calls WHERE run_id=? AND call_id=?`, tx.RunID, callID).Scan(&prevTool, &prevHash, &prevResult)
+	err = dbtx.QueryRowContext(ctx, `SELECT tool_name,args_hash,result_json FROM turn_tool_calls WHERE run_id=? AND call_id=?`, tx.RunID, callID).Scan(&prevTool, &prevHash, &prevResult)
 	if err == nil {
 		if prevTool != toolName || prevHash != hash {
+			_ = dbtx.Rollback()
 			return deny(ErrCallIDConflict, "different args for duplicate call id")
 		}
-		_ = s.recordTurnAudit(ctx, tx.SessionID, tx.RunID, callID, toolName, "tool_replayed", true, "same args duplicate call")
+		if err := insertTurnAuditTx(ctx, dbtx, tx.SessionID, tx.RunID, callID, toolName, "tool_replayed", true, "same args duplicate call", time.Now().UnixMilli()); err != nil {
+			return ToolCallAuthorization{}, err
+		}
+		if err := dbtx.Commit(); err != nil {
+			return ToolCallAuthorization{}, err
+		}
 		return ToolCallAuthorization{Replayed: true, Result: prevResult}, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return ToolCallAuthorization{}, err
 	}
 	now := time.Now().UnixMilli()
-	_, err = s.db.ExecContext(ctx, `INSERT INTO turn_tool_calls(run_id,call_id,tool_name,args_hash,args_json,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`,
+	_, err = dbtx.ExecContext(ctx, `INSERT INTO turn_tool_calls(run_id,call_id,tool_name,args_hash,args_json,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`,
 		tx.RunID, callID, toolName, hash, argsJSON, "running", now, now)
 	if err != nil {
 		return ToolCallAuthorization{}, err
 	}
-	_ = s.recordTurnAudit(ctx, tx.SessionID, tx.RunID, callID, toolName, "tool_allowed", true, "")
+	if err := appendToolAuthorizedTx(ctx, dbtx, tx.SessionID, tx.RunID, callID, toolName, argsJSON, hash, now); err != nil {
+		return ToolCallAuthorization{}, err
+	}
+	if err := insertTurnAuditTx(ctx, dbtx, tx.SessionID, tx.RunID, callID, toolName, "tool_allowed", true, "", now); err != nil {
+		return ToolCallAuthorization{}, err
+	}
+	if err := dbtx.Commit(); err != nil {
+		return ToolCallAuthorization{}, err
+	}
 	return ToolCallAuthorization{}, nil
 }
 
@@ -359,11 +380,52 @@ func (s *Store) CompleteTurnToolCall(ctx context.Context, tx *TurnTransaction, c
 		}
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE turn_tool_calls SET status=?, result_json=?, updated_at=? WHERE run_id=? AND call_id=?`, status, result, now, tx.RunID, callID)
-	if err == nil {
-		_ = s.recordTurnAudit(ctx, tx.SessionID, tx.RunID, callID, "", "tool_complete", true, status)
+	dbtx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
 	}
-	return err
+	defer func() { _ = dbtx.Rollback() }()
+	var dbSession, txStatus string
+	if err := dbtx.QueryRowContext(ctx, `SELECT session_id,status FROM turn_transactions WHERE run_id=?`, tx.RunID).Scan(&dbSession, &txStatus); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrTurnRevoked
+		}
+		return err
+	}
+	if dbSession != tx.SessionID || txStatus != "staging" {
+		return ErrTurnRevoked
+	}
+	var toolName, argsHash, argsJSON, callStatus string
+	var startedAt int64
+	err = dbtx.QueryRowContext(ctx, `SELECT tool_name,args_hash,args_json,status,created_at FROM turn_tool_calls WHERE run_id=? AND call_id=?`, tx.RunID, callID).Scan(&toolName, &argsHash, &argsJSON, &callStatus, &startedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w: tool call not found", ErrTurnTransaction)
+	}
+	if err != nil {
+		return err
+	}
+	if callStatus != "running" {
+		return fmt.Errorf("%w: tool call already %s", ErrTurnTransaction, callStatus)
+	}
+	if _, _, ok := toolTerminalActivity(status); !ok {
+		return fmt.Errorf("%w: unknown tool status %q", ErrTurnTransaction, status)
+	}
+	res, err := dbtx.ExecContext(ctx, `UPDATE turn_tool_calls SET status=?, result_json=?, updated_at=? WHERE run_id=? AND call_id=? AND status='running'`, status, result, now, tx.RunID, callID)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return fmt.Errorf("%w: tool call is no longer running", ErrTurnTransaction)
+	}
+	if err := appendToolTerminalTx(ctx, dbtx, tx.SessionID, tx.RunID, callID, toolName, argsJSON, argsHash, status, startedAt); err != nil {
+		return err
+	}
+	if err := insertTurnAuditTx(ctx, dbtx, tx.SessionID, tx.RunID, callID, "", "tool_complete", true, status, now); err != nil {
+		return err
+	}
+	return dbtx.Commit()
 }
 
 // StageTurnOperation records an intent (variable patch or memory mutation) to be applied at commit.
