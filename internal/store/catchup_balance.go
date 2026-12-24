@@ -1,0 +1,137 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+)
+
+// CatchupBalance is the read-only precheck before planning new catchup work.
+// It re-reads the stored grant and only reports the real remaining quota when
+// the supplied snapshot exactly matches the stored authorization, that
+// authorization is still active, and no batch is left pending. It never
+// writes, and ephemeral, cross-session, unknown, revoked, expired, changed, or
+// pending grants are denied with ErrCatchupDenied.
+func (s *Store) CatchupBalance(ctx context.Context, g CatchupGrant) (remainingCalls, remainingInput int, err error) {
+	g, err = normalizeCatchupGrant(g)
+	if err != nil {
+		return 0, 0, err
+	}
+	if IsEphemeralSession(g.SessionID) {
+		return 0, 0, catchupEphemeralDenied("balance")
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	row, found, err := getCatchupGrantRowTx(ctx, tx, g.ID)
+	if err != nil {
+		return 0, 0, err
+	}
+	deny := func(reason string) error {
+		return fmt.Errorf("%w: %s", ErrCatchupDenied, reason)
+	}
+	switch {
+	case !found:
+		return 0, 0, deny("unknown grant")
+	case row.SessionID != g.SessionID:
+		return 0, 0, deny("grant belongs to another session")
+	case row.CatchupGrant != g:
+		return 0, 0, deny("grant snapshot changed")
+	case row.Revoked != 0:
+		return 0, 0, deny("grant revoked")
+	case time.Now().UnixMilli() >= row.ExpiresAt:
+		return 0, 0, deny("grant expired")
+	}
+	var pending int
+	err = tx.QueryRowContext(ctx, `SELECT 1 FROM catchup_charges ch JOIN usage_attempts ua
+		ON ua.session_id = ch.session_id AND ua.run_id = ch.run_id AND ua.attempt = 1
+		WHERE ch.grant_id = ? AND ua.status = 'pending' LIMIT 1`, g.ID).Scan(&pending)
+	if err == nil {
+		return 0, 0, deny("unresolved pending batch")
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return 0, 0, err
+	}
+	return row.Calls - row.CallsUsed, row.TotalInput - row.InputUsed, nil
+}
+
+// checkCatchupCommitTx is the commit-time recheck for a reserved catchup batch
+// inside the caller's transaction. It requires the grant to still be active
+// and bound to the charge's session, scope and epoch, the reserved charge row
+// to match every identity and quota field exactly, and the charge's rollup
+// usage attempt (attempt=1) to be terminal success. Exhausted quota counters
+// are not a blocker so the batch that consumes the last call can commit. It
+// never writes; failures return ErrCatchupDenied.
+func checkCatchupCommitTx(ctx context.Context, tx *sql.Tx, c CatchupCharge) error {
+	c, err := normalizeCatchupCharge(c)
+	if err != nil {
+		return err
+	}
+	if IsEphemeralSession(c.SessionID) {
+		return catchupEphemeralDenied("commit")
+	}
+	deny := func(reason string) error {
+		return fmt.Errorf("%w: %s", ErrCatchupDenied, reason)
+	}
+	row, found, err := getCatchupGrantRowTx(ctx, tx, c.GrantID)
+	if err != nil {
+		return err
+	}
+	switch {
+	case !found:
+		return deny("unknown grant")
+	case row.SessionID != c.SessionID:
+		return deny("grant belongs to another session")
+	case row.Revoked != 0:
+		return deny("grant revoked")
+	case time.Now().UnixMilli() >= row.ExpiresAt:
+		return deny("grant expired")
+	case row.Epoch != c.Epoch:
+		return deny("grant epoch changed")
+	case row.Scope != c.Scope:
+		return deny("scope fingerprint changed")
+	}
+	var (
+		grantID, scope, runID string
+		epoch                 int64
+		tier, input, output   int
+	)
+	err = tx.QueryRowContext(ctx, `
+		SELECT grant_id, scope, epoch, run_id, tier, input_tokens, output_tokens
+		FROM catchup_charges WHERE session_id = ? AND operation_id = ? AND batch_no = ?
+	`, c.SessionID, c.OperationID, c.BatchNo).Scan(&grantID, &scope, &epoch, &runID, &tier, &input, &output)
+	if errors.Is(err, sql.ErrNoRows) {
+		return deny("reserved charge not found")
+	}
+	if err != nil {
+		return err
+	}
+	if grantID != c.GrantID || scope != c.Scope || epoch != c.Epoch || runID != c.RunID ||
+		tier != c.Tier || input != c.Input || output != c.Output {
+		return deny("reserved charge mismatch")
+	}
+	var (
+		attempt int
+		purpose string
+		status  string
+	)
+	err = tx.QueryRowContext(ctx, `
+		SELECT attempt, purpose, status FROM usage_attempts
+		WHERE session_id = ? AND run_id = ? AND attempt = 1
+	`, c.SessionID, c.RunID).Scan(&attempt, &purpose, &status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return deny("rollup usage attempt not found")
+	}
+	if err != nil {
+		return err
+	}
+	if attempt != 1 || purpose != "rollup" || status != "success" {
+		return deny("rollup usage attempt not successful")
+	}
+	return nil
+}
