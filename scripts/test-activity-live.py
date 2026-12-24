@@ -138,6 +138,10 @@ class ActivityHandler(http.server.BaseHTTPRequestHandler):
         if failure_turn and has_tool_result:
             return self.reply_json(400, {"error": {"message": "synthetic activity tool continuation failure",
                                                    "type": "invalid_request_error"}})
+        if "PTACTCHANGE" in combined:
+            if has_tool_result:
+                return self.reply_sse_content("PTACTCHANGE")
+            return self.reply_sse_tool("call_change", "update_vars", json.dumps({"patch": {"hp": 82}}))
         if "PTACTOK" in combined:
             if has_tool_result:
                 return self.reply_sse_content(ROOT_MARKER + " PTACTOK")

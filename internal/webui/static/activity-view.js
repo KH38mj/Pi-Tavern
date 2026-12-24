@@ -89,6 +89,7 @@ function normalizeActivity(raw) {
     runId,
     story: STORY_KEYS.has(src.story) ? src.story : '',
     turnId: toCount(src.turnId),
+    ...(src.story === 'committed' && toCount(src.varEventId) ? { varEventId: src.varEventId } : {}),
     candidateId: toText(src.candidateId),
     startedAt: toTimestamp(src.startedAt),
     endedAt: toTimestamp(src.endedAt),

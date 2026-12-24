@@ -191,8 +191,16 @@ func (s *Store) CommitTurnTransaction(ctx context.Context, tx *TurnTransaction, 
 			reason = "turn commit"
 		}
 		patch := BuildVariablePatch(curVars, finalVars)
-		if _, err := sqlTx.ExecContext(ctx, `INSERT INTO session_var_events(session_id,turn_id,source,reason,patch_json,before_json,after_json,created_at) VALUES(?,?,?,?,?,?,?,?)`,
-			tx.SessionID, saved.ID, source, reason, patch, curVars, finalVars, now); err != nil {
+		res, err := sqlTx.ExecContext(ctx, `INSERT INTO session_var_events(session_id,turn_id,source,reason,patch_json,before_json,after_json,created_at) VALUES(?,?,?,?,?,?,?,?)`,
+			tx.SessionID, saved.ID, source, reason, patch, curVars, finalVars, now)
+		if err != nil {
+			return nil, err
+		}
+		eventID, err := res.LastInsertId()
+		if err != nil {
+			return nil, err
+		}
+		if err := recordActivityVarLinkTx(ctx, sqlTx, eventID, tx.SessionID, tx.RunID, saved.ID, now); err != nil {
 			return nil, err
 		}
 	}

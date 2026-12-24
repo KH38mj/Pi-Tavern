@@ -1724,6 +1724,13 @@
       "mutating": false,
       "params": [
         {
+          "name": "runId",
+          "in": "query",
+          "type": "string",
+          "required": false,
+          "description": "仅返回本局关联的已提交变量事件 id、turnId、changes（path、before/after 为 JSON 文本，缺值省略），忽略 limit；无匹配返回空数组"
+        },
+        {
           "name": "sessionId",
           "in": "query",
           "type": "string",
@@ -1750,6 +1757,11 @@
           "status": 400,
           "error": "missing sessionId",
           "when": "缺少 sessionId"
+        },
+        {
+          "status": 500,
+          "error": "variable changes unavailable",
+          "when": "按 runId 读取失败"
         },
         {
           "status": 500,
@@ -2197,7 +2209,7 @@
         }
       ],
       "sideEffects": [
-        "只读；无痕/草稿两数组均为空。attempts 最近 100 次请求，未知金额、计数为 null；recalls 只有记忆编号和固定匹配类别。activity 最近 100 个剧情运行，每个最多 100 个本地工具、可选的 externalPending/externalReturned/externalUnknown 外部操作计数，按 runId 关联，不重复计费，不含工具参数、结果或调用 ID。"
+        "只读；无痕/草稿两数组均为空。attempts 最近 100 次请求，未知金额、计数为 null；recalls 只有记忆编号和固定匹配类别。activity 最近 100 个剧情运行，每个最多 100 个本地工具、已提交时可选 varEventId 变量事件引用、可选的 externalPending/externalReturned/externalUnknown 外部操作计数，按 runId 关联，不重复计费，不含工具参数、结果或调用 ID。"
       ]
     },
     {

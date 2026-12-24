@@ -1385,6 +1385,15 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 				limit = parsed
 			}
 		}
+		if r.URL.Query().Has("runId") {
+			changes, err := st.CommittedVariableChanges(r.Context(), sessionID, r.URL.Query().Get("runId"))
+			if err != nil {
+				writeJSON(w, 500, map[string]any{"error": "variable changes unavailable"})
+				return
+			}
+			writeJSON(w, 200, map[string]any{"events": changes})
+			return
+		}
 		events, err := st.ListVariableEvents(r.Context(), sessionID, limit)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})

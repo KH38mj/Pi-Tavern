@@ -2440,6 +2440,24 @@ import {
       );
       if (act.startedAt) head.append(node('span', 'mem-activity-time', new Date(act.startedAt).toLocaleString()));
       box.append(head);
+      if (act.varEventId) {
+        const session = active;
+        const change = node('details', 'mem-activity-change');
+        const content = node('pre', 'vars-ledger-patch');
+        change.append(node('summary', '', '查看本次提交的变量变化'), content);
+        change.addEventListener('toggle', async () => {
+          if (!change.open || active !== session || !change.isConnected) return;
+          content.textContent = '正在读取变量账本…';
+          try {
+            const result = await api(`sessions/vars/events?sessionId=${encodeURIComponent(session.id)}&runId=${encodeURIComponent(act.runId)}`);
+            if (active !== session || !change.isConnected) return;
+            const event = result.events?.find(e => e.id === act.varEventId && e.turnId === act.turnId);
+            content.textContent = event ? event.changes.map(c =>
+              `${c.path}：${c.before ?? '未设置'} → ${c.after ?? '已删除'}`).join('\n') || '变量值未变化' : '找不到对应的变量记录';
+          } catch { content.textContent = '读取失败，请收起后重试'; }
+        });
+        box.append(change);
+      }
       if (act.externalPending || act.externalReturned || act.externalUnknown) {
         const counts = [`已返回 ${act.externalReturned || 0}`, `等待回执 ${act.externalPending || 0}`, `结果未知 ${act.externalUnknown || 0}`];
         box.append(node('div', 'mem-activity-truncated', `外部操作：${counts.join(' · ')}。剧情回滚不会撤销外部操作，结果未知时不会自动重试。`));

@@ -38,6 +38,7 @@ type RunActivity struct {
 	RunID            string            `json:"runId"`
 	Story            string            `json:"story"`
 	TurnID           int64             `json:"turnId"`
+	VarEventID       int64             `json:"varEventId,omitempty"`
 	CandidateID      string            `json:"candidateId"`
 	StartedAt        int64             `json:"startedAt"`
 	EndedAt          int64             `json:"endedAt"`
@@ -130,6 +131,9 @@ func (s *Store) ListRunActivity(ctx context.Context, sid string) ([]RunActivity,
 func (s *Store) loadRunActivity(ctx context.Context, sid, runID string) (RunActivity, error) {
 	item := RunActivity{RunID: runID, Story: "staging", Tools: make([]RunActivityTool, 0)}
 	if err := s.loadRunActivityStory(ctx, sid, runID, &item); err != nil {
+		return RunActivity{}, err
+	}
+	if err := s.loadRunActivityVarEvent(ctx, sid, runID, &item); err != nil {
 		return RunActivity{}, err
 	}
 	if err := s.loadRunActivityTools(ctx, sid, runID, &item); err != nil {
