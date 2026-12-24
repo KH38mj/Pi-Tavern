@@ -797,7 +797,7 @@ func (ec *EvalContext) Eval(content string) string {
 					if (canon !== chosenCanon) return { active: true, valid: false };
 				}
 				const readOpts = {};
-				if (chosen !== undefined) readOpts.message_id = chosen;
+				if (chosen !== undefined) readOpts.message_id = chosenCanon === 'latest' ? chosenCanon : chosen;
 				return { active: true, valid: true, readOpts: readOpts };
 			}
 			function resolveMessageIndex(opts) {

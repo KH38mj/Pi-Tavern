@@ -27,8 +27,8 @@ func TestEJSMessagePageSelectorsUseCallback(t *testing.T) {
 			return p, ok
 		},
 	}
-	out := ec.Eval(`<%= getMessageVar('stat_data.主角.弹药', 30) %>|<%= getvar('stat_data.主角.弹药', {scope:'message'}) %>|<%= getvar('stat_data.主角.弹药', {type:'message', message_id: 0}) %>|<%= getvar('stat_data.主角.弹药', {scope:'message', message_id: -1}) %>|<%= getvar('stat_data.主角.弹药', {scope:'message', message_id: 'latest'}) %>|<%= getvar('stat_data.主角.弹药', {scope:'message', message_id: '1'}) %>|<%= getVariables({scope:'message', message_id: 0}).meta.tag %>|<%= getVariables({type:'message', message_id: -1}).meta.tag %>|<%= String(getVariables() === variables) %>`)
-	want := "11|11|10|12|11|11|p0|p2|true"
+	out := ec.Eval(`<%= getMessageVar('stat_data.主角.弹药', 30) %>|<%= getvar('stat_data.主角.弹药', {scope:'message'}) %>|<%= getvar('stat_data.主角.弹药', {type:'message', message_id: 0}) %>|<%= getvar('stat_data.主角.弹药', {scope:'message', message_id: -1}) %>|<%= getvar('stat_data.主角.弹药', {scope:'message', message_id: 'latest'}) %>|<%= getvar('stat_data.主角.弹药', {scope:'message', message_id: '1'}) %>|<%= getVariables({scope:'message', message_id: 0}).meta.tag %>|<%= getVariables({type:'message', message_id: -1}).meta.tag %>|<%= String(getVariables() === variables) %>|<%= getVariables({scope:'message',messageId:' latest '}).meta.tag %>|<%= getvar('meta.tag',{message_id:' latest ',messageId:'latest'}) %>`)
+	want := "11|11|10|12|11|11|p0|p2|true|p1|p1"
 	if out != want {
 		t.Fatalf("unexpected message page reads: got %q want %q", out, want)
 	}
