@@ -340,3 +340,23 @@ func TestActivityBoundedReadRollbackAndTriggers(t *testing.T) {
 }
 
 func itoaActivity(i int) string { return strconv.Itoa(i) }
+
+func TestActivityOpaqueLegacySessionKeys(t *testing.T) {
+	st, ctx := newActivityStore(t)
+	refs := map[string]bool{}
+	for i, sid := range []string{"s_合成/旧档", "s_合成/旧档2", "sidref:legacy"} {
+		createActivitySession(t, ctx, st, sid)
+		ev := actAuthorize(sid, "run_legacy_"+strconv.Itoa(i), "legacy_op", "call")
+		ev.Seq = 1
+		appendActivity(t, ctx, st, ev)
+		appendActivity(t, ctx, st, ev)
+		out, err := st.ListActivity(ctx, sid, ev.RunID, 0, 10)
+		if err != nil || len(out) != 1 || out[0].SessionID == sid || refs[out[0].SessionID] || out[0].Validate() != nil {
+			t.Fatalf("legacy event projection %d: %v", i, err)
+		}
+		refs[out[0].SessionID] = true
+		if other, err := st.ListActivity(ctx, out[0].SessionID, ev.RunID, 0, 1); err != nil || len(other) != 0 {
+			t.Fatal("a projection is not the database key")
+		}
+	}
+}

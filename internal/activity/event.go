@@ -4,9 +4,11 @@
 package activity
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 )
 
 // Stable rejection classes. Callers classify failures with errors.Is; wrapped
@@ -172,6 +174,16 @@ var actionResults = map[Action]map[ResultClass]bool{
 }
 
 var tokenPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]+$`)
+
+// SessionRef keeps existing host tokens stable, but projects legacy keys
+// (including user-defined names) to the same opaque form on write and replay.
+// Reserve the prefix so a literal old key cannot alias another projection.
+func SessionRef(key string) string {
+	if key == "" || (!strings.HasPrefix(key, "sidref:") && checkToken("sessionId", key, 128, true) == nil) {
+		return key
+	}
+	return fmt.Sprintf("sidref:%x", sha256.Sum256([]byte(key)))
+}
 
 func checkToken(field, value string, max int, required bool) error {
 	if value == "" {

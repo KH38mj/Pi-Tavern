@@ -128,7 +128,10 @@ func appendActivityTx(ctx context.Context, tx *sql.Tx, e activity.Event) error {
 	if e.Seq == 0 {
 		e.Seq = lastSeq + 1
 	}
-	if err := e.Validate(); err != nil {
+	// SQL retains the exact session key for ownership, idempotence and deletion.
+	projected := e
+	projected.SessionID = activity.SessionRef(e.SessionID)
+	if err := projected.Validate(); err != nil {
 		return err
 	}
 	var exists int
@@ -288,6 +291,7 @@ func (s *Store) ListActivity(ctx context.Context, sessionID, runID string, after
 		if err != nil {
 			return nil, err
 		}
+		ev.SessionID = activity.SessionRef(ev.SessionID)
 		out = append(out, ev)
 	}
 	return out, rows.Err()
