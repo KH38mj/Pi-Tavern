@@ -82,10 +82,12 @@ function watchPanelText(meta) {
 const normalizeMessagePage = page => {
   if (!page || typeof page !== 'object' || Array.isArray(page)) return null;
   if (page.turnId === undefined || page.turnId === null || page.turnId === '') return null;
-  const slot = Number(page.slot), revision = Number(page.revision);
-  if (!Number.isInteger(slot) || slot < 0 || !Number.isInteger(revision) || revision < 0) return null;
+  const slot = page.slot, revision = page.revision;
+  if (typeof slot !== 'number' || !Number.isInteger(slot) || slot < 0) return null;
+  if (typeof revision !== 'number' || !Number.isInteger(revision) || revision < 0) return null;
+  if (page.value !== undefined && page.value !== null && (typeof page.value !== 'object' || Array.isArray(page.value))) return null;
   const origin = typeof page.origin === 'string' ? page.origin : 'missing';
-  const value = page.value && typeof page.value === 'object' && !Array.isArray(page.value) ? page.value : {};
+  const value = page.value || {};
   return { turnId: page.turnId, slot, revision, origin, value };
 };
 export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => {
@@ -132,7 +134,7 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
       window.__ptLore=cfg.worldbookEntries;
       window.__ptScriptId=cfg.scriptId;
       window.__ptButtons=cfg.buttons;
-      const pageState=cfg.messagePage?{turnId:cfg.messagePage.turnId,slot:cfg.messagePage.slot,revision:cfg.messagePage.revision,origin:cfg.messagePage.origin,value:structuredClone(cfg.messagePage.value??{})}:null;
+      let pageState=cfg.messagePage?{turnId:cfg.messagePage.turnId,slot:cfg.messagePage.slot,revision:cfg.messagePage.revision,origin:cfg.messagePage.origin,value:structuredClone(cfg.messagePage.value??{})}:null;
       const pageValueCopy=()=>structuredClone(pageState?.value??{});
       let reqSeq=0;
       const pending=new Map();
@@ -232,16 +234,9 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
       // A turn's root may be its only committed snapshot on older saves.
       const swipeVars=(st,selected,index)=>parseSnapshotVars(st.swipes?.[index]?.postVarsJson)
         ?? (index===selected?parseSnapshotVars(st.postVarsJson):null) ?? {};
-      const snapshotVarsAt=(idx,option)=>{
-        const st=parseTurnState(window.__ptTurns[idx]);
-        const selected=messageSwipeIndex(st,st.swipes||[]);
-        const requested=option?.swipe_id??option?.swipe_index??selected;
-        if(!Number.isInteger(requested)||requested<0||requested>=Math.max(1,st.swipes?.length||0)
-          ||(option?.swipe_index!=null&&option.swipe_index!==requested))throw invalidVarScopeError();
-        return swipeVars(st,selected,requested);
-      };
       const resolveMessageTarget=(option)=>{
-        const total=window.__ptTurns.length;
+        const list=Array.isArray(window.__ptTurns)?window.__ptTurns:[];
+        const total=list.length;
         const rawId=option?.message_id;
         const requested=rawId===undefined||rawId==='latest'?-1:rawId;
         const numeric=typeof requested==='string'&&/^-?\\d+$/.test(requested.trim())?Number(requested.trim()):requested;
@@ -251,35 +246,26 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         let index;
         if(rawId===undefined||rawId==='latest'){
           index=-1;
-          for(let i=total-1;i>=0;i--){if(window.__ptTurns[i]?.role!=='system'){index=i;break}}
+          for(let i=total-1;i>=0;i--){if(list[i]?.role!=='system'){index=i;break}}
         }else index=numeric<0?total+numeric:numeric;
-        const turn=index<0?null:window.__ptTurns[index];
+        const turn=index<0?null:list[index];
         const st=turn?parseTurnState(turn):{};
         const selected=messageSwipeIndex(st,st.swipes||[]);
-        const slot=option?.swipe_id??option?.swipe_index??selected;
+        const bySwipeId=option?.swipe_id, bySwipeIndex=option?.swipe_index;
+        if(bySwipeId!=null&&bySwipeIndex!=null&&bySwipeId!==bySwipeIndex)throw invalidVarScopeError();
+        const slot=bySwipeId??bySwipeIndex??selected;
         const swipeCount=Math.max(1,st.swipes?.length||0);
-        if(!Number.isInteger(slot)||slot<0||slot>=swipeCount||(option?.swipe_index!=null&&option.swipe_index!==slot))throw invalidVarScopeError();
+        if(!Number.isInteger(slot)||slot<0||slot>=swipeCount)throw invalidVarScopeError();
         return {index,slot};
       };
       const isFrozenPage=(turn,slot)=>!!pageState&&turn!=null&&String(turn.id)===String(pageState.turnId)&&slot===pageState.slot;
       const snapshotVarsForMessage=(option)=>{
-        if(pageState){
-          const target=resolveMessageTarget(option);
-          if(target.index>=0&&isFrozenPage(window.__ptTurns[target.index],target.slot))return pageValueCopy();
-        }
-        const total=window.__ptTurns.length;
-        const rawId=option?.message_id;
-        const requested=rawId===undefined||rawId==='latest'?-1:rawId;
-        const numeric=typeof requested==='string'&&/^-?\\d+$/.test(requested.trim())?Number(requested.trim()):requested;
-        if(total<=0||!Number.isInteger(numeric)||numeric< -total||numeric>=total){
-          throw Error('提供的消息楼层号 '+JSON.stringify(rawId)+' 超出了范围 ['+(-total)+', '+total+')');
-        }
-        if(rawId===undefined||rawId==='latest'){
-          const list=Array.isArray(window.__ptTurns)?window.__ptTurns:[];
-          for(let i=list.length-1;i>=0;i--){if(list[i]?.role!=='system')return snapshotVarsAt(i,option)}
-          return{};
-        }
-        return snapshotVarsAt(numeric<0?total+numeric:numeric,option);
+        const target=resolveMessageTarget(option);
+        if(target.index<0)return{};
+        const turn=window.__ptTurns[target.index];
+        if(pageState&&isFrozenPage(turn,target.slot))return pageValueCopy();
+        const st=parseTurnState(turn);
+        return swipeVars(st,messageSwipeIndex(st,st.swipes||[]),target.slot);
       };
       const messageWriteError=()=>new Error('消息和候选的历史变量只读，不能直接修改剧情快照。');
       const invalidVarScopeError=()=>new Error('变量作用域或候选索引无效或不支持。');
@@ -303,6 +289,11 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
       };
       const rejectMessageWrite=(option)=>{if(resolveVarScope(option)==='message')throw messageWriteError()};
       const messageWriteInvalid=()=>new Error('消息变量必须是完整且可序列化的普通 JSON 对象。');
+      const normalizePageRefresh=(value)=>{
+        if(value===undefined||value===null)return 'affected';
+        if(value==='none'||value==='affected'||value==='all')return value;
+        throw invalidVarScopeError();
+      };
       const clonePlainJson=(input)=>{
         const seen=new Set();
         const walk=(value,depth)=>{
@@ -353,6 +344,7 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
       };
       const captureMessageWriteContext=(option,kind)=>{
         if(!pageState)throw messageWriteError();
+        const refresh=normalizePageRefresh(option?.refresh);
         const target=resolveMessageTarget(option);
         const active=activeFrozenTarget();
         if(!active||target.index!==active.index||target.slot!==pageState.slot||String(active.turn.id)!==String(pageState.turnId))throw new Error('只能写入当前选中的非系统末页，目标不匹配或旧页不可写。');
@@ -364,7 +356,7 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
           if(option?.initialize===true)throw new Error('已存消息页不能重复初始化。');
           action='message.replace';
         }
-        return {turnId:pageState.turnId,slot:pageState.slot,revision:pageState.revision,action};
+        return {turnId:pageState.turnId,slot:pageState.slot,revision:pageState.revision,action,refresh};
       };
       const sendMessageWrite=(ctx,value)=>{
         let cloned;
@@ -373,14 +365,15 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         const active=activeFrozenTarget();
         if(!active||String(active.turn.id)!==String(ctx.turnId)||ctx.slot!==pageState.slot)return Promise.reject(new Error('消息页已切换或失效，写入已取消。'));
         return askParent({type:'pi-tavern-page-write',documentId:cfg.messageDocument,turnId:ctx.turnId,slot:ctx.slot,baseRevision:ctx.revision,action:ctx.action,valueJSON:JSON.stringify(cloned)}).then(res=>{
-          const current=activeFrozenTarget();
           if(!res||res.ok!==true||res.revision!==ctx.revision+1||!res.operationId)throw new Error('消息页写入未获宿主确认。');
+          const current=activeFrozenTarget();
           if(!pageState||pageState.revision!==ctx.revision||!current||String(current.turn.id)!==String(ctx.turnId)||ctx.slot!==pageState.slot)throw new Error('消息页已切换，迟到的写入结果已丢弃。');
           pageState.revision=Number(res.revision);
           pageState.origin='stored';
           pageState.value=structuredClone(cloned);
-          const payload={turnId:ctx.turnId,slot:ctx.slot,revision:pageState.revision,operationId:res.operationId,action:ctx.action};
+          const payload={turnId:ctx.turnId,slot:ctx.slot,revision:pageState.revision,operationId:res.operationId,action:ctx.action,refresh:ctx.refresh};
           for(const fn of [...(listeners.get('message_state_committed')||[])]){try{fn(payload)}catch(err){console.error(err)}}
+          try{__ptNativeParent.postMessage({type:'pi-tavern-page-refresh',documentId:cfg.messageDocument,operationId:res.operationId,refresh:ctx.refresh,turnId:ctx.turnId},'*')}catch{}
           return pageValueCopy();
         });
       };
@@ -812,7 +805,10 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
           window.__ptVars=panelVars(d.vars);
           committedVars=structuredClone(window.__ptVars);
           if(Number.isFinite(d.msgCount))window.__ptMsgCount=d.msgCount;
-          if(Array.isArray(d.turns))window.__ptTurns=d.turns;
+          if(Array.isArray(d.turns)){
+            window.__ptTurns=d.turns;
+            if(pageState&&!activeFrozenTarget())pageState=null;
+          }
           const emitLocal=(ev,...args)=>{for(const fn of [...(listeners.get(ev)||[])]){try{fn(...args)}catch(err){console.error(err)}}};
           if(!varsEqual(prev,committedVars)){
             emitLocal('mag_variable_update_ended',window.__ptVars,prev);
