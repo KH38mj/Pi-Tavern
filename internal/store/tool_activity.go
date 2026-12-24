@@ -154,3 +154,32 @@ func interruptLocalToolsTx(ctx context.Context, tx *sql.Tx, sid, run string, res
 	}
 	return nil
 }
+
+// Record only known local denials. Bind the call identity without persisting
+// its arguments; retrying a denial must never look like a successful replay.
+func recordLocalDenialTx(ctx context.Context, dbtx *sql.Tx, tx *TurnTransaction, callID, tool, args, hash string) error {
+	now := time.Now().UnixMilli()
+	res, err := dbtx.ExecContext(ctx, `INSERT INTO turn_tool_calls(run_id,call_id,tool_name,args_hash,status,created_at,updated_at) VALUES(?,?,?,?,'denied',?,?) ON CONFLICT(run_id,call_id) DO NOTHING`, tx.RunID, callID, tool, hash, now, now)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		var same bool
+		if err := dbtx.QueryRowContext(ctx, `SELECT status='denied' AND tool_name=? AND args_hash=? FROM turn_tool_calls WHERE run_id=? AND call_id=?`, tool, hash, tx.RunID, callID).Scan(&same); err != nil {
+			return err
+		}
+		if !same {
+			return ErrCallIDConflict
+		}
+	} else {
+		ev := newToolActivityEvent(tx.SessionID, tx.RunID, callID, tool, args, hash, activity.ActionDeny, activity.ResultDenied, now, now)
+		if err := appendActivityTx(ctx, dbtx, ev); err != nil {
+			return err
+		}
+	}
+	return insertTurnAuditTx(ctx, dbtx, tx.SessionID, tx.RunID, callID, tool, "tool_denied", false, "tool not in allowed list", now)
+}

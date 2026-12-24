@@ -311,3 +311,33 @@ func TestRunActivityOrdersRecentStageRunsAndLimitsPerRunTools(t *testing.T) {
 		}
 	}
 }
+
+func TestRunActivityDeniedLocalCallIsTerminal(t *testing.T) {
+	st, ctx := newActivityStore(t)
+	createActivitySession(t, ctx, st, "deny_local")
+	tx, err := st.BeginTurnTransaction(ctx, "deny_local", "send", []string{"card_lore"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := st.AuthorizeTurnToolCall(ctx, tx, "secret-call", "memory_store", `{"action":"search","query":"secret-query"}`); !errors.Is(err, ErrToolNotAllowed) {
+			t.Fatalf("not rejected: %v", err)
+		}
+	}
+	if _, err := st.AuthorizeTurnToolCall(ctx, tx, "secret-call", "card_lore", `{}`); !errors.Is(err, ErrCallIDConflict) {
+		t.Fatalf("denied ID reused: %v", err)
+	}
+	if err := st.RevokeTurnTransaction(ctx, tx.RunID, "test"); err != nil {
+		t.Fatal(err)
+	}
+	items := mustListRunActivity(t, ctx, st, "deny_local")
+	if len(items) != 1 || len(items[0].Tools) != 1 || items[0].Tools[0].Status != "denied" || items[0].Tools[0].Permission != "read" {
+		t.Fatalf("bad denial %+v", items)
+	}
+	requireNoSentinels(t, runActivityJSON(t, items), "secret-")
+	var body string
+	if err := st.db.QueryRow(`SELECT args_json FROM turn_tool_calls WHERE run_id=?`, tx.RunID).Scan(&body); err != nil || body != "" {
+		t.Fatal("denied payload retained or missing")
+	}
+	mustReplay(t, toolEvents(t, ctx, st, tx.SessionID, tx.RunID))
+}

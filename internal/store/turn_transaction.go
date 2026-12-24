@@ -318,13 +318,22 @@ func (s *Store) AuthorizeTurnToolCall(ctx context.Context, tx *TurnTransaction, 
 	allowedTx := *tx
 	allowedTx.AllowedTools = allowed
 	if !toolAllowed(&allowedTx, toolName) {
+		if _, local := runActivityToolKinds[toolName]; local {
+			if err := recordLocalDenialTx(ctx, dbtx, tx, callID, toolName, argsJSON, hash); err != nil {
+				return ToolCallAuthorization{}, err
+			}
+			if err := dbtx.Commit(); err != nil {
+				return ToolCallAuthorization{}, err
+			}
+			return ToolCallAuthorization{}, ErrToolNotAllowed
+		}
 		_ = dbtx.Rollback()
 		return deny(ErrToolNotAllowed, "tool not in allowed list")
 	}
-	var prevTool, prevHash, prevResult string
-	err = dbtx.QueryRowContext(ctx, `SELECT tool_name,args_hash,result_json FROM turn_tool_calls WHERE run_id=? AND call_id=?`, tx.RunID, callID).Scan(&prevTool, &prevHash, &prevResult)
+	var prevTool, prevHash, prevResult, prevStatus string
+	err = dbtx.QueryRowContext(ctx, `SELECT tool_name,args_hash,result_json,status FROM turn_tool_calls WHERE run_id=? AND call_id=?`, tx.RunID, callID).Scan(&prevTool, &prevHash, &prevResult, &prevStatus)
 	if err == nil {
-		if prevTool != toolName || prevHash != hash {
+		if prevStatus == "denied" || prevTool != toolName || prevHash != hash {
 			_ = dbtx.Rollback()
 			return deny(ErrCallIDConflict, "different args for duplicate call id")
 		}
