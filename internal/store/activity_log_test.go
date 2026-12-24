@@ -18,9 +18,6 @@ func newActivityStore(t *testing.T) (*Store, context.Context) {
 		t.Fatalf("Open: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	if _, err := st.db.Exec(activitySchema); err != nil {
-		t.Fatalf("install activitySchema: %v", err)
-	}
 	return st, ctx
 }
 

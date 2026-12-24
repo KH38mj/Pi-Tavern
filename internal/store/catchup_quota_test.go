@@ -23,11 +23,6 @@ func openCatchupQuotaAt(t *testing.T, dbPath string) *Store {
 		t.Fatalf("Open: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	for _, schema := range []string{usageSchema, catchupQuotaSchema} {
-		if _, err := st.db.Exec(schema); err != nil {
-			t.Fatalf("install schema: %v", err)
-		}
-	}
 	return st
 }
 
@@ -83,7 +78,7 @@ func TestCatchupQuotaReserveChargesAndTracksPendingUsage(t *testing.T) {
 	}
 	var purpose, protocol, status string
 	var input int64
-	if err := st.db.QueryRow(`SELECT purpose, protocol, status, input_tokens FROM usage_attempts WHERE session_id=? AND run_id=? AND attempt=1`,
+	if err := st.db.QueryRow(`SELECT purpose, protocol, status, estimate_tokens FROM usage_attempts WHERE input_tokens IS NULL AND output_tokens IS NULL AND cost_usd IS NULL AND session_id=? AND run_id=? AND attempt=1`,
 		g.SessionID, c1.RunID).Scan(&purpose, &protocol, &status, &input); err != nil {
 		t.Fatalf("usage attempt lookup: %v", err)
 	}

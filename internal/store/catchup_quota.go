@@ -8,8 +8,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/pi-tavern/pi-tavern/internal/meter"
 )
 
 // ErrCatchupDenied reports a rejected catchup grant or quota reservation. No
@@ -319,10 +317,9 @@ func (s *Store) ReserveCatchup(ctx context.Context, c CatchupCharge) error {
 	`, c.SessionID, c.OperationID, c.BatchNo, c.GrantID, c.Scope, c.Epoch, c.RunID, c.Tier, c.Input, c.Output, now); err != nil {
 		return err
 	}
-	input := int64(c.Input)
 	attempt, err := normalizeUsageAttempt(c.SessionID, UsageAttempt{
 		RunID: c.RunID, Attempt: 1, Purpose: "rollup", Protocol: c.Protocol, Status: "pending",
-		Usage: meter.Usage{Input: &input}, CreatedAt: now,
+		Estimate: c.Input, CreatedAt: now,
 	})
 	if err != nil {
 		return err

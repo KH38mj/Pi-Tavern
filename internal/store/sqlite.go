@@ -304,7 +304,7 @@ func (s *Store) migrate() error {
 	if _, err := s.db.Exec(revisionSchema); err != nil {
 		return err
 	}
-	if _, err := s.db.Exec(usageSchema); err != nil {
+	if _, err := s.db.Exec(usageSchema + catchupQuotaSchema + activitySchema); err != nil {
 		return err
 	}
 	if err := s.installChapterOrigins(); err != nil {
