@@ -1170,7 +1170,16 @@ import {
     const messageAccess = setupMessageAccess({
       current: () => ({ sessionId: active?.id, generation, sourceVersion: scriptSourceVersion,
         turnId: bridgeTurns().findLast(t => t.role !== 'system')?.id, sending }),
-      mount: mountScriptHost, notice: showToast
+      mount: mountScriptHost, notice: showToast,
+      redraw(turnId, scope) {
+        // Only re-create visible rows, never the script host or an active editor.
+        for (const [index, row] of [...messageRows]) {
+          if ((scope === 'all' || turns[index]?.id === turnId) && !row.contains(document.activeElement)) {
+            disposeMessageRow(index, row);
+          }
+        }
+        renderMessageWindow(true);
+      }
     });
     function mountScriptHost(messagePage = null, messageDocument = null) {
       const oldHost = $('scriptHostFrame');
@@ -1190,7 +1199,7 @@ import {
       const chunks = activeScripts.map(s => {
         const cfg = { scriptId: s.id, scriptName: s.name || s.id, buttons: s.buttons || [] };
         const safeCode = rewriteCardCDNImports(String(s.content || '')).replace(/<\/script>/gi, '<\\/script>');
-        return `<!-- script:${s.id} -->\n<script>(()=>{const _c=${JSON.stringify(cfg).replace(/</g,'\\u003c')};window.getScriptId=()=>_c.scriptId;window.getScriptName=()=>_c.scriptName;window.getButtonEvent=n=>\`script_button_\${_c.scriptId}_\${String(n??'')}\`;window.eventOnButton=(n,fn)=>window.eventOn(window.getButtonEvent(n),fn);window.getScriptButtons=()=>structuredClone(_c.buttons);window.replaceScriptButtons=bs=>{_c.buttons=Array.isArray(bs)?bs:[];parent.postMessage({type:'pi-tavern-script-buttons',scriptId:_c.scriptId,buttons:_c.buttons},'*')};})();<\/script>\n<script type="module">\n${safeCode}\n<\/script>`;
+        return `<script>(()=>{const _c=${JSON.stringify(cfg).replace(/</g,'\\u003c')};window.getScriptId=()=>_c.scriptId;window.getScriptName=()=>_c.scriptName;window.getButtonEvent=n=>\`script_button_\${_c.scriptId}_\${String(n??'')}\`;window.eventOnButton=(n,fn)=>window.eventOn(window.getButtonEvent(n),fn);window.getScriptButtons=()=>structuredClone(_c.buttons);window.replaceScriptButtons=bs=>{_c.buttons=Array.isArray(bs)?bs:[];parent.postMessage({type:'pi-tavern-script-buttons',scriptId:_c.scriptId,buttons:_c.buttons},'*')};})();<\/script>\n<script type="module">\n${safeCode}\n<\/script>`;
       }).join('\n');
       const hostHtml = `<!doctype html><html><head><meta charset="utf-8"></head><body>${chunks}</body></html>`;
       const iframeName = `TH-script--global--${active?.id || 'standby'}`;
@@ -3650,6 +3659,10 @@ import {
         denyBridge(capability, `payload>${maxBytes}`);
         return true;
       };
+      if (d.type === 'pi-tavern-page-refresh') {
+        if (sourceFrame === hostFrame) messageAccess.refresh(sourceFrame, d);
+        return;
+      }
       if (d.type === 'pi-tavern-page-write') {
         if (sourceFrame !== hostFrame || !messageAccess.enabled() || typeof d.reqId !== 'string' || d.reqId.length > 100 || !bridgeRateAllow('message.write', 60)) {
           denyBridge('message.write');

@@ -364,8 +364,8 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         if(!pageState||pageState.revision!==ctx.revision)return Promise.reject(new Error('消息页版本已变化，请重新读取后再写。'));
         const active=activeFrozenTarget();
         if(!active||String(active.turn.id)!==String(ctx.turnId)||ctx.slot!==pageState.slot)return Promise.reject(new Error('消息页已切换或失效，写入已取消。'));
-        return askParent({type:'pi-tavern-page-write',documentId:cfg.messageDocument,turnId:ctx.turnId,slot:ctx.slot,baseRevision:ctx.revision,action:ctx.action,valueJSON:JSON.stringify(cloned)}).then(res=>{
-          if(!res||res.ok!==true||res.revision!==ctx.revision+1||!res.operationId)throw new Error('消息页写入未获宿主确认。');
+        return askParent({type:'pi-tavern-page-write',documentId:cfg.messageDocument,turnId:ctx.turnId,slot:ctx.slot,baseRevision:ctx.revision,action:ctx.action,refresh:ctx.refresh,valueJSON:JSON.stringify(cloned)}).then(res=>{
+          if(!res||res.ok!==true||res.revision!==ctx.revision+1||!res.operationId)throw Object.assign(new Error('消息页写入未获宿主确认。'),{code:res?.error||'unconfirmed'});
           const current=activeFrozenTarget();
           if(!pageState||pageState.revision!==ctx.revision||!current||String(current.turn.id)!==String(ctx.turnId)||ctx.slot!==pageState.slot)throw new Error('消息页已切换，迟到的写入结果已丢弃。');
           pageState.revision=Number(res.revision);
