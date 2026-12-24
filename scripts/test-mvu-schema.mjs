@@ -238,3 +238,21 @@ const track = host => {
   await assert.rejects(parse(9));assert.equal(writes(h).length,0);
   console.log('PASS frame-local Zod parse and listener rejection');
 }
+
+for(const origin of ['snapshot','missing']) {
+  const h=createHost(baseTurns(),storedPage({origin,revision:0})), m=h.win.Mvu;
+  const draft=await m.parseMessage(`<UpdateVariable>_.add('coins',1);</UpdateVariable>`,h.obj(pageValue));
+  await assert.rejects(m.replaceCurrentMvuData(draft), /initialize/);
+  await assert.rejects(m.replaceMvuData(draft,{type:'message'}),/initialize/);
+  assert.equal(writes(h).length,0,'never turn fallback data into an independent page implicitly');
+  const pending=m.replaceCurrentMvuData(draft,{initialize:true,refresh:'none'});
+  await flush();
+  assert.equal(lastWrite(h)?.action,'message.initialize');
+  assert.equal(lastWrite(h)?.baseRevision,0);
+  assert.equal(lastWrite(h)?.refresh,'none');
+  ack(h,lastWrite(h),{ok:true,revision:1,operationId:'init'});
+  assert.equal((await pending).stat_data.coins,8);
+  await assert.rejects(m.replaceCurrentMvuData(draft,{initialize:true}));
+  assert.equal(writes(h).length,1);
+  console.log('PASS explicit draft initialization:',origin);
+}

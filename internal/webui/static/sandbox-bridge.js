@@ -416,7 +416,7 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         if(!active||target.index!==active.index||target.slot!==pageState.slot||String(active.turn.id)!==String(pageState.turnId))throw new Error('只能写入当前选中的非系统末页，目标不匹配或旧页不可写。');
         let action;
         if(pageState.origin!=='stored'){
-          if(kind!=='replace'||option?.initialize!==true)throw new Error('该消息页没有已存独立数据，仅 replaceVariables 且 initialize:true 可以初始化。');
+          if(kind!=='replace'||option?.initialize!==true)throw new Error('该消息页没有已存独立数据，请用完整对象显式指定 initialize:true 初始化。');
           action='message.initialize';
         }else{
           if(option?.initialize===true)throw new Error('已存消息页不能重复初始化。');
@@ -693,9 +693,9 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         getMvuVariable:(p,o)=>window.getvar(p,o),
         getVariables:(option)=>window.getVariables(option),
         getCurrentMvuData:()=>window.getVariables({type:'message',message_id:pageState?'latest':window.getCurrentMessageId()}),
-        replaceCurrentMvuData:value=>{
+        replaceCurrentMvuData:(value,options)=>{
           if(!pageState)throw messageWriteError();
-          return window.replaceVariables(value,{type:'message',message_id:'latest'});
+          return window.replaceVariables(value,{type:'message',message_id:'latest',initialize:options?.initialize===true,refresh:options?.refresh});
         },
         parseMessage:parseMvuMessage,
         isDuringExtraAnalysis:()=>false
