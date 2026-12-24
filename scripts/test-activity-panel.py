@@ -45,6 +45,19 @@ def run(args):
                 assert b.js('memUsageList.scrollWidth<=memUsageList.clientWidth+1')
                 if args.shots:
                     (args.shots / f'activity-{width}.png').write_bytes(b.screenshot())
+            # Exercise the real trusted export action; intercept the blob at the
+            # download boundary to keep the test out of the user's Downloads.
+            b.js("""const click = HTMLAnchorElement.prototype.click;
+                HTMLAnchorElement.prototype.click = function(){
+                  if(this.download!=='pi-tavern-activity.json')return click.call(this);
+                  fetch(this.href).then(r=>r.json()).then(v=>window.__report=v);
+                  HTMLAnchorElement.prototype.click=click;
+                };true""")
+            runpy.run_path(str(Path(__file__).with_name('test-catchup-live.py')))['trusted_click'](b,'#btnActivityReport')
+            report=b.until('window.__report', 'redacted diagnostic download')
+            assert len(report['runs'])==3 and sum(r['story']=='committed' for r in report['runs'])==2
+            assert all(r['attempts']['success']>=1 for r in report['runs'])
+            assert not any(v in str(report) for v in [*fixture['SENSITIVE'],sid,'hp','PTACT','runId','callId','sessionId','tx_'])
             assert server.count() == 0
             print(f'activity desktop={args.desktop} committed=2 revoked=1 returned=3 diffs=1 widths=1440,360 refreshRequests=0')
         finally:

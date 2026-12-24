@@ -1,3 +1,4 @@
+import { activityReport } from './activity-report.js';
 import { setupCatchup } from './catchup-panel.js';
 import { setupMessageAccess } from './message-access.js';
 import { setupReading } from './reading.js';
@@ -2310,6 +2311,7 @@ import {
       const budgetEl = $('memUsageBudget');
       const listEl = $('memUsageList');
       if (!budgetEl || !listEl) return;
+      $('btnActivityReport').disabled = !active || isEphemeralSession(active) || active.cardId === '__scratch__' || usageEphemeral || !!usageError || !(usageAttempts.length || usageActivity.length);
       listEl.replaceChildren();
       budgetEl.classList.remove('is-unknown', 'is-over', 'is-ok', 'is-tight');
       if (!active) {
@@ -4284,6 +4286,22 @@ import {
     on('btnApplyVars', 'click', () => ui.run('variables.apply'));
     on('btnRefreshLongTerm', 'click', () => { loadLongTermMemories(); loadUsage(); });
     on('btnRefreshUsage', 'click', loadUsage);
+    on('btnActivityReport', 'click', async e => {
+      const session = active, token = generation;
+      if (!e.isTrusted || !session || isEphemeralSession(session) || session.cardId === '__scratch__') return;
+      const data = await api(`usage?sessionId=${encodeURIComponent(session.id)}`);
+      if (active !== session || token !== generation || data.ephemeral) return;
+      const report = activityReport(data);
+      if (!report.runs.length) return showToast('没有可导出的运行记录');
+      const blob = new Blob([JSON.stringify(report, null, 2)], {type:'application/json'});
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(blob);
+      link.download = 'pi-tavern-activity.json';
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+    });
     on('btnRefreshVarsLedger', 'click', loadVarsLedger);
     let memQueryTimer = 0;
     const memQueryInput = $('memLongTermQuery');
