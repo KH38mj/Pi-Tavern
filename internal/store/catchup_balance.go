@@ -116,22 +116,54 @@ func checkCatchupCommitTx(ctx context.Context, tx *sql.Tx, c CatchupCharge) erro
 		return deny("reserved charge mismatch")
 	}
 	var (
-		attempt int
-		purpose string
-		status  string
+		attempt           int
+		purpose, protocol string
+		status            string
 	)
 	err = tx.QueryRowContext(ctx, `
-		SELECT attempt, purpose, status FROM usage_attempts
+		SELECT attempt, purpose, status, protocol FROM usage_attempts
 		WHERE session_id = ? AND run_id = ? AND attempt = 1
-	`, c.SessionID, c.RunID).Scan(&attempt, &purpose, &status)
+	`, c.SessionID, c.RunID).Scan(&attempt, &purpose, &status, &protocol)
 	if errors.Is(err, sql.ErrNoRows) {
 		return deny("rollup usage attempt not found")
 	}
 	if err != nil {
 		return err
 	}
-	if attempt != 1 || purpose != "rollup" || status != "success" {
+	if protocol != c.Protocol || attempt != 1 || purpose != "rollup" || status != "success" {
 		return deny("rollup usage attempt not successful")
+	}
+	return nil
+}
+
+// Keep the single-use receipt even if a later edit invalidates its summary.
+const catchupResultSchema = `
+CREATE TABLE IF NOT EXISTS catchup_results (
+ run_id TEXT PRIMARY KEY REFERENCES catchup_charges(run_id) ON DELETE CASCADE
+);
+CREATE TRIGGER IF NOT EXISTS catchup_result_cleanup AFTER DELETE ON catchup_charges BEGIN
+ DELETE FROM catchup_results WHERE run_id=OLD.run_id;
+END;`
+
+// Called with the writer lock held. Source validation and summary persistence
+// must share this transaction, so an interrupted commit consumes no receipt.
+func consumeCatchupTx(ctx context.Context, tx *sql.Tx, sid string, tier int, c CatchupCharge) error {
+	if c.SessionID != sid || c.Tier != tier {
+		return ErrCatchupDenied
+	}
+	if err := checkCatchupCommitTx(ctx, tx, c); err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx, `INSERT INTO catchup_results(run_id) VALUES(?) ON CONFLICT(run_id) DO NOTHING`, c.RunID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrCatchupDenied
 	}
 	return nil
 }

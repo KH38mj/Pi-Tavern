@@ -9,11 +9,7 @@ import (
 
 func openDigestTestStore(t *testing.T) *Store {
 	t.Helper()
-	st := openRollupTestStore(t)
-	if _, err := st.db.Exec(digestSchema); err != nil {
-		t.Fatalf("install digestSchema: %v", err)
-	}
-	return st
+	return openRollupTestStore(t)
 }
 
 func newDigestTurns(t *testing.T, st *Store, sid string, pairs int) []Turn {

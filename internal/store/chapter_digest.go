@@ -131,14 +131,27 @@ func scanDigestChapter(sc digestRowScanner) (SessionChapter, error) {
 // SQLite and inserts the digest atomically. Same-scope floor ranges may not
 // duplicate or overlap; other sessions and views stay isolated.
 func (s *Store) SaveDigest(ctx context.Context, d ChapterDigest) error {
+	return s.saveDigest(ctx, d, nil)
+}
+
+func (s *Store) CommitCatchupDigest(ctx context.Context, d ChapterDigest, c CatchupCharge) error {
+	return s.saveDigest(ctx, d, &c)
+}
+
+func (s *Store) saveDigest(ctx context.Context, d ChapterDigest, charge *CatchupCharge) error {
 	if err := validateDigest(d); err != nil {
 		return err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginMemoryWrite(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if charge != nil {
+		if err := consumeCatchupTx(ctx, tx, d.SessionID, 2, *charge); err != nil {
+			return err
+		}
+	}
 	sources := make([]SessionChapter, len(d.Sources))
 	for i, want := range d.Sources {
 		cur, err := scanDigestChapter(tx.QueryRowContext(ctx,

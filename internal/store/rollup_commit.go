@@ -190,6 +190,17 @@ func listChaptersTx(ctx context.Context, tx *sql.Tx, sessionID string) ([]Sessio
 // sessions validate under the in-memory lock and store the chapter in memory
 // only; draft/scratch sessions never write formal memories.
 func (s *Store) CommitChapterRollup(ctx context.Context, commit ChapterRollupCommit) (*SessionChapter, error) {
+	return s.commitChapterRollup(ctx, commit, nil)
+}
+
+func (s *Store) CommitCatchupChapter(ctx context.Context, commit ChapterRollupCommit, c CatchupCharge) (*SessionChapter, error) {
+	if IsEphemeralSession(commit.SessionID) {
+		return nil, ErrCatchupDenied
+	}
+	return s.commitChapterRollup(ctx, commit, &c)
+}
+
+func (s *Store) commitChapterRollup(ctx context.Context, commit ChapterRollupCommit, charge *CatchupCharge) (*SessionChapter, error) {
 	if IsEphemeralSession(commit.SessionID) {
 		return s.commitEphemeralChapterRollup(ctx, commit)
 	}
@@ -204,6 +215,11 @@ func (s *Store) CommitChapterRollup(ctx context.Context, commit ChapterRollupCom
 		}
 	}()
 
+	if charge != nil {
+		if err := consumeCatchupTx(ctx, tx, commit.SessionID, 1, *charge); err != nil {
+			return nil, err
+		}
+	}
 	var cardID string
 	if err := tx.QueryRowContext(ctx, `SELECT card_id FROM sessions WHERE id = ?`, commit.SessionID).Scan(&cardID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
