@@ -78,7 +78,11 @@ func (s *Store) installMessagePages() error {
 	}
 	// Never regenerate missing IDs on reopen; stale writes must not be retargeted.
 	var broken bool
-	err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM turns t WHERE
+	err = tx.QueryRow(`SELECT (SELECT count(*) FROM message_format)<>1
+  OR (SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name IN ('message_birth','message_remove','message_forget'))<>3
+  OR EXISTS(SELECT 1 FROM message_candidates c LEFT JOIN turns t ON t.id=c.turn_id AND t.session_id=c.session_id WHERE t.id IS NULL)
+  OR EXISTS(SELECT 1 FROM message_candidates GROUP BY session_id,turn_id HAVING min(slot)<>0 OR max(slot)<>count(*)-1 OR min(selection_epoch)<>max(selection_epoch))
+  OR EXISTS(SELECT 1 FROM turns t WHERE
   (SELECT count(*) FROM message_candidates c WHERE c.session_id=t.session_id AND c.turn_id=t.id)
   != max(1,coalesce(json_array_length(CASE WHEN json_valid(t.state_json) THEN t.state_json END,'$.swipes'),0)))
   OR EXISTS(SELECT 1 FROM message_reordering) OR EXISTS(SELECT 1 FROM message_state p
