@@ -1,3 +1,6 @@
+import {parseMvuCommands} from './mvu-commands.js';
+import {applyMvuCommand} from './mvu-apply.js';
+
 // Keep the preview in the originating sandbox. Never hand card URLs or HTML
 // to the trusted parent, or reload the panel to change its size.
 function installPanelPreview(resize) {
@@ -169,7 +172,7 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         MESSAGE_IFRAME_RENDER_ENDED:'message_iframe_render_ended'
       };
       window.eventOn=(ev,fn)=>{if(!listeners.has(ev))listeners.set(ev,[]);const list=listeners.get(ev);list.push(fn);return{stop:()=>{const i=list.indexOf(fn);if(i!==-1)list.splice(i,1)}}};
-      window.eventOnce=(ev,fn)=>{let h;h=window.eventOn(ev,(...a)=>{h.stop();fn(...a)});return h};
+      window.eventOnce=(ev,fn)=>{let h;h=window.eventOn(ev,(...a)=>{h.stop();return fn(...a)});return h};
       window.eventMakeLast=window.eventOn;
       window.eventMakeFirst=(ev,fn)=>{if(!listeners.has(ev))listeners.set(ev,[]);listeners.get(ev).unshift(fn);return{stop:()=>{}}};
       window.eventEmit=(ev,...args)=>{
@@ -347,10 +350,7 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         if(bytes>262144)throw new Error('消息变量超过单页 256 KiB 上限，写入已拒绝。');
         return cloned;
       };
-      // Minimal MVU/Zod subset (docs/qa/WORLD_STATE_RESEARCH.md): one schema per frame,
-      // message stat_data only, validated/normalized by safeParseAsync (or safeParse)
-      // before host posting. No remote module loading, Zod event pipeline or
-      // display_data/delta_data derivation; chat vars, reads and other MVU APIs keep legacy behavior.
+      // Frame-local schema, never loaded from a remote module.
       let mvuSchema=null;
       const schemaMethod=(schema,name)=>{
         let node=schema;
@@ -422,9 +422,10 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
           if(option?.initialize===true)throw new Error('已存消息页不能重复初始化。');
           action='message.replace';
         }
-        return {turnId:pageState.turnId,slot:pageState.slot,revision:pageState.revision,action,refresh};
+        return {turnId:pageState.turnId,slot:pageState.slot,revision:pageState.revision,action,refresh,schema:mvuSchema};
       };
       const assertMessageWriteTarget=(ctx)=>{
+        if(ctx.expired||ctx.schema!==mvuSchema)throw messageWriteError();
         if(!pageState||pageState.revision!==ctx.revision)throw new Error('消息页版本已变化，请重新读取后再写。');
         const active=activeFrozenTarget();
         if(!active||String(active.turn.id)!==String(ctx.turnId)||ctx.slot!==pageState.slot)throw new Error('消息页已切换或失效，写入已取消。');
@@ -441,12 +442,83 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
           pageState.value=structuredClone(cloned);
           const payload={turnId:ctx.turnId,slot:ctx.slot,revision:pageState.revision,operationId:res.operationId,action:ctx.action,refresh:ctx.refresh};
           emitLocalEvent('message_state_committed',payload);
-          emitLocalEvent('mag_variable_update_ended',pageValueCopy(),previous);
+          if(!ctx.parsed)emitLocalEvent('mag_variable_update_ended',pageValueCopy(),previous);
           try{__ptNativeParent.postMessage({type:'pi-tavern-page-refresh',documentId:cfg.messageDocument,operationId:res.operationId,refresh:ctx.refresh,turnId:ctx.turnId},'*')}catch{}
           return pageValueCopy();
         });
       };
+      // The helpers are static module source, never card-supplied code.
+      const parseCommands=${parseMvuCommands.toString()};
+      const applyCommand=${applyMvuCommand.toString()};
+      const draftTargets=new WeakMap();
+      const ensureDraft=ctx=>{
+        assertMessageWriteTarget(ctx);
+        if(ctx.schema!==mvuSchema)throw schemaValidationError();
+      };
+      const emitDraft=async (ctx,ev,...args)=>{
+        ensureDraft(ctx);
+        for(const fn of [...(listeners.get(ev)||[])]){
+          await fn(...args);
+          ensureDraft(ctx);
+        }
+      };
+      // A listener or schema may never settle. Expire this operation only;
+      // a late result must never reach the parent or another candidate.
+      const withDraftDeadline=(ctx,fn)=>new Promise((resolve,reject)=>{
+        const timer=setTimeout(()=>{ctx.expired=true;reject(new Error('消息变量处理超时'))},15000);
+        Promise.resolve().then(fn).then(resolve,reject).finally(()=>clearTimeout(timer));
+      });
+      const parseMvuMessage=async (text,old)=>{
+        if(!pageState||cfg.roleName!=='script-host')throw messageWriteError();
+        const ctx=captureMessageWriteContext({type:'message',initialize:pageState.origin!=='stored'},'replace');
+        const data=clonePlainJson(old);
+        if(!data.stat_data||typeof data.stat_data!=='object'||Array.isArray(data.stat_data))throw messageWriteInvalid();
+        const original=structuredClone(data);
+        const commands=parseCommands(text);
+        return withDraftDeadline(ctx,async()=>{
+          const ev=window.Mvu.events;
+          const display=structuredClone(data.stat_data),delta={};
+          data.stat_data.$internal={display_data:display,delta_data:delta};
+          await emitDraft(ctx,ev.VARIABLE_UPDATE_STARTED,data);
+          for(const suffix of ['', '_for_zod', '_ended_for_zod']){
+            await emitDraft(ctx,ev.COMMAND_PARSED+suffix,data,commands,text);
+          }
+          if(commands.length>128)throw messageWriteInvalid();
+          const sequence=clonePlainJson({commands}).commands;
+          for(const cmd of sequence){
+            const working=clonePlainJson(data);
+            const result=applyCommand({stat_data:working.stat_data,display_data:display,delta_data:delta},cmd);
+            data.stat_data=working.stat_data;
+            data.stat_data.$internal={display_data:display,delta_data:delta};
+            await emitDraft(ctx,ev.SINGLE_VARIABLE_UPDATED,data.stat_data,result.path,result.oldValue,result.newValue);
+          }
+          data.display_data=display;data.delta_data=delta;
+          await emitDraft(ctx,ev.VARIABLE_UPDATE_ENDED,data,original);
+          delete data.stat_data.$internal;
+          await emitDraft(ctx,ev.VARIABLE_UPDATE_ENDED+'_for_zod',data,original);
+          if(mvuSchema){delete data.display_data;delete data.delta_data}
+          const draft=await applyMvuSchema(clonePlainJson(data));
+          ensureDraft(ctx);
+          draftTargets.set(draft,ctx);
+          return draft;
+        });
+      };
+      const prepareDraft=async(ctx,value)=>{
+        const bound=draftTargets.get(value);
+        ensureDraft(bound);
+        const active=activeFrozenTarget();
+        const info={variables:clonePlainJson(value),message_id:active.index,swipe_id:ctx.slot,message_content:active.turn.content||''};
+        await emitDraft(ctx,window.Mvu.events.BEFORE_MESSAGE_UPDATE,info);
+        ensureDraft(bound);
+        const next=clonePlainJson(info.variables);
+        if(mvuSchema){delete next.display_data;delete next.delta_data}
+        return applyMvuSchema(next);
+      };
       const sendMessageWrite=(ctx,value)=>{
+        if(draftTargets.has(value)){
+          ctx.parsed=true;
+          return withDraftDeadline(ctx,()=>prepareDraft(ctx,value)).then(next=>dispatchMessageWrite(ctx,next));
+        }
         let cloned;
         try{cloned=clonePlainJson(value)}catch(err){return Promise.reject(err)}
         try{assertMessageWriteTarget(ctx)}catch(err){return Promise.reject(err)}
@@ -598,6 +670,7 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
           VARIABLE_INITIALIZED:'mag_variable_initialized',
           VARIABLE_UPDATE_STARTED:'mag_variable_update_started',
           COMMAND_PARSED:'mag_command_parsed',
+          SINGLE_VARIABLE_UPDATED:'mag_variable_updated',
           VARIABLE_UPDATE_ENDED:'mag_variable_update_ended',
           BEFORE_MESSAGE_UPDATE:'mag_before_message_update'
         },
@@ -620,10 +693,11 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         getMvuVariable:(p,o)=>window.getvar(p,o),
         getVariables:(option)=>window.getVariables(option),
         getCurrentMvuData:()=>window.getVariables({type:'message',message_id:window.getCurrentMessageId()}),
-        // Parsing must not run arbitrary operations against chat variables.
-        // Until message-local writes exist, fail before any optimistic mutation.
-        replaceCurrentMvuData:()=>{throw messageWriteError()},
-        parseMessage:async()=>{throw messageWriteError()},
+        replaceCurrentMvuData:value=>{
+          if(!pageState)throw messageWriteError();
+          return window.replaceVariables(value,{type:'message',message_id:window.getCurrentMessageId()});
+        },
+        parseMessage:parseMvuMessage,
         isDuringExtraAnalysis:()=>false
       };
       const patchZod=(src)=>{

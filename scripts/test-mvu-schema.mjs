@@ -203,3 +203,38 @@ const track = host => {
   assert.equal(writes(host).length, 0);
   console.log('PASS message-only schema scope leaves chat writes unchanged');
 }
+
+// Parsing is local; explicit message replacement is a distinct, versioned operation.
+{
+  const h = createHost(baseTurns(),storedPage()), w=h.win, m=w.Mvu, order=[];
+  const src=h.obj(pageValue), opt={type:'message',refresh:'none'};
+  w.eventOnce(m.events.VARIABLE_UPDATE_STARTED, async () => {await flush();order.push('start')});
+  w.eventOn(m.events.COMMAND_PARSED, async (_,commands) => {await flush();order.push('parsed');commands[1].args[1]=2});
+  w.eventOn(m.events.SINGLE_VARIABLE_UPDATED,async (_,key,from,to)=>{await flush();order.push([key,from,to])});
+  w.eventOn(m.events.VARIABLE_UPDATE_ENDED,()=>order.push('end'));
+  w.eventOn(m.events.BEFORE_MESSAGE_UPDATE,async info=>{await flush();order.push(info.message_id)});
+  w.eventOn('message_state_committed',()=>order.push('commit'));
+  const draft=await m.parseMessage(`<UpdateVariable>_.set('coins', 9);\n_.add('coins', 1);//reward\n</UpdateVariable>`,src);
+  assert.deepEqual(order,['start','parsed',['coins',7,9],['coins',9,11],'end']);
+  assert.deepEqual(plain(src),pageValue); assert.equal(writes(h).length,0);
+  assert.equal(draft.delta_data.coins,'9->11 (reward)');
+  assert.equal(m.getMvuData(opt).stat_data.coins,7);
+  const pending=m.replaceMvuData(draft,opt);await flush();await flush();
+  assert.equal(order.at(-1),1);assert.equal(writes(h).length,1);
+  ack(h,lastWrite(h),{ok:true,revision:4,operationId:'op_draft'});await pending;
+  assert.equal(order.at(-1),'commit');assert.equal(order.filter(v=>v==='end').length,1);
+  await assert.rejects(m.replaceMvuData(draft,opt));assert.equal(writes(h).length,1);
+  console.log('PASS ordered MVU parse, explicit save, stale draft');
+}
+{
+  const h=createHost(baseTurns(),storedPage()),w=h.win,m=w.Mvu;
+  w.registerMvuSchema(h.eval('window.z.object({coins:window.z.number().max(10)})'));
+  const parse=n=>m.parseMessage(`<UpdateVariable>_.set('coins', ${n});</UpdateVariable>`,h.obj(pageValue));
+  await assert.rejects(parse(11),/schema/);
+  const parsed=await parse(10);assert.deepEqual(plain(parsed),{stat_data:{coins:10}});
+  w.eventOnce(m.events.COMMAND_PARSED,async ()=>{throw Error('veto')});
+  await assert.rejects(parse(9),/veto/);
+  w.eventOnce(m.events.COMMAND_PARSED,(_,commands)=>{commands[0].args[0]='__proto__.x'});
+  await assert.rejects(parse(9));assert.equal(writes(h).length,0);
+  console.log('PASS frame-local Zod parse and listener rejection');
+}

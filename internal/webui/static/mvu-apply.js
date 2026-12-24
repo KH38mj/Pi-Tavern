@@ -14,7 +14,7 @@ export function applyMvuCommand(data, command) {
     if (typeof raw !== 'string') invalid('path');
     let text = raw.trim();
     if (text.indexOf('stat_data.') === 0) text = text.slice(10);
-    if (!text) invalid('path');
+    if (!text || text === '$internal' || text.startsWith('$internal.') || text.startsWith('$internal[')) invalid('path');
     text = text.replace(/\[(\d+)\]/g, '.$1');
     if (/[[\]]/.test(text)) invalid('path bracket');
     const segs = text.split('.');
@@ -237,14 +237,16 @@ export function applyMvuCommand(data, command) {
       validateValue(value, new Set(), 0);
       const node = resolveNode(stat, segs, true);
       if (Array.isArray(node)) {
-        const idx = arrayIndex(keyArg);
-        if (idx > node.length) invalid('array index out of range');
-        const oldRaw = idx < node.length ? node[idx] : undefined;
-        const oldValue = unwrap(oldRaw);
-        const stored = clone(value);
-        if (idx === node.length) node.push(stored);
-        else node[idx] = stored;
-        return derive(segs.concat(String(idx)), oldValue, unwrap(stored));
+        const idx = keyArg === '-' ? node.length : keyArg === -1 ? -1 : arrayIndex(keyArg);
+        if (node.length >= MAX_INDEX) invalid('array too long');
+        const oldValue = clone(node);
+        node.splice(idx, 0, clone(value));
+        const path = segs.join('.');
+        const label = keyArg === '-' || idx === -1 ? 'tail' : idx;
+        const text = `ASSIGNED ${JSON.stringify(value)} into '${path}' at index ${label} ` + (reason ? `(${reason})` : '');
+        putDerived(display, segs, text);
+        putDerived(delta, segs, text);
+        return {path,oldValue,newValue:clone(node)};
       }
       if (typeof keyArg !== 'string') invalid('assign key');
       checkMember(node, keyArg);
@@ -260,7 +262,7 @@ export function applyMvuCommand(data, command) {
     const last = segs[segs.length - 1];
     const slot = leafSlot(parent, last);
     const oldRaw = slot.exists ? slot.value : undefined;
-    if (Array.isArray(oldRaw) && !isPair(oldRaw)) {
+    if (Array.isArray(oldRaw)) {
       const oldCopy = clone(oldRaw);
       oldRaw.push(clone(value));
       return derive(segs, oldCopy, clone(oldRaw));
@@ -287,8 +289,13 @@ export function applyMvuCommand(data, command) {
       const slot = leafSlot(parent, last);
       if (!slot.exists) invalid('missing path');
       const oldValue = unwrap(slot.value);
-      if (Array.isArray(parent)) parent.splice(slot.idx, 1);
-      else delete parent[last];
+      if (Array.isArray(parent)) {
+        // Upstream emits the container change, but skips the two display maps.
+        const previous = clone(parent);
+        parent.splice(slot.idx, 1);
+        return { path:segs.slice(0,-1).join('.'),oldValue:previous,newValue:clone(parent) };
+      }
+      delete parent[last];
       return derive(segs, oldValue, undefined);
     }
     const node = resolveNode(stat, segs, false);
