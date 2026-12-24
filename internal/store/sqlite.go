@@ -1675,7 +1675,7 @@ func turnSwipeSideStateTx(ctx context.Context, tx *sql.Tx, sessionID string, tur
 
 func guardHistoricalSwipeTx(ctx context.Context, tx *sql.Tx, turnID int64, sessionID string, st *TurnState, cands []SwipeCandidate) error {
 	var later int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM turns WHERE session_id = ? AND id > ?`, sessionID, turnID).Scan(&later); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM turns WHERE session_id = ? AND id > ? AND role<>'system'`, sessionID, turnID).Scan(&later); err != nil {
 		return err
 	}
 	if later == 0 {

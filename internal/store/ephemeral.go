@@ -230,16 +230,32 @@ func (s *Store) updateEphemeralWIState(sessionID, wiStateJSON string) error {
 	return nil
 }
 
+func (entry *ephemeralEntry) storyTail(i int) bool {
+	for _, t := range entry.turns[i+1:] {
+		if t.Role != "system" {
+			return false
+		}
+	}
+	return true
+}
+
+// Chapters share the turn ID allocator, including already pruned chapter IDs.
+func (s *Store) retireEphemeralHandlesLocked(sid string) {
+	for id, owner := range s.ephTurnToSess {
+		if owner == sid {
+			delete(s.ephTurnToSess, id)
+		}
+	}
+}
+
 func (s *Store) deleteEphemeralSession(sessionID string) error {
 	s.ephMu.Lock()
 	defer s.ephMu.Unlock()
-	entry, ok := s.ephSessions[sessionID]
+	_, ok := s.ephSessions[sessionID]
 	if !ok {
 		return nil
 	}
-	for _, t := range entry.turns {
-		delete(s.ephTurnToSess, t.ID)
-	}
+	s.retireEphemeralHandlesLocked(sessionID)
 	delete(s.ephSessions, sessionID)
 	return nil
 }
@@ -620,10 +636,10 @@ func (s *Store) switchEphemeralTurnSwipe(turnID int64, targetIdx int) (*Turn, *S
 			cp := *t
 			return &cp, cloneSession(entry.session), nil
 		}
-		if i < len(entry.turns)-1 && (entry.pageEdited(turnID) || swipeCandidatesHaveState(&st, st.Swipes)) {
+		if !entry.storyTail(i) && (entry.pageEdited(turnID) || swipeCandidatesHaveState(&st, st.Swipes)) {
 			return nil, nil, ErrHistoricalSwipeNeedsFork
 		}
-		if err := entry.guardWorldHistorySuffix(turnID, i == len(entry.turns)-1); err != nil {
+		if err := entry.guardWorldHistorySuffix(turnID, entry.storyTail(i)); err != nil {
 			return nil, nil, err
 		}
 		st.SwipeIndex = idx
@@ -814,9 +830,7 @@ func (s *Store) ResetEphemeralSessionWithSwipes(_ context.Context, sessionID str
 	if err := entry.guardWorldAny(); err != nil {
 		return nil, nil, err
 	}
-	for _, t := range entry.turns {
-		delete(s.ephTurnToSess, t.ID)
-	}
+	s.retireEphemeralHandlesLocked(sessionID)
 	entry.turns = entry.turns[:0]
 	entry.messages = ramPages{}
 	entry.chapters = nil
@@ -881,7 +895,7 @@ func (s *Store) replaceEphemeralTurnSwipes(turnID int64, swipes []string, swipeI
 			}
 			cands[j].Content = content
 		}
-		if i < len(entry.turns)-1 && (entry.pageEdited(turnID) || swipeCandidatesHaveState(&st, cands)) {
+		if !entry.storyTail(i) && (entry.pageEdited(turnID) || swipeCandidatesHaveState(&st, cands)) {
 			return nil, nil, ErrHistoricalSwipeNeedsFork
 		}
 		st.Swipes = cands
@@ -1122,9 +1136,7 @@ func (s *Store) PromoteSession(ctx context.Context, tmpSessionID, permID, custom
 		return nil, nil, err
 	}
 
-	for _, t := range snapTurns {
-		delete(s.ephTurnToSess, t.ID)
-	}
+	s.retireEphemeralHandlesLocked(tmpSessionID)
 	delete(s.ephSessions, tmpSessionID)
 	savedSess, err := s.GetSession(ctx, permID)
 	if err != nil {
