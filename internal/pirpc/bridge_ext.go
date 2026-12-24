@@ -21,6 +21,8 @@ interface BridgeTurnContext {
 	hasMVU: boolean;
 	hasRecall: boolean;
 	hasPresetTools: boolean;
+	strictView?: boolean;
+	viewId?: string;
 	providerParams?: {
 		reasoningEffort?: string;
 		thinkingConfig?: Record<string, unknown>;
@@ -61,6 +63,7 @@ async function callBridge<T = any>(path: string, body?: unknown): Promise<T> {
 
 export default function tavernRpcBridge(pi: ExtensionAPI) {
 	let cachedTurnCtx: BridgeTurnContext | null = null;
+	let turnContextFailed = false;
 	const approvedSkillFiles = new Map<string, string>();
 
 	function escapeSkillXml(value: string): string {
@@ -116,9 +119,21 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 	// 1. Override system prompt cleanly for the active character card / scratchpad,
 	// while preserving Pi's auto-loaded Skill catalog without preloading bodies.
 	pi.on("before_agent_start", async (event: any) => {
+		turnContextFailed = false;
+		cachedTurnCtx = null;
 		try {
-			cachedTurnCtx = await callBridge<BridgeTurnContext>("/turn-context");
-			const singleBatch = !!(cachedTurnCtx?.active && (cachedTurnCtx.singleBatchInput ?? 0) > 0);
+			const ctx = await callBridge<BridgeTurnContext>("/turn-context");
+			cachedTurnCtx = ctx;
+			if (!ctx || !ctx.active) {
+				turnContextFailed = true;
+				return undefined;
+			}
+			if (ctx.strictView === true) {
+				approvedSkillFiles.clear();
+				pi.setActiveTools([]);
+				return { systemPrompt: typeof ctx.systemPrompt === "string" ? ctx.systemPrompt : "" };
+			}
+			const singleBatch = (ctx.singleBatchInput ?? 0) > 0;
 			const skills = Array.isArray(event?.systemPromptOptions?.skills)
 				? event.systemPromptOptions.skills.filter((s: any) => s && !s.disableModelInvocation)
 				: [];
@@ -126,32 +141,31 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 			for (const skill of skills) {
 				if (skill?.name && skill?.filePath) approvedSkillFiles.set(String(skill.name), String(skill.filePath));
 			}
-			if (cachedTurnCtx) {
-				const currentTools = pi.getActiveTools();
-				const active = new Set<string>(currentTools);
-				if (cachedTurnCtx.active && cachedTurnCtx.hasPresetTools) {
-					active.add("preset_tool");
-				} else {
-					active.delete("preset_tool");
-				}
-				if (skills.length > 0) {
-					active.add("skill_read");
-				} else {
-					active.delete("skill_read");
-				}
-				// Single-batch catch-up turns must never open any tool.
-				const desired = singleBatch ? [] : Array.from(active);
-				const changed = desired.length !== currentTools.length || desired.some((name) => !currentTools.includes(name));
-				if (changed) {
-					pi.setActiveTools(desired);
-				}
+			const currentTools = pi.getActiveTools();
+			const active = new Set<string>(currentTools);
+			if (ctx.hasPresetTools) {
+				active.add("preset_tool");
+			} else {
+				active.delete("preset_tool");
 			}
-			if (cachedTurnCtx && cachedTurnCtx.active && typeof cachedTurnCtx.systemPrompt === "string") {
+			if (skills.length > 0) {
+				active.add("skill_read");
+			} else {
+				active.delete("skill_read");
+			}
+			// Single-batch catch-up turns must never open any tool.
+			const desired = singleBatch ? [] : Array.from(active);
+			const changed = desired.length !== currentTools.length || desired.some((name) => !currentTools.includes(name));
+			if (changed) {
+				pi.setActiveTools(desired);
+			}
+			if (typeof ctx.systemPrompt === "string") {
 				const catalog = singleBatch ? "" : formatSkillCatalog(skills);
-				return { systemPrompt: catalog ? cachedTurnCtx.systemPrompt + "\n\n" + catalog : cachedTurnCtx.systemPrompt };
+				return { systemPrompt: catalog ? ctx.systemPrompt + "\n\n" + catalog : ctx.systemPrompt };
 			}
 		} catch (_err) {
 			cachedTurnCtx = null;
+			turnContextFailed = true;
 		}
 		return undefined;
 	});
@@ -160,6 +174,12 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 	// tool (native MCP, skills, host tools, proxy tools). Checks fail closed and
 	// revocation is sticky for this turn. Tool results stay path-free.
 	pi.on("tool_call", async (event: any) => {
+		if (cachedTurnCtx?.strictView === true) {
+			return { block: true, reason: "严格视角模式禁用所有工具", terminate: true };
+		}
+		if (turnContextFailed) {
+			return { block: true, reason: "回合上下文不可用，工具调用已拒绝", terminate: true };
+		}
 		if (cachedTurnCtx?.active && (cachedTurnCtx.singleBatchInput ?? 0) > 0) {
 			return { block: true, reason: "单批请求不允许工具调用", terminate: true };
 		}
@@ -187,6 +207,10 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 	// from the tavern turn context, never cached across turns or written to Pi config.
 	pi.on("before_provider_request", async (event: any, extensionCtx: any) => {
 		const payload = event?.payload;
+		if (turnContextFailed) {
+			extensionCtx.abort();
+			return payload;
+		}
 		if (!payload || typeof payload !== "object") {
 			extensionCtx.abort();
 			return payload;
@@ -197,6 +221,32 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 			return payload;
 		}
 		const singleBatch = (ctx.singleBatchInput ?? 0) > 0;
+		if (ctx.strictView === true) {
+			const viewId = typeof ctx.viewId === "string" ? ctx.viewId.trim() : "";
+			if (!viewId) {
+				extensionCtx.abort();
+				return payload;
+			}
+			try {
+				for (const target of [payload, payload.config, payload.generationConfig]) {
+					if (target && typeof target === "object") {
+						delete target.tools;
+						delete target.toolConfig;
+						delete target.functionDeclarations;
+					}
+				}
+				const hasTools = payload.tools !== undefined || payload.toolConfig !== undefined ||
+					payload.config?.tools !== undefined || payload.config?.toolConfig !== undefined ||
+					payload.generationConfig?.tools !== undefined || payload.generationConfig?.toolConfig !== undefined;
+				if (hasTools) {
+					extensionCtx.abort();
+					return payload;
+				}
+			} catch (_err) {
+				extensionCtx.abort();
+				return payload;
+			}
+		}
 		const params = ctx.providerParams;
 		try {
 			if (!params) return payload;
@@ -277,6 +327,23 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 		const ctx = cachedTurnCtx ?? (await callBridge<BridgeTurnContext>("/turn-context").catch(() => null));
 		if (!ctx || !ctx.active) {
 			return undefined;
+		}
+		if (ctx.strictView === true) {
+			const msgs = Array.isArray(event.messages) ? event.messages : [];
+			const userIdx = msgs.findIndex((m: any) => m && m.role === "user" && (typeof m.content === "string" || Array.isArray(m.content)));
+			if (userIdx < 0) {
+				return { messages: [] };
+			}
+			const turnUser: any = { ...msgs[userIdx] };
+			if (ctx.tailContext) {
+				if (typeof turnUser.content === "string") {
+					turnUser.content = turnUser.content + "\n\n" + ctx.tailContext;
+				} else if (Array.isArray(turnUser.content)) {
+					turnUser.content = [...turnUser.content, { type: "text", text: "\n\n" + ctx.tailContext }];
+				}
+			}
+			const history = Array.isArray(ctx.historyMessages) ? ctx.historyMessages : [];
+			return { messages: [...history, turnUser] };
 		}
 		const currentMsgs = Array.isArray(event.messages) ? [...event.messages] : [];
 		if (ctx.tailContext && currentMsgs.length > 0 && currentMsgs[0]?.role === "user") {

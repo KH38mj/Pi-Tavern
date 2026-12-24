@@ -195,6 +195,8 @@ type TurnContext struct {
 	HasPresetTools    bool            `json:"hasPresetTools"`
 	ProviderParams    *ProviderParams `json:"providerParams,omitempty"`
 	SingleBatchInput  int             `json:"singleBatchInput,omitempty"`
+	StrictView        bool            `json:"strictView,omitempty"`
+	ViewID            string          `json:"viewId,omitempty"`
 }
 
 type ToolHandlers struct {
@@ -350,6 +352,8 @@ type TurnRequest struct {
 	HasPresetTools   bool
 	ProviderParams   *ProviderParams
 	SingleBatchInput int
+	StrictView       bool   `json:"strictView,omitempty"`
+	ViewID           string `json:"viewId,omitempty"`
 	ResourceApproval *ResourceApproval
 	Handlers         ToolHandlers
 	Callbacks        StreamCallbacks
@@ -395,6 +399,7 @@ type Client struct {
 	stdin           io.WriteCloser
 	procDone        chan struct{}
 	procFingerprint string
+	procResources   RuntimeResources
 	pendingMu       sync.Mutex
 	pendingResp     map[string]chan rpcResponse
 	reqSeq          atomic.Int64
@@ -689,11 +694,15 @@ func (c *Client) startBridgeHTTP() error {
 		approval := c.activeApproval
 		active := c.activeTurn.Active
 		singleBatch := c.activeTurn.SingleBatchInput > 0
+		strictView := c.activeTurn.StrictView
 		beforeTool := c.streamCB.OnBeforeTool
 		c.turnMu.RUnlock()
 		allowed := true
 		reason := ""
-		if singleBatch {
+		if strictView {
+			allowed = false
+			reason = "严格视角模式禁用所有工具"
+		} else if singleBatch {
 			allowed = false
 			reason = "单批请求不允许工具调用"
 		} else if approval != nil {
@@ -901,6 +910,7 @@ func (c *Client) Close() {
 		c.cmd = nil
 		c.stdin = nil
 		c.procDone = nil
+		c.procResources = RuntimeResources{}
 	}
 	c.procMu.Unlock()
 	if c.bridgeSrv != nil {
@@ -944,6 +954,7 @@ func (c *Client) SetSourcePolicy(policy SourcePolicy) {
 	c.stdin = nil
 	c.procDone = nil
 	c.procFingerprint = ""
+	c.procResources = RuntimeResources{}
 	c.procMu.Unlock()
 	if stdin != nil {
 		_ = stdin.Close()
@@ -998,6 +1009,7 @@ func (c *Client) ensureFreshProcess() {
 	c.stdin = nil
 	c.procDone = nil
 	c.procFingerprint = ""
+	c.procResources = RuntimeResources{}
 	c.procMu.Unlock()
 	if stdin != nil {
 		_ = stdin.Close()
@@ -1131,6 +1143,7 @@ func (c *Client) ensureProcessLocked() error {
 	c.stdin = stdin
 	c.procDone = done
 	c.procFingerprint = fingerprint
+	c.procResources = resources
 	c.lastErr = ""
 
 	go c.readLoop(stdout, cmd, stderrBuf, done)
@@ -1179,6 +1192,7 @@ func (c *Client) readLoop(stdout io.Reader, cmd *exec.Cmd, stderrBuf *boundedBuf
 		c.stdin = nil
 		c.procDone = nil
 		c.procFingerprint = ""
+		c.procResources = RuntimeResources{}
 		if errText != "" {
 			c.lastErr = errText
 		}
@@ -2036,11 +2050,85 @@ func (c *Client) SelectModel(ctx context.Context, spec string) (string, error) {
 	return provider + "/" + modelID, nil
 }
 
+// validateStrictView fails closed before any session or prompt command. A
+// strict (per-view) turn requires the isolated bundled runtime, an explicit
+// view id, and a runtime resource manifest without extensions or MCP servers.
+func (c *Client) validateStrictView(src PiSource, req TurnRequest) error {
+	if !src.Isolated {
+		return errors.New("严格视角模式仅支持随包隔离运行时")
+	}
+	if strings.TrimSpace(req.ViewID) == "" {
+		return errors.New("严格视角模式需要非空的视角标识")
+	}
+	agentDir := resolvePiAgentDir(c.dataDir, src)
+	res, err := loadRuntimeResources(agentDir)
+	if err != nil {
+		return fmt.Errorf("严格视角模式无法核对运行时资源: %w", err)
+	}
+	c.procMu.Lock()
+	running := c.cmd != nil && c.stdin != nil
+	loaded := c.procResources
+	c.procMu.Unlock()
+	if len(res.Extensions) > 0 || res.MCPConfig != "" || (running && (len(loaded.Extensions) > 0 || loaded.MCPConfig != "")) {
+		return errors.New("严格视角模式拒绝加载了扩展或 MCP 的运行时")
+	}
+	return nil
+}
+
+// buildActiveTurn binds one turn's context. Strict view turns never expose
+// host ledger flags, tool handlers, or resource approvals to Pi.
+func buildActiveTurn(req TurnRequest, isolated bool, providerParams *ProviderParams, turnGen uint64) (TurnContext, *ResourceApproval, ToolHandlers) {
+	tc := TurnContext{
+		Active:          true,
+		SystemPrompt:    req.SystemPrompt,
+		HistoryMessages: req.HistoryMessages,
+		TailContext:     req.TailContext,
+		HasCardLore:     req.HasCardLore,
+		HasMVU:          req.HasMVU,
+		HasRecall:       req.HasRecall,
+		HasPresetTools:  req.HasPresetTools,
+		ProviderParams:  providerParams,
+	}
+	if req.SingleBatchInput > 0 {
+		tc.SingleBatchInput = req.SingleBatchInput
+	}
+	if isolated && req.ContextWindow > 0 && req.SingleBatchInput <= 0 && (providerParams == nil || providerParams.MaxTokens == nil) {
+		// Pi may set a 16K output default even for an explicitly smaller window.
+		tc.DefaultReplyLimit = req.ContextWindow
+	}
+	if isolated || req.ContextWindow > 0 || req.SingleBatchInput > 0 {
+		tc.BudgetTurn = turnGen
+		tc.window = req.ContextWindow
+	}
+	approval := req.ResourceApproval
+	tools := req.Handlers
+	if req.StrictView {
+		tc.HasCardLore = false
+		tc.HasMVU = false
+		tc.HasRecall = false
+		tc.HasPresetTools = false
+		tc.StrictView = true
+		tc.ViewID = req.ViewID
+		approval = nil
+		tools = ToolHandlers{}
+	}
+	return tc, approval, tools
+}
+
 // RunTurn executes a full RP turn inside the user's real `pi --mode rpc` runtime.
 func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, error) {
 	c.runMu.Lock()
 	defer c.runMu.Unlock()
 
+	src, err := c.resolveSource()
+	if err != nil {
+		return TurnResult{}, err
+	}
+	if req.StrictView {
+		if err := c.validateStrictView(src, req); err != nil {
+			return TurnResult{}, err
+		}
+	}
 	if req.SingleBatchInput > 0 && (!c.SupportsSingleBatch() || req.ProviderParams == nil || req.ProviderParams.MaxTokens == nil || *req.ProviderParams.MaxTokens <= 0) {
 		return TurnResult{}, errors.New("单批归档需要随包 Pi 与明确的输出上限")
 	}
@@ -2062,7 +2150,7 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 	}
 	// Tavern owns retry and history for its isolated runtime. Never change
 	// persistent settings of an external Pi installation.
-	src, err := c.resolveSource()
+	src, err = c.resolveSource()
 	if err != nil {
 		return TurnResult{}, err
 	}
@@ -2104,30 +2192,10 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 			delete(c.uiPending, id)
 		}
 	}
-	c.activeTurn = TurnContext{
-		Active:          true,
-		SystemPrompt:    req.SystemPrompt,
-		HistoryMessages: req.HistoryMessages,
-		TailContext:     req.TailContext,
-		HasCardLore:     req.HasCardLore,
-		HasMVU:          req.HasMVU,
-		HasRecall:       req.HasRecall,
-		HasPresetTools:  req.HasPresetTools,
-		ProviderParams:  providerParams,
-	}
-	if req.SingleBatchInput > 0 {
-		c.activeTurn.SingleBatchInput = req.SingleBatchInput
-	}
-	if src.Isolated && req.ContextWindow > 0 && req.SingleBatchInput <= 0 && (providerParams == nil || providerParams.MaxTokens == nil) {
-		// Pi may set a 16K output default even for an explicitly smaller window.
-		c.activeTurn.DefaultReplyLimit = req.ContextWindow
-	}
-	if src.Isolated || req.ContextWindow > 0 || req.SingleBatchInput > 0 {
-		c.activeTurn.BudgetTurn = turnGen
-		c.activeTurn.window = req.ContextWindow
-	}
-	c.activeApproval = req.ResourceApproval
-	c.activeTools = req.Handlers
+	activeTurn, activeApproval, activeTools := buildActiveTurn(req, src.Isolated, providerParams, turnGen)
+	c.activeTurn = activeTurn
+	c.activeApproval = activeApproval
+	c.activeTools = activeTools
 	c.streamCB = req.Callbacks
 	c.streamState = st
 	c.settledCh = settledCh
