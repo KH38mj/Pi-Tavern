@@ -298,7 +298,7 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 
 // RunTurnWithThinking applies a window-local override without mutating settings.
 // A nil override uses the saved level; an explicit empty level uses provider defaults.
-func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, modelOverride string, regenerate bool, level *string, emit func(StreamEvent)) error {
+func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOverride string, regenerate bool, level *string, emit func(StreamEvent), recovery *recoveryAttempt) error {
 	sess, err := e.store.GetSession(ctx, sessionID)
 	if err != nil {
 		return fmt.Errorf("加载会话失败: %w", err)
@@ -397,7 +397,18 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, mode
 	// Prefix-cache guard: defer chapter rollup until the conversation has been
 	// idle longer than the cache TTL. The pending newest user turn is excluded
 	// from the rollup source so it can still be answered in this turn.
-	if !regenerate && cfg.MagicContextEnabled && cfg.CacheTTLSeconds > 0 {
+	if recovery != nil {
+		if err := recovery.pin(turns); err != nil {
+			return err
+		}
+		if len(turns) == 0 || turns[len(turns)-1].Role != "user" || cfg.ContextWindow == 0 || !cfg.MagicContextEnabled || isScratch {
+			return store.ErrCatchupDenied
+		}
+		if _, _, scope := e.CatchupScope(ctx, sessionID); scope != ctx.Value(catchupKey{}).(CatchupApproval).Grant.Scope {
+			return store.ErrCatchupDenied
+		}
+	}
+	if recovery == nil && !regenerate && cfg.MagicContextEnabled && cfg.CacheTTLSeconds > 0 {
 		if lastAssistant := lastAssistantTurnTime(turns); lastAssistant > 0 && time.Now().UnixMilli()-lastAssistant >= int64(cfg.CacheTTLSeconds)*1000 {
 			limitTurns := len(turns)
 			if limitTurns > 0 && turns[limitTurns-1].Role == "user" {
@@ -713,6 +724,9 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, mode
 		if role != "user" && role != "assistant" {
 			role = "user"
 		}
+		if recovery != nil {
+			recovery.costs[i+coldCutIdx] = textCost(cleaned)
+		}
 		msgs = append(msgs, chatMsg{Role: role, Content: cleaned, Images: turnImgs})
 	}
 	if activePreset != nil && activePreset.Scripts.ChatSquash != nil && activePreset.Scripts.ChatSquash.Enabled {
@@ -832,7 +846,20 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sessionID string, mode
 			consumeCalls = activePreset.Scripts.ConsumeToolCalls
 		}
 	}
+	if recovery != nil {
+		recovery.mvu = hasMVU
+		recovery.chapters = chapters
+		recovery.injected = injectedChapters
+		recovery.reads = pages.commit
+		recovery.revision = turnTx.BaseRevision
+		if activePreset == nil || (activePreset.Scripts.ChatSquash == nil && activePreset.Scripts.FinalRequestProcessing == "") {
+			recovery.ledger = ledger
+		}
+	}
 	reportBudget := func(est contextbudget.Estimate) {
+		if recovery != nil {
+			recovery.estimate = est
+		}
 		ledger.setEstimate(est)
 		emit(StreamEvent{Type: "context_budget", ToolTitle: "上下文预算（估算）", ToolDetail: est.String()})
 	}

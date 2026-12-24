@@ -887,6 +887,20 @@
           "description": "思考强度枚举；非法值返回 400；省略用设置值"
         },
         {
+          "name": "catchupScope",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "可选：桌面可信输入框经同一预载通道从 POST /api/sessions/catchup 获得的 scope；缺省关闭追赶，旧 API 不变"
+        },
+        {
+          "name": "X-PT-Operator",
+          "in": "header",
+          "type": "string",
+          "required": false,
+          "description": "仅携带 catchupScope 时必填的桌面可信输入框预载每进程操作者凭证；Web/LAN 或普通请求省略即不启用追赶"
+        },
+        {
           "name": "images",
           "in": "body",
           "type": "array",
@@ -957,9 +971,10 @@
         "若不 regenerate 且有正文或图片，先向会话追加 user 楼并发送 user_turn 事件",
         "调用直连上游或 Pi RPC 完成生成；按模式可能触发 card_lore/update_vars/memory_store 等工具",
         "成功时原子提交 assistant 楼、变量/世界书快照、记忆、变量账本事件与审计；可能触发章节合并和 chapter_rollup 事件",
-        "失败/取消/协议不完整时回滚回合事务，不落库半截回复"
+        "失败/取消/协议不完整时回滚回合事务，不落库半截回复",
+        "可选 catchupScope 仅在桌面可信输入框通过同一预载通道携带相同 X-PT-Operator 时生效，按本窗口有效授权与限额执行追赶；未携带时关闭追赶且旧 API 行为不变"
       ],
-      "notes": "流式事件字段：type, delta, toolName, toolTitle, toolDetail, varsJson, chapter, turn, promptTokens, cachedTokens, cacheRatio, error, extensionUI。客户端断开会取消 context 并中止当前回合。",
+      "notes": "流式事件字段：type, delta, toolName, toolTitle, toolDetail, varsJson, chapter, turn, promptTokens, cachedTokens, cacheRatio, error, extensionUI。客户端断开会取消 context 并中止当前回合。未携带 catchupScope 的请求保持旧 API 契约不变。",
       "sse": {
         "contentType": "text/event-stream; charset=utf-8",
         "frameFormat": "每帧 data: <JSON>\n\n；终结后发送 data: [DONE]\n\n",
@@ -1885,6 +1900,130 @@
       "sideEffects": [
         "把会话 vars_json 设为目标快照，并追加一条 source=ledger_rollback 的新变量事件（回滚本身也记账）"
       ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/sessions/catchup",
+      "group": "会话",
+      "summary": "长聊追赶授权的状态查询、授予与撤销（仅桌面可信操作者）",
+      "mutating": true,
+      "params": [
+        {
+          "name": "X-PT-Operator",
+          "in": "header",
+          "type": "string",
+          "required": true,
+          "description": "桌面顶层可信窗口预载的每进程操作者凭证；不提供获取接口，Web/LAN 模式禁用"
+        },
+        {
+          "name": "action",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "操作：status、grant 或 revoke；status 返回当前窗口授权状态与可用额度"
+        },
+        {
+          "name": "sessionId",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "目标会话 id；仅启用整理、已知上下文窗口、存在默认模型且摘要模型为空或与默认模型相同、且为正式非 scratch 局可授权"
+        },
+        {
+          "name": "scope",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "grant 必须携带 status 返回的 scope；revoke 必须携带 scope。scope 仅本窗口进程内有效，重启不自动续，切换配置即撤权"
+        },
+        {
+          "name": "calls",
+          "in": "body",
+          "type": "integer",
+          "required": false,
+          "description": "grant 必填：追赶最大调用数，1..64"
+        },
+        {
+          "name": "batchInput",
+          "in": "body",
+          "type": "integer",
+          "required": false,
+          "description": "grant 必填：单批最大输入量，256..100000"
+        },
+        {
+          "name": "batchOutput",
+          "in": "body",
+          "type": "integer",
+          "required": false,
+          "description": "grant 必填：单批最大输出量，128..2048"
+        },
+        {
+          "name": "totalInput",
+          "in": "body",
+          "type": "integer",
+          "required": false,
+          "description": "grant 必填：授权期内累计最大输入量，256..2000000"
+        },
+        {
+          "name": "wallSeconds",
+          "in": "body",
+          "type": "integer",
+          "required": false,
+          "description": "grant 必填：追赶等待墙钟上限（秒），5..600"
+        },
+        {
+          "name": "minutes",
+          "in": "body",
+          "type": "integer",
+          "required": false,
+          "description": "grant 必填：授权有效分钟数，1..1440"
+        },
+        {
+          "name": "tier2",
+          "in": "body",
+          "type": "boolean",
+          "required": false,
+          "description": "grant 必填：是否允许二级合并摘要"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "ok",
+          "scope",
+          "model",
+          "protocol",
+          "window",
+          "active",
+          "remainingCalls",
+          "remainingInput",
+          "expiresAt"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "invalid_shape",
+          "when": "请求 JSON 非法、action 未知、必填字段缺失或类型非法，或限额越界（calls 1..64、batchInput 256..100000、batchOutput 128..2048、totalInput 256..2000000、wallSeconds 5..600、minutes 1..1440）"
+        },
+        {
+          "status": 403,
+          "error": "denied",
+          "when": "缺少或无效 X-PT-Operator、非桌面顶层可信窗口或 Web/LAN 请求"
+        },
+        {
+          "status": 409,
+          "error": "unavailable",
+          "when": "scope 未知或与当前会话/配置冲突，或当前不可授予（未启用整理、窗口未知、无默认模型、摘要模型非空且不同于默认模型、非正式或 scratch 局）及服务不可用"
+        }
+      ],
+      "sideEffects": [
+        "仅桌面顶层可信窗口预载 X-PT-Operator 时可用；status 返回当前窗口授权状态，grant 按 status 所获 scope 及全部限额授予/替换本窗口授权，revoke 撤销当前 scope",
+        "授权仅在本窗口进程内有效，重启不自动续，切换配置即撤权；已发生的调用扣费保留，不因撤权退回",
+        "不写入会话楼层、vars_json 或设置；追赶调用仍按限额逐批占额并复核失效，不自动重发失败或结果未知的批次"
+      ],
+      "notes": "响应字段：ok、scope、model、protocol、window、active、remainingCalls、remainingInput、expiresAt。scope 为窗口内不透明引用，不含密钥。仅桌面可信输入框通过同一 X-PT-Operator 预载通道请求 POST /api/chat/stream 时可附带可选 catchupScope 字符串，缺省关闭且旧 API 不变。"
     },
     {
       "method": "POST",

@@ -367,6 +367,8 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 	}
 
 	mux := http.NewServeMux()
+	var catchups catchupBook
+	mux.HandleFunc("POST /api/sessions/catchup", func(w http.ResponseWriter, r *http.Request) { catchups.serve(w, r, st, eng, opts.Operator) })
 
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -824,6 +826,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			Content       string  `json:"content"`
 			Model         string  `json:"model"`
 			Regenerate    bool    `json:"regenerate"`
+			CatchupScope  string  `json:"catchupScope"`
 			ThinkingLevel *string `json:"thinkingLevel"`
 			Images        []struct {
 				DataURL  string `json:"dataUrl"`
@@ -837,6 +840,15 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			return
 		}
 
+		turnCtx := r.Context()
+		if req.CatchupScope != "" {
+			a, ok := catchups.lookup(req.SessionID, req.CatchupScope)
+			if !ok || req.Regenerate || !opts.Operator.Allows(r) || strings.TrimSpace(req.Content) == "" && len(req.Images) == 0 {
+				writeJSON(w, 403, map[string]string{"error": "denied"})
+				return
+			}
+			turnCtx = agent.WithCatchup(turnCtx, a)
+		}
 		if req.ThinkingLevel != nil && !thinking.Valid(*req.ThinkingLevel) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "未知的思考强度"})
 			return
@@ -897,7 +909,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			stream.send(map[string]any{"type": "user_turn", "turn": userTurn})
 		}
 
-		err := eng.RunTurnWithThinking(r.Context(), req.SessionID, req.Model, req.Regenerate, req.ThinkingLevel, func(ev agent.StreamEvent) {
+		err := eng.RunTurnWithThinking(turnCtx, req.SessionID, req.Model, req.Regenerate, req.ThinkingLevel, func(ev agent.StreamEvent) {
 			stream.send(ev)
 		})
 		if err != nil {

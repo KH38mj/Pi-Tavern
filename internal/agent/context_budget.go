@@ -31,6 +31,9 @@ func checkPayload(ctx context.Context, cfg store.AppSettings, raw []byte, tools 
 	if f, ok := ctx.Value(estimateKey{}).(func(contextbudget.Estimate)); ok {
 		f(r)
 	}
+	if maxInput, ok := ctx.Value(batchInputKey{}).(int); ok && (r.Input > maxInput || r.Input <= 0 || tools) {
+		return contextbudget.ErrLocal
+	}
 	if r.Exceeded() {
 		return contextbudget.ErrLocal
 	}

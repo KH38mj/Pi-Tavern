@@ -151,6 +151,9 @@ func consumeCatchupTx(ctx context.Context, tx *sql.Tx, sid string, tier int, c C
 	if c.SessionID != sid || c.Tier != tier {
 		return ErrCatchupDenied
 	}
+	if err := checkCatchupPath(ctx, tx, sid); err != nil {
+		return err
+	}
 	if err := checkCatchupCommitTx(ctx, tx, c); err != nil {
 		return err
 	}

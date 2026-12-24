@@ -34,6 +34,9 @@ CREATE TABLE IF NOT EXISTS catchup_grants (
  revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0,1)),
  created_at INTEGER NOT NULL CHECK(created_at>=0)
 );
+CREATE TRIGGER IF NOT EXISTS catchup_change_config AFTER UPDATE OF value ON app_settings WHEN NEW.key='main' AND OLD.value<>NEW.value BEGIN
+ UPDATE catchup_grants SET revoked=1 WHERE revoked=0;
+END;
 CREATE TABLE IF NOT EXISTS catchup_charges (
  session_id TEXT NOT NULL CHECK(session_id<>''),
  operation_id TEXT NOT NULL CHECK(operation_id<>''),
@@ -306,6 +309,9 @@ func (s *Store) ReserveCatchup(ctx context.Context, c CatchupCharge) error {
 	}
 	affected, err := res.RowsAffected()
 	if err != nil {
+		return err
+	}
+	if err := checkCatchupPath(ctx, tx, c.SessionID); err != nil {
 		return err
 	}
 	if affected != 1 {

@@ -1,0 +1,151 @@
+package webui
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+func TestCatchupDesktopSend(t *testing.T) {
+	for _, mode := range []string{"success", "off", "insufficient", "revoked", "invalid", "cancel", "redirect", "switched", "revokeDuring"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newMessageStateFixture(t)
+			post := func(path string, body map[string]any, op *DesktopOperator, code int) string {
+				raw, _ := json.Marshal(body)
+				r := operatorRequest(op, "POST", path)
+				r.Body = io.NopCloser(strings.NewReader(string(raw)))
+				w := httptest.NewRecorder()
+				f.handler.ServeHTTP(w, r)
+				if w.Code != code {
+					t.Errorf("%s expected %d got %d", path, code, w.Code)
+				}
+				return w.Body.String()
+			}
+			var batches, main atomic.Int32
+			var scope string
+			const route = "/api/sessions/catchup"
+			revoke := func() { post(route, map[string]any{"action": "revoke", "sessionId": f.sid, "scope": scope}, f.op, 200) }
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct {
+					Messages []struct{ Content string } `json:"messages"`
+					Max      int                        `json:"max_tokens"`
+					Tools    []any                      `json:"tools"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Messages) < 1 {
+					t.Error("invalid request")
+					return
+				}
+				text := "CONTINUED"
+				if strings.Contains(req.Messages[0].Content, "chapter_card") {
+					batches.Add(1)
+					if req.Max <= 0 || req.Max > 512 || len(req.Tools) != 0 || strings.Contains(req.Messages[1].Content, "PENDING_USER") {
+						t.Errorf("bad batch max %d / tools %d", req.Max, len(req.Tools))
+					}
+					text = "<chapter_card><title>test</title><summary>SHORT_SUMMARY</summary></chapter_card>"
+					switch mode {
+					case "invalid":
+						text = "bad"
+					case "cancel":
+						http.Error(w, "try later", 500)
+						return
+					case "redirect":
+						http.Redirect(w, r, "/next", 307)
+						return
+					case "revokeDuring":
+						revoke()
+					}
+				} else {
+					main.Add(1)
+					if !strings.Contains(req.Messages[0].Content, "SHORT_SUMMARY") || !strings.Contains(req.Messages[len(req.Messages)-1].Content, "PENDING_USER") {
+						t.Error("missing summary or user")
+					}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"choices":[{"message":{"role":"assistant","content":%q},"finish_reason":"stop"}]}`, text)
+			}))
+			defer upstream.Close()
+			cfg, _ := f.st.GetSettings(f.ctx, false)
+			cfg.BaseURL = upstream.URL
+			cfg.ProviderType = "openai"
+			cfg.RuntimeMode = "direct"
+			cfg.DefaultModel = "synthetic"
+			cfg.MagicContextEnabled = true
+			cfg.HotWindowTurns = 6
+			cfg.RollupChunkTurns = 12
+			cfg.SummaryModel = ""
+			for range 2 {
+				cfg.ContextWindow = 8192
+				if _, err := f.st.SaveSettings(f.ctx, cfg); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i := 1; i < 65; i++ {
+				if _, err := f.st.AppendTurn(f.ctx, f.sid, []string{"assistant", "user"}[i%2], fmt.Sprintf("floor%d %s", i, strings.Repeat("abc", 120)), "{}"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var result struct {
+				Scope          string
+				Active         bool
+				RemainingCalls int
+			}
+			status := map[string]any{"action": "status", "sessionId": f.sid}
+			post(route, status, nil, 403)
+			if err := json.Unmarshal([]byte(post(route, status, f.op, 200)), &result); err != nil {
+				t.Fatal(err)
+			}
+			calls := 8
+			if mode == "insufficient" {
+				calls = 1
+			}
+			grant := map[string]any{"action": "grant", "scope": result.Scope, "sessionId": f.sid, "calls": calls, "batchInput": 8192, "batchOutput": 512, "totalInput": 65536, "wallSeconds": 60, "minutes": 1, "tier2": false}
+			if err := json.Unmarshal([]byte(post(route, grant, f.op, 200)), &result); err != nil || !result.Active {
+				t.Fatal("inactive")
+			}
+			scope = result.Scope
+			post(route, grant, f.op, 409)
+			send := map[string]any{"sessionId": f.sid, "content": "PENDING_USER", "catchupScope": scope}
+			code := 200
+			post("/api/chat/stream", send, nil, 403)
+			switch mode {
+			case "off":
+				delete(send, "catchupScope")
+			case "revoked":
+				revoke()
+				code = 403
+			case "switched":
+				cfg.ContextWindow = 9999
+				f.st.SaveSettings(f.ctx, cfg)
+				cfg.ContextWindow = 8192
+				f.st.SaveSettings(f.ctx, cfg)
+			}
+			body := post("/api/chat/stream", send, f.op, code)
+			chapters, err := f.st.ListSessionChapters(f.ctx, f.sid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			used := int(batches.Load())
+			if mode == "success" {
+				if used < 2 || int(main.Load()) != 1 || !strings.Contains(body, "CONTINUED") || len(chapters) != used {
+					t.Fatalf("requests %d+%d chapters %d: %.520s", used, main.Load(), len(chapters), body[max(0, len(body)-520):])
+				}
+				if json.Unmarshal([]byte(post(route, status, f.op, 200)), &result) != nil || result.RemainingCalls != calls-used {
+					t.Fatal("wrong balance")
+				}
+			} else {
+				want := 0
+				if mode == "invalid" || mode == "redirect" || mode == "cancel" || mode == "revokeDuring" {
+					want = 1
+				}
+				if used != want || main.Load() != 0 || len(chapters) > 0 {
+					t.Fatalf("calls %d/%d chapters %d want %d", used, main.Load(), len(chapters), want)
+				}
+			}
+		})
+	}
+}

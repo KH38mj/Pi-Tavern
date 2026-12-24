@@ -31,7 +31,7 @@ class HttpApiCheckerTests(unittest.TestCase):
 
     def test_real_spec_and_doc_pass(self):
         self.assertEqual(self.parse_issues, [])
-        self.assertEqual(len(self.go_routes), 66)
+        self.assertEqual(len(self.go_routes), 67)
         self.assertEqual(checker.validate_spec(self.spec, self.go_routes, self.doc), [])
 
     def _message_state_route(self):
@@ -81,6 +81,79 @@ class HttpApiCheckerTests(unittest.TestCase):
         self.assertIn("`POST /api/sessions/message-state`", self.doc)
         for marker in ("X-PT-Operator", "invalid_shape", "revision_conflict", "needs_fork", "init_required", "unavailable"):
             self.assertIn(marker, self.doc)
+
+    def _catchup_route(self):
+        route = next(
+            (r for r in self.spec["routes"]
+             if r["method"] == "POST" and r["path"] == "/api/sessions/catchup"),
+            None,
+        )
+        self.assertIsNotNone(route, "POST /api/sessions/catchup 未登记")
+        return route
+
+    def test_catchup_route_contract(self):
+        route = self._catchup_route()
+        self.assertEqual(route["group"], "会话")
+        self.assertTrue(route["mutating"])
+        self.assertEqual(route["success"]["status"], 200)
+        self.assertIn("application/json", route["success"]["contentType"])
+        fields = set(route["success"]["fields"])
+        for field in ("ok", "scope", "model", "protocol", "window", "active",
+                      "remainingCalls", "remainingInput", "expiresAt"):
+            self.assertIn(field, fields)
+        params = {(p["in"], p["name"]): p for p in route["params"]}
+        header = params.get(("header", "X-PT-Operator"))
+        self.assertIsNotNone(header, "缺少 X-PT-Operator 请求头参数")
+        self.assertTrue(header["required"])
+        self.assertIn("桌面", header["description"])
+        self.assertIn("Web/LAN", header["description"])
+        action = params.get(("body", "action"))
+        self.assertIsNotNone(action)
+        self.assertTrue(action["required"])
+        for value in ("status", "grant", "revoke"):
+            self.assertIn(value, action["description"])
+        for name in ("sessionId", "scope", "calls", "batchInput", "batchOutput",
+                     "totalInput", "wallSeconds", "minutes", "tier2"):
+            self.assertIn(("body", name), params, f"缺少 body 参数 {name}")
+        scope = params[("body", "scope")]["description"]
+        for marker in ("status", "grant", "revoke", "重启", "配置"):
+            self.assertIn(marker, scope)
+        ranges = {
+            "calls": "1..64",
+            "batchInput": "256..100000",
+            "batchOutput": "128..2048",
+            "totalInput": "256..2000000",
+            "wallSeconds": "5..600",
+            "minutes": "1..1440",
+        }
+        for name, marker in ranges.items():
+            self.assertIn(marker, params[("body", name)]["description"], name)
+        self.assertIn("二级", params[("body", "tier2")]["description"])
+        self.assertIn("整理", params[("body", "sessionId")]["description"])
+        self.assertIn("scratch", params[("body", "sessionId")]["description"])
+        errors = {(e["status"], e["error"]) for e in route["errors"]}
+        self.assertEqual(errors, {(400, "invalid_shape"), (403, "denied"), (409, "unavailable")})
+        self.assertIn("`POST /api/sessions/catchup`", self.doc)
+        for marker in ("X-PT-Operator", "invalid_shape", "denied", "unavailable",
+                       "catchupScope", "重启", "配置", "扣费", *ranges.values()):
+            self.assertIn(marker, self.doc)
+
+    def test_chat_stream_catchup_scope_contract(self):
+        route = next(r for r in self.spec["routes"]
+                     if r["method"] == "POST" and r["path"] == "/api/chat/stream")
+        params = {(p["in"], p["name"]): p for p in route["params"]}
+        scope = params.get(("body", "catchupScope"))
+        self.assertIsNotNone(scope, "chat/stream 缺少可选 catchupScope 参数")
+        self.assertFalse(scope["required"])
+        self.assertEqual(scope["type"], "string")
+        self.assertIn("缺省", scope["description"])
+        header = params.get(("header", "X-PT-Operator"))
+        self.assertIsNotNone(header, "chat/stream 缺少可选 X-PT-Operator 参数")
+        self.assertFalse(header["required"])
+        self.assertIn("桌面", header["description"])
+        self.assertIn("catchupScope", header["description"])
+        self.assertIn("catchupScope", self.doc)
+        self.assertIn("旧 API 不变", self.doc)
 
     def test_cards_detail_script_source_version_is_not_authorization(self):
         route = next(r for r in self.spec["routes"]

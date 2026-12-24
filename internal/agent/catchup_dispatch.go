@@ -1,0 +1,77 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"github.com/pi-tavern/pi-tavern/internal/card"
+	"github.com/pi-tavern/pi-tavern/internal/pirpc"
+	"github.com/pi-tavern/pi-tavern/internal/store"
+	"net/http"
+	"strings"
+	"time"
+)
+
+type batchInputKey struct{}
+
+// Exactly one transport, no fallback, tool loop, redirects or protocol retry.
+func (e *Engine) dispatchArchive(ctx context.Context, c store.CatchupCharge, sys, user string) (string, error) {
+	cfg, err := e.store.GetSettings(ctx, true)
+	if err != nil {
+		return "", err
+	}
+	fresh, proto, scope := e.CatchupScope(ctx, c.SessionID)
+	if scope == "" || scope != c.Scope || proto != c.Protocol || !store.SameBudgetScope(fresh, cfg) || fresh.ContextWindow != cfg.ContextWindow {
+		return "", store.ErrCatchupDenied
+	}
+	model := resolveRequestedModel(cfg, "", proto == "pi")
+	if model == "" {
+		return "", store.ErrCatchupDenied
+	}
+	if err = e.store.ReserveCatchup(ctx, c); err != nil {
+		return "", store.ErrCatchupDenied
+	}
+	ctx = withAccounting(ctx, e.store, c.SessionID, c.RunID, "rollup")
+	ledger := account(ctx)
+	ctx = context.WithValue(ctx, estimateKey{}, ledger.setEstimate)
+	ctx = context.WithValue(ctx, batchInputKey{}, c.Input)
+	var raw string
+	if proto == "pi" {
+		var result pirpc.TurnResult
+		result, err = e.piClient.RunTurn(ctx, pirpc.TurnRequest{ContextWindow: cfg.ContextWindow, Model: model, SingleBatchInput: c.Input, ProviderParams: &pirpc.ProviderParams{MaxTokens: &c.Output}, SystemPrompt: sys, UserMessage: user, OnEstimate: ledger.setEstimate, Callbacks: pirpc.StreamCallbacks{OnMeter: ledger.piEvent}})
+		ledger.piFinish(ctx, err)
+		raw = result.FinalText
+	} else {
+		cfg.Sampling = &card.PresetSampling{MaxTokens: &c.Output}
+		cfg.EnableZhuyinCodec = false
+		client := *e.httpClient
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		single := &Engine{httpClient: &client, store: e.store}
+		send := single.streamOpenAIOnce
+		if proto == "gemini" {
+			send = single.streamGeminiOnce
+		}
+		var out strings.Builder
+		var calls []toolCall
+		calls, _, _, err = send(ctx, cfg, model, []chatMsg{{Role: "system", Content: sys}, {Role: "user", Content: user}}, false, func(s string) {
+			if out.Len() <= catchupMaxRawBytes {
+				out.WriteString(s)
+			}
+		}, nil)
+		if len(calls) > 0 {
+			err = store.ErrCatchupDenied
+		}
+		raw = out.String()
+	}
+	if ledger.attempt == 0 {
+		end, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = e.store.RecordUsage(end, c.SessionID, store.UsageAttempt{RunID: c.RunID, Attempt: 1, Purpose: "rollup", Protocol: c.Protocol, Status: "error", CreatedAt: time.Now().UnixMilli()})
+	}
+	if err != nil || ctx.Err() != nil || ledger.attempt != 1 {
+		return "", errors.New("本批未正常完成，已停止且不会自动重发")
+	}
+	if textCost(raw) > c.Output {
+		return "", errors.New("本批摘要超出输出限制")
+	}
+	return raw, nil
+}

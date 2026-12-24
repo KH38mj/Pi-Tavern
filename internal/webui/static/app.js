@@ -1,3 +1,4 @@
+import { setupCatchup } from './catchup-panel.js';
 import { setupMessageAccess } from './message-access.js';
 import { setupReading } from './reading.js';
 import { setupPalettes } from './palettes.js';
@@ -1172,6 +1173,8 @@ import {
       try { host.contentWindow.postMessage({ type: 'pi-tavern-host-probe', x, y }, '*'); } catch { /* ignore */ }
     }
     let scriptSourceVersion = '';
+    const archiveChannel = window.__ptClaimCatchup?.();
+    const catchup = setupCatchup({send:archiveChannel?.request, current:()=>active?.id || '', notice:showToast});
     const messageAccess = setupMessageAccess({
       current: () => ({ sessionId: active?.id, generation, sourceVersion: scriptSourceVersion,
         turnId: bridgeTurns().findLast(t => t.role !== 'system')?.id, sending }),
@@ -1925,6 +1928,7 @@ import {
       };
       const res = await api('settings', payload);
       settings = res.settings || payload;
+      await catchup.refresh();
       renderMemoryPanel();
       if (toastMsg) showToast(toastMsg);
     }
@@ -2736,6 +2740,7 @@ import {
         $('btnToggleScratchPrompt')?.setAttribute('aria-expanded', 'false');
       }
       resetMessageWindow({ stickToBottom: true });
+      catchup.refresh();
       messageAccess.render();
       if (messageAccess.enabled()) await messageAccess.bind();
       else if (!(opts.keepScriptHost && !sourceChanged && scriptHostSession === id && $('scriptHostFrame')?.isConnected)) mountScriptHost();
@@ -3363,7 +3368,7 @@ import {
       refreshActiveTurnRegexRendering();
       $('settingsStatusText').textContent = `已导入并应用预设：${settings.activePresetName}`;
     }
-    async function send(content, fromComposer = false, regenerate = false, triggerExisting = false) {
+    async function send(content, fromComposer = false, regenerate = false, triggerExisting = false, trustedSubmit = false) {
       if (sending) {
         if (!triggerExisting) abortCtrl?.abort();
         return;
@@ -3453,19 +3458,17 @@ import {
       };
 
       try {
-        const res = await fetch('/api/chat/stream', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
+        const body = {
             sessionId: id,
             content: (regenerate || triggerExisting) ? '' : text,
             model,
             thinkingLevel: thinkingOverride,
             regenerate,
             images: attachedImages.map(im => ({ dataUrl: im.dataUrl, mimeType: im.mimeType, name: im.name }))
-          }),
-          signal: controller.signal
-        });
+        };
+        const scope = trustedSubmit && fromComposer && model === settings?.defaultModel && catchup.scope();
+        const res = scope ? await archiveChannel.stream({...body, catchupScope:scope}, controller.signal)
+          : await fetch('/api/chat/stream', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body), signal:controller.signal});
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
         const reader = res.body.getReader();
@@ -3668,6 +3671,7 @@ import {
         sending = false;
         abortCtrl = null;
         if (messageAccess.enabled()) await messageAccess.bind();
+        catchup.refresh();
         messageAccess.render();
         chrome();
         loadUsage();
@@ -4017,13 +4021,24 @@ import {
         ack(true);
       }
     });
+    let trustedSubmit = false;
+    function markComposerGesture(e) {
+      if (!e.isTrusted) return;
+      trustedSubmit = true;
+      setTimeout(()=>{trustedSubmit=false;},0);
+    }
+    $('btnSend').addEventListener('click', markComposerGesture);
     $('composerForm').addEventListener('submit', e => {
       e.preventDefault();
-      run(ui.command('chat.submit'));
+      const direct = trustedSubmit && e.isTrusted;
+      trustedSubmit = false;
+      if (direct && catchup.scope()) run(() => send($('composerInput').value,true,false,false,true));
+      else run(ui.command('chat.submit'));
     });
     $('composerInput').addEventListener('keydown', e => {
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
         e.preventDefault();
+        markComposerGesture(e);
         $('composerForm').requestSubmit();
       }
     });
