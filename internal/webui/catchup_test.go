@@ -12,7 +12,7 @@ import (
 )
 
 func TestCatchupDesktopSend(t *testing.T) {
-	for _, mode := range []string{"success", "off", "insufficient", "revoked", "invalid", "cancel", "redirect", "switched", "revokeDuring"} {
+	for _, mode := range []string{"success", "off", "insufficient", "revoked", "invalid", "cancel", "redirect", "switched", "revokeDuring", "editDuringSecond", "oversizeResponse", "oversizeUser"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newMessageStateFixture(t)
 			post := func(path string, body map[string]any, op *DesktopOperator, code int) string {
@@ -48,6 +48,19 @@ func TestCatchupDesktopSend(t *testing.T) {
 					}
 					text = "<chapter_card><title>test</title><summary>SHORT_SUMMARY</summary></chapter_card>"
 					switch mode {
+					case "editDuringSecond":
+						if batches.Load() == 2 {
+							turns, err := f.st.ListTurns(f.ctx, f.sid)
+							if err != nil || len(turns) < 14 {
+								t.Error("no chapter source")
+								return
+							}
+							if _, err = f.st.UpdateTurnContent(f.ctx, turns[13].ID, "modified"); err != nil {
+								t.Error(err)
+							}
+						}
+					case "oversizeResponse":
+						text = "<chapter_card><title>test</title><summary>" + strings.Repeat("late", 550) + "</summary></chapter_card>"
 					case "invalid":
 						text = "bad"
 					case "cancel":
@@ -121,6 +134,8 @@ func TestCatchupDesktopSend(t *testing.T) {
 			code := 200
 			post("/api/chat/stream", send, nil, 403)
 			switch mode {
+			case "oversizeUser":
+				send["content"] = strings.Repeat("界", 10000)
 			case "off":
 				delete(send, "catchupScope")
 			case "revoked":
@@ -146,11 +161,17 @@ func TestCatchupDesktopSend(t *testing.T) {
 					t.Fatal("wrong balance")
 				}
 			} else {
-				want := 0
-				if mode == "invalid" || mode == "redirect" || mode == "cancel" || mode == "revokeDuring" {
+				want, saved := 0, 0
+				if mode == "editDuringSecond" {
+					want, saved = 2, 1
+					if len(chapters) != 1 || chapters[0].EndFloor != 12 {
+						t.Error("first batch not preserved")
+					}
+				}
+				if mode == "oversizeResponse" || mode == "invalid" || mode == "redirect" || mode == "cancel" || mode == "revokeDuring" {
 					want = 1
 				}
-				if used != want || main.Load() != 0 || len(chapters) > 0 {
+				if used != want || main.Load() != 0 || len(chapters) != saved {
 					t.Fatalf("calls %d/%d chapters %d want %d", used, main.Load(), len(chapters), want)
 				}
 			}
