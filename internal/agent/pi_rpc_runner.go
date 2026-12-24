@@ -61,9 +61,10 @@ func (e *Engine) runTurnViaPiRPC(
 	if e.piClient == nil {
 		return false, fmt.Errorf("本机 Pi RPC 客户端未初始化")
 	}
+	strictView := strictTurnViewFromContext(ctx)
 
 	sysForPi := sysPrompt
-	if len(presetToolRuntimes) > 0 {
+	if len(presetToolRuntimes) > 0 && strictView == nil {
 		var pb strings.Builder
 		pb.WriteString("\n\n<available_preset_tools>\n预设还提供以下自定义工具。需要时请调用通用工具 preset_tool：name 填下列工具名，arguments 填符合其 parameters 的对象。\n")
 		for _, rt := range presetToolRuntimes {
@@ -338,7 +339,7 @@ func (e *Engine) runTurnViaPiRPC(
 		},
 		OnRecallHistoryCall: handleRecallHistory,
 	}
-	res, err := e.piClient.RunTurn(ctx, pirpc.TurnRequest{
+	piReq := pirpc.TurnRequest{
 		ContextWindow: cfg.ContextWindow, OnEstimate: func(est contextbudget.Estimate) {
 			if report, ok := ctx.Value(estimateKey{}).(func(contextbudget.Estimate)); ok {
 				report(est)
@@ -492,7 +493,18 @@ func (e *Engine) runTurnViaPiRPC(
 				}
 			},
 		},
-	})
+	}
+	if strictView != nil {
+		piReq.StrictView = true
+		piReq.ViewID = strictView.viewID
+		piReq.HasCardLore = false
+		piReq.HasMVU = false
+		piReq.HasRecall = false
+		piReq.HasPresetTools = false
+		piReq.Handlers = pirpc.ToolHandlers{}
+		piReq.ResourceApproval = nil
+	}
+	res, err := e.piClient.RunTurn(ctx, piReq)
 
 	account(ctx).piFinish(ctx, err)
 	if err != nil {

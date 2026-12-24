@@ -307,6 +307,14 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	if err != nil {
 		return fmt.Errorf("加载会话失败: %w", err)
 	}
+	var strictView *strictTurnView
+	if view := turnViewFromContext(ctx); view.Strict {
+		strictView, err = prepareStrictTurnView(ctx, e.store, sessionID, view)
+		if err != nil {
+			return err
+		}
+		ctx = withStrictTurnView(ctx, strictView)
+	}
 	isScratch := sess.CardID == store.ScratchCardID
 	var parsedCard *card.ParsedCard
 	if isScratch {
@@ -412,7 +420,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			return store.ErrCatchupDenied
 		}
 	}
-	if recovery == nil && !regenerate && cfg.MagicContextEnabled && cfg.CacheTTLSeconds > 0 {
+	if recovery == nil && !regenerate && strictView == nil && cfg.MagicContextEnabled && cfg.CacheTTLSeconds > 0 {
 		if lastAssistant := lastAssistantTurnTime(turns); lastAssistant > 0 && time.Now().UnixMilli()-lastAssistant >= int64(cfg.CacheTTLSeconds)*1000 {
 			limitTurns := len(turns)
 			if limitTurns > 0 && turns[limitTurns-1].Role == "user" {
@@ -542,7 +550,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		coldCutIdx       int
 		hasMVU           = CardHasMVU(parsedCard, varsMap)
 	)
-	if cfg.MagicContextEnabled {
+	if cfg.MagicContextEnabled && strictView == nil {
 		chapters, _ = e.store.ListSessionChapters(ctx, sessionID)
 		injectedChapters, coldCutIdx = store.SelectChapterPrefix(promptTurns, chapters)
 		// Project only an already validated player prefix. A missing, invalid or
@@ -578,10 +586,10 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		finalBuilder strings.Builder
 		currVarsJSON = preVarsJSON
 		varsDirty    = false
-		useTools     = !isScratch || coldCutIdx > 0 || len(parsedCard.LoreEntries) > 0
+		useTools     = strictView == nil && (!isScratch || coldCutIdx > 0 || len(parsedCard.LoreEntries) > 0)
 	)
 	var presetToolRuntimes []*presetToolRuntime
-	if activePreset != nil && len(activePreset.Scripts.ToolBindings) > 0 {
+	if strictView == nil && activePreset != nil && len(activePreset.Scripts.ToolBindings) > 0 {
 		var warnings []string
 		presetToolRuntimes, warnings = compilePresetToolRuntimes(activePreset.Scripts.ToolBindings)
 		for _, warning := range warnings {
@@ -637,6 +645,13 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		traces = append(traces, tr)
 		emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
 	}
+	if strictView != nil {
+		if strings.TrimSpace(dynamicContextBlock) != "" {
+			dynamicContextBlock = strictView.block + "\n\n" + dynamicContextBlock
+		} else {
+			dynamicContextBlock = strictView.block
+		}
+	}
 	tail := optionalTail{required: dynamicContextBlock, encoded: cfg.EnableZhuyinCodec}
 	if coldCutIdx > 0 {
 		flashQuery := lastUserMsg
@@ -669,7 +684,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	}
 	// Auto-recall long-term memories relevant to the current user message into the dynamic tail.
 	// This never touches the byte-stable system prefix and is audited as a tool trace.
-	if !isScratch && !store.IsEphemeralSession(sessionID) {
+	if !isScratch && !store.IsEphemeralSession(sessionID) && strictView == nil {
 		recallQuery := strings.TrimSpace(lastUserMsg)
 		if recallQuery != "" {
 			if mems, mErr := e.store.SearchMemoriesVisibleExcludingTurn(ctx, parsedCard.Summary.ID, sessionID, regenTurnID, recallQuery, 5); mErr == nil && len(mems) > 0 {
@@ -911,6 +926,9 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	}
 	if usePi {
 		run := func() (bool, error) {
+			if err := strictView.verify(txCtx, e.store, sessionID); err != nil {
+				return false, err
+			}
 			return e.runTurnViaPiRPC(txCtx, cfg, model, sess, isScratch, parsedCard, promptTurns, coldCutIdx, sysPrompt, dynamicContextBlock, msgs, &currVarsJSON, &varsDirty, &traces, &finalBuilder, lastUserMsg, outputScript, presetToolRuntimes, emit)
 		}
 		checkPrefix()
@@ -930,7 +948,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			return nil
 		}
 	} else {
-		if activePreset != nil && len(activePreset.Scripts.TavernHelperScripts) > 0 {
+		if strictView == nil && activePreset != nil && len(activePreset.Scripts.TavernHelperScripts) > 0 {
 			var currentStops []string
 			if cfg.Sampling != nil {
 				currentStops = cfg.Sampling.Stop
@@ -1017,6 +1035,10 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 					callErr = txCtx.Err()
 					return
 				}
+				if err := strictView.verify(txCtx, e.store, sessionID); err != nil {
+					callErr = err
+					return
+				}
 				calls, promptTok, cachedTok, callErr = send(txCtx, cfg, model, msgs, useTools, onTextDelta, extraToolDefs)
 			}
 			attempt()
@@ -1054,6 +1076,9 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 
 			if callErr != nil {
 				return callErr
+			}
+			if strictView != nil && len(calls) > 0 {
+				return errors.New("严格视角模式禁止工具调用")
 			}
 
 			if promptTok > 0 {

@@ -1,0 +1,127 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/pi-tavern/pi-tavern/internal/store"
+	"github.com/pi-tavern/pi-tavern/internal/world"
+)
+
+// TurnView binds one turn to an audience. Strict=false keeps legacy full-context
+// assembly; Strict=true derives every model-facing surface from one frozen view.
+type TurnView struct {
+	Present []string
+	Strict  bool
+}
+
+type turnViewKey struct{}
+
+// WithTurnView attaches the turn audience to ctx for RunTurn.
+func WithTurnView(ctx context.Context, view TurnView) context.Context {
+	view.Present = append([]string(nil), view.Present...)
+	return context.WithValue(ctx, turnViewKey{}, view)
+}
+
+func turnViewFromContext(ctx context.Context) TurnView {
+	view, _ := ctx.Value(turnViewKey{}).(TurnView)
+	return view
+}
+
+// strictTurnView is the trusted host snapshot verified again before any send.
+type strictTurnView struct {
+	viewID string
+	anchor store.WorldAnchor
+	block  string
+}
+
+type strictTurnViewKey struct{}
+
+func withStrictTurnView(ctx context.Context, view *strictTurnView) context.Context {
+	return context.WithValue(ctx, strictTurnViewKey{}, view)
+}
+
+func strictTurnViewFromContext(ctx context.Context) *strictTurnView {
+	view, _ := ctx.Value(strictTurnViewKey{}).(*strictTurnView)
+	return view
+}
+
+// prepareStrictTurnView fails closed before any model input is assembled. A
+// missing world anchor or malformed presence never falls back to omniscience.
+func prepareStrictTurnView(ctx context.Context, st *store.Store, sessionID string, view TurnView) (*strictTurnView, error) {
+	worldView, err := st.WorldView(ctx, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("严格视角读取世界锚点失败: %w", err)
+	}
+	anchor := worldView.WorldAnchor
+	if anchor.SessionID != sessionID || anchor.TurnID == 0 || anchor.Head == "" || anchor.CandidateID == "" {
+		return nil, errors.New("严格视角缺少有效世界锚点")
+	}
+	viewID, err := world.ViewID(sessionID, anchor.Head, anchor.CandidateID, anchor.SelectionEpoch, anchor.Version, view.Present)
+	if err != nil {
+		return nil, fmt.Errorf("严格视角在场者集合无效: %w", err)
+	}
+	knowledge, err := st.WorldKnowledge(ctx, anchor, worldView.Minute, view.Present)
+	if err != nil {
+		return nil, fmt.Errorf("严格视角读取知情范围失败: %w", err)
+	}
+	return &strictTurnView{
+		viewID: viewID,
+		anchor: anchor,
+		block:  formatWorldViewBlock(viewID, worldView, knowledge),
+	}, nil
+}
+
+// verify aborts a turn whose world anchor moved after assembly (stale view).
+func (v *strictTurnView) verify(ctx context.Context, st *store.Store, sessionID string) error {
+	if v == nil {
+		return nil
+	}
+	current, err := st.WorldView(ctx, sessionID)
+	if err != nil {
+		return fmt.Errorf("严格视角核对世界锚点失败: %w", err)
+	}
+	if current.WorldAnchor != v.anchor {
+		return errors.New("严格视角世界锚点已变化，已中止请求")
+	}
+	return nil
+}
+
+// formatWorldViewBlock renders only public state plus facts and speech visible
+// to every present participant. Sealed letter bodies never enter Job projection.
+func formatWorldViewBlock(viewID string, view store.WorldView, knowledge world.Knowledge) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, `<world_view policy="%s" view_id="%s">`, world.ViewPolicyVersion, wvEscape(viewID))
+	fmt.Fprintf(&b, `<clock minute="%d"/>`, view.Minute)
+	ids := make([]string, 0, len(view.Jobs))
+	for id := range view.Jobs {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	b.WriteString("<jobs>")
+	for _, id := range ids {
+		job := view.Jobs[id]
+		fmt.Fprintf(&b, `<job id="%s" status="%s" due_at="%d"/>`, wvEscape(id), wvEscape(job.Status), job.DueAt)
+	}
+	b.WriteString("</jobs><facts>")
+	for _, fact := range knowledge.Facts {
+		fmt.Fprintf(&b, `<fact subject="%s" predicate="%s" value="%s"/>`, wvEscape(fact.Subject), wvEscape(fact.Predicate), wvEscape(fact.Value))
+	}
+	b.WriteString("</facts><speech>")
+	for _, line := range knowledge.Speech {
+		fmt.Fprintf(&b, `<line speaker="%s" minute="%d">%s</line>`, wvEscape(line.Speaker), line.Minute, wvEscape(line.Text))
+	}
+	b.WriteString("</speech></world_view>")
+	return b.String()
+}
+
+func wvEscape(s string) string {
+	var buf bytes.Buffer
+	_ = xml.EscapeText(&buf, []byte(s))
+	return buf.String()
+}
