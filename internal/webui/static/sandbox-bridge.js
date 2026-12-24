@@ -148,6 +148,7 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         try{__ptNativeParent.postMessage({...payload,reqId,role:cfg.roleName,scriptId:cfg.scriptId,blockIdx:cfg.blockIdx},'*')}catch(e){clearTimeout(timer);pending.delete(reqId);resolve(null)}
       });
       const listeners=new Map();
+      const emitLocalEvent=(ev,...args)=>{for(const fn of [...(listeners.get(ev)||[])]){try{fn(...args)}catch(err){console.error(err)}}};
       const globalResolvers=new Map();
       const globals=new Map();
       window.tavern_events={
@@ -313,8 +314,14 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
           seen.add(value);
           let out;
           if(Array.isArray(value)){
+            if(Object.getPrototypeOf(value)!==Array.prototype)throw messageWriteInvalid();
+            if(Object.getOwnPropertySymbols(value).length)throw messageWriteInvalid();
             out=[];
-            for(let i=0;i<value.length;i++){if(!(i in value))throw messageWriteInvalid();out.push(walk(value[i],depth+1))}
+            for(let i=0;i<value.length;i++){
+              const desc=Object.getOwnPropertyDescriptor(value,i);
+              if(!desc||!('value' in desc))throw messageWriteInvalid();
+              out.push(walk(desc.value,depth+1));
+            }
           }else{
             const proto=Object.getPrototypeOf(value);
             if(proto!==Object.prototype&&proto!==null)throw messageWriteInvalid();
@@ -322,7 +329,9 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
             out={};
             for(const key of Object.keys(value)){
               if(key==='__proto__'||key==='constructor'||key==='prototype')throw messageWriteInvalid();
-              const item=value[key];
+              const desc=Object.getOwnPropertyDescriptor(value,key);
+              if(!desc||!('value' in desc))throw messageWriteInvalid();
+              const item=desc.value;
               if(item===undefined)throw messageWriteInvalid();
               out[key]=walk(item,depth+1);
             }
@@ -337,6 +346,55 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         try{bytes=typeof TextEncoder==='function'?new TextEncoder().encode(text).length:unescape(encodeURIComponent(text)).length}catch{}
         if(bytes>262144)throw new Error('消息变量超过单页 256 KiB 上限，写入已拒绝。');
         return cloned;
+      };
+      // Minimal MVU/Zod subset (docs/qa/WORLD_STATE_RESEARCH.md): one schema per frame,
+      // message stat_data only, validated/normalized by safeParseAsync (or safeParse)
+      // before host posting. No remote module loading, Zod event pipeline or
+      // display_data/delta_data derivation; chat vars, reads and other MVU APIs keep legacy behavior.
+      let mvuSchema=null;
+      const schemaMethod=(schema,name)=>{
+        let node=schema;
+        for(let depth=0;node&&depth<32;depth++){
+          const desc=Object.getOwnPropertyDescriptor(node,name);
+          if(desc)return 'value' in desc&&typeof desc.value==='function'?desc.value:null;
+          node=Object.getPrototypeOf(node);
+        }
+        return null;
+      };
+      const registerMvuSchema=(schema)=>{
+        if(schema===null||(typeof schema!=='object'&&typeof schema!=='function'))return schema;
+        const parseAsync=schemaMethod(schema,'safeParseAsync');
+        const parse=parseAsync||schemaMethod(schema,'safeParse');
+        if(!parse)return schema;
+        mvuSchema={schema,parse,async:!!parseAsync};
+        try{window.__ptMvuSchema=schema}catch{}
+        return schema;
+      };
+      const schemaValidationError=()=>new Error('消息变量未通过 MVU schema 校验。');
+      const normalizeSchemaResult=(cloned,result)=>{
+        if(!result||typeof result!=='object')throw schemaValidationError();
+        const success=Object.getOwnPropertyDescriptor(result,'success');
+        const data=Object.getOwnPropertyDescriptor(result,'data');
+        if(!success||!('value' in success)||success.value!==true||!data||!('value' in data))throw schemaValidationError();
+        const next={};
+        for(const key of Object.keys(cloned))next[key]=key==='stat_data'?data.value:cloned[key];
+        return clonePlainJson(next);
+      };
+      const applyMvuSchema=(cloned)=>{
+        const entry=mvuSchema;
+        if(!entry)return cloned;
+        let outcome;
+        try{outcome=entry.parse.call(entry.schema,cloned.stat_data)}catch{return Promise.reject(schemaValidationError())}
+        const then=schemaMethod(outcome&&(typeof outcome==='object'||typeof outcome==='function')?outcome:null,'then');
+        if(then){
+          return new Promise((resolve,reject)=>{
+            let settled=false;
+            const ok=result=>{if(settled)return;settled=true;try{resolve(normalizeSchemaResult(cloned,result))}catch(err){reject(err)}};
+            const fail=()=>{if(settled)return;settled=true;reject(schemaValidationError())};
+            try{then.call(outcome,ok,fail)}catch{fail()}
+          });
+        }
+        return normalizeSchemaResult(cloned,outcome);
       };
       const activeFrozenTarget=()=>{
         if(!pageState)return null;
@@ -366,24 +424,36 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         }
         return {turnId:pageState.turnId,slot:pageState.slot,revision:pageState.revision,action,refresh};
       };
-      const sendMessageWrite=(ctx,value)=>{
-        let cloned;
-        try{cloned=clonePlainJson(value)}catch(err){return Promise.reject(err)}
-        if(!pageState||pageState.revision!==ctx.revision)return Promise.reject(new Error('消息页版本已变化，请重新读取后再写。'));
+      const assertMessageWriteTarget=(ctx)=>{
+        if(!pageState||pageState.revision!==ctx.revision)throw new Error('消息页版本已变化，请重新读取后再写。');
         const active=activeFrozenTarget();
-        if(!active||String(active.turn.id)!==String(ctx.turnId)||ctx.slot!==pageState.slot)return Promise.reject(new Error('消息页已切换或失效，写入已取消。'));
+        if(!active||String(active.turn.id)!==String(ctx.turnId)||ctx.slot!==pageState.slot)throw new Error('消息页已切换或失效，写入已取消。');
+      };
+      const dispatchMessageWrite=(ctx,cloned)=>{
+        try{assertMessageWriteTarget(ctx)}catch(err){return Promise.reject(err)}
         return askParent({type:'pi-tavern-page-write',documentId:cfg.messageDocument,turnId:ctx.turnId,slot:ctx.slot,baseRevision:ctx.revision,action:ctx.action,refresh:ctx.refresh,valueJSON:JSON.stringify(cloned)}).then(res=>{
           if(!res||res.ok!==true||res.revision!==ctx.revision+1||!res.operationId)throw Object.assign(new Error('消息页写入未获宿主确认。'),{code:res?.error||'unconfirmed'});
           const current=activeFrozenTarget();
           if(!pageState||pageState.revision!==ctx.revision||!current||String(current.turn.id)!==String(ctx.turnId)||ctx.slot!==pageState.slot)throw new Error('消息页已切换，迟到的写入结果已丢弃。');
+          const previous=pageValueCopy();
           pageState.revision=Number(res.revision);
           pageState.origin='stored';
           pageState.value=structuredClone(cloned);
           const payload={turnId:ctx.turnId,slot:ctx.slot,revision:pageState.revision,operationId:res.operationId,action:ctx.action,refresh:ctx.refresh};
-          for(const fn of [...(listeners.get('message_state_committed')||[])]){try{fn(payload)}catch(err){console.error(err)}}
+          emitLocalEvent('message_state_committed',payload);
+          emitLocalEvent('mag_variable_update_ended',pageValueCopy(),previous);
           try{__ptNativeParent.postMessage({type:'pi-tavern-page-refresh',documentId:cfg.messageDocument,operationId:res.operationId,refresh:ctx.refresh,turnId:ctx.turnId},'*')}catch{}
           return pageValueCopy();
         });
+      };
+      const sendMessageWrite=(ctx,value)=>{
+        let cloned;
+        try{cloned=clonePlainJson(value)}catch(err){return Promise.reject(err)}
+        try{assertMessageWriteTarget(ctx)}catch(err){return Promise.reject(err)}
+        let validated;
+        try{validated=applyMvuSchema(cloned)}catch(err){return Promise.reject(err)}
+        if(validated&&typeof validated.then==='function')return validated.then(next=>dispatchMessageWrite(ctx,next));
+        return dispatchMessageWrite(ctx,validated);
       };
       window.getVariables=option=>resolveVarScope(option)==='message'?snapshotVarsForMessage(option):structuredClone(window.__ptVars||{});
       // postVarsJson is a complete historical chat snapshot, not TH per-message
@@ -449,7 +519,8 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
       window.insertOrAssignVariables=(patch,option)=>{rejectMessageWrite(option);Object.assign(window.__ptVars.stat_data||(window.__ptVars.stat_data={}),patch||{});askParent({type:'pi-tavern-vars',vars:window.__ptVars});return window.__ptVars};
       window.insertVariables=(patch,option)=>{rejectMessageWrite(option);const target=window.__ptVars.stat_data||(window.__ptVars.stat_data={});for(const[k,v]of Object.entries(patch||{})){if(!(k in target))target[k]=v}askParent({type:'pi-tavern-vars',vars:window.__ptVars});return window.__ptVars};
       window.deleteVariable=(key,option)=>{rejectMessageWrite(option);const target=window.__ptVars.stat_data||window.__ptVars;if(target&&typeof key==='string'){const parts=key.replace(/^stat_data\\./,'').split('.').filter(Boolean);let c=target;for(let i=0;i<parts.length-1;i++){if(c==null||typeof c!=='object')return window.__ptVars;c=c[parts[i]]}if(c&&parts.length)delete c[parts[parts.length-1]];askParent({type:'pi-tavern-vars',vars:window.__ptVars})}return window.__ptVars};
-      window.registerVariableSchema=()=>true;
+      window.registerMvuSchema=registerMvuSchema;
+      window.registerVariableSchema=schema=>{registerMvuSchema(schema);return true};
       window.updateVariablesWith=(fn,option)=>{
         if(pageState&&resolveVarScope(option)==='message')return new Promise((resolve,reject)=>{
           let ctx,next;
@@ -522,6 +593,7 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
       window.stopGeneration=()=>askParent({type:'pi-tavern-stop'});
       window.sendTavernMessage=(txt)=>askParent({type:'pi-tavern-send',text:String(txt??'')});
       window.Mvu={
+        registerMvuSchema:window.registerMvuSchema,
         events:{
           VARIABLE_INITIALIZED:'mag_variable_initialized',
           VARIABLE_UPDATE_STARTED:'mag_variable_update_started',
