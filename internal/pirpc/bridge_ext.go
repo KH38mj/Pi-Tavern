@@ -162,6 +162,7 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 			decision = await callBridge<{ allowed?: boolean; reason?: string }>("/tool/approval", {
 				toolName: String(event?.toolName ?? ""),
 				toolCallId: String(event?.toolCallId ?? ""),
+				input: event?.input,
 			});
 		} catch (_err) {
 			return { block: true, reason: "运行时资源批准检查失败，工具调用已拒绝", terminate: true };

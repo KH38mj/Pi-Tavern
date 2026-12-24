@@ -256,6 +256,11 @@ type StreamCallbacks struct {
 	OnThinkingDelta func(delta string)
 	OnToolStart     func(callID, name string, args map[string]any)
 	OnToolEnd       func(callID, name, resultText string, isErr bool)
+	// OnBeforeTool runs after the bridge's existing resource approval checks
+	// pass and before Pi executes any tool. It is invoked without holding client
+	// mutexes. Returning an error blocks execution with a sanitized reason;
+	// nil keeps the legacy approval behavior.
+	OnBeforeTool func(callID, name string, args map[string]any) error
 	// OnUsage is the legacy per-request summary callback; it fires once when a
 	// request's assistant message ends with a positive prompt or output count.
 	OnUsage func(promptTokens, cachedTokens, completionTokens int)
@@ -640,10 +645,17 @@ func (c *Client) startBridgeHTTP() error {
 	}))
 	// Pre-execution approval gate for every Pi tool call (native MCP, skills,
 	// host tools and proxy tools). Revocation is sticky for the turn snapshot.
-	mux.HandleFunc("/tool/approval", authWrap(func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("/tool/approval", authWrap(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ToolName   string          `json:"toolName"`
+			ToolCallID string          `json:"toolCallId"`
+			Input      json.RawMessage `json:"input"`
+		}
+		decodeErr := json.NewDecoder(r.Body).Decode(&body)
 		c.turnMu.RLock()
 		approval := c.activeApproval
 		active := c.activeTurn.Active
+		beforeTool := c.streamCB.OnBeforeTool
 		c.turnMu.RUnlock()
 		allowed := true
 		reason := ""
@@ -655,6 +667,20 @@ func (c *Client) startBridgeHTTP() error {
 		} else if !active {
 			allowed = false
 			reason = "runtime resource approval unavailable"
+		}
+		if allowed && beforeTool != nil {
+			args := map[string]any{}
+			trimmed := strings.TrimSpace(string(body.Input))
+			if decodeErr != nil || strings.TrimSpace(body.ToolCallID) == "" {
+				allowed = false
+				reason = "tool approval request missing call id"
+			} else if trimmed == "" || trimmed == "null" || json.Unmarshal(body.Input, &args) != nil || args == nil {
+				allowed = false
+				reason = "tool approval request input invalid"
+			} else if err := beforeTool(body.ToolCallID, body.ToolName, args); err != nil {
+				allowed = false
+				reason = "tool call rejected by host approval gate"
+			}
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"allowed": allowed, "reason": reason})
 	}))
@@ -1179,8 +1205,9 @@ func (c *Client) silenceStreamCallbacks(settledCh chan struct{}) {
 	c.turnMu.Lock()
 	if c.settledCh == settledCh {
 		// Text/tool callbacks are muted after cancel, but metering must still be
-		// able to close the in-flight request as unknown rather than drop it.
-		c.streamCB = StreamCallbacks{OnMeter: c.streamCB.OnMeter}
+		// able to close the in-flight request as unknown rather than drop it, and
+		// the pre-execution gate must keep gating late tool calls.
+		c.streamCB = StreamCallbacks{OnMeter: c.streamCB.OnMeter, OnBeforeTool: c.streamCB.OnBeforeTool}
 	}
 	c.turnMu.Unlock()
 }
