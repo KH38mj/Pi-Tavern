@@ -29,13 +29,14 @@ var (
 
 // Command is host input after authorization, not an API or script payload.
 // Amount is elapsed minutes, task delay or signed stock delta, depending on Rule.
-// No prose, private letter contents, generic patches or executable rules enter it.
+// Knowledge is an opaque canonical Note for RecordNote only. Never expose raw commands.
 type Command struct {
 	OperationID, TriggerID string
 	TurnID                 int64
 	CandidateID            string
 	Rule, Subject          string
 	Amount                 int64
+	Knowledge              string `json:",omitempty"`
 	Target                 string // original inventory event for UndoItem only
 }
 
@@ -68,6 +69,7 @@ type trigger struct {
 }
 
 type replayState struct {
+	notes noteLog
 	Projection
 	scheduled map[string]Event
 	lastItem  map[string]Event
@@ -139,7 +141,7 @@ func restore(session, head string, events []Event) (*replayState, error) {
 
 func (s *replayState) apply(session, head string, c Command, id string, at int64) (Event, error) {
 	if !validKey(id) || !validKey(c.OperationID) || !validKey(c.TriggerID) || !validKey(c.CandidateID) || c.TurnID <= 0 || at <= 0 ||
-		(c.Rule != AdvanceClock && !validKey(c.Subject)) || (c.Rule != UndoItem && c.Target != "") {
+		(c.Rule != RecordNote && c.Knowledge != "") || (c.Rule != AdvanceClock && c.Rule != RecordNote && !validKey(c.Subject)) || (c.Rule != UndoItem && c.Target != "") {
 		return Event{}, ErrInvalidCommand
 	}
 	key := trigger{c.TurnID, c.CandidateID, c.Rule, c.TriggerID}
@@ -149,6 +151,10 @@ func (s *replayState) apply(session, head string, c Command, id string, at int64
 	e := Event{Edge: Edge{SessionID: session, ID: id, Parent: head}, Command: c, RecordedAt: at, Version: RuleVersion, Minute: s.Minute}
 	name := c.Subject
 	switch c.Rule {
+	case RecordNote:
+		if err := s.notes.append(&e); err != nil {
+			return Event{}, err
+		}
 	case AdvanceClock:
 		if name != "" {
 			return Event{}, ErrInvalidCommand

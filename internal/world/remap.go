@@ -33,6 +33,8 @@ func Remap(src, dst string, events []Event, turns map[int64]int64, candidates ma
 	index := make(map[string]int, len(events))
 	oldIDs := make(map[string]struct{}, 2*len(events))
 	oldOps := make(map[string]struct{}, len(events))
+	notes := make(map[int]Note)
+	factIDs := make(map[string]string)
 	for i := range events {
 		e := &events[i]
 		if e.SessionID != src {
@@ -54,6 +56,16 @@ func Remap(src, dst string, events []Event, turns map[int64]int64, candidates ma
 		}
 		oldOps[e.Command.OperationID] = struct{}{}
 		oldIDs[e.Command.OperationID] = struct{}{}
+		if e.Command.Rule == RecordNote {
+			n, err := decodeNote(e.Command)
+			if err != nil {
+				return nil, err
+			}
+			if n.FactID != "" {
+				notes[i] = n
+				oldIDs[n.FactID] = struct{}{}
+			}
+		}
 	}
 	out := make([]Event, len(events))
 	newIDs := make(map[string]struct{}, 2*len(events))
@@ -148,6 +160,26 @@ func Remap(src, dst string, events []Event, turns map[int64]int64, candidates ma
 			}
 		}
 		cmd := e.Command
+		if n, ok := notes[i]; ok {
+			// A hidden candidate may revise the same ancestor as its sibling.
+			// Reuse one new identity across all copies of that fact in this fork.
+			mapped := factIDs[n.FactID]
+			if mapped == "" {
+				if n.Kind != factKindInitial {
+					return nil, ErrMissingMapping
+				}
+				mapped, err = nextID()
+				if err != nil {
+					return nil, err
+				}
+				factIDs[n.FactID] = mapped
+			}
+			n.FactID = mapped
+			cmd.Knowledge, err = EncodeNote(n)
+			if err != nil {
+				return nil, err
+			}
+		}
 		cmd.OperationID, cmd.TurnID, cmd.CandidateID, cmd.Target = newOpID, turn, cand, target
 		out[i] = Event{
 			Edge:       Edge{SessionID: dst, ID: newEventID, Parent: parent, CompensationOf: comp, Causes: causes},

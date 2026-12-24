@@ -207,7 +207,9 @@ func (l *worldLedger) view() (WorldView, error) {
 		if e.ID != id {
 			continue
 		}
-		recent = append(recent, WorldChange{e.Command.Rule, e.Command.Subject, e.Minute, e.Command.Amount})
+		if e.Command.Rule != world.RecordNote {
+			recent = append(recent, WorldChange{e.Command.Rule, e.Command.Subject, e.Minute, e.Command.Amount})
+		}
 		for j := len(e.Effects) - 1; j >= 0 && len(recent) < 12; j-- {
 			effect := e.Effects[j]
 			recent = append(recent, WorldChange{Rule: effect.Kind, Subject: effect.Subject, Minute: effect.Minute})
@@ -216,29 +218,49 @@ func (l *worldLedger) view() (WorldView, error) {
 	}
 	return WorldView{WorldAnchor: a, Projection: p, Recent: recent}, nil
 }
-func (s *Store) WorldView(ctx context.Context, sid string) (WorldView, error) {
+
+// snapshotWorld detaches the selected immutable events and candidate IDs
+// under one read lock/transaction. Both projections use this same snapshot.
+func (s *Store) snapshotWorld(ctx context.Context, sid string) (*worldLedger, error) {
 	if err := ctx.Err(); err != nil {
-		return WorldView{}, err
+		return nil, err
 	}
 	if IsEphemeralSession(sid) {
 		s.ephMu.RLock()
 		defer s.ephMu.RUnlock()
-		l, err := s.ephSessions[sid].worldLedger(0)
-		if err != nil {
-			return WorldView{}, err
-		}
-		return l.view()
+		return s.ephSessions[sid].worldLedger(0)
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return WorldView{}, err
+		return nil, err
 	}
 	defer tx.Rollback()
-	l, err := readWorldLedger(ctx, tx, sid, 0)
+	return readWorldLedger(ctx, tx, sid, 0)
+}
+
+func (s *Store) WorldView(ctx context.Context, sid string) (WorldView, error) {
+	l, err := s.snapshotWorld(ctx, sid)
 	if err != nil {
 		return WorldView{}, err
 	}
 	return l.view()
+}
+
+// WorldKnowledge requires the trusted host's frozen path and presence. No
+// other candidate's evidence may contribute, including on A -> B -> A.
+func (s *Store) WorldKnowledge(ctx context.Context, base WorldAnchor, minute int64, present []string) (world.Knowledge, error) {
+	l, err := s.snapshotWorld(ctx, base.SessionID)
+	if err != nil {
+		return world.Knowledge{}, err
+	}
+	a, err := l.anchor()
+	if err != nil {
+		return world.Knowledge{}, err
+	}
+	if a != base {
+		return world.Knowledge{}, ErrTurnConflict
+	}
+	return world.ReplayKnowledge(a.SessionID, a.Head, l.events, minute, present)
 }
 
 // Validate the live identity before consulting an old receipt. A matching retry
@@ -251,6 +273,9 @@ func (l *worldLedger) prepare(w WorldWrite, prior worldReceiptRecord) (world.Eve
 		return empty, zero, err
 	}
 	b, c := w.Base, w.Command
+	if c.Rule == world.RecordNote && w.Actor != "desktop" {
+		return empty, zero, world.ErrInvalidCommand
+	}
 	if a.TurnID == 0 || b.TurnID != a.TurnID || b.CandidateID != a.CandidateID || b.SelectionEpoch != a.SelectionEpoch || c.TurnID != a.TurnID || c.CandidateID != a.CandidateID {
 		return empty, zero, ErrTurnConflict
 	}
