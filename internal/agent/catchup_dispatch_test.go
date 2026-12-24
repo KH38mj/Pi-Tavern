@@ -97,6 +97,16 @@ func TestArchiveDispatchBoundary(t *testing.T) {
 					t.Fatalf("want sent=%d, got %d calls left=%d input left=%d usage=%d err=%v/%v", n, requests.Load(), calls, input, len(rows), e, e2)
 				}
 			}
+			uncapped := c
+			uncapped.Output = 0
+			if _, err := eng.dispatchArchive(ctx, uncapped, "summary", "short"); err == nil {
+				t.Fatal("accepted an uncapped archive")
+			}
+			check(0)
+			if err := db.ReserveCatchup(ctx, uncapped); err == nil {
+				t.Fatal("uncapped reservation accepted")
+			}
+			check(0)
 			// Oversized for this batch but well within the model window. No debit,
 			// and the untouched batch identity must remain available for a real send.
 			for i, prompt := range []string{strings.Repeat("界", 4500), "short", "replay"} {

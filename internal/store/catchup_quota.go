@@ -146,8 +146,8 @@ func normalizeCatchupCharge(c CatchupCharge) (CatchupCharge, error) {
 	if c.Input <= 0 {
 		return CatchupCharge{}, fmt.Errorf("catchup: input budget must be positive, got %d", c.Input)
 	}
-	if c.Output < 0 {
-		return CatchupCharge{}, fmt.Errorf("catchup: output cap must not be negative, got %d", c.Output)
+	if c.Output <= 0 {
+		return CatchupCharge{}, fmt.Errorf("catchup: output cap must be positive, got %d", c.Output)
 	}
 	return c, nil
 }

@@ -31,7 +31,7 @@ func checkPayload(ctx context.Context, cfg store.AppSettings, raw []byte, tools 
 	if f, ok := ctx.Value(estimateKey{}).(func(contextbudget.Estimate)); ok {
 		f(r)
 	}
-	if c, ok := ctx.Value(archiveChargeKey{}).(store.CatchupCharge); ok && (r.Input > c.Input || r.Input <= 0 || tools || reply != c.Output) {
+	if c, ok := ctx.Value(archiveChargeKey{}).(store.CatchupCharge); ok && (r.Input > c.Input || r.Input <= 0 || tools || reply <= 0 || reply != c.Output) {
 		return contextbudget.ErrLocal
 	}
 	if r.Exceeded() {
