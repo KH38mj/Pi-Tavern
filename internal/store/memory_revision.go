@@ -29,7 +29,8 @@ CREATE TRIGGER IF NOT EXISTS changes_end_source AFTER DELETE ON memories BEGIN
  DELETE FROM memory_changes WHERE memory_id=OLD.id;
 END;
 CREATE TRIGGER IF NOT EXISTS changes_move_source AFTER UPDATE OF source_session_id,source_turn_id,source_swipe_index ON memories
- WHEN NEW.source_session_id<>OLD.source_session_id OR NEW.source_turn_id<>OLD.source_turn_id OR NEW.source_swipe_index<>OLD.source_swipe_index BEGIN
+ WHEN (NEW.source_session_id<>OLD.source_session_id OR NEW.source_turn_id<>OLD.source_turn_id OR NEW.source_swipe_index<>OLD.source_swipe_index)
+ AND NOT EXISTS(SELECT 1 FROM message_reordering WHERE session_id=OLD.source_session_id AND turn_id=OLD.source_turn_id) BEGIN
  DELETE FROM memory_changes WHERE memory_id=OLD.id;
 END;
 CREATE TRIGGER IF NOT EXISTS changes_guard_forget BEFORE INSERT ON memory_forgets WHEN EXISTS(

@@ -74,6 +74,7 @@ type StagedMemoryPayload struct {
 }
 
 type TurnCommitPayload struct {
+	Message         MessageCommit   `json:"-"`
 	Content         string          `json:"content"`
 	StateJSON       string          `json:"stateJson"`
 	Regenerate      bool            `json:"regenerate"`

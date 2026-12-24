@@ -301,6 +301,9 @@ func (s *Store) migrate() error {
 	if err := s.installChapterOrigins(); err != nil {
 		return err
 	}
+	if err := s.installMessagePages(); err != nil {
+		return err
+	}
 	// A process crash/forced termination cannot leave a prior turn in staging:
 	// no external side effects may be replayed after restart. Mark leftovers
 	// revoked and keep their audit trail for inspection.
@@ -1319,6 +1322,9 @@ func (s *Store) UpdateTurnContent(ctx context.Context, turnID int64, content str
 		}
 	}
 	now := time.Now().UnixMilli()
+	if err = changePages(ctx, tx, t.SessionID, t.ID, "edit", st.SwipeIndex, max(1, len(st.Swipes))); err != nil {
+		return nil, err
+	}
 	_, err = tx.ExecContext(ctx, `UPDATE turns SET content = ?, state_json = ? WHERE id = ?`, content, t.StateJSON, turnID)
 	if err == nil {
 		// Editing content is an explicit state mutation: serialize it with any
@@ -1563,6 +1569,9 @@ func (s *Store) AppendTurnSwipeWithState(ctx context.Context, sessionID, content
 	st.PostWIStateJSON = postWI
 	stateBytes, _ := json.Marshal(st)
 
+	if err = changePages(ctx, tx, sessionID, last.ID, "append", st.SwipeIndex, len(st.Swipes)); err != nil {
+		return nil, err
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE turns SET content = ?, state_json = ? WHERE id = ?`, content, string(stateBytes), last.ID); err != nil {
 		return nil, err
 	}
@@ -1624,6 +1633,12 @@ func turnSwipeSideStateTx(ctx context.Context, tx *sql.Tx, sessionID string, tur
 		return true, nil
 	}
 	var n int
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM message_state WHERE session_id=? AND turn_id=? AND (revision>1 OR vars_json<>'{}' OR init_from='explicit'))`, sessionID, turnID).Scan(&n); err != nil {
+		return false, err
+	}
+	if n > 0 {
+		return true, nil
+	}
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM memories WHERE source_session_id = ? AND source_turn_id = ?`, sessionID, turnID).Scan(&n); err != nil {
 		return false, err
 	}
@@ -1718,6 +1733,9 @@ func (s *Store) SwitchTurnSwipeWithSession(ctx context.Context, turnID int64, ta
 	st.PostVarsJSON = cand.PostVarsJSON
 	st.PostWIStateJSON = cand.PostWIStateJSON
 	stateBytes, _ := json.Marshal(st)
+	if err = changePages(ctx, tx, t.SessionID, t.ID, "switch", idx, n); err != nil {
+		return nil, nil, err
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE turns SET content = ?, state_json = ? WHERE id = ?`, cand.Content, string(stateBytes), turnID); err != nil {
 		return nil, nil, err
 	}
@@ -1812,6 +1830,9 @@ func (s *Store) ReplaceTurnSwipes(ctx context.Context, turnID int64, swipes []st
 	st.PostVarsJSON = cand.PostVarsJSON
 	st.PostWIStateJSON = cand.PostWIStateJSON
 	stateBytes, _ := json.Marshal(st)
+	if err = changePages(ctx, tx, t.SessionID, t.ID, "replace", idx, n); err != nil {
+		return nil, nil, err
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE turns SET content = ?, state_json = ? WHERE id = ?`, cand.Content, string(stateBytes), turnID); err != nil {
 		return nil, nil, err
 	}
@@ -1962,6 +1983,9 @@ func (s *Store) ForkSession(ctx context.Context, newID, srcSessionID string, upT
 			return nil, err
 		}
 		newTID, _ := res.LastInsertId()
+		if err = forkPages(ctx, tx, srcSessionID, newID, t.ID, newTID); err != nil {
+			return nil, err
+		}
 		turnIDMap[t.ID] = newTID
 		keptCount++
 	}

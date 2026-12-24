@@ -32,3 +32,14 @@ func TestMessageReceiptBeforeCASButAfterAuthorization(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+func TestMessageLegacyMapping(t *testing.T) {
+	st, e := Open(legacyMessageDB(t))
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer st.Close()
+	var n int
+	if e := st.db.QueryRow(`SELECT count(distinct candidate_id) FROM message_candidates WHERE session_id='legacy' AND turn_id=20`).Scan(&n); e != nil || n != 2 {
+		t.Fatalf("want two independent IDs, got %d: %v", n, e)
+	}
+}

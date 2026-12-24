@@ -50,6 +50,9 @@ func (s *Store) CommitTurnTransaction(ctx context.Context, tx *TurnTransaction, 
 		return nil, ErrTurnConflict
 	}
 
+	if err = payload.Message.validateTx(ctx, sqlTx, tx.SessionID); err != nil {
+		return nil, err
+	}
 	now := time.Now().UnixMilli()
 	var saved *Turn
 	if payload.Regenerate {
@@ -62,10 +65,19 @@ func (s *Store) CommitTurnTransaction(ctx context.Context, tx *TurnTransaction, 
 	}
 
 	swipeIndex := 0
-	if payload.Regenerate {
+	{
 		var st TurnState
 		if saved.StateJSON != "" && json.Unmarshal([]byte(saved.StateJSON), &st) == nil && len(st.Swipes) > 0 {
 			swipeIndex = st.SwipeIndex
+		}
+	}
+	if payload.Message.Initial != nil {
+		res, e := sqlTx.ExecContext(ctx, `UPDATE message_state SET vars_json=?,init_from='turn' WHERE session_id=? AND turn_id=? AND candidate_id=(SELECT candidate_id FROM message_candidates WHERE session_id=? AND turn_id=? AND slot=?) AND revision=1`, string(payload.Message.Initial), tx.SessionID, saved.ID, tx.SessionID, saved.ID, swipeIndex)
+		if e != nil {
+			return nil, e
+		}
+		if n, e := res.RowsAffected(); e != nil || n != 1 {
+			return nil, ErrTurnConflict
 		}
 	}
 	if err := syncMemoriesActiveForTurnTx(ctx, sqlTx, tx.SessionID, saved.ID, swipeIndex); err != nil {
@@ -253,6 +265,9 @@ func applyRegenerateTurnTx(ctx context.Context, tx *sql.Tx, sessionID string, pa
 	st.PostVarsJSON = payload.PostVarsJSON
 	st.PostWIStateJSON = payload.PostWIStateJSON
 	stateBytes, _ := json.Marshal(st)
+	if err = changePages(ctx, tx, sessionID, last.ID, "append", st.SwipeIndex, len(st.Swipes)); err != nil {
+		return nil, err
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE turns SET content=?, state_json=? WHERE id=?`, payload.Content, string(stateBytes), last.ID); err != nil {
 		return nil, err
 	}
@@ -330,6 +345,9 @@ func (s *Store) commitEphemeralTurnTransaction(tx *TurnTransaction, payload Turn
 	if entry.revision != tx.BaseRevision {
 		entry.turnAudit = append(entry.turnAudit, TurnAudit{RunID: tx.RunID, SessionID: tx.SessionID, Action: "commit_rejected", Allowed: false, Detail: "version conflict", CreatedAt: time.Now().UnixMilli()})
 		return nil, ErrTurnConflict
+	}
+	if err := payload.Message.validateRAM(entry.messages.pages); err != nil {
+		return nil, err
 	}
 	// Snapshot for rollback on any error.
 	oldTurns := cloneTurns(entry.turns)
@@ -428,6 +446,7 @@ func (s *Store) commitEphemeralTurnTransaction(tx *TurnTransaction, payload Turn
 		restore()
 		return nil, fmt.Errorf("ephemeral commit invariant failed")
 	}
+	entry.syncPages(*saved, "append", payload.Message.Initial)
 	return saved, nil
 }
 

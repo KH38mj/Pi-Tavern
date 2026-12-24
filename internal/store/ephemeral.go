@@ -28,6 +28,7 @@ func IsEphemeralTurn(turnID int64) bool {
 }
 
 type ephemeralEntry struct {
+	messages    ramPages
 	session     Session
 	wiStateJSON string
 	turns       []Turn
@@ -142,6 +143,7 @@ func (s *Store) CreateEphemeralSessionWithSwipes(_ context.Context, id, cardID, 
 			StateJSON: stateJSON,
 			CreatedAt: now,
 		})
+		entry.syncPages(entry.turns[len(entry.turns)-1], "new", nil)
 	}
 	s.ephSessions[id] = entry
 	return cloneSession(entry.session), nil
@@ -185,6 +187,7 @@ func (s *Store) appendEphemeralTurn(sessionID, role, content, stateJSON string) 
 		CreatedAt: now,
 	}
 	entry.turns = append(entry.turns, t)
+	entry.syncPages(t, "new", nil)
 	entry.session.UpdatedAt = now
 	entry.revision++
 	cp := t
@@ -249,6 +252,7 @@ func (s *Store) deleteLastEphemeralAssistantTurn(sessionID string) error {
 	}
 	for i := len(entry.turns) - 1; i >= 0; i-- {
 		if entry.turns[i].Role == "assistant" {
+			delete(entry.messages.pages, entry.turns[i].ID)
 			delete(s.ephTurnToSess, entry.turns[i].ID)
 			entry.turns = append(entry.turns[:i], entry.turns[i+1:]...)
 			entry.revision++
@@ -307,6 +311,7 @@ func (s *Store) updateEphemeralTurnContent(turnID int64, content string) (*Turn,
 				}
 			}
 			entry.turns[i].Content = content
+			entry.syncPages(entry.turns[i], "edit", nil)
 			removeEphemeralChaptersCoveringFloorLocked(entry, i+1)
 			entry.revision++
 			cp := entry.turns[i]
@@ -373,6 +378,9 @@ func (s *Store) deleteEphemeralTurn(turnID int64, truncateAfter bool) error {
 		entry.session.UpdatedAt = time.Now().UnixMilli()
 	}
 	entry.revision++
+	for _, t := range removed {
+		delete(entry.messages.pages, t.ID)
+	}
 	pruneEphemeralChaptersLocked(entry)
 	return nil
 }
@@ -455,6 +463,7 @@ func (s *Store) commitEphemeralAssistantTurn(sessionID, content, stateJSON, vars
 		CreatedAt: now,
 	}
 	entry.turns = append(entry.turns, t)
+	entry.syncPages(t, "new", nil)
 	if varsJSON != "" {
 		entry.session.VarsJSON = varsJSON
 	}
@@ -493,6 +502,7 @@ func (s *Store) appendEphemeralTurnSwipe(sessionID, content string, tracesRaw js
 			CreatedAt: now,
 		}
 		entry.turns = append(entry.turns, t)
+		entry.syncPages(t, "new", nil)
 		if postVars != "" {
 			entry.session.VarsJSON = postVars
 		}
@@ -549,6 +559,7 @@ func (s *Store) appendEphemeralTurnSwipe(sessionID, content string, tracesRaw js
 	stateBytes, _ := json.Marshal(st)
 	last.Content = content
 	last.StateJSON = string(stateBytes)
+	entry.syncPages(*last, "append", nil)
 	if postVars != "" {
 		entry.session.VarsJSON = postVars
 	}
@@ -592,7 +603,7 @@ func (s *Store) switchEphemeralTurnSwipe(turnID int64, targetIdx int) (*Turn, *S
 			cp := *t
 			return &cp, cloneSession(entry.session), nil
 		}
-		if i < len(entry.turns)-1 && swipeCandidatesHaveState(&st, st.Swipes) {
+		if i < len(entry.turns)-1 && (entry.pageEdited(turnID) || swipeCandidatesHaveState(&st, st.Swipes)) {
 			return nil, nil, ErrHistoricalSwipeNeedsFork
 		}
 		st.SwipeIndex = idx
@@ -605,6 +616,7 @@ func (s *Store) switchEphemeralTurnSwipe(turnID int64, targetIdx int) (*Turn, *S
 		stateBytes, _ := json.Marshal(st)
 		t.Content = cand.Content
 		t.StateJSON = string(stateBytes)
+		entry.syncPages(*t, "switch", nil)
 		beforeVars := entry.session.VarsJSON
 		if cand.PostVarsJSON != "" {
 			entry.session.VarsJSON = cand.PostVarsJSON
@@ -679,6 +691,20 @@ func (s *Store) forkEphemeralSession(newID, srcSessionID string, upToTurnID int6
 		}
 		tid := s.allocEphemeralTurnIDLocked(newID)
 		turnIDMap[t.ID] = tid
+		pages, err := src.messages.read(t.ID)
+		if err != nil {
+			return nil, err
+		}
+		if next.messages.pages == nil {
+			next.messages.pages = make(map[int64][]MessagePage)
+		}
+		for i := range pages {
+			pages[i].SessionID = newID
+			pages[i].TurnID = tid
+			pages[i].CandidateID = newTurnRunID()
+			pages[i].SelectionEpoch = 1
+		}
+		next.messages.pages[tid] = pages
 		next.turns = append(next.turns, Turn{
 			ID:        tid,
 			SessionID: newID,
@@ -739,6 +765,7 @@ func (s *Store) ResetEphemeralSessionWithSwipes(_ context.Context, sessionID str
 		delete(s.ephTurnToSess, t.ID)
 	}
 	entry.turns = entry.turns[:0]
+	entry.messages = ramPages{}
 	entry.chapters = nil
 	entry.varEvents = nil
 	if strings.TrimSpace(initialVarsJSON) == "" {
@@ -758,6 +785,7 @@ func (s *Store) ResetEphemeralSessionWithSwipes(_ context.Context, sessionID str
 			StateJSON: stateJSON,
 			CreatedAt: now,
 		})
+		entry.syncPages(entry.turns[len(entry.turns)-1], "new", nil)
 	}
 	return cloneSession(entry.session), cloneTurns(entry.turns), nil
 }
@@ -797,7 +825,7 @@ func (s *Store) replaceEphemeralTurnSwipes(turnID int64, swipes []string, swipeI
 			}
 			cands[j].Content = content
 		}
-		if i < len(entry.turns)-1 && swipeCandidatesHaveState(&st, cands) {
+		if i < len(entry.turns)-1 && (entry.pageEdited(turnID) || swipeCandidatesHaveState(&st, cands)) {
 			return nil, nil, ErrHistoricalSwipeNeedsFork
 		}
 		st.Swipes = cands
@@ -813,6 +841,7 @@ func (s *Store) replaceEphemeralTurnSwipes(turnID int64, swipes []string, swipeI
 		stateBytes, _ := json.Marshal(st)
 		t.Content = cand.Content
 		t.StateJSON = string(stateBytes)
+		entry.syncPages(*t, "replace", nil)
 		beforeVars := entry.session.VarsJSON
 		if cand.PostVarsJSON != "" {
 			entry.session.VarsJSON = cand.PostVarsJSON
@@ -824,8 +853,8 @@ func (s *Store) replaceEphemeralTurnSwipes(turnID int64, swipes []string, swipeI
 		entry.session.UpdatedAt = now
 		if beforeContent != t.Content || beforeIdx != st.SwipeIndex {
 			removeEphemeralChaptersCoveringFloorLocked(entry, i+1)
-			entry.revision++
 		}
+		entry.revision++
 		cp := *t
 		return &cp, cloneSession(entry.session), nil
 	}
@@ -921,7 +950,11 @@ func (s *Store) PromoteSession(ctx context.Context, tmpSessionID, permID, custom
 		permID = fmt.Sprintf("s_%d", time.Now().UnixNano())
 	}
 
-	s.ephMu.RLock()
+	if IsEphemeralSession(permID) {
+		return nil, nil, ErrMessageDenied
+	}
+	s.ephMu.Lock()
+	defer s.ephMu.Unlock()
 	entry, ok := s.ephSessions[tmpSessionID]
 	var snapSession Session
 	var snapWI string
@@ -933,7 +966,7 @@ func (s *Store) PromoteSession(ctx context.Context, tmpSessionID, permID, custom
 		snapTurns = cloneTurns(entry.turns)
 		snapChapters = validEphemeralChaptersForTurns(snapTurns, cloneChapters(entry.chapters))
 	}
-	s.ephMu.RUnlock()
+
 	if !ok {
 		return nil, nil, sql.ErrNoRows
 	}
@@ -997,6 +1030,9 @@ func (s *Store) PromoteSession(ctx context.Context, tmpSessionID, permID, custom
 		}
 		newTID, _ := res.LastInsertId()
 		turnIDMap[t.ID] = newTID
+		if err := promotePages(ctx, tx, permID, newTID, entry.messages.pages[t.ID]); err != nil {
+			return nil, nil, err
+		}
 	}
 	for _, ch := range snapChapters {
 		startTurnID, startOK := turnIDMap[ch.StartTurnID]
@@ -1023,7 +1059,10 @@ func (s *Store) PromoteSession(ctx context.Context, tmpSessionID, permID, custom
 		return nil, nil, err
 	}
 
-	_ = s.deleteEphemeralSession(tmpSessionID)
+	for _, t := range snapTurns {
+		delete(s.ephTurnToSess, t.ID)
+	}
+	delete(s.ephSessions, tmpSessionID)
 	savedSess, err := s.GetSession(ctx, permID)
 	if err != nil {
 		return nil, nil, err
