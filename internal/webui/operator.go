@@ -1,0 +1,109 @@
+package webui
+
+import (
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"errors"
+	"mime"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strconv"
+	"strings"
+)
+
+// operatorCredentialHeader carries the per-process desktop operator credential.
+const operatorCredentialHeader = "X-PT-Operator"
+
+var (
+	errOperatorOrigin     = errors.New("invalid operator origin")
+	errOperatorCredential = errors.New("operator credential unavailable")
+)
+
+// DesktopOperator holds the process-local credential for the desktop window's
+// top-level page. It is never serialized or embedded in a response body.
+type DesktopOperator struct {
+	origin string
+	token  string
+}
+
+// NewDesktopOperator creates a credential bound to an exact loopback origin
+// in canonical form: http://127.0.0.1:<nonzero port>.
+func NewDesktopOperator(origin string) (*DesktopOperator, error) {
+	if !validOperatorOrigin(origin) {
+		return nil, errOperatorOrigin
+	}
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return nil, errOperatorCredential
+	}
+	return &DesktopOperator{origin: origin, token: hex.EncodeToString(raw)}, nil
+}
+
+func validOperatorOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.Scheme != "http" || u.Opaque != "" || u.User != nil {
+		return false
+	}
+	if u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return false
+	}
+	host, port, err := net.SplitHostPort(u.Host)
+	if err != nil || host != "127.0.0.1" {
+		return false
+	}
+	num, err := strconv.Atoi(port)
+	if err != nil || num < 1 || num > 65535 || strconv.Itoa(num) != port {
+		return false
+	}
+	return origin == "http://127.0.0.1:"+port
+}
+
+func operatorLoopback(remote string) bool {
+	addrPort, err := netip.ParseAddrPort(remote)
+	if err != nil || addrPort.Port() == 0 {
+		return false
+	}
+	return addrPort.Addr().Unmap().IsLoopback()
+}
+
+// Allows reports whether r is a top-level same-origin desktop write carrying
+// exactly one valid operator credential. Nil and zero receivers always deny.
+func (o *DesktopOperator) Allows(r *http.Request) bool {
+	if o == nil || r == nil || o.origin == "" || o.token == "" {
+		return false
+	}
+	if r.Method != http.MethodPost || r.URL == nil {
+		return false
+	}
+	hostport := strings.TrimPrefix(o.origin, "http://")
+	if hostport == o.origin || r.Host != hostport {
+		return false
+	}
+	origins := r.Header.Values("Origin")
+	if len(origins) != 1 || origins[0] != o.origin {
+		return false
+	}
+	sites := r.Header.Values("Sec-Fetch-Site")
+	if len(sites) != 1 || sites[0] != "same-origin" {
+		return false
+	}
+	if !operatorLoopback(r.RemoteAddr) {
+		return false
+	}
+	ctypes := r.Header.Values("Content-Type")
+	if len(ctypes) != 1 {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(ctypes[0])
+	if err != nil || mediaType != "application/json" {
+		return false
+	}
+	creds := r.Header.Values(operatorCredentialHeader)
+	if len(creds) != 1 || creds[0] == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(creds[0]), []byte(o.token)) == 1
+}
