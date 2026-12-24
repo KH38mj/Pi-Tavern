@@ -1408,6 +1408,27 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing sessionId"})
 			return
 		}
+		q := r.URL.Query()
+		if q.Has("runId") || q.Has("after") {
+			run := strings.TrimSpace(q.Get("runId"))
+			var after int64
+			var err error
+			if q.Has("after") {
+				after, err = strconv.ParseInt(q.Get("after"), 10, 64)
+			}
+			if run == "" || len(run) > 128 || after < 0 || err != nil || len(q["runId"]) != 1 || len(q["after"]) > 1 {
+				writeJSON(w, 400, map[string]any{"error": "invalid run cursor"})
+				return
+			}
+			updates, err := st.TurnProgressAfter(r.Context(), sessionID, run, after)
+			if err != nil {
+				writeJSON(w, 500, map[string]any{"error": "turn diagnostics unavailable"})
+				return
+			}
+			w.Header().Set("Cache-Control", "no-store")
+			writeJSON(w, 200, map[string]any{"transactions": updates})
+			return
+		}
 		limit := 50
 		if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
 			if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 && parsed <= 200 {

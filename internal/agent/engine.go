@@ -30,6 +30,7 @@ import (
 
 // StreamEvent represents an incremental SSE packet emitted to the workbench UI.
 type StreamEvent struct {
+	RunID       string                    `json:"runId,omitempty"`
 	Type        string                    `json:"type"`                 // "delta" | "reset" | "tool_trace" | "vars_updated" | "chapter_rollup" | "usage" | "done" | "error"
 	Delta       string                    `json:"delta,omitempty"`      // streamed text chunk
 	ToolName    string                    `json:"toolName,omitempty"`   // "card_lore" | "update_vars" | "memory_store" | "recall_history"
@@ -608,6 +609,9 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			_ = e.store.RevokeTurnTransaction(context.Background(), turnTx.RunID, "turn aborted before commit")
 		}
 	}()
+	if !isScratch && !store.IsEphemeralSession(sessionID) {
+		emit(StreamEvent{Type: "run_started", RunID: turnTx.RunID})
+	}
 	txCtx := store.WithTurnTransaction(ctx, turnTx)
 	if !isScratch {
 		txCtx = withAccounting(txCtx, e.store, sessionID, turnTx.RunID, "main")

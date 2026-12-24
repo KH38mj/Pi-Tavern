@@ -46,3 +46,38 @@ func TestTurnDiagnosticsPrivacy(t *testing.T) {
 		}
 	}
 }
+
+func TestDisconnectCursor(t *testing.T) {
+	f := newMessageStateFixture(t)
+	tx, err := f.st.BeginTurnTransaction(f.ctx, f.sid, "send", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func(sid, query string, code int) string {
+		w := httptest.NewRecorder()
+		f.handler.ServeHTTP(w, httptest.NewRequest("GET", "/api/turn/transactions?sessionId="+url.QueryEscape(sid)+query, nil))
+		if w.Code != code {
+			t.Fatalf("got %v, want %v", w.Code, code)
+		}
+		return w.Body.String()
+	}
+	q := "&runId=" + tx.RunID
+	get(f.sid, "&after=0", 400)
+	get(f.sid, q+"&after=-1", 400)
+	get(f.sid, "&runId=", 400)
+	if got := get(f.sid, q, 200); !strings.Contains(got, `"seq":1`) || !strings.Contains(got, `"status":"staging"`) {
+		t.Fatal(got)
+	}
+	for _, r := range []string{get(f.otherSID, q, 200), get(f.sid, q+"&after=1", 200), get(f.sid, "&runId=unknown", 200)} {
+		if strings.TrimSpace(r) != `{"transactions":[]}` {
+			t.Fatal(r)
+		}
+	}
+	if err := f.st.RevokeTurnTransaction(f.ctx, tx.RunID, "PRIVATE_REASON"); err != nil {
+		t.Fatal(err)
+	}
+	got := get(f.sid, q+"&after=1", 200)
+	if !strings.Contains(got, `"seq":2`) || !strings.Contains(got, `"status":"revoked"`) || strings.Contains(got, "PRIVATE") {
+		t.Fatal(got)
+	}
+}

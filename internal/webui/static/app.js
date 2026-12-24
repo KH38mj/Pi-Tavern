@@ -3394,6 +3394,31 @@ import {
       refreshActiveTurnRegexRendering();
       $('settingsStatusText').textContent = `已导入并应用预设：${settings.activePresetName}`;
     }
+    // Probe only the last observed run. A local budget replan may start another
+    // transaction. Never re-submit the command or replay tool/iframe callbacks.
+    async function readInterruptedRun(sessionId, runId, signal, current) {
+      let after = 0;
+      for (const delay of [0, 150, 400, 900, 1600]) {
+        if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+        if (signal.aborted || !current()) break;
+        const query = new URLSearchParams({sessionId, runId, after});
+        const timeout = new AbortController();
+        const cancel = () => timeout.abort();
+        const timer = setTimeout(cancel, 1200);
+        signal.addEventListener('abort', cancel, {once:true});
+        try {
+          const res = await fetch(`/api/turn/transactions?${query}`, {cache:'no-store', signal:timeout.signal});
+          if (!res.ok) continue;
+          const row = (await res.json()).transactions?.[0];
+          if (row?.runId !== runId || !Number.isSafeInteger(row.seq) || row.seq <= after) continue;
+          after = row.seq;
+          if (row.status === 'revoked' || (row.status === 'committed' && row.turnId > 0)) return row;
+        } catch { /* Transient outage: bounded, GET-only retry. */ }
+        finally { clearTimeout(timer); signal.removeEventListener('abort', cancel); }
+      }
+      return null;
+    }
+
     async function send(content, fromComposer = false, regenerate = false, triggerExisting = false, trustedSubmit = false) {
       if (sending) {
         if (!triggerExisting) abortCtrl?.abort();
@@ -3444,6 +3469,7 @@ import {
       }
 
       let assistRow = null, traceSlot = null, proseNode = null;
+      let runId = '', terminalError = false, interrupted = null;
       let streamedRaw = '', pendingText = '', rafPending = 0, flushTimer = 0, lastFlushAt = 0, completed = false;
       const ensureAssistantRow = () => {
         if (assistRow || !current()) return;
@@ -3515,7 +3541,9 @@ import {
             try { ev = JSON.parse(raw); } catch { continue; }
             if (!current()) return;
 
-            if (ev.type === 'user_turn' && ev.turn) {
+            if (ev.type === 'run_started') {
+              runId = typeof ev.runId === 'string' ? ev.runId : '';
+            } else if (ev.type === 'user_turn' && ev.turn) {
               const pendingIdx = turns.findIndex(t => t.__pending);
               if (pendingIdx >= 0) {
                 const pending = turns[pendingIdx];
@@ -3604,6 +3632,10 @@ import {
               $('cacheStatusBadge').textContent = ev.cachedTokens > 0
                 ? `缓存 ${ev.cacheRatio.toFixed(1)}% (${k}k)`
                 : `输入 ${k}k tokens`;
+            } else if (ev.type === 'done' && !ev.turn) {
+              // Pi synchronous commands have no assistant row.
+              completed = true;
+              reportStatus('命令已完成');
             } else if (ev.type === 'done' && ev.turn) {
               if (flushTimer) clearTimeout(flushTimer);
               if (rafPending) cancelAnimationFrame(rafPending);
@@ -3644,6 +3676,7 @@ import {
               if (messageVirtual.stickToBottom) $('messageViewport').scrollTop = $('messageViewport').scrollHeight;
               if ($('cacheStatusBadge').textContent.startsWith('思考')) $('cacheStatusBadge').textContent = '已完成';
             } else if (ev.type === 'error') {
+              terminalError = true;
               throw new Error(ev.error || '生成中断');
             }
           }
@@ -3651,10 +3684,15 @@ import {
         if (current() && !completed) throw new Error('生成连接提前结束');
       } catch (err) {
         if (!current()) return;
-        if (!completed) publish('chat.aborted');
-        if (err.name === 'AbortError') {
+        if (!completed && !terminalError && runId && !controller.signal.aborted) {
+          reportStatus('连接中断，正在核对存档…');
+          interrupted = await readInterruptedRun(id, runId, controller.signal, current);
+          if (!current()) return;
+          if (!controller.signal.aborted && !interrupted) reportStatus('连接中断，提交状态待核对，未重发');
+        }
+        if (controller.signal.aborted || err.name === 'AbortError') {
           $('cacheStatusBadge').textContent = '已手动停止';
-        } else {
+        } else if (terminalError || !runId || completed) {
           reportStatus(`错误：${err.message}`);
           if (proseNode && !streamedRaw) proseNode.textContent = `[请求失败] ${err.message}`;
         }
@@ -3680,12 +3718,23 @@ import {
           const refreshed = await api(`sessions/detail?id=${encodeURIComponent(id)}`).catch(() => null);
           if (!current()) return;
           if (refreshed?.turns) turns = refreshed.turns;
+          if (Array.isArray(refreshed?.chapters)) sessionChapters = refreshed.chapters;
+          if (interrupted?.status === 'committed') {
+            const visible = refreshed?.turns?.some(t => t.id === interrupted.turnId && t.role === 'assistant');
+            reportStatus(visible ? '连接中断，已补读提交结果' : '已提交，当前楼层待核对');
+            publish('chat.committed');
+            loadVarsLedger();
+            loadLongTermMemories();
+          } else {
+            if (interrupted?.status === 'revoked') reportStatus('连接中断，剧情未提交，未重发');
+            publish('chat.aborted');
+          }
           if (refreshed?.session) {
             active = refreshed.session;
             try { currVars = objectJSON(active.varsJson); } catch {}
             diff();
           }
-          if (optimisticTurn && fromComposer && !$('composerInput').value && !turns.some(t => t.role === 'user' && !existingTurnIds.has(t.id) && t.content === text)) {
+          if (interrupted?.status !== 'committed' && optimisticTurn && fromComposer && !$('composerInput').value && !turns.some(t => t.role === 'user' && !existingTurnIds.has(t.id) && t.content === text)) {
             $('composerInput').value = text;
             pendingImages = [...attachedImages, ...pendingImages];
             renderPendingImages();
