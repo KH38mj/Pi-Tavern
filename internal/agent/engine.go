@@ -46,11 +46,7 @@ type StreamEvent struct {
 }
 
 // TraceRecord is stored inside Turn.StateJSON so collapsible CC-Desktop tool pills persist across reloads.
-type TraceRecord struct {
-	ToolName string `json:"toolName"`
-	Title    string `json:"title"`
-	Detail   string `json:"detail"`
-}
+type TraceRecord = store.ToolTrace
 
 type Engine struct {
 	prefixes   prefixMonitor
@@ -298,7 +294,14 @@ func (e *Engine) RunTurn(ctx context.Context, sessionID string, modelOverride st
 
 // RunTurnWithThinking applies a window-local override without mutating settings.
 // A nil override uses the saved level; an explicit empty level uses provider defaults.
-func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOverride string, regenerate bool, level *string, emit func(StreamEvent), recovery *recoveryAttempt) error {
+func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOverride string, regenerate bool, level *string, send func(StreamEvent), recovery *recoveryAttempt) error {
+	emit := func(ev StreamEvent) {
+		if ev.Type == "tool_trace" {
+			tr := (TraceRecord{ToolName: ev.ToolName, Title: ev.ToolTitle, Detail: ev.ToolDetail}).Public()
+			ev = StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail}
+		}
+		send(ev)
+	}
 	sess, err := e.store.GetSession(ctx, sessionID)
 	if err != nil {
 		return fmt.Errorf("加载会话失败: %w", err)
@@ -1160,6 +1163,9 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 
 	var tracesRaw json.RawMessage
 	if len(traces) > 0 {
+		for i, tr := range traces {
+			traces[i] = tr.Public()
+		}
 		tracesRaw, _ = json.Marshal(traces)
 	}
 

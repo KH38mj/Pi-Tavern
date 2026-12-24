@@ -134,6 +134,9 @@ func TestEngineStreamingWithToolLoop(t *testing.T) {
 			gotText.WriteString(ev.Delta)
 		case "tool_trace":
 			gotTraces = append(gotTraces, ev.ToolName)
+			if strings.Contains(ev.ToolTitle+ev.ToolDetail, "黑市") || strings.Contains(ev.ToolTitle+ev.ToolDetail, "credits") || strings.Contains(ev.ToolDetail, "880") {
+				t.Errorf("private content in %s trace", ev.ToolName)
+			}
 		case "vars_updated":
 			gotVars = ev.VarsJSON
 		case "usage":
@@ -162,6 +165,15 @@ func TestEngineStreamingWithToolLoop(t *testing.T) {
 	}
 	if events[0].Source != "agent_tool" || !strings.Contains(events[0].BeforeJSON, "1200") || !strings.Contains(events[0].AfterJSON, "880") || !strings.Contains(events[0].PatchJSON, "880") {
 		t.Fatalf("unexpected variable ledger event: %+v", events[0])
+	}
+
+	savedTurns, err := st.ListTurns(context.Background(), sess.ID)
+	if err != nil || len(savedTurns) == 0 {
+		t.Fatalf("turns: %v", err)
+	}
+	var state store.TurnState
+	if json.Unmarshal([]byte(savedTurns[len(savedTurns)-1].StateJSON), &state) != nil || len(state.Traces) == 0 || strings.Contains(string(state.Traces), "黑市") || strings.Contains(string(state.Traces), "credits") || strings.Contains(string(state.Traces), "880") {
+		t.Fatal("unsafe or missing persisted trace")
 	}
 
 	// Verify sidecar GenerateRaw works without mutating session turns

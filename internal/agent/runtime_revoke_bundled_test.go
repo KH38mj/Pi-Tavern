@@ -366,9 +366,9 @@ func TestBundledRuntimeResourceRevokeBlocksWritesAndFutureTurn(t *testing.T) {
 			t.Fatalf("revoked trace leaked local path: title=%q detail=%q", ev.ToolTitle, ev.ToolDetail)
 		}
 		switch ev.ToolName {
-		case "card_lore", "update_vars", "memory_store", "recall_history", "monthly_bonus":
+		case "card_lore", "update_vars", "memory_store", "recall_history", "other":
 			hostTraceCount++
-		case "pi_skill_read", "pi_mcp__shop_calc__calc", "pi_preset_tool":
+		case "pi_skill_read", "pi_mcp", "pi_preset_tool":
 			if !strings.Contains(ev.ToolDetail, "approval revoked") && !strings.Contains(ev.ToolDetail, "批准已撤销") {
 				t.Fatalf("blocked %s tool result missing revocation reason: %q", ev.ToolName, ev.ToolDetail)
 			}
@@ -378,7 +378,7 @@ func TestBundledRuntimeResourceRevokeBlocksWritesAndFutureTurn(t *testing.T) {
 	if hostTraceCount != 0 {
 		t.Fatalf("revoked host callbacks executed unexpectedly: traces=%d", hostTraceCount)
 	}
-	for _, want := range []string{"pi_skill_read", "pi_mcp__shop_calc__calc", "pi_preset_tool"} {
+	for _, want := range []string{"pi_skill_read", "pi_mcp", "pi_preset_tool"} {
 		if !blockedSeen[want] {
 			t.Fatalf("expected pre-execution denial trace for %s, events=%+v", want, liveSnap)
 		}
@@ -469,9 +469,9 @@ func TestBundledRuntimeResourceRevokeBlocksWritesAndFutureTurn(t *testing.T) {
 			t.Fatalf("revoked trace leaked local path: title=%q detail=%q", ev.ToolTitle, ev.ToolDetail)
 		}
 		switch ev.ToolName {
-		case "card_lore", "update_vars", "memory_store", "recall_history", "monthly_bonus":
+		case "card_lore", "update_vars", "memory_store", "recall_history", "other":
 			hostTraceCounts[ev.ToolName]++
-		case "pi_skill_read", "pi_mcp__shop_calc__calc", "pi_preset_tool":
+		case "pi_skill_read", "pi_mcp", "pi_preset_tool":
 			// Pre-revoke success traces are allowed; post-revoke calls must produce
 			// at least one path-free revocation denial trace for the same tool.
 			if strings.Contains(ev.ToolDetail, "approval revoked") || strings.Contains(ev.ToolDetail, "批准已撤销") {
@@ -485,7 +485,7 @@ func TestBundledRuntimeResourceRevokeBlocksWritesAndFutureTurn(t *testing.T) {
 			t.Fatalf("host callback %s trace count=%d want 1 (pre only; post blocked), counts=%v", name, hostTraceCounts[name], hostTraceCounts)
 		}
 	}
-	for _, want := range []string{"pi_skill_read", "pi_mcp__shop_calc__calc", "pi_preset_tool"} {
+	for _, want := range []string{"pi_skill_read", "pi_mcp", "pi_preset_tool"} {
 		if !revBlockedSeen[want] {
 			t.Fatalf("expected post-revoke pre-execution denial trace for %s, events=%+v", want, revSnap)
 		}
