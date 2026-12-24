@@ -15,6 +15,31 @@ type messageTarget struct {
 	system bool
 }
 
+// resolveMessagePage is the shared explicit-read rule for independent pages. A
+// revision-0 legacy page reads the selected snapshot copy (or an empty missing
+// object) without persisting; a stored page, including stored {}, never falls
+// back. Callers enforce slot bounds and schema version.
+func resolveMessagePage(p *MessagePage, raw string, state TurnState, slot int) error {
+	if p.Revision == 0 {
+		raw = state.PostVarsJSON
+		if len(state.Swipes) > 0 {
+			raw = state.Swipes[slot].PostVarsJSON
+		}
+		p.Origin = "snapshot"
+		if raw == "" {
+			raw = "{}"
+			p.Origin = "missing"
+		}
+	} else {
+		p.Origin = "stored"
+	}
+	if _, err := validateMessageWriteValue([]byte(raw)); err != nil {
+		return ErrMessageShape
+	}
+	p.Value = json.RawMessage(raw)
+	return nil
+}
+
 func readMessageTarget(ctx context.Context, tx *sql.Tx, sid string, tid int64) (messageTarget, error) {
 	var x messageTarget
 	var raw string
@@ -40,7 +65,7 @@ func readMessageTarget(ctx context.Context, tx *sql.Tx, sid string, tid int64) (
 	for rows.Next() {
 		var slot, version int
 		var value string
-		p := MessagePage{SessionID: sid, TurnID: tid, Origin: "stored"}
+		p := MessagePage{SessionID: sid, TurnID: tid}
 		if err = rows.Scan(&slot, &p.CandidateID, &p.SelectionEpoch, &p.Revision, &value, &version); err != nil {
 			return x, err
 		}
@@ -48,21 +73,9 @@ func readMessageTarget(ctx context.Context, tx *sql.Tx, sid string, tid int64) (
 			return x, ErrMessageStale
 		}
 		p.Selected = slot == x.state.SwipeIndex
-		if p.Revision == 0 {
-			value = x.state.PostVarsJSON
-			if len(x.state.Swipes) > 0 {
-				value = x.state.Swipes[slot].PostVarsJSON
-			}
-			p.Origin = "snapshot"
-			if value == "" {
-				value = "{}"
-				p.Origin = "missing"
-			}
+		if err = resolveMessagePage(&p, value, x.state, slot); err != nil {
+			return x, err
 		}
-		if _, err = validateMessageWriteValue([]byte(value)); err != nil {
-			return x, ErrMessageShape
-		}
-		p.Value = json.RawMessage(value)
 		x.pages = append(x.pages, p)
 	}
 	if err = rows.Err(); err != nil {

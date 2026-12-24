@@ -65,9 +65,15 @@ func (s *Store) FreezeSelectedPages(ctx context.Context, sid string, turns []Tur
 		if text != turns[i].Content || state != turns[i].StateJSON || version != 1 {
 			return nil, ErrTurnConflict
 		}
-		if p.Revision > 0 {
-			p.Origin = "stored"
-			p.Value = json.RawMessage(value)
+		var ts TurnState
+		if state != "" && json.Unmarshal([]byte(state), &ts) != nil {
+			return nil, ErrTurnConflict
+		}
+		if ts.SwipeIndex < 0 || ts.SwipeIndex >= max(1, len(ts.Swipes)) {
+			return nil, ErrTurnConflict
+		}
+		if err := resolveMessagePage(&p, value, ts, ts.SwipeIndex); err != nil {
+			return nil, err
 		}
 		if err := put(i, p); err != nil {
 			return nil, err

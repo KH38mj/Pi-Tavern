@@ -31,12 +31,16 @@ func (f *frozenPages) read(i int) (map[string]any, bool) {
 	p := f.pages[i]
 	f.commit.Reads = append(f.commit.Reads, store.MessageRead{TurnID: p.TurnID, CandidateID: p.CandidateID, SelectionEpoch: p.SelectionEpoch, Revision: p.Revision})
 	var page map[string]any
-	if p.Origin == "stored" {
+	switch p.Origin {
+	case "stored", "snapshot", "missing":
 		if json.Unmarshal(p.Value, &page) != nil || page == nil {
 			f.err = store.ErrMessageShape
 			return nil, false
 		}
+	default:
+		f.err = store.ErrMessageShape
+		return nil, false
 	}
 	f.seen[i] = page
-	return page, page != nil
+	return page, true
 }
