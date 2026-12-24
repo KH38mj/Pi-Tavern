@@ -92,7 +92,8 @@ assert.equal(view.formatActivityDuration(5000, 4000), '耗时未知');
 assert.equal(view.formatActivityCandidate(''), '未绑定候选');
 assert.equal(view.formatActivityCandidate('candA'), 'candA');
 assert.equal(view.formatActivityTurn(0), '未绑定楼层');
-assert.equal(view.formatActivityTurn(7), '第 7 楼');
+assert.equal(view.formatActivityTurn(7, [{id:5},{id:7}]), '第 2 楼');
+assert.equal(view.formatActivityTurn(7, [{id:7,__pending:true}]), '原楼层不可用');
 
 const attempts = [
   { runId: 'run-1', attempt: 1, purpose: 'main', protocol: 'chat', status: 'success', input: 10, output: 5, costUsd: 0.01, priceVersion: 'p1', createdAt: 1700000000500, recalls: [] },

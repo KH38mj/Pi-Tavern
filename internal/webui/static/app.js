@@ -2430,13 +2430,13 @@ import {
       const head = node('div', 'mem-activity-head');
       head.append(
         node('span', `mem-activity-story is-${act.story || 'unknown'}`, `剧情：${activityStoryLabel(act.story)}`),
-        node('span', 'mem-activity-candidate', `候选 ${formatActivityCandidate(act.candidateId)}`),
-        node('span', 'mem-activity-turn', formatActivityTurn(act.turnId)),
+        node('span', 'mem-activity-candidate', act.candidateId ? `候选 ${formatActivityCandidate(act.candidateId)}` : '未绑定候选'),
+        node('span', 'mem-activity-turn', formatActivityTurn(act.turnId, turns)),
         node('span', 'mem-activity-duration', `耗时 ${formatActivityDuration(act.startedAt, act.endedAt)}`)
       );
       if (act.startedAt) head.append(node('span', 'mem-activity-time', new Date(act.startedAt).toLocaleString()));
       box.append(head);
-      if (act.truncated) box.append(node('div', 'mem-activity-truncated', '工具记录已截断：每运行最多显示最近 100 条'));
+      if (act.truncated) box.append(node('div', 'mem-activity-truncated', '工具记录已截断：每次运行最多显示前 100 条'));
       const tools = node('div', 'mem-activity-tools');
       if (!act.tools.length) {
         tools.append(node('span', 'mem-activity-empty', '本运行未记录本地工具动作'));

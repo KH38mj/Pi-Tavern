@@ -125,9 +125,11 @@ export function formatActivityCandidate(candidateId) {
   return raw ? formatRunId(raw) : '未绑定候选';
 }
 
-export function formatActivityTurn(turnId) {
-  const turn = toCount(turnId);
-  return turn > 0 ? `第 ${turn} 楼` : '未绑定楼层';
+export function formatActivityTurn(turnId, turns) {
+  const id = toCount(turnId);
+  if (!id) return '未绑定楼层';
+  const index = turns.findIndex(t => !t.__pending && Number(t.id) === id);
+  return index < 0 ? '原楼层不可用' : `第 ${index + 1} 楼`;
 }
 
 // Merge usage attempt groups with activity-only runs. Usage groups keep their
