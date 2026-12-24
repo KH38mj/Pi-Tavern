@@ -141,7 +141,7 @@ class CaptureHandler(http.server.BaseHTTPRequestHandler):
                 "maxTokens": max_tokens(body),
                 "stream": bool(body.get("stream")),
             })
-        content = BATCH_CONTENT if is_batch else MAIN_REPLY
+        content = self.server.answer(text) if hasattr(self.server,"answer") else (BATCH_CONTENT if is_batch else MAIN_REPLY)
         if body.get("stream"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")

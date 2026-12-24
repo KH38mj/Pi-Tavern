@@ -725,7 +725,11 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			role = "user"
 		}
 		if recovery != nil {
-			recovery.costs[i+coldCutIdx] = textCost(cleaned)
+			// The final budget measures the serialized request. Removing a
+			// covered floor removes its role and message envelope too. Never
+			// credit media bytes; those floors are pinned by the planner.
+			row, _ := json.Marshal(chatMsg{Role: role, Content: cleaned})
+			recovery.costs[i+coldCutIdx] = (len(row) + 1) / 3
 		}
 		msgs = append(msgs, chatMsg{Role: role, Content: cleaned, Images: turnImgs})
 	}
