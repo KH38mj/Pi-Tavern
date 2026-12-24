@@ -741,20 +741,64 @@ func (ec *EvalContext) Eval(content string) string {
 			}
 
 			const hasMessagePage = c.__hostHasMessagePage === true;
-			function explicitMessageRead(opts) {
-				if (!hasMessagePage || opts === undefined || opts === null) return false;
-				if (typeof opts === 'string') return isMessageScope(normalizeScope(opts));
-				if (typeof opts !== 'object') return false;
+			const messageTargetKeys = ['turn_id', 'turnId', 'swipe_id', 'swipeId', 'swipe_index', 'swipeIndex', 'candidate_id', 'candidateId'];
+			function canonicalMessageIndex(v) {
+				if (typeof v === 'string') {
+					const trimmed = v.trim();
+					if (trimmed === 'latest') return 'latest';
+					if (/^-?\d+$/.test(trimmed)) return String(Number(trimmed));
+					return 'raw:' + v;
+				}
+				if (typeof v === 'number' && isFinite(v) && Math.floor(v) === v) return String(v === 0 ? 0 : v);
+				return 'raw:' + String(v);
+			}
+			// Frozen message views have no candidate metadata, so any unresolved or
+			// conflicting selector is rejected before the host callback runs. A rejected
+			// request returns default/empty and never falls back to live session vars.
+			function classifyMessageRead(opts, forceMessage) {
+				if (opts === undefined || opts === null) {
+					return forceMessage ? { active: true, valid: true, readOpts: {} } : { active: false };
+				}
+				if (typeof opts === 'string') {
+					if (isMessageScope(normalizeScope(opts))) return { active: true, valid: true, readOpts: {} };
+					return forceMessage ? { active: true, valid: false } : { active: false };
+				}
+				if (typeof opts !== 'object') {
+					return forceMessage ? { active: true, valid: false } : { active: false };
+				}
+				const kinds = new Set();
+				let invalid = false;
 				for (const key of ['scope', 'type']) {
 					if (!(key in opts)) continue;
 					const v = opts[key];
 					if (v === undefined || v === null || v === '') continue;
-					if (isMessageScope(normalizeScope(v))) return true;
+					if (typeof v !== 'string') { invalid = true; continue; }
+					const n = normalizeScope(v);
+					if (isMessageScope(n)) kinds.add('message');
+					else if (n === 'chat' || n === 'local' || n === 'global' || n === 'cache') kinds.add(n);
+					else invalid = true;
 				}
-				for (const key of ['message_id', 'messageId', 'turn_id', 'turnId', 'swipe_id', 'swipeId', 'swipe_index', 'swipeIndex', 'candidate_id', 'candidateId']) {
-					if (opts[key] !== undefined && opts[key] !== null) return true;
+				if (forceMessage) kinds.add('message');
+				const hasMessageId = opts.message_id !== undefined && opts.message_id !== null || opts.messageId !== undefined && opts.messageId !== null;
+				const hasTarget = messageTargetKeys.some(function(k) { return opts[k] !== undefined && opts[k] !== null; });
+				const intent = forceMessage || hasMessageId || hasTarget || kinds.has('message');
+				if (!intent) return { active: false };
+				if (invalid) return { active: true, valid: false };
+				let nonMessage = false;
+				kinds.forEach(function(k) { if (k !== 'message') nonMessage = true; });
+				if (nonMessage || hasTarget) return { active: true, valid: false };
+				let chosen;
+				let chosenCanon;
+				for (const key of ['message_id', 'messageId']) {
+					const v = opts[key];
+					if (v === undefined || v === null) continue;
+					const canon = canonicalMessageIndex(v);
+					if (chosen === undefined) { chosen = v; chosenCanon = canon; continue; }
+					if (canon !== chosenCanon) return { active: true, valid: false };
 				}
-				return false;
+				const readOpts = {};
+				if (chosen !== undefined) readOpts.message_id = chosen;
+				return { active: true, valid: true, readOpts: readOpts };
 			}
 			function resolveMessageIndex(opts) {
 				const total = chatMsgs.length;
@@ -804,11 +848,15 @@ func (ec *EvalContext) Eval(content string) string {
 			}
 			c.getvar = function(path, opts) {
 				const def = (opts && typeof opts === 'object' && 'defaults' in opts) ? opts.defaults : undefined;
-				if (explicitMessageRead(opts)) {
-					const page = readMessagePage(opts);
-					if (page === undefined) return def;
-					const val = getFromMessagePage(page, path);
-					return val === undefined ? def : val;
+				if (hasMessagePage) {
+					const classified = classifyMessageRead(opts, false);
+					if (classified.active) {
+						if (!classified.valid) return def;
+						const page = readMessagePage(classified.readOpts);
+						if (page === undefined) return def;
+						const val = getFromMessagePage(page, path);
+						return val === undefined ? def : val;
+					}
 				}
 				if (!path) return c.variables;
 				const root = resolveScopeRoot(opts);
@@ -881,10 +929,11 @@ func (ec *EvalContext) Eval(content string) string {
 			c.getMessageVar = function(p, d, opts) {
 				let res;
 				if (hasMessagePage) {
-					let readOpts = { scope: 'message' };
-					if (opts && typeof opts === 'object') readOpts = Object.assign({}, opts, { scope: 'message', type: undefined });
-					const page = readMessagePage(readOpts);
-					if (page !== undefined) res = getFromMessagePage(page, p);
+					const classified = classifyMessageRead(opts, true);
+					if (classified.valid) {
+						const page = readMessagePage(classified.readOpts);
+						if (page !== undefined) res = getFromMessagePage(page, p);
+					}
 				} else {
 					res = c.getvar(p, { scope: 'message', defaults: undefined });
 					if (res === undefined && (p === 'stat_data' || !p)) {
@@ -897,9 +946,13 @@ func (ec *EvalContext) Eval(content string) string {
 			c.getGlobalVar = function(p, d) { return c.getvar(p, { scope: 'global', defaults: d }); };
 			c.setGlobalVar = function(p, v) { return c.setvar(p, v, { scope: 'global' }); };
 			c.getVariables = function(opts) {
-				if (explicitMessageRead(opts)) {
-					const page = readMessagePage(opts);
-					return page === undefined ? {} : page;
+				if (hasMessagePage) {
+					const classified = classifyMessageRead(opts, false);
+					if (classified.active) {
+						if (!classified.valid) return {};
+						const page = readMessagePage(classified.readOpts);
+						return page === undefined ? {} : page;
+					}
 				}
 				return c.variables;
 			};
