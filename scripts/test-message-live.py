@@ -38,6 +38,20 @@ ZOD_INVALID_VALUE = 250
 ZOD_VALID_VALUE = 120
 ZOD_SCHEMA_ERROR = "MVU schema"
 ZOD_VENDOR_PATH = "/vendor/zod-yaml.min.js"
+MVU_PARSE_TEXT = ("<UpdateVariable>_.set('stat_data.pageOnly', 150);\n"
+                  "_.add('stat_data.pageOnly', 5);//parse</UpdateVariable>")
+MVU_PARSE_VALUE = 155
+MVU_PARSE_EVENTS = (
+    "mag_variable_update_started",
+    "mag_command_parsed",
+    "mag_command_parsed_for_zod",
+    "mag_command_parsed_ended_for_zod",
+    "mag_variable_updated",
+    "mag_variable_updated",
+    "mag_variable_update_ended",
+    "mag_variable_update_ended_for_zod",
+)
+MVU_BEFORE_UPDATE = "mag_before_message_update"
 
 PANEL_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Message Panel</title></head>
 <body><div id="panel">MSGLIVE-PANEL-ALIVE</div><script>
@@ -98,6 +112,55 @@ SCRIPT_JS = r"""
         window.Mvu.registerMvuSchema(schema);
         report({value: {source: '/vendor/zod-yaml.min.js', hasZ: true,
           registered: !!window.__ptMvuSchema, parseOk: schema.safeParse({pageOnly: 120}).success}});
+        return;
+      }
+      if (d.op === 'mvuEvents') {
+        if (!window.__ptMvuHooks) {
+          const ev = window.Mvu.events;
+          const hook = name => async (...args) => {
+            const t0 = Date.now();
+            await new Promise(r => setTimeout(r, 25));
+            const item = {name, t0, t1: Date.now()};
+            if (name === ev.SINGLE_VARIABLE_UPDATED) item.detail = [args[1], args[2], args[3]];
+            if (name === ev.BEFORE_MESSAGE_UPDATE) item.messageId = args[0] && args[0].message_id;
+            window.__ptMvuLog.push(item);
+          };
+          const names = [ev.VARIABLE_UPDATE_STARTED, ev.COMMAND_PARSED,
+            ev.COMMAND_PARSED + '_for_zod', ev.COMMAND_PARSED + '_ended_for_zod',
+            ev.SINGLE_VARIABLE_UPDATED, ev.VARIABLE_UPDATE_ENDED,
+            ev.VARIABLE_UPDATE_ENDED + '_for_zod', ev.BEFORE_MESSAGE_UPDATE];
+          for (const name of names) window.eventOn(name, hook(name));
+          window.__ptMvuHooks = true;
+        }
+        window.__ptMvuLog = [];
+        report({value: true});
+        return;
+      }
+      if (d.op === 'mvuParse') {
+        const old = d.arg.old;
+        const oldBefore = JSON.stringify(old);
+        const started = Date.now();
+        const draft = await window.Mvu.parseMessage(d.arg.text, old);
+        window.__ptDraft = draft;
+        report({value: {draft, oldUnchanged: JSON.stringify(old) === oldBefore,
+          elapsedMs: Date.now() - started, log: window.__ptMvuLog.slice()}});
+        return;
+      }
+      if (d.op === 'replaceCurrent') {
+        const old = window.Mvu.getCurrentMvuData();
+        const next = {stat_data:{pageOnly:old.stat_data.pageOnly+1}};
+        await window.Mvu.replaceCurrentMvuData(next);
+        report({value:old});
+        return;
+      }
+      if (d.op === 'replaceDraft') {
+        try {
+          const value = await window.Mvu.replaceMvuData(
+            window.__ptDraft, {type: 'message', message_id: 'latest', refresh: 'none'});
+          report({value: {value, log: window.__ptMvuLog.slice()}});
+        } catch (err) {
+          report({value: null, error: String(err && err.message || err), log: window.__ptMvuLog.slice()});
+        }
         return;
       }
       if (d.op === 'scheduleWrite') {
@@ -615,6 +678,106 @@ def verify_desktop_zod(browser, lab, sid, tid, baseline):
     return True
 
 
+def assert_mvu_event_order(entries, names, label):
+    if [e.get("name") for e in entries] != list(names):
+        raise AssertionError(f"{label}: event order mismatch: {redact(str(entries))}")
+    for i, entry in enumerate(entries):
+        if int(entry.get("t1") or 0) - int(entry.get("t0") or 0) < 20:
+            raise AssertionError(f"{label}: event {entry.get('name')} was not awaited")
+        if i and int(entry["t0"]) < int(entries[i - 1]["t1"]) - 1:
+            raise AssertionError(f"{label}: async events overlapped: {redact(str(entries))}")
+    return True
+
+
+def verify_desktop_mvu_parse(browser, lab, sid, tid, baseline):
+    state0 = assert_not_mixed(lab, sid, tid, "mvu parse before")
+    rows = turn_message_rows(state0, tid)
+    if len(rows) != 1:
+        raise AssertionError(f"mvu parse expected single stored row, got {state0['rows']}")
+    events0 = read_host_events(browser)
+    readback0 = read_message_vars(browser)
+    old = {"stat_data": {"pageOnly": ZOD_VALID_VALUE}}
+    if readback0.get("vars") != old or readback0.get("mvu") != old:
+        raise AssertionError("mvu parse precondition mismatch: " + redact(str(readback0)))
+    hook = run_frame_raw(browser, "host", "mvuEvents")
+    if hook.get("error") or hook.get("value") is not True:
+        raise AssertionError("mvu parse event hooks failed: " + redact(str(hook)))
+    res = run_frame_raw(browser, "host", "mvuParse", {"text": MVU_PARSE_TEXT, "old": old})
+    if res.get("error"):
+        raise AssertionError("mvu parseMessage failed: " + redact(str(res.get("error"))))
+    value = res.get("value") or {}
+    expected = {"stat_data": {"pageOnly": MVU_PARSE_VALUE}}
+    if value.get("draft") != expected:
+        raise AssertionError("mvu parse draft mismatch: " + redact(str(value.get("draft"))))
+    if value.get("oldUnchanged") is not True:
+        raise AssertionError("mvu parseMessage mutated its input data")
+    entries = value.get("log") or []
+    assert_mvu_event_order(entries, MVU_PARSE_EVENTS, "mvu parse events")
+    detail = [e.get("detail") for e in entries if e.get("name") == "mag_variable_updated"]
+    if detail != [["pageOnly", ZOD_VALID_VALUE, 150], ["pageOnly", 150, MVU_PARSE_VALUE]]:
+        raise AssertionError("mvu parse command order mismatch: " + redact(str(detail)))
+    if int(value.get("elapsedMs") or 0) < len(MVU_PARSE_EVENTS) * 20:
+        raise AssertionError("mvu parse returned before async listeners settled")
+    time.sleep(0.2)
+    if read_db_state(lab, sid, tid) != state0:
+        raise AssertionError("mvu parseMessage wrote stored state before replaceMvuData")
+    if read_host_events(browser) != events0:
+        raise AssertionError("mvu parseMessage emitted a commit event")
+    if read_message_vars(browser) != readback0:
+        raise AssertionError("mvu parseMessage changed message readback")
+    assert_session_snapshot_unchanged(lab, sid, tid, baseline, "mvu parse isolation")
+    return True
+
+
+def verify_desktop_mvu_save(browser, lab, sid, tid, baseline):
+    state0 = assert_not_mixed(lab, sid, tid, "mvu save before")
+    rows = turn_message_rows(state0, tid)
+    if len(rows) != 1:
+        raise AssertionError(f"mvu save expected single stored row, got {state0['rows']}")
+    rev0 = int(rows[0]["revision"])
+    events0 = read_host_events(browser)
+    expected = {"stat_data": {"pageOnly": MVU_PARSE_VALUE}}
+    saved = run_frame_raw(browser, "host", "replaceDraft")
+    if saved.get("error"):
+        raise AssertionError("mvu draft replaceMvuData failed: " + redact(str(saved.get("error"))))
+    saved_value = saved.get("value") or {}
+    if saved_value.get("value") != expected:
+        raise AssertionError("mvu draft replaceMvuData mismatch: " + redact(str(saved_value)))
+    save_log = saved_value.get("log") or []
+    if len(save_log) != len(MVU_PARSE_EVENTS) + 1 or save_log[-1].get("name") != MVU_BEFORE_UPDATE:
+        raise AssertionError("mvu draft save event mismatch: " + redact(str(save_log)))
+    assert_mvu_event_order(save_log[:-1], MVU_PARSE_EVENTS, "mvu draft saved replay")
+    if int(save_log[-1].get("t0") or 0) < int(save_log[-2].get("t1") or 0) - 1:
+        raise AssertionError("mvu before-message-update listener was not awaited")
+    if not isinstance(save_log[-1].get("messageId"), int):
+        raise AssertionError("mvu before-message-update message_id missing: " + redact(str(save_log[-1])))
+    state_saved, _row = wait_row_exact(lab, sid, tid, MVU_PARSE_VALUE, rev0 + 1, "mvu draft saved row")
+    if len(turn_message_rows(state_saved, tid)) != 1:
+        raise AssertionError("mvu draft save duplicated message_state rows")
+    seen_ops = {e.get("operationId") for e in events0 if e.get("operationId")}
+    assert_event_once(browser, sid, tid, len(events0) + 1, rev0 + 1, "none", "mvu draft saved", seen_ops)
+    readback = read_message_vars(browser)
+    if readback.get("vars") != expected or readback.get("mvu") != expected:
+        raise AssertionError("mvu draft saved readback mismatch: " + redact(str(readback)))
+    assert_session_snapshot_unchanged(lab, sid, tid, baseline, "mvu draft saved isolation")
+    events_saved = read_host_events(browser)
+    stale = run_frame_raw(browser, "host", "replaceDraft")
+    if not stale.get("error"):
+        raise AssertionError("stale mvu draft unexpectedly rewrote state: " + redact(str(stale)))
+    if len(stale.get("log") or []) != len(save_log):
+        raise AssertionError("stale mvu draft emitted extra listener events")
+    if read_db_state(lab, sid, tid) != state_saved:
+        raise AssertionError("stale mvu draft rewrote stored state")
+    if read_host_events(browser) != events_saved:
+        raise AssertionError("stale mvu draft emitted a commit event")
+    current = run_frame_raw(browser, "host", "replaceCurrent")
+    if current.get("error") or current.get("value") != expected:
+        raise AssertionError("authorized host could not read/write its current page")
+    wait_row_exact(lab, sid, tid, MVU_PARSE_VALUE + 1, rev0 + 2, "current page only")
+    assert_session_snapshot_unchanged(lab, sid, tid, baseline, "current mvu data isolation")
+    return True
+
+
 def run_desktop(lab, card_id):
     browser = lab.browser
     fails = []
@@ -665,8 +828,31 @@ def run_desktop(lab, card_id):
         require_turn_row(lab, sid, tid)))
     attempt(fails, "desktop local vendor Zod schema validation", lambda: verify_desktop_zod(
         browser, lab, sid, tid, baseline))
+    attempt(fails, "desktop Mvu.parseMessage local draft and async events", lambda: verify_desktop_mvu_parse(
+        browser, lab, sid, tid, baseline))
+    attempt(fails, "desktop replaceMvuData single save then stale draft rejected", lambda: verify_desktop_mvu_save(
+        browser, lab, sid, tid, baseline))
     attempt(fails, "desktop no model requests", lambda: require_model_unchanged(lab, model_before))
     return fails
+
+
+def verify_web_mvu_parse(browser, lab, sid, tid, baseline):
+    before = read_db_state(lab, sid, tid)
+    events_before = read_host_events(browser)
+    res = run_frame_raw(browser, "host", "mvuParse", {
+        "text": MVU_PARSE_TEXT, "old": {"stat_data": {"pageOnly": ZOD_VALID_VALUE}}})
+    if not res.get("error"):
+        raise AssertionError("web mvu parseMessage unexpectedly succeeded: " + redact(str(res)))
+    stale = run_frame_raw(browser, "host", "replaceDraft")
+    if not stale.get("error"):
+        raise AssertionError("web mvu replaceMvuData unexpectedly succeeded: " + redact(str(stale)))
+    time.sleep(0.25)
+    if read_db_state(lab, sid, tid) != before:
+        raise AssertionError("web mvu parse/replace changed stored state")
+    if read_host_events(browser) != events_before:
+        raise AssertionError("web mvu parse/replace emitted commit event")
+    assert_session_snapshot_unchanged(lab, sid, tid, baseline, "web mvu isolation")
+    return True
 
 
 def verify_web_zod(browser, lab, sid, tid, baseline):
@@ -733,6 +919,8 @@ def run_web(lab, card_id):
     attempt(fails, "web cross-frame write rejected", lambda: assert_write_rejected(
         browser, "panel", sid, tid, BLOCKED_VALUES[1], "web cross-frame", lab))
     attempt(fails, "web local vendor Zod registered write stays denied", lambda: verify_web_zod(
+        browser, lab, sid, tid, baseline))
+    attempt(fails, "web Mvu.parseMessage and draft replace denied", lambda: verify_web_mvu_parse(
         browser, lab, sid, tid, baseline))
     attempt(fails, "web no model requests", lambda: require_model_unchanged(lab, model_before))
     return fails

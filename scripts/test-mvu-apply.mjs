@@ -84,6 +84,19 @@ const rejects = fn => assert.throws(fn, /invalid|forbidden|dangerous/i);
   assert.equal(data.stat_data.player.bag.length, 4);
   assert.equal(data.stat_data.player.bag[3].id, 'r');
 }
+// Match MagVarUpdate 008f155: -1 is JS splice(-1), '-' is actual append.
+// Two-argument assign targets collections, even a two-string array.
+{
+  const data = fresh();
+  data.stat_data.list = ['x','y'];
+  run(data,'assign',['list',-1,'z']);
+  assert.deepEqual(data.stat_data.list,['x','z','y']);
+  run(data,'assign',['list','-','tail']);
+  assert.deepEqual(data.stat_data.list,['x','z','y','tail']);
+  data.stat_data.list = ['x','y'];
+  run(data,'assign',['list','z']);
+  assert.deepEqual(data.stat_data.list,['x','y','z']);
+}
 // Reject dangerous paths/keys, inherited properties, non-finite values, bad indexes.
 {
   rejects(() => run(fresh(), 'set', ['__proto__.polluted', 1]));

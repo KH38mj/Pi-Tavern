@@ -692,10 +692,10 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         },
         getMvuVariable:(p,o)=>window.getvar(p,o),
         getVariables:(option)=>window.getVariables(option),
-        getCurrentMvuData:()=>window.getVariables({type:'message',message_id:window.getCurrentMessageId()}),
+        getCurrentMvuData:()=>window.getVariables({type:'message',message_id:pageState?'latest':window.getCurrentMessageId()}),
         replaceCurrentMvuData:value=>{
           if(!pageState)throw messageWriteError();
-          return window.replaceVariables(value,{type:'message',message_id:window.getCurrentMessageId()});
+          return window.replaceVariables(value,{type:'message',message_id:'latest'});
         },
         parseMessage:parseMvuMessage,
         isDuringExtraAnalysis:()=>false
