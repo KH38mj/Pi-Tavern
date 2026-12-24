@@ -34,6 +34,10 @@ TARGET_VALUE = 118
 REFRESH_AFFECTED_VALUE = 119
 DELAYED_VALUE = 888
 BLOCKED_VALUES = (777, 999)
+ZOD_INVALID_VALUE = 250
+ZOD_VALID_VALUE = 120
+ZOD_SCHEMA_ERROR = "MVU schema"
+ZOD_VENDOR_PATH = "/vendor/zod-yaml.min.js"
 
 PANEL_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Message Panel</title></head>
 <body><div id="panel">MSGLIVE-PANEL-ALIVE</div><script>
@@ -76,8 +80,24 @@ SCRIPT_JS = r"""
         const value = d.arg && typeof d.arg === 'object' && 'value' in d.arg ? d.arg.value : d.arg;
         const opt = {type:'message', message_id:'latest'};
         if (d.arg && typeof d.arg === 'object' && d.arg.refresh) opt.refresh = d.arg.refresh;
+        if (d.arg && typeof d.arg === 'object' && d.arg.initialize === true) opt.initialize = true;
         await window.replaceVariables({stat_data:{pageOnly:value}}, opt);
         report({value: await window.getVariables({type:'message', message_id:'latest'})});
+        return;
+      }
+      if (d.op === 'readMessage') {
+        const opt = {type:'message', message_id:'latest'};
+        report({value: {vars: window.getVariables(opt), mvu: window.Mvu.getMvuData(opt)}});
+        return;
+      }
+      if (d.op === 'registerZod') {
+        await import('/vendor/zod-yaml.min.js');
+        const zod = window.z;
+        if (!zod || typeof zod.object !== 'function') throw new Error('local vendor Zod missing');
+        const schema = zod.object({pageOnly: zod.number().int().min(1).max(200)});
+        window.Mvu.registerMvuSchema(schema);
+        report({value: {source: '/vendor/zod-yaml.min.js', hasZ: true,
+          registered: !!window.__ptMvuSchema, parseOk: schema.safeParse({pageOnly: 120}).success}});
         return;
       }
       if (d.op === 'scheduleWrite') {
@@ -451,6 +471,27 @@ def assert_session_snapshot_unchanged(lab, sid, tid, baseline, label):
     return True
 
 
+def register_local_zod(browser):
+    res = run_frame_raw(browser, "host", "registerZod")
+    if res.get("error"):
+        raise AssertionError("local vendor Zod registration failed: " + redact(str(res.get("error"))))
+    value = res.get("value") or {}
+    if (value.get("source") != ZOD_VENDOR_PATH or not value.get("hasZ")
+            or not value.get("registered") or not value.get("parseOk")):
+        raise AssertionError("local vendor Zod registration incomplete: " + redact(str(value)))
+    return True
+
+
+def read_message_vars(browser):
+    res = run_frame_raw(browser, "host", "readMessage")
+    if res.get("error"):
+        raise AssertionError("message readback failed: " + redact(str(res.get("error"))))
+    value = res.get("value")
+    if not isinstance(value, dict):
+        raise AssertionError("message readback malformed: " + redact(str(value)))
+    return value
+
+
 def prepare_live(lab, card_id):
     browser = lab.browser
     title = "ptmsglive-" + uuid.uuid4().hex[:6]
@@ -538,6 +579,42 @@ def verify_delayed_revocation(lab, browser, sid, tid, baseline, count, value):
     return True
 
 
+def verify_desktop_zod(browser, lab, sid, tid, baseline):
+    toggle_message_write(browser, True, True)
+    register_local_zod(browser)
+    state_before = assert_not_mixed(lab, sid, tid, "zod before")
+    rows = turn_message_rows(state_before, tid)
+    if len(rows) != 1:
+        raise AssertionError(f"zod expected single stored row, got {state_before['rows']}")
+    rev_before = int(rows[0]["revision"])
+    prior_events = read_host_events(browser)
+    res = run_frame_raw(browser, "host", "writeMessage", {"value": ZOD_INVALID_VALUE, "refresh": "none"})
+    if ZOD_SCHEMA_ERROR not in str(res.get("error") or ""):
+        raise AssertionError("zod invalid write not rejected by schema: " + redact(str(res)))
+    time.sleep(0.25)
+    if read_db_state(lab, sid, tid) != state_before:
+        raise AssertionError("zod invalid write changed stored message/session state")
+    if read_host_events(browser) != prior_events:
+        raise AssertionError("zod invalid write emitted commit event")
+    assert_session_snapshot_unchanged(lab, sid, tid, baseline, "zod invalid isolation")
+    res = run_frame_raw(browser, "host", "writeMessage", {"value": ZOD_VALID_VALUE, "refresh": "none"})
+    if res.get("error"):
+        raise AssertionError("zod valid write failed: " + redact(str(res.get("error"))))
+    expected = {"stat_data": {"pageOnly": ZOD_VALID_VALUE}}
+    if res.get("value") != expected:
+        raise AssertionError("zod valid write getVariables mismatch: " + redact(str(res.get("value"))))
+    state, _row = wait_row_exact(lab, sid, tid, ZOD_VALID_VALUE, rev_before + 1, "zod valid row")
+    if len(turn_message_rows(state, tid)) != 1:
+        raise AssertionError("zod valid write duplicated message_state rows")
+    seen_ops = {e.get("operationId") for e in prior_events if e.get("operationId")}
+    assert_event_once(browser, sid, tid, len(prior_events) + 1, rev_before + 1, "none", "zod valid", seen_ops)
+    readback = read_message_vars(browser)
+    if readback.get("vars") != expected or readback.get("mvu") != expected:
+        raise AssertionError("zod valid readback mismatch: " + redact(str(readback)))
+    assert_session_snapshot_unchanged(lab, sid, tid, baseline, "zod valid isolation")
+    return True
+
+
 def run_desktop(lab, card_id):
     browser = lab.browser
     fails = []
@@ -586,8 +663,26 @@ def run_desktop(lab, card_id):
     attempt(fails, "desktop session vars and snapshot isolated", lambda: (
         assert_session_snapshot_unchanged(lab, sid, tid, baseline, "desktop isolation"),
         require_turn_row(lab, sid, tid)))
+    attempt(fails, "desktop local vendor Zod schema validation", lambda: verify_desktop_zod(
+        browser, lab, sid, tid, baseline))
     attempt(fails, "desktop no model requests", lambda: require_model_unchanged(lab, model_before))
     return fails
+
+
+def verify_web_zod(browser, lab, sid, tid, baseline):
+    register_local_zod(browser)
+    before = read_db_state(lab, sid, tid)
+    events_before = read_host_events(browser)
+    res = run_frame_raw(browser, "host", "writeMessage", {"value": ZOD_VALID_VALUE, "refresh": "none"})
+    if not res.get("error"):
+        raise AssertionError("web zod registered write unexpectedly succeeded: " + redact(str(res)))
+    time.sleep(0.25)
+    if read_db_state(lab, sid, tid) != before:
+        raise AssertionError("web zod registered write changed stored state")
+    if read_host_events(browser) != events_before:
+        raise AssertionError("web zod registered write emitted commit event")
+    assert_session_snapshot_unchanged(lab, sid, tid, baseline, "web zod isolation")
+    return True
 
 
 def run_web(lab, card_id):
@@ -596,6 +691,7 @@ def run_web(lab, card_id):
     model_before = lab.mock.requests
     session = prepare_live(lab, card_id)
     sid, tid = session["sessionId"], session["turnId"]
+    baseline = read_db_state(lab, sid, tid)
     attempt(fails, "web unauthorized host write rejected", lambda: assert_write_rejected(
         browser, "host", sid, tid, TARGET_VALUE, "web unauthorized", lab))
     attempt(fails, "web open settings (trusted click)", lambda: open_settings_trusted(browser, lab))
@@ -636,6 +732,8 @@ def run_web(lab, card_id):
     attempt(fails, "web POST message-state denied and not authorizing", post_no_grant)
     attempt(fails, "web cross-frame write rejected", lambda: assert_write_rejected(
         browser, "panel", sid, tid, BLOCKED_VALUES[1], "web cross-frame", lab))
+    attempt(fails, "web local vendor Zod registered write stays denied", lambda: verify_web_zod(
+        browser, lab, sid, tid, baseline))
     attempt(fails, "web no model requests", lambda: require_model_unchanged(lab, model_before))
     return fails
 
