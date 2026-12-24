@@ -99,7 +99,7 @@ class HttpApiCheckerTests(unittest.TestCase):
         self.assertIn("application/json", route["success"]["contentType"])
         fields = set(route["success"]["fields"])
         for field in ("ok", "scope", "model", "protocol", "window", "active",
-                      "remainingCalls", "remainingInput", "expiresAt"):
+                      "pending", "remainingCalls", "remainingInput", "expiresAt"):
             self.assertIn(field, fields)
         params = {(p["in"], p["name"]): p for p in route["params"]}
         header = params.get(("header", "X-PT-Operator"))

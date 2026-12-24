@@ -38,7 +38,8 @@ function parseStatus(raw) {
     model: typeof raw.model === 'string' ? raw.model : '',
     protocol: typeof raw.protocol === 'string' ? raw.protocol : '',
     window: Number.isInteger(raw.window) && raw.window > 0 ? raw.window : 0,
-    active: raw.active === true,
+    pending: raw.pending === true,
+    active: raw.active === true && raw.pending !== true,
     remainingCalls: Number.isInteger(raw.remainingCalls) && raw.remainingCalls >= 0 ? raw.remainingCalls : 0,
     remainingInput: Number.isInteger(raw.remainingInput) && raw.remainingInput >= 0 ? raw.remainingInput : 0,
     expiresAt: Number.isFinite(raw.expiresAt) && raw.expiresAt > 0 ? Number(raw.expiresAt) : 0
@@ -89,6 +90,7 @@ export function setupCatchup({ send, current, notice } = {}) {
     return !!(enabled && s && state.session === s && state.active && state.scope &&
       (!state.expiresAt || state.expiresAt > Date.now()));
   };
+  const pendingNow = () => state.session === session() && state.pending && state.expiresAt > Date.now();
   const readLimits = () => {
     const limits = { tier2: tier2El?.checked === true };
     for (const [key, [min, max]] of Object.entries(BOUNDS)) {
@@ -108,10 +110,10 @@ export function setupCatchup({ send, current, notice } = {}) {
     const same = hasSession && state.session === s;
     const active = activeNow();
     if (grantBtn) {
-      grantBtn.disabled = busy || !hasSession || active;
+      grantBtn.disabled = busy || !hasSession || active || pendingNow();
       grantBtn.setAttribute?.('aria-pressed', String(active));
     }
-    if (revokeBtn) revokeBtn.disabled = busy || !hasSession || !active;
+    if (revokeBtn) revokeBtn.disabled = busy || !hasSession || (!active && !pendingNow());
     if (checkBtn) checkBtn.disabled = busy || !hasSession;
     for (const el of Object.values(inputs)) if (el) el.disabled = busy;
     if (tier2El) tier2El.disabled = busy;
@@ -121,6 +123,7 @@ export function setupCatchup({ send, current, notice } = {}) {
       else if (!same) statusEl.textContent = '请点击「检查」读取本局追赶授权。';
       else if (state.kind === 'loading') statusEl.textContent = '正在读取本局追赶授权…';
       else if (state.kind === 'error') statusEl.textContent = `不可用：${state.error}`;
+      else if (pendingNow()) statusEl.textContent = '本局有一批归档正在处理或等待核对。仍可撤销授权，已发请求可能计费。';
       else if (active) {
         statusEl.textContent = `已授权：剩余 ${state.remainingCalls} 次 / ${state.remainingInput} tokens，截止 ${formatTime(state.expiresAt)}（${state.model || '模型未知'} / ${state.protocol || '协议未知'} / 窗口 ${state.window || '未知'}）。`;
       } else if (state.kind === 'ready') {
@@ -139,7 +142,7 @@ export function setupCatchup({ send, current, notice } = {}) {
     const s = session();
     const ticket = ++seq;
     if (!s) { state = emptyState(); render(); return null; }
-    state = { ...state, session: s, kind: 'loading', error: '' };
+    state = { ...(state.session === s ? state : emptyState()), session: s, kind: 'loading', error: '' };
     render();
     try {
       const parsed = parseStatus(await send({ action: 'status', sessionId: s }));
@@ -167,7 +170,7 @@ export function setupCatchup({ send, current, notice } = {}) {
     try {
       const status = parseStatus(await send({ action: 'status', sessionId: s }));
       if (ticket !== seq || session() !== s) return;
-      if (status.active && status.scope) {
+      if ((status.active || status.pending) && status.scope) {
         state = { ...status, session: s, kind: 'ready', error: '' };
         notify('本局已有有效追赶授权，请先撤销再重新设置。');
         return;
@@ -192,7 +195,7 @@ export function setupCatchup({ send, current, notice } = {}) {
   async function onRevoke(e) {
     if (!trustedClick(e) || !enabled || busy) return;
     const s = session();
-    if (!s || !activeNow()) { notify('当前没有可撤销的本局追赶授权。'); return; }
+    if (!s || (!activeNow() && !pendingNow())) { notify('当前没有可撤销的本局追赶授权。'); return; }
     const scope = state.scope;
     busy = true;
     const ticket = ++seq;

@@ -1996,6 +1996,7 @@
           "protocol",
           "window",
           "active",
+          "pending",
           "remainingCalls",
           "remainingInput",
           "expiresAt"
@@ -2023,7 +2024,7 @@
         "授权仅在本窗口进程内有效，重启不自动续，切换配置即撤权；已发生的调用扣费保留，不因撤权退回",
         "不写入会话楼层、vars_json 或设置；追赶调用仍按限额逐批占额并复核失效，不自动重发失败或结果未知的批次"
       ],
-      "notes": "响应字段：ok、scope、model、protocol、window、active、remainingCalls、remainingInput、expiresAt。scope 为窗口内不透明引用，不含密钥。仅桌面可信输入框通过同一 X-PT-Operator 预载通道请求 POST /api/chat/stream 时可附带可选 catchupScope 字符串，缺省关闭且旧 API 不变。"
+      "notes": "响应字段：ok、scope、model、protocol、window、active、pending、remainingCalls、remainingInput、expiresAt。pending 表示仍有待核对批次，只可撤销，不可追赶或覆盖授权。scope 为窗口内不透明引用，不含密钥。仅桌面可信输入框通过同一 X-PT-Operator 预载通道请求 POST /api/chat/stream 时可附带可选 catchupScope 字符串，缺省关闭且旧 API 不变。"
     },
     {
       "method": "POST",

@@ -3,6 +3,7 @@ package webui
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"sync"
@@ -110,8 +111,10 @@ func (b *catchupBook) apply(ctx context.Context, db *store.Store, e *agent.Engin
 		if err != nil {
 			return nil
 		}
-		if old := x.approval.Grant.ID; old != "" && db.RevokeCatchupGrant(ctx, sid, old) != nil {
-			return nil
+		if old := x.approval.Grant.ID; old != "" {
+			if _, _, err := db.CatchupBalance(ctx, x.approval.Grant); errors.Is(err, store.ErrCatchupPending) || db.RevokeCatchupGrant(ctx, sid, old) != nil {
+				return nil
+			}
 		}
 		g := store.CatchupGrant{ID: id, SessionID: sid, Scope: scope, Epoch: time.Now().UnixMilli(), ExpiresAt: time.Now().Add(time.Duration(q.Minutes) * time.Minute).UnixMilli(), Calls: q.Calls, BatchInput: q.BatchInput, BatchOutput: q.BatchOutput, TotalInput: q.TotalInput}
 		if db.PutCatchupGrant(ctx, g) != nil {
@@ -121,11 +124,15 @@ func (b *catchupBook) apply(ctx context.Context, db *store.Store, e *agent.Engin
 		x.token = id
 	}
 	g := x.approval.Grant
+	var balanceErr error
 	calls, input := 0, 0
 	if g.ID != "" {
-		calls, input, _ = db.CatchupBalance(ctx, g)
+		calls, input, balanceErr = db.CatchupBalance(ctx, g)
+		if balanceErr != nil && !errors.Is(balanceErr, store.ErrCatchupDenied) {
+			return nil
+		}
 	}
-	return map[string]any{"ok": true, "scope": x.token, "active": calls > 0 && input > 0, "model": cfg.DefaultModel, "protocol": proto, "window": cfg.ContextWindow, "remainingCalls": calls, "remainingInput": input, "expiresAt": g.ExpiresAt}
+	return map[string]any{"ok": true, "scope": x.token, "pending": errors.Is(balanceErr, store.ErrCatchupPending), "active": calls > 0 && input > 0, "model": cfg.DefaultModel, "protocol": proto, "window": cfg.ContextWindow, "remainingCalls": calls, "remainingInput": input, "expiresAt": g.ExpiresAt}
 }
 func (b *catchupBook) lookup(sid, token string) (agent.CatchupApproval, bool) {
 	b.mu.Lock()

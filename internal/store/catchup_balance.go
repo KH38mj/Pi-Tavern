@@ -8,6 +8,9 @@ import (
 	"time"
 )
 
+// ErrCatchupPending blocks new work without losing the ability to revoke.
+var ErrCatchupPending = fmt.Errorf("%w: unresolved pending batch", ErrCatchupDenied)
+
 // CatchupBalance is the read-only precheck before planning new catchup work.
 // It re-reads the stored grant and only reports the real remaining quota when
 // the supplied snapshot exactly matches the stored authorization, that
@@ -52,7 +55,7 @@ func (s *Store) CatchupBalance(ctx context.Context, g CatchupGrant) (remainingCa
 		ON ua.session_id = ch.session_id AND ua.run_id = ch.run_id AND ua.attempt = 1
 		WHERE ch.grant_id = ? AND ua.status = 'pending' LIMIT 1`, g.ID).Scan(&pending)
 	if err == nil {
-		return 0, 0, deny("unresolved pending batch")
+		return 0, 0, ErrCatchupPending
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return 0, 0, err

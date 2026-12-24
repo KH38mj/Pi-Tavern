@@ -55,6 +55,28 @@ const status = (scope, active = false, extra = {}) => ({
   expiresAt: active ? future() : 0, ...extra
 });
 
+// A live reservation is not a spendable balance, but can still be revoked.
+{
+  let sid = 'first';
+  let release;
+  const b = await boot({session: () => sid, transport: q => {
+    if (q.action === 'revoke') return status('new');
+    if (sid === 'first') return status('first-scope',true);
+    return new Promise(resolve => { release = () => resolve(status('second-scope',false,{pending:true,expiresAt:future()})); });
+  }});
+  assert.equal(b.panel.scope(),'first-scope');
+  sid = 'second';
+  const fresh = b.panel.refresh();
+  assert.equal(b.panel.scope(),'');
+  release();
+  await fresh;
+  assert.equal(b.panel.scope(),'');
+  assert.equal(b.els.get('btnCatchupGrant').disabled,true);
+  assert.equal(b.els.get('btnCatchupRevoke').disabled,false);
+  await b.els.get('btnCatchupRevoke').click({isTrusted:true});
+  assert.deepEqual(b.calls.at(-1),{action:'revoke',sessionId:'second',scope:'second-scope'});
+}
+
 // Without the desktop preload the panel stays hidden and yields no scope.
 {
   const { panel, els, calls } = await boot({ session: () => 's1' });

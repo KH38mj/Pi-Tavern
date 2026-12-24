@@ -57,6 +57,14 @@ func TestCatchupDesktopSend(t *testing.T) {
 						http.Redirect(w, r, "/next", 307)
 						return
 					case "revokeDuring":
+						var resp struct {
+							Pending, Active bool
+							Scope           string
+						}
+						raw := post(route, map[string]any{"action": "status", "sessionId": f.sid}, f.op, 200)
+						if json.Unmarshal([]byte(raw), &resp) != nil || !resp.Pending || resp.Active || resp.Scope != scope {
+							t.Error("pending reservation must stay revocable without enabling new work")
+						}
 						revoke()
 					}
 				} else {
