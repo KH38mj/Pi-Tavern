@@ -31,13 +31,17 @@ PANEL_TITLE = "Message Panel"
 SNAPSHOT_SENTINEL = "PTDEV_MSG_SNAPSHOT_KEEP"
 SESSION_SENTINEL = "PTDEV_MSG_SESSION_KEEP"
 TARGET_VALUE = 118
+REFRESH_AFFECTED_VALUE = 119
+DELAYED_VALUE = 888
 BLOCKED_VALUES = (777, 999)
 
 PANEL_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Message Panel</title></head>
 <body><div id="panel">MSGLIVE-PANEL-ALIVE</div><script>
+const seen = new Set();
 window.addEventListener('message', async e => {
   const d = e.data || {};
-  if (d.type !== 'pt-panel-run') return;
+  if (d.type !== 'pt-panel-run' || seen.has(d.id)) return;
+  seen.add(d.id);
   const report = (p) => parent.postMessage(Object.assign({type:'pt-test-panel-result', id: d.id}, p), '*');
   try {
     if (d.op === 'ping') report({value:'pong'});
@@ -51,16 +55,39 @@ window.addEventListener('message', async e => {
 
 SCRIPT_JS = r"""
 (() => {
+  const seen = new Set();
+  window.eventOn('message_state_committed', p => {
+    parent.postMessage({type:'pt-test-host-event', event: p}, '*');
+  });
   window.addEventListener('message', async e => {
     const d = e.data || {};
-    if (d.type !== 'pt-test-run') return;
+    if (d.type !== 'pt-test-run' || seen.has(d.id)) return;
+    seen.add(d.id);
     const report = (p) => parent.postMessage(Object.assign({type:'pt-test-result', id: d.id}, p), '*');
     try {
       if (d.op === 'ping') { report({value: 'pong'}); return; }
       if (d.op === 'writeMessage') {
-        await window.replaceVariables({stat_data:{pageOnly:d.arg}}, {type:'message', message_id:'latest'});
-        const vars = await window.getVariables({type:'message', message_id:'latest'});
-        report({value: vars});
+        const value = d.arg && typeof d.arg === 'object' && 'value' in d.arg ? d.arg.value : d.arg;
+        const opt = {type:'message', message_id:'latest'};
+        if (d.arg && typeof d.arg === 'object' && d.arg.refresh) opt.refresh = d.arg.refresh;
+        await window.replaceVariables({stat_data:{pageOnly:value}}, opt);
+        report({value: await window.getVariables({type:'message', message_id:'latest'})});
+        return;
+      }
+      if (d.op === 'scheduleWrite') {
+        const tag = d.arg.tag;
+        parent.postMessage({type:'pt-test-started', id: tag}, '*');
+        setTimeout(async () => {
+          try {
+            await window.replaceVariables(
+              {stat_data:{pageOnly:d.arg.value}},
+              {type:'message', message_id:'latest', refresh:'none'});
+            parent.postMessage({type:'pt-test-delayed', id: tag, value: true}, '*');
+          } catch (err) {
+            parent.postMessage({type:'pt-test-delayed', id: tag, error: String(err && err.message || err)}, '*');
+          }
+        }, 400);
+        report({value: 'scheduled'});
       }
     } catch (err) { report({error: String(err && err.message || err)}); }
   });
@@ -155,10 +182,14 @@ def prepare_session(lab, card_id, title):
 
 def install_probe(browser):
     browser.js("""(() => {
-      window.__ptMsgLive = {results: {}, dialogs: []};
+      window.__ptMsgLive = {results: {}, dialogs: [], events: [], started: {}, delayed: {}};
       window.addEventListener('message', e => {
         const d = e.data;
-        if (d && (d.type === 'pt-test-result' || d.type === 'pt-test-panel-result')) window.__ptMsgLive.results[d.id] = d;
+        if (!d) return;
+        if (d.type === 'pt-test-host-event') window.__ptMsgLive.events.push(d.event);
+        else if (d.type === 'pt-test-started') window.__ptMsgLive.started[d.id] = true;
+        else if (d.type === 'pt-test-delayed') window.__ptMsgLive.delayed[d.id] = d;
+        else if (d.type === 'pt-test-result' || d.type === 'pt-test-panel-result') window.__ptMsgLive.results[d.id] = d;
       });
       window.confirm = function() { window.__ptMsgLive.dialogs.push('confirm'); return true; };
       window.alert = function() { window.__ptMsgLive.dialogs.push('alert'); };
@@ -342,14 +373,75 @@ def assert_write_rejected(browser, kind, sid, turn_id, value, label, lab=None):
     return res.get("error")
 
 
-def assert_write_succeeded(browser, sid, turn_id, lab, value, label):
-    res = run_frame_raw(browser, "host", "writeMessage", value)
+def assert_write_succeeded(browser, sid, turn_id, lab, value, label, refresh=None):
+    arg = value if refresh is None else {"value": value, "refresh": refresh}
+    res = run_frame_raw(browser, "host", "writeMessage", arg)
     if res.get("error"):
         raise AssertionError(f"{label}: write failed: {redact(str(res.get('error')))}")
     vars_value = res.get("value")
     if not isinstance(vars_value, dict) or ((vars_value.get("stat_data") or {}).get("pageOnly")) != value:
         raise AssertionError(f"{label}: getVariables mismatch: {redact(str(vars_value))}")
     return assert_row_value(lab, sid, turn_id, value, label)
+
+
+def read_host_events(browser):
+    events = browser.js("Array.isArray(window.__ptMsgLive?.events) ? window.__ptMsgLive.events : []")
+    return events or []
+
+
+def wait_event_count(browser, count, label, timeout=8):
+    def ready():
+        events = read_host_events(browser)
+        return events if len(events) >= count else None
+    return wait_until(ready, label, timeout)
+
+
+def assert_event_once(browser, sid, tid, count, revision, refresh, label, seen_ops):
+    wait_event_count(browser, count, label + " event")
+    time.sleep(0.2)
+    events = read_host_events(browser)
+    if len(events) != count:
+        raise AssertionError(f"{label}: expected {count} commit events, got {len(events)}: {redact(str(events))}")
+    ev = events[-1]
+    if int(ev.get("turnId") or 0) != int(tid) or int(ev.get("revision") or 0) != int(revision):
+        raise AssertionError(f"{label}: event target/revision mismatch: {redact(str(ev))}")
+    if ev.get("action") != "message.replace" or ev.get("refresh") != refresh:
+        raise AssertionError(f"{label}: event action/refresh mismatch: {redact(str(ev))}")
+    op = ev.get("operationId")
+    if not isinstance(op, str) or not op or op in seen_ops:
+        raise AssertionError(f"{label}: missing or duplicate operationId: {redact(str(ev))}")
+    seen_ops.add(op)
+    return ev
+
+
+def wait_row_exact(lab, sid, turn_id, value, revision, label, timeout=8):
+    def match():
+        state = assert_not_mixed(lab, sid, turn_id, label)
+        rows = turn_message_rows(state, turn_id)
+        if len(rows) != 1:
+            return None
+        try:
+            parsed = json.loads(rows[0]["vars_json"] or "{}")
+        except ValueError:
+            return None
+        page = ((parsed.get("stat_data") or {}).get("pageOnly"))
+        if int(rows[0]["revision"]) == int(revision) and page == value:
+            return state, rows[0]
+        return None
+    try:
+        return wait_until(match, label + f" row revision={revision}", timeout)
+    except AssertionError as exc:
+        state = read_db_state(lab, sid, turn_id)
+        raise AssertionError(f"{exc}; rows={state['rows']}")
+
+
+def assert_session_snapshot_unchanged(lab, sid, tid, baseline, label):
+    state = assert_not_mixed(lab, sid, tid, label)
+    if state["sessionVars"] != baseline["sessionVars"]:
+        raise AssertionError(f"{label}: session vars changed: {state['sessionVars'][:160]}")
+    if state["turnState"] != baseline["turnState"]:
+        raise AssertionError(f"{label}: turn snapshot changed: {state['turnState'][:200]}")
+    return True
 
 
 def prepare_live(lab, card_id):
@@ -368,27 +460,119 @@ def prepare_live(lab, card_id):
     return session
 
 
+def verify_refresh_writes(browser, sid, tid, lab):
+    def initial_row():
+        state = assert_not_mixed(lab, sid, tid, "refresh initial")
+        rows = turn_message_rows(state, tid)
+        if len(rows) != 1:
+            return None
+        parsed = json.loads(rows[0]["vars_json"] or "{}")
+        if ((parsed.get("stat_data") or {}).get("pageOnly")) != TARGET_VALUE:
+            return None
+        return state, rows[0]
+    _, row = wait_until(initial_row, "single stored row after initial write", 8)
+    rev0 = int(row["revision"])
+    if rev0 < 1:
+        raise AssertionError(f"initial message revision invalid: {rev0}")
+    seen_ops = set()
+    assert_event_once(browser, sid, tid, 1, rev0, "none", "refresh none", seen_ops)
+    for idx, (refresh, value) in enumerate((("affected", REFRESH_AFFECTED_VALUE), ("all", TARGET_VALUE)), start=1):
+        label = f"refresh {refresh}"
+        assert_write_succeeded(browser, sid, tid, lab, value, label, refresh=refresh)
+        revision = rev0 + idx
+        wait_row_exact(lab, sid, tid, value, revision, label)
+        assert_event_once(browser, sid, tid, idx + 1, revision, refresh, label, seen_ops)
+    events = read_host_events(browser)
+    refreshes = [e.get("refresh") for e in events]
+    revisions = [int(e.get("revision") or 0) for e in events]
+    if refreshes != ["none", "affected", "all"]:
+        raise AssertionError(f"refresh events mismatch: {refreshes}")
+    if revisions != [rev0, rev0 + 1, rev0 + 2]:
+        raise AssertionError(f"revision sequence not contiguous: {revisions}")
+    if len({e.get("operationId") for e in events}) != 3:
+        raise AssertionError("duplicate commit operationId in refresh events")
+    state, row = wait_row_exact(lab, sid, tid, TARGET_VALUE, rev0 + 2, "refresh final row")
+    if len(turn_message_rows(state, tid)) != 1:
+        raise AssertionError("refresh writes created duplicate message_state rows")
+    return True
+
+
+def verify_delayed_revocation(lab, browser, sid, tid, baseline, count, value):
+    def current_row():
+        state = assert_not_mixed(lab, sid, tid, "before delayed callback")
+        rows = turn_message_rows(state, tid)
+        if len(rows) != 1:
+            return None
+        parsed = json.loads(rows[0]["vars_json"] or "{}")
+        if ((parsed.get("stat_data") or {}).get("pageOnly")) != value:
+            return None
+        return state, rows[0]
+    _, row = wait_until(current_row, "stored row before delayed callback", 8)
+    revision = int(row["revision"])
+    tag = "delay-" + uuid.uuid4().hex[:8]
+    res = run_frame_raw(browser, "host", "scheduleWrite", {"value": DELAYED_VALUE, "tag": tag})
+    if res.get("error") or res.get("value") != "scheduled":
+        raise AssertionError("delayed write did not schedule: " + redact(str(res)))
+    wait_until(lambda: browser.js("!!window.__ptMsgLive?.started[%s]" % json.dumps(tag)),
+               "delayed 400ms callback started", 6)
+    toggle_message_write(browser, False, False)
+    toggle_message_write(browser, True, True)
+    time.sleep(0.8)
+    delayed = browser.js("window.__ptMsgLive?.delayed[%s] || null" % json.dumps(tag))
+    if isinstance(delayed, dict) and delayed.get("value"):
+        raise AssertionError("old delayed callback reported success after regrant")
+    state, row = wait_row_exact(lab, sid, tid, value, revision, "delayed callback old op")
+    if len(turn_message_rows(state, tid)) != 1:
+        raise AssertionError("delayed callback added message_state rows")
+    events = read_host_events(browser)
+    if len(events) != count:
+        raise AssertionError(f"delayed callback emitted extra events: {len(events)} != {count}")
+    assert_session_snapshot_unchanged(lab, sid, tid, baseline, "delayed callback isolation")
+    return True
+
+
 def run_desktop(lab, card_id):
     browser = lab.browser
     fails = []
     model_before = lab.mock.requests
     session = prepare_live(lab, card_id)
     sid, tid = session["sessionId"], session["turnId"]
+    baseline = read_db_state(lab, sid, tid)
     attempt(fails, "desktop unauthorized host write rejected", lambda: assert_write_rejected(
         browser, "host", sid, tid, TARGET_VALUE, "desktop unauthorized", lab))
     attempt(fails, "desktop open settings (trusted click)", lambda: open_settings_trusted(browser, lab))
     attempt(fails, "desktop authorize click enables/remounts", lambda: toggle_message_write(browser, True, True))
+    attempt(fails, "desktop clear probe events after mount", lambda: browser.js(
+        "window.__ptMsgLive.events.length = 0; window.__ptMsgLive.started = {}; "
+        "window.__ptMsgLive.delayed = {}; true"))
     attempt(fails, "desktop authorized message write persists", lambda: assert_write_succeeded(
-        browser, sid, tid, lab, TARGET_VALUE, "desktop authorized"))
-    attempt(fails, "desktop cross-frame write rejected", lambda: (
-        assert_write_rejected(browser, "panel", sid, tid, BLOCKED_VALUES[1], "desktop cross-frame", lab),
-        assert_row_value(lab, sid, tid, TARGET_VALUE, "desktop cross-frame kept host value")))
+        browser, sid, tid, lab, TARGET_VALUE, "desktop authorized", refresh="none"))
+
+    def cross_frame_check():
+        before = read_db_state(lab, sid, tid)
+        events_before = read_host_events(browser)
+        assert_write_rejected(browser, "panel", sid, tid, BLOCKED_VALUES[1], "desktop cross-frame", lab)
+        time.sleep(0.25)
+        after = assert_not_mixed(lab, sid, tid, "desktop cross-frame isolation")
+        if after != before:
+            raise AssertionError("desktop cross-frame changed message state or snapshots")
+        if read_host_events(browser) != events_before:
+            raise AssertionError("desktop cross-frame emitted commit event")
+        return assert_row_value(lab, sid, tid, TARGET_VALUE, "desktop cross-frame kept host value")
+
+    attempt(fails, "desktop cross-frame write rejected", cross_frame_check)
+    attempt(fails, "desktop refresh none/affected/all commit once", lambda: verify_refresh_writes(
+        browser, sid, tid, lab))
+    attempt(fails, "desktop delayed 400ms callback revoked regranted no write", lambda: (
+        verify_delayed_revocation(lab, browser, sid, tid, baseline, 3, TARGET_VALUE),
+        assert_row_value(lab, sid, tid, TARGET_VALUE, "desktop regrant old callback kept stored value")))
     attempt(fails, "desktop revoke click disables", lambda: toggle_message_write(browser, False, False))
     attempt(fails, "desktop revoked host write rejected", lambda: (
         assert_write_rejected(browser, "host", sid, tid, BLOCKED_VALUES[0], "desktop revoked", lab),
         assert_row_value(lab, sid, tid, TARGET_VALUE, "desktop revoked kept stored value")))
     attempt(fails, "desktop session vars and snapshot isolated", lambda: (
-        assert_not_mixed(lab, sid, tid, "desktop isolation"), require_turn_row(lab, sid, tid)))
+        assert_session_snapshot_unchanged(lab, sid, tid, baseline, "desktop isolation"),
+        require_turn_row(lab, sid, tid)))
     attempt(fails, "desktop no model requests", lambda: require_model_unchanged(lab, model_before))
     return fails
 
