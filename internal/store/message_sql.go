@@ -108,8 +108,32 @@ func (s *Store) WriteMessage(ctx context.Context, m MessageWrite, current, prese
 	if !current.Allows(presented, m.SessionID, time.Now().UnixMilli()) {
 		return zero, ErrMessageDenied
 	}
-	if IsEphemeralSession(m.SessionID) {
-		return s.writeEphemeralMessage(m, current, presented)
+	// Lock order: namespace, then SQLite OR ephMu. Never wait for a database
+	// connection while holding the ephemeral lock here.
+	ns := s.messages
+	ns.mu.Lock()
+	defer ns.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	key := operationKey(m)
+	ram := IsEphemeralSession(m.SessionID)
+	if candidate, found := ns.ram[key]; found && (!ram || m.CandidateID != candidate) {
+		return zero, ErrMessageOperation
+	}
+	if ram {
+		var used bool
+		if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM message_receipts WHERE operation_id=?)`, m.OperationID).Scan(&used); err != nil {
+			return zero, err
+		}
+		if used {
+			return zero, ErrMessageOperation
+		}
+		receipt, err := s.writeEphemeralMessage(m, current, presented)
+		if err == nil {
+			ns.ram[key] = m.CandidateID
+		}
+		return receipt, err
 	}
 	tx, err := s.beginMemoryWrite(ctx)
 	if err != nil {

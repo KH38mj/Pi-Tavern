@@ -22,6 +22,8 @@ import (
 // Store manages Pi-Tavern's physically isolated SQLite (WAL) database:
 // card shelf index, isolated chat sessions/turns, session variable trees, and long-term memories.
 type Store struct {
+	messages      *messageNamespace
+	closeOnce     sync.Once
 	db            *sql.DB
 	ephMu         sync.RWMutex
 	ephSessions   map[string]*ephemeralEntry
@@ -75,11 +77,18 @@ func Open(dbPath string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	s.messages, err = acquireMessageNamespace(dbPath)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return s, nil
 }
 
 func (s *Store) Close() error {
-	return s.db.Close()
+	err := s.db.Close()
+	s.closeOnce.Do(s.messages.release)
+	return err
 }
 
 func (s *Store) migrate() error {

@@ -82,13 +82,6 @@ func (s *Store) writeEphemeralMessage(m MessageWrite, current, presented Message
 	if _, err := e.pageTarget(m.TurnID); err != nil {
 		return MessageReceipt{}, err
 	}
-	for sid, other := range s.ephSessions {
-		if sid != m.SessionID {
-			if _, found := other.messages.receipts[other.messages.receiptKey(sid, m.OperationID)]; found {
-				return MessageReceipt{}, ErrMessageOperation
-			}
-		}
-	}
 	return e.messages.write(m, current, presented, true)
 }
 
