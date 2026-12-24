@@ -535,15 +535,31 @@ func (s *Store) AppendTurn(ctx context.Context, sessionID, role, content, stateJ
 		return s.appendEphemeralTurn(sessionID, role, content, stateJSON)
 	}
 	now := time.Now().UnixMilli()
-	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO turns (session_id, role, content, state_json, created_at)
-		VALUES (?, ?, ?, ?, ?)
-	`, sessionID, role, content, stateJSON, now)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
-	_, _ = s.db.ExecContext(ctx, `UPDATE sessions SET updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, now, sessionID)
-	id, _ := res.LastInsertId()
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `UPDATE sessions SET updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, now, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return nil, err
+	} else if n != 1 {
+		return nil, sql.ErrNoRows
+	}
+	res, err = tx.ExecContext(ctx, `INSERT INTO turns (session_id, role, content, state_json, created_at) VALUES (?, ?, ?, ?, ?)`, sessionID, role, content, stateJSON, now)
+	if err != nil {
+		return nil, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
 	return &Turn{
 		ID:        id,
 		SessionID: sessionID,

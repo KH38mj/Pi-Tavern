@@ -360,3 +360,19 @@ func TestWorldTurnRejectsReboundAndStaleCommands(t *testing.T) {
 		})
 	}
 }
+
+// An intervening floor must never become visible without invalidating the
+// pending generation's parent revision, even if the revision update fails.
+func TestWorldTurnAppendRevisionFailure(t *testing.T) {
+	ctx := context.Background()
+	db := openWorldJournalStore(t, filepath.Join(t.TempDir(), "story.db"))
+	base := worldFixture(t, db, "story")
+	base = worldApply(t, db, base, world.AdvanceClock, "", 60)
+	if _, err := db.db.Exec(`CREATE TRIGGER fail_revision BEFORE UPDATE OF state_revision ON sessions BEGIN SELECT RAISE(ABORT,'blocked'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.AppendTurn(ctx, base.SessionID, "user", "rejected", "{}"); err == nil {
+		t.Fatal("append ignored failed revision update")
+	}
+	assertWorldTurnUnwritten(t, db, base.SessionID, 1, "{}", base)
+}
