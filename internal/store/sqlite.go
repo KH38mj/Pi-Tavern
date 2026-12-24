@@ -313,6 +313,9 @@ func (s *Store) migrate() error {
 	if err := s.installMessagePages(); err != nil {
 		return err
 	}
+	if err := s.installWorld(); err != nil {
+		return err
+	}
 	return s.recoverStagedTurns(context.Background())
 }
 

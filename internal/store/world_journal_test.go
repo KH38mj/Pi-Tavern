@@ -324,6 +324,10 @@ func TestWorldJournalSQLErrorsAreNotSwallowed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin: %v", err)
 	}
+	// Open now installs the journal. Inject a missing table inside this test only.
+	if _, err := tx.ExecContext(ctx, `DROP TABLE world_event`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := loadWorldEvents(ctx, tx, "s-missing", 0); err == nil || errors.Is(err, ErrWorldJournalCorrupt) {
 		t.Fatalf("load missing table err=%v", err)
 	}

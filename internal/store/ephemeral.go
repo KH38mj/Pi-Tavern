@@ -28,6 +28,7 @@ func IsEphemeralTurn(turnID int64) bool {
 }
 
 type ephemeralEntry struct {
+	world       worldRAM
 	messages    ramPages
 	session     Session
 	wiStateJSON string
