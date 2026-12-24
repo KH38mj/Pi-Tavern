@@ -79,7 +79,7 @@
 
 | 接口 | 读写 | 参数 | 成功响应 | 错误 | 副作用与说明 |
 |---|---|---|---|---|---|
-| `GET /api/usage` | 读/探针 | `sessionId`（query, string, 必填） | 200 `application/json; charset=utf-8`；字段：`attempts` | 400 缺会话 ID，404 会话不存在，500 读取失败 | 最近 100 次请求；无痕/草稿为空，未知计数或金额为 null。 |
+| `GET /api/usage` | 读/探针 | `sessionId`（query, string, 必填） | 200 `application/json; charset=utf-8`；字段：`attempts`、`activity` | 400 缺会话 ID，404 会话不存在，500 读取失败 | 最近 100 次请求与最近 100 个剧情运行分列；无痕/草稿均为空数组，未知计数或金额为 null。 |
 | `GET /api/memories` | 读/探针 | `sessionId`（query, string, 必填）：会话 id<br>`query`（query, string, 可选）：英文整词或中文短语检索，允许零结果；命中条目可带 matchReason（phrase/term/cjk_bigram/category），空查询可管理隐藏记忆，搜索传 `includeHidden=1` 可找回隐藏条目<br>`limit`（query, integer, 可选）：返回条数，1..300，缺省 100；非法值回退默认 | 200 `application/json; charset=utf-8`；字段：`memories`, `ephemeral`, `cardId` | 400 `missing sessionId`：缺少 sessionId<br>404 `session not found`：会话不存在<br>500 `<err.Error()>`：检索记忆失败 | 只读；无痕局或灵感卡直接返回空列表并带 ephemeral=true；条目可含 sourceChapterId（归档章 ID）或 needsReview（旧楼记忆来源待复核） |
 | `POST /api/memories` | 写 | JSON `sessionId,id,revision,action`；replace 另需 content,reason；lock/unlock/hide/undo | 200 ok,revision | 400 参数、409 版本/来源/动作冲突、500 写入 | 只改本局；管理列表返回 revision、history、locked、hidden、canUndo。隐藏后仅空查询可管理 |
 | `DELETE /api/memories` | 写 | `sessionId`（query, string, 必填）：会话 id<br>`id`（query, integer, 必填）：记忆 id，>0 | 200 `application/json; charset=utf-8`；字段：`ok`, `deleted` | 400 `missing sessionId or id`：缺少 sessionId 或 id 非法<br>404 `session not found`：会话不存在<br>400 `临时无痕会话不写入长期记忆库`：无痕局或灵感卡禁止删除记忆<br>500 `<err.Error()>`：删除失败 | 按 session 所属 cardId 与 sessionId 范围删除一条记忆；返回 deleted 表示是否实际命中 |
@@ -125,6 +125,12 @@
 | `GET /api/sessions/export` | 读/探针 | `id`（query, string, 必填）：会话 id | 200 `application/x-ndjson; charset=utf-8` | 400 `missing id`：缺少 id 参数<br>400 `<err.Error()>`：会话不存在或导出失败 | 无持久化副作用；成功响应带 Content-Disposition: attachment; filename="..."。 |
 | `POST /api/sessions/import-jsonl` | 写 | `cardId`（multipart, string, 可选）：绑定到的目标角色卡 id；空则为灵感卡/未绑定<br>`files`（multipart, file[], 可选）：表单字段 files；也可使用字段 file<br>`file`（multipart, file, 可选）：单文件别名 | 200 `application/json; charset=utf-8`；字段：`imported`, `session`, `turns`, `sessions` | 400 `<multipart 解析错误>`：非合法 multipart 或超过 64 MiB<br>400 `请选择要导入的 .jsonl 聊天记录文件`：既无 files 也无 file<br>400 `导入 .jsonl 存档失败 | <解析错误>`：所有文件导入失败 | 为每个成功文件创建新会话与楼层（标题取文件名）；返回全部导入会话、首个会话及首个楼层列表、最新会话列表 |
 | `POST /api/agent/generate-raw` | 读/探针 | `sessionId`（body, string, 可选）：可选会话上下文 id<br>`prompt`（body, string, 可选）：用户 prompt（userInput 为空时使用）<br>`userInput`（body, string, 可选）：优先于 prompt 的用户输入<br>`systemPrompt`（body, string, 可选）：系统提示词<br>`orderedPrompts`（body, array, 可选）：有序提示 [{role,content}]<br>`injects`（body, array, 可选）：注入片段 [{role,content}]，空 content 忽略，role 缺省 system<br>`model`（body, string, 可选）：覆盖模型名<br>`temperature`（body, number, 可选）：>=0 时覆盖采样温度 | 200 `application/json; charset=utf-8`；字段：`text` | 400 `invalid payload`：请求 JSON 非法<br>502 `<err.Error()>`：模型未配置、空请求或上游生成失败 | 向直连上游或 Pi 发起一次文本生成请求；不追加楼层、不修改会话变量与设置 |
+
+### 用量与剧情活动
+
+`GET /api/usage` 的 `activity` 按本局 `story.stage` 从新到旧列出 `{runId,story,turnId,candidateId,startedAt,endedAt,tools,truncated}`。`story` 为 `staging/committed/rejected/revoked`，未绑定的 `turnId` 为 0、`candidateId` 为空；`turnId` 是存储键，不是楼号。时间为毫秒，结束未知为 0。与 `attempts` 依 `runId` 关联，两列可独立缺项，只按请求计量。
+
+`tools` 最多 100 项，超限 `truncated=true`。每项 `{seq,kind,permission,status,startedAt,endedAt}`，按开始或拒绝游标排列。`kind` 为 `card_lore/recall_history/memory_store/update_vars/other`，`permission` 为 `read/write`，`status` 为 `running/returned/failed/cancelled/denied`。工具返回不代表剧情已提交。不返回外部 MCP、调用 ID、工具参数、结果或未知工具名。
 
 ## SSE 终态约定（`POST /api/chat/stream`）
 

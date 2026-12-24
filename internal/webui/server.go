@@ -1448,14 +1448,18 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			return
 		}
 		items := []store.UsageAttempt{}
+		runs := []store.RunActivity{}
 		if !store.IsEphemeralSession(sid) && sess.CardID != store.ScratchCardID {
 			items, err = st.ListUsage(r.Context(), sid, 100)
+			if err == nil {
+				runs, err = st.ListRunActivity(r.Context(), sid)
+			}
 			if err != nil {
 				writeJSON(w, 500, map[string]string{"error": "usage unavailable"})
 				return
 			}
 		}
-		writeJSON(w, 200, map[string]any{"attempts": items})
+		writeJSON(w, 200, map[string]any{"attempts": items, "activity": runs})
 	})
 	mux.HandleFunc("GET /api/memories", func(w http.ResponseWriter, r *http.Request) {
 		sessionID := strings.TrimSpace(r.URL.Query().Get("sessionId"))

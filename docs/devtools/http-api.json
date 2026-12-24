@@ -2015,7 +2015,7 @@
       "method": "GET",
       "path": "/api/usage",
       "group": "记忆与楼层",
-      "summary": "最近 100 次请求的独立用量账本",
+      "summary": "独立用量账本与本地工具活动",
       "mutating": false,
       "params": [
         {
@@ -2030,7 +2030,8 @@
         "status": 200,
         "contentType": "application/json; charset=utf-8",
         "fields": [
-          "attempts"
+          "attempts",
+          "activity"
         ]
       },
       "errors": [
@@ -2051,7 +2052,7 @@
         }
       ],
       "sideEffects": [
-        "只读；无痕/草稿返回空列表。未知金额、计数为 null；recalls 只有记忆编号和固定匹配类别。"
+        "只读；无痕/草稿两数组均为空。attempts 最近 100 次请求，未知金额、计数为 null；recalls 只有记忆编号和固定匹配类别。activity 最近 100 个剧情运行，每个最多 100 个本地工具，按 runId 关联，不重复计费，不含工具参数、结果或调用 ID。"
       ]
     },
     {
