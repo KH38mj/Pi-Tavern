@@ -64,6 +64,13 @@ func (s *Store) CommitTurnTransaction(ctx context.Context, tx *TurnTransaction, 
 		return nil, err
 	}
 	now := time.Now().UnixMilli()
+	var running bool
+	if err = sqlTx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM turn_tool_calls WHERE run_id=? AND status='running')`, tx.RunID).Scan(&running); err != nil {
+		return nil, err
+	}
+	if running {
+		return nil, ErrTurnTransaction
+	}
 	var saved *Turn
 	if payload.Regenerate {
 		saved, err = applyRegenerateTurnTx(ctx, sqlTx, tx.SessionID, payload, now)
@@ -361,6 +368,11 @@ func (s *Store) commitEphemeralTurnTransaction(tx *TurnTransaction, payload Turn
 	}
 	if err := payload.Message.validateRAM(entry.messages.pages); err != nil {
 		return nil, err
+	}
+	for _, c := range st.calls {
+		if c.Status == "running" {
+			return nil, ErrTurnTransaction
+		}
 	}
 	// Snapshot for rollback on any error.
 	oldTurns := cloneTurns(entry.turns)

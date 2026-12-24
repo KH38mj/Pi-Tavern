@@ -150,7 +150,7 @@ func (s *Store) recoverStagedTurns(ctx context.Context) error {
 		return err
 	}
 	for _, x := range runs {
-		if _, err = tx.ExecContext(ctx, `UPDATE turn_tool_calls SET status='interrupted',updated_at=? WHERE run_id=? AND status='running'`, now, x.run); err != nil {
+		if err = interruptLocalToolsTx(ctx, tx, x.sid, x.run, activity.ResultAborted, now); err != nil {
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO turn_audit(run_id,session_id,call_id,tool_name,action,allowed,detail,created_at) VALUES(?,?,'','','recover_revoke',1,?,?)`, x.run, x.sid, reason, now); err != nil {

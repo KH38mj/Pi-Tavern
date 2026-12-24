@@ -59,6 +59,12 @@ func TestTurnTransactionStagesInvisiblyCommitsAtomicallyAndIsIdempotent(t *testi
 		t.Fatalf("turn leaked before commit: %+v", turns)
 	}
 
+	if _, err = st.CommitTurnTransaction(ctx, tx, TurnCommitPayload{Content: "must not commit"}); !errors.Is(err, ErrTurnTransaction) {
+		t.Fatalf("commit with outstanding tool: %v", err)
+	}
+	if err = st.CompleteTurnToolCall(ctx, tx, "call_vars", "ok", "completed"); err != nil {
+		t.Fatal(err)
+	}
 	saved, err := st.CommitTurnTransaction(ctx, tx, TurnCommitPayload{
 		Content:      "committed reply",
 		StateJSON:    `{"traces":[]}`,
@@ -202,6 +208,9 @@ func TestTurnTransactionEphemeralNeverTouchesDisk(t *testing.T) {
 	got, _ := st.GetSession(ctx, "tmp_tx")
 	if got.VarsJSON != `{"mood":"calm"}` {
 		t.Fatalf("ephemeral vars leaked before commit: %s", got.VarsJSON)
+	}
+	if err = st.CompleteTurnToolCall(ctx, tx, "e1", "ok", "completed"); err != nil {
+		t.Fatal(err)
 	}
 	saved, err := st.CommitTurnTransaction(ctx, tx, TurnCommitPayload{Content: "temp reply", StateJSON: `{}`, VarsJSON: `{"mood":"happy"}`})
 	if err != nil {

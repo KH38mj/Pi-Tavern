@@ -223,10 +223,10 @@ func TestToolActivityCompleteLateRejectedAndMismatchedRun(t *testing.T) {
 	if err := st.CompleteTurnToolCall(ctx, tx2, "c2", "late", "completed"); !errors.Is(err, ErrTurnRevoked) {
 		t.Fatalf("complete after revoke: want ErrTurnRevoked, got %v", err)
 	}
-	if err := st.db.QueryRowContext(ctx, `SELECT status FROM turn_tool_calls WHERE run_id=? AND call_id='c2'`, tx2.RunID).Scan(&status); err != nil || status != "running" {
+	if err := st.db.QueryRowContext(ctx, `SELECT status FROM turn_tool_calls WHERE run_id=? AND call_id='c2'`, tx2.RunID).Scan(&status); err != nil || status != "interrupted" {
 		t.Fatalf("revoked complete changed status: %q err=%v", status, err)
 	}
-	if evs2 := toolEvents(t, ctx, st, "s_late", tx2.RunID); len(evs2) != 4 || evs2[3].Action != activity.ActionRevoke {
+	if evs2 := toolEvents(t, ctx, st, "s_late", tx2.RunID); len(evs2) != 5 || evs2[3].Action != activity.ActionCancel || evs2[4].Action != activity.ActionRevoke {
 		t.Fatalf("late completion after revoke appended: %+v", evs2)
 	}
 }

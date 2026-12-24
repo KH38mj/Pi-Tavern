@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"sort"
 	"strings"
 	"time"
 
@@ -110,4 +111,46 @@ func insertTurnAuditTx(ctx context.Context, tx *sql.Tx, sessionID, runID, callID
 	_, err := tx.ExecContext(ctx, `INSERT INTO turn_audit(run_id,session_id,call_id,tool_name,action,allowed,detail,created_at) VALUES(?,?,?,?,?,?,?,?)`,
 		runID, sessionID, callID, toolName, action, a, detail, now)
 	return err
+}
+
+// interruptLocalToolsTx closes only local operations whose start was recorded.
+// Legacy call rows have no activity stream; don't invent a start or a result.
+func interruptLocalToolsTx(ctx context.Context, tx *sql.Tx, sid, run string, result activity.ResultClass, now int64) error {
+	rows, err := tx.QueryContext(ctx, `UPDATE turn_tool_calls SET status='interrupted',updated_at=? WHERE run_id=? AND status='running' RETURNING call_id`, now, run)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var calls []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+		calls = append(calls, toolActivityCallID(id))
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	sort.Strings(calls)
+	for _, id := range calls {
+		ev, err := scanActivityEvent(tx.QueryRowContext(ctx, `SELECT `+activityColumns+` FROM activity WHERE session_id=? AND run_id=? AND call_id=? AND action='execute.start'`, sid, run, id))
+		if err == sql.ErrNoRows {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		ev.Seq = 0
+		ev.Action = activity.ActionCancel
+		ev.ResultClass = result
+		ev.EndedAt = max(ev.StartedAt, now)
+		if err := appendActivityTx(ctx, tx, ev); err != nil {
+			return err
+		}
+	}
+	return nil
 }

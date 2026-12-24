@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/pi-tavern/pi-tavern/internal/activity"
 )
 
 var (
@@ -371,10 +373,18 @@ func (s *Store) CompleteTurnToolCall(ctx context.Context, tx *TurnTransaction, c
 			return nil
 		}
 		if st, ok := entry.turnTxs[tx.RunID]; ok {
-			if c := st.calls[callID]; c != nil {
+			if st.tx.Status != "staging" {
+				return ErrTurnRevoked
+			}
+			if _, _, ok := toolTerminalActivity(status); !ok {
+				return ErrTurnTransaction
+			}
+			if c := st.calls[callID]; c != nil && c.Status == "running" {
 				c.Result = result
 				c.Status = status
 				c.UpdatedAt = now
+			} else {
+				return ErrTurnTransaction
 			}
 			st.audits = append(st.audits, TurnAudit{RunID: tx.RunID, SessionID: tx.SessionID, CallID: callID, ToolName: "", Action: "tool_complete", Allowed: true, Detail: status, CreatedAt: now})
 		}
@@ -504,6 +514,9 @@ func (s *Store) RevokeTurnTransaction(ctx context.Context, runID, reason string)
 				}
 			}
 		}
+		if err := interruptLocalToolsTx(ctx, dbtx, sessionID, runID, activity.ResultCancelled, now); err != nil {
+			return err
+		}
 		if err := appendStoryRevoke(ctx, dbtx, sessionID, runID); err != nil {
 			return err
 		}
@@ -516,6 +529,12 @@ func (s *Store) RevokeTurnTransaction(ctx context.Context, runID, reason string)
 		if st, ok := entry.turnTxs[runID]; ok {
 			isEph = true
 			if st.tx.Status == "staging" {
+				for _, c := range st.calls {
+					if c.Status == "running" {
+						c.Status = "interrupted"
+						c.UpdatedAt = now
+					}
+				}
 				st.tx.Status = "revoked"
 				st.tx.Reason = reason
 				st.tx.RevokedAt = now
