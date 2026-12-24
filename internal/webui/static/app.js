@@ -1,3 +1,4 @@
+import { setupWorld } from './world-panel.js';
 import { activityReport } from './activity-report.js';
 import { setupCatchup } from './catchup-panel.js';
 import { setupMessageAccess } from './message-access.js';
@@ -1176,6 +1177,13 @@ import {
     }
     let scriptSourceVersion = '';
     const archiveChannel = window.__ptClaimCatchup?.();
+    const worldRoot = $('worldPanel');
+    const worldPanel = setupWorld({root:worldRoot, request:archiveChannel?.world,
+      current:()=>active?.id || '', busy:()=>sending || varsBusy || awaitingReceipt(active?.id)});
+    function syncWorld() {
+      worldPanel.reset();
+      if (worldRoot.open && active) worldPanel.refresh();
+    }
     const catchup = setupCatchup({send:archiveChannel?.request, current:()=>active?.id || '', notice:showToast});
     const messageAccess = setupMessageAccess({
       current: () => ({ sessionId: active?.id, generation, sourceVersion: scriptSourceVersion,
@@ -1891,6 +1899,7 @@ import {
       cancelSendForNavigation();
       activeGeneration = -1;
       active = detail = artifact = null;
+      worldPanel.reset();
       worldbookEntries = [];
       loreOverrides = {};
       expandedLoreKeys.clear();
@@ -2696,6 +2705,7 @@ import {
 
     async function select(id, loaded, index, token = ++generation, opts = {}) {
       if (token !== generation) return;
+      worldPanel.reset();
       if (!opts.keepScriptHost || id !== active?.id) messageAccess.drop();
       cancelSendForNavigation();
       const data = loaded || await api(`sessions/detail${query(id)}`);
@@ -2783,6 +2793,7 @@ import {
       seenUsageRuns.clear();
       renderLongTermMemories();
       renderUsage();
+      syncWorld();
       publish('session.changed');
       if (mobileSidebarQuery.matches && !uiHost.isClassic()) syncSidebarForViewport();
       loadLongTermMemories();
@@ -3427,6 +3438,7 @@ import {
       sessionChapters = data.chapters || [];
       try { currVars = objectJSON(active.varsJson); } catch {}
       resetMessageWindow({stickToBottom:messageVirtual.stickToBottom});
+      syncWorld();
       diff(); syncCanvasVars(); loadVarsLedger(); loadLongTermMemories();
     }
     // GET-only. A slow response or an outage is never evidence of rollback.
@@ -3787,6 +3799,7 @@ import {
         abortCtrl = null;
         if (messageAccess.enabled()) await messageAccess.bind();
         catchup.refresh();
+        syncWorld();
         messageAccess.render();
         chrome();
         loadUsage();

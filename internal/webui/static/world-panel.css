@@ -1,0 +1,198 @@
+/* W5 world state panel. Host markup: <details id="worldPanel" hidden><summary>世界状态</summary></details>
+   placed before the session variable editor. Tokens come from the cue-desk design system. */
+
+#worldPanel {
+  margin: 12px 0;
+  border: 1px solid var(--hairline, rgba(255, 255, 255, 0.1));
+  border-radius: 10px;
+  background: var(--bg, rgba(255, 255, 255, 0.025));
+}
+
+#worldPanel[hidden] {
+  display: none !important;
+}
+
+#worldPanel > summary {
+  padding: 9px 12px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text, #ece3d4);
+  cursor: pointer;
+}
+
+#worldPanel > summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: 10px;
+}
+
+.world-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 12px 12px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text, #ece3d4);
+}
+
+.world-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.world-clock {
+  font-family: var(--font-mono, "Cascadia Mono", "JetBrains Mono", monospace);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.8rem;
+  color: var(--accent);
+}
+
+.world-note {
+  margin: 0;
+  font-size: 0.72rem;
+  color: color-mix(in srgb, var(--text) 50%, var(--muted));
+}
+
+.world-status {
+  min-height: 1.4em;
+  font-size: 0.75rem;
+  color: color-mix(in srgb, var(--text) 50%, var(--muted));
+  overflow-wrap: anywhere;
+}
+
+.world-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 7px;
+  align-items: end;
+}
+
+.world-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  font-size: 0.72rem;
+  color: color-mix(in srgb, var(--text) 50%, var(--muted));
+}
+
+.world-input {
+  min-width: 0;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 4px 7px;
+  border: 1px solid var(--hairline, rgba(255, 255, 255, 0.12));
+  border-radius: 6px;
+  background: var(--surface, #1f1c19);
+  color: var(--text, #ece3d4);
+  font-size: 0.75rem;
+}
+
+.world-input:focus-visible,
+.world-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.world-input:disabled {
+  opacity: 0.5;
+}
+
+.world-btn {
+  min-height: 27px;
+  padding: 3px 10px;
+  border: 1px solid var(--hairline, rgba(255, 255, 255, 0.12));
+  border-radius: 6px;
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+
+.world-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.world-field:first-child, .world-apply { grid-column: 1 / -1; }
+.world-apply {
+  border-color: var(--accent);
+}
+
+.world-hint {
+  margin: 0;
+  font-size: 0.7rem;
+  color: color-mix(in srgb, var(--text) 50%, var(--muted));
+}
+
+.world-section-title {
+  margin: 4px 0 0;
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--text, #ece3d4);
+}
+
+.world-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 140px;
+  overflow: auto;
+}
+
+.world-item {
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.04);
+  font-family: var(--font-mono, "Cascadia Mono", "JetBrains Mono", monospace);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.world-recent .world-item {
+  font-family: inherit;
+}
+
+.world-empty {
+  padding: 2px 0;
+  font-size: 0.72rem;
+  color: color-mix(in srgb, var(--text) 50%, var(--muted));
+}
+
+@media (max-width: 560px) {
+  .world-form {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+
+  .world-apply {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (max-width: 400px) {
+  .world-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .world-head {
+    align-items: flex-start;
+  }
+
+  .world-list {
+    max-height: 180px;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .world-btn {
+    transition: background-color 120ms ease;
+  }
+}

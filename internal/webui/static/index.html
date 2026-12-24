@@ -7,6 +7,7 @@
   <title>Pi-Tavern</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./world-panel.css">
   <link rel="stylesheet" href="./cassette/cassette.css">
   <link rel="stylesheet" href="./appearance.css">
   <link rel="stylesheet" href="./palettes.css">
@@ -578,6 +579,7 @@
       <section id="panelDiff" class="tab-panel" role="tabpanel" aria-label="变量 Diff" hidden>
         <h2>变量变更</h2>
         <div id="varsDiffView" class="diff-view" aria-live="polite">暂无变更</div>
+        <details id="worldPanel" hidden><summary>世界状态</summary></details>
         <label for="varsEditor">会话变量</label>
         <textarea id="varsEditor" class="vars-editor" rows="10" spellcheck="false">{}</textarea>
         <button id="btnApplyVars" type="button">应用变量</button>

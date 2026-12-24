@@ -123,7 +123,13 @@ func (o *DesktopOperator) Preload() string {
  Object.defineProperty(window,'__ptClaimCatchup',{configurable:true,value:()=>{
   delete window.__ptClaimCatchup;
   const post=(path,body,signal)=>send(endpoint+path,{method:'POST',headers:{'Content-Type':'application/json','X-PT-Operator':key},body:JSON.stringify(body),signal,redirect:'error',credentials:'omit',cache:'no-store'});
-  return {request:async body=>{const res=await post('/api/sessions/catchup',body);if(!res.ok)throw {status:res.status};return res.json()},stream:(body,signal)=>post('/api/chat/stream',body,signal)};
+  const world=async body=>{
+   const res=await post('/api/sessions/world',body);
+   const value=await res.json();
+   if(!res.ok)throw {status:res.status,code:value.error};
+   return value;
+  };
+  return {world,request:async body=>{const res=await post('/api/sessions/catchup',body);if(!res.ok)throw {status:res.status};return res.json()},stream:(body,signal)=>post('/api/chat/stream',body,signal)};
  }});
  Object.defineProperty(window,'__ptClaimMessageChannel',{configurable:true,value:()=>{
   delete window.__ptClaimMessageChannel;
