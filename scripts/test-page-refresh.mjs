@@ -277,3 +277,15 @@ await testScopeAndCopyIsolation();
   assert.equal(h2.win.getvar('coins',{message_id:0}),1,'unbound frame cannot see projection');
   console.log('PASS stored historical empty, non-selected candidate, copies and unbound frame');
 }
+
+{
+  const turns = [...baseTurns(), makeTurn(3, 'system', [{content: 'notice', vars: {systemOnly: true}}])];
+  const host = createHost(turns, storedPage());
+  const read = message_id => plain(host.win.getVariables({type: 'message', message_id}));
+  assert.deepEqual(read(), pageValue);
+  assert.deepEqual(read('latest'), pageValue);
+  assert.deepEqual(read(-1), {systemOnly: true});
+  await assert.rejects(host.win.replaceVariables(host.obj({}), {type: "message", message_id: -1}), /非系统/);
+  assert.equal(lastWrite(host), undefined);
+  console.log('PASS latest skips trailing system; -1 reads it but cannot write it');
+}
