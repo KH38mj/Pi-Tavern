@@ -821,6 +821,13 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		}
 	}
 
+	for _, entry := range parsedCard.LoreEntries {
+		if entry.Enabled && lorevm.HasEJS(entry.Content) {
+			pages.freeze()
+			break
+		}
+	}
+	txCtx = context.WithValue(txCtx, frozenLoreKey{}, frozenLoreView{pages, chatItems})
 	if pages.err != nil {
 		return fmt.Errorf("冻结消息变量失败: %w", pages.err)
 	}
@@ -1167,8 +1174,12 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		})
 		stateJSON = string(stateBytes)
 	}
+	proof, err := pages.seal()
+	if err != nil {
+		return fmt.Errorf("冻结工具消息变量失败: %w", err)
+	}
 	payload := store.TurnCommitPayload{
-		Message:         pages.commit,
+		Message:         proof,
 		Content:         finalText,
 		StateJSON:       stateJSON,
 		Regenerate:      regenerate,
@@ -1883,6 +1894,10 @@ func (e *Engine) executeToolInner(ctx context.Context, sessionID, cardID string,
 			LastUserMessage: lastUserMsg,
 			UserName:        userName,
 			CharName:        pc.Summary.Name,
+		}
+		if view, ok := ctx.Value(frozenLoreKey{}).(frozenLoreView); ok {
+			evalCtx.Messages = view.messages
+			evalCtx.MessagePage = view.pages.read
 		}
 		var sb strings.Builder
 		var names []string
