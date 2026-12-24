@@ -3774,6 +3774,61 @@ body {
   color: var(--secondary);
   overflow-wrap: anywhere;
 }
+.mem-activity {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 0 7px 7px;
+  padding: 7px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--hairline);
+  background: var(--bg);
+  font-size: 0.7rem;
+  line-height: 1.45;
+}
+.mem-activity-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+.mem-activity-story { font-weight: 600; color: var(--text); }
+.mem-activity-story.is-committed { color: var(--live); }
+.mem-activity-story.is-rejected, .mem-activity-story.is-revoked { color: #ef4444; }
+.mem-activity-story.is-staging { color: #d9822b; }
+.mem-activity-story.is-unknown { color: var(--muted); }
+.mem-activity-candidate, .mem-activity-turn, .mem-activity-duration, .mem-activity-time {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.mem-activity-truncated { color: #d9822b; font-size: 0.66rem; }
+.mem-activity-tools { display: flex; flex-direction: column; gap: 4px; }
+.mem-activity-empty { color: var(--muted); font-style: italic; }
+.mem-activity-tool {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 7px;
+  padding: 4px 6px;
+  border: 1px solid var(--hairline);
+  border-radius: 5px;
+  background: var(--surface);
+}
+.mem-activity-tool.is-failed, .mem-activity-tool.is-denied { border-color: rgba(184, 67, 62, 0.38); }
+.mem-activity-tool-seq { font-family: var(--mono); color: var(--muted); }
+.mem-activity-tool-kind { color: var(--text); font-weight: 500; }
+.mem-activity-tool-perm { color: var(--secondary); }
+.mem-activity-tool-status {
+  padding: 0 5px;
+  border-radius: 999px;
+  border: 1px solid var(--hairline);
+  color: var(--secondary);
+}
+.mem-activity-tool-status.is-returned { color: var(--live); border-color: rgba(82, 158, 142, 0.4); }
+.mem-activity-tool-status.is-running { color: var(--secondary); }
+.mem-activity-tool-status.is-failed, .mem-activity-tool-status.is-denied { color: #ef4444; border-color: rgba(184, 67, 62, 0.45); }
+.mem-activity-tool-status.is-cancelled, .mem-activity-tool-status.is-unknown { color: var(--muted); }
+.mem-activity-tool-duration { margin-left: auto; color: var(--muted); white-space: nowrap; }
 .mem-badge.is-locked { color: #d9822b; }
 .app-shell[data-theme="light"] .mem-badge.is-locked { color: #b45309; }
 .mem-longterm-item.is-locked { opacity: 0.88; }

@@ -8,10 +8,15 @@ import { makeBridge } from './sandbox-bridge.js';
 import { auditType, slashGeneration, isTrustedBridgePolicy, bridgeLlmCapability, bridgeIngressAllowed } from './bridge-policy.js';
 import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list.js';
 import {
-  budgetSummary, buildMemoryActionPayload, formatCost, formatCount, formatRunId, groupAttempts,
+  budgetSummary, buildMemoryActionPayload, formatCost, formatCount, formatRunId,
   isMemoryHidden, isMemoryLocked, matchReasonLabel, memoryHistory, memoryRevision, normalizeAttempt,
   protocolLabel, purposeLabel, recallReasonLabel, statusLabel, summarizeAttempts
 } from './memory-panel.js';
+import {
+  activityKindLabel, activityPermissionLabel, activityStoryLabel, activityToolStatusLabel,
+  formatActivityCandidate, formatActivityDuration, formatActivityTurn, isStaleUsageResponse,
+  mergeUsageAndActivity, normalizeActivityList
+} from './activity-view.js';
 
 (() => {
   'use strict';
@@ -58,7 +63,7 @@ import {
     let longTermMemories = [], longTermEphemeral = false, memoryRefreshSeq = 0, memoryEditId = null;
     const memoryActionBusy = new Set();
     let varsLedger = [], ledgerRefreshSeq = 0;
-    let usageAttempts = [], usageEphemeral = false, usageError = '', usageMeta = null, usageRefreshSeq = 0;
+    let usageAttempts = [], usageActivity = [], usageEphemeral = false, usageError = '', usageMeta = null, usageRefreshSeq = 0;
     const expandedUsageRuns = new Set(), seenUsageRuns = new Set();
     let piModels = [], piStatus = null, piModelsConfig = 'missing', effectiveRuntimeMode = 'direct', selectedRuntimeMode = '';
     let settingsDraftModelsSource = '', settingsFetchSeq = 0, chatSelectSnapshot = null;
@@ -2252,6 +2257,7 @@ import {
       const session = active;
       if (!session) {
         usageAttempts = [];
+        usageActivity = [];
         usageEphemeral = false;
         usageError = '';
         usageMeta = null;
@@ -2259,8 +2265,9 @@ import {
         return;
       }
       const seq = ++usageRefreshSeq;
-      if (isEphemeralSession(session)) {
+      if (isEphemeralSession(session) || session.cardId === '__scratch__') {
         usageAttempts = [];
+        usageActivity = [];
         usageEphemeral = true;
         usageError = '';
         usageMeta = null;
@@ -2269,23 +2276,25 @@ import {
       }
       try {
         const res = await api(`usage?sessionId=${encodeURIComponent(session.id)}`);
-        if (seq !== usageRefreshSeq || active !== session) return;
+        if (isStaleUsageResponse(seq, usageRefreshSeq, active?.id, session.id) || active !== session) return;
         usageEphemeral = !!res?.ephemeral;
         usageAttempts = usageEphemeral ? [] : (Array.isArray(res?.attempts) ? res.attempts.map((a, i) => normalizeAttempt(a, i)) : []);
+        usageActivity = usageEphemeral ? [] : normalizeActivityList(res?.activity);
         usageError = '';
         usageMeta = { window: res?.window, estimate: res?.estimate, reserve: res?.reserve };
-        if (usageAttempts.length) {
-          for (const group of groupAttempts(usageAttempts)) {
-            if (group.runId === usageAttempts[0].runId && !seenUsageRuns.has(group.runId)) {
-              seenUsageRuns.add(group.runId);
-              expandedUsageRuns.add(group.runId);
-            }
+        const groups = mergeUsageAndActivity(usageAttempts, usageActivity);
+        if (groups.length) {
+          const firstRun = groups[0].runId;
+          if (!seenUsageRuns.has(firstRun)) {
+            seenUsageRuns.add(firstRun);
+            expandedUsageRuns.add(firstRun);
           }
         }
         renderUsage();
       } catch (err) {
-        if (seq !== usageRefreshSeq || active !== session) return;
+        if (isStaleUsageResponse(seq, usageRefreshSeq, active?.id, session.id) || active !== session) return;
         usageAttempts = [];
+        usageActivity = [];
         usageEphemeral = false;
         usageError = err.message || '读取失败';
         usageMeta = null;
@@ -2304,7 +2313,7 @@ import {
         listEl.append(node('div', 'empty-hint', '选择会话后查看最近请求'));
         return;
       }
-      if (isEphemeralSession(active) || usageEphemeral) {
+      if (isEphemeralSession(active) || active.cardId === '__scratch__' || usageEphemeral) {
         budgetEl.textContent = '当前为临时无痕/草稿会话：不记录请求账本';
         listEl.append(node('div', 'empty-hint', '当前为临时无痕/草稿会话：用量与召回账本已隔离，不会落库'));
         return;
@@ -2324,13 +2333,16 @@ import {
       budgetEl.dataset.tone = budget.tone;
       budgetEl.classList.add(`is-${budget.tone}`);
       budgetEl.textContent = `最近请求：${budget.text}（预估用量非账单；分词与图片可能带来误差）`;
-      if (!usageAttempts.length) {
-        listEl.append(node('div', 'empty-hint', '尚无请求账本记录。发起一次生成后，这里按运行分组显示主请求、工具续轮、重试与归档用量。'));
+      const groups = mergeUsageAndActivity(usageAttempts, usageActivity);
+      if (!groups.length) {
+        listEl.append(node('div', 'empty-hint', '尚无请求账本记录。发起一次生成后，这里按运行分组显示主请求、工具续轮、重试与归档用量与本地工具活动。'));
         return;
       }
       const frag = document.createDocumentFragment();
-      for (const group of groupAttempts(usageAttempts)) {
+      for (const group of groups) {
+        const act = group.activity;
         const sum = summarizeAttempts(group.attempts);
+        const firstAt = act?.startedAt || group.attempts[0]?.createdAt || null;
         const det = document.createElement('details');
         det.className = 'mem-usage-group';
         det.open = expandedUsageRuns.has(group.runId);
@@ -2346,13 +2358,29 @@ import {
           if (sum.statuses[key]) statusParts.push(`${label} ${sum.statuses[key]}`);
         }
         if (sum.statuses.other) statusParts.push(`其它 ${sum.statuses.other}`);
-        summary.append(
-          node('span', 'mem-usage-run', new Date(group.attempts[0].createdAt).toLocaleString()),
-          node('span', 'mem-usage-count', `${sum.count} 次尝试`),
-          node('span', `mem-usage-state${sum.statuses.error ? ' is-error' : ''}`, statusParts.join(' · ') || '状态未知'),
-          node('span', 'mem-usage-totals', `输入 ${formatCount(sum.input)} · 输出 ${formatCount(sum.output)} · 费用 ${formatCost(sum.costUsd, sum.priceVersions)}`),
-          node('span', 'mem-usage-recall-count', `召回 ${sum.recallCount}`)
-        );
+        const stamp = firstAt ? new Date(firstAt).toLocaleString() : '时间未知';
+        if (group.attempts.length) {
+          summary.append(
+            node('span', 'mem-usage-run', stamp),
+            node('span', 'mem-usage-count', `${sum.count} 次尝试`),
+            node('span', `mem-usage-state${sum.statuses.error ? ' is-error' : ''}`, statusParts.join(' · ') || '状态未知'),
+            node('span', 'mem-usage-totals', `输入 ${formatCount(sum.input)} · 输出 ${formatCount(sum.output)} · 费用 ${formatCost(sum.costUsd, sum.priceVersions)}`),
+            node('span', 'mem-usage-recall-count', `召回 ${sum.recallCount}`)
+          );
+        } else {
+          summary.append(
+            node('span', 'mem-usage-run', stamp),
+            node('span', 'mem-usage-count', '未关联用量'),
+            node('span', 'mem-usage-state', '无请求账本'),
+            node('span', 'mem-usage-totals', '用量未记录（不推算费用）')
+          );
+        }
+        if (act) {
+          summary.append(
+            node('span', `mem-activity-story is-${act.story || 'unknown'}`, `剧情：${activityStoryLabel(act.story)}`),
+            node('span', 'mem-activity-duration', `耗时 ${formatActivityDuration(act.startedAt, act.endedAt)}`)
+          );
+        }
         det.append(summary);
         for (const attempt of group.attempts) {
           const row = node('div', `mem-usage-attempt is-${attempt.status || 'unknown'}`);
@@ -2391,9 +2419,43 @@ import {
           row.append(recallLine);
           det.append(row);
         }
+        if (act) det.append(buildActivityBlock(act));
         frag.append(det);
       }
       listEl.append(frag);
+    }
+
+    function buildActivityBlock(act) {
+      const box = node('div', 'mem-activity');
+      const head = node('div', 'mem-activity-head');
+      head.append(
+        node('span', `mem-activity-story is-${act.story || 'unknown'}`, `剧情：${activityStoryLabel(act.story)}`),
+        node('span', 'mem-activity-candidate', `候选 ${formatActivityCandidate(act.candidateId)}`),
+        node('span', 'mem-activity-turn', formatActivityTurn(act.turnId)),
+        node('span', 'mem-activity-duration', `耗时 ${formatActivityDuration(act.startedAt, act.endedAt)}`)
+      );
+      if (act.startedAt) head.append(node('span', 'mem-activity-time', new Date(act.startedAt).toLocaleString()));
+      box.append(head);
+      if (act.truncated) box.append(node('div', 'mem-activity-truncated', '工具记录已截断：每运行最多显示最近 100 条'));
+      const tools = node('div', 'mem-activity-tools');
+      if (!act.tools.length) {
+        tools.append(node('span', 'mem-activity-empty', '本运行未记录本地工具动作'));
+      } else {
+        for (const tool of act.tools) {
+          const statusKey = tool.status || 'unknown';
+          const row = node('div', `mem-activity-tool is-${statusKey}`);
+          row.append(
+            node('span', 'mem-activity-tool-seq', `#${tool.seq || '?'}`),
+            node('span', 'mem-activity-tool-kind', activityKindLabel(tool.kind)),
+            node('span', 'mem-activity-tool-perm', activityPermissionLabel(tool.permission)),
+            node('span', `mem-activity-tool-status is-${statusKey}`, activityToolStatusLabel(tool.status)),
+            node('span', 'mem-activity-tool-duration', formatActivityDuration(tool.startedAt, tool.endedAt))
+          );
+          tools.append(row);
+        }
+      }
+      box.append(tools);
+      return box;
     }
 
     async function loadVarsLedger() {
@@ -2682,6 +2744,7 @@ import {
       longTermMemories = [];
       longTermEphemeral = false;
       usageAttempts = [];
+      usageActivity = [];
       usageEphemeral = false;
       usageError = '';
       usageMeta = null;
