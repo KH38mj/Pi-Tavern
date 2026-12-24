@@ -2,6 +2,7 @@ package store
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -34,11 +35,32 @@ func auditDetail(action, detail string) string {
 	if action == "revoke" || action == "recover_revoke" {
 		return auditReason(detail)
 	}
+	if action == "commit" {
+		return auditCommitDetail(detail)
+	}
 	switch detail {
 	case "completed", "failed", "interrupted", "version conflict", "same args duplicate call", "transaction not staging", "tool not in allowed list", "not allowed", "different args for duplicate call id":
 		return detail
 	}
 	return ""
+}
+
+var commitAuditDetail = regexp.MustCompile(`^turn_id=([1-9][0-9]{0,18}) ops=(0|[1-9][0-9]{0,18})$`)
+
+// Commit summaries are written as exact bounded decimals so readers can keep
+// correlation without accepting legacy free-form detail.
+func auditCommitDetail(detail string) string {
+	m := commitAuditDetail.FindStringSubmatch(detail)
+	if m == nil {
+		return ""
+	}
+	if _, err := strconv.ParseInt(m[1], 10, 64); err != nil {
+		return ""
+	}
+	if _, err := strconv.ParseInt(m[2], 10, 64); err != nil {
+		return ""
+	}
+	return detail
 }
 
 var opaqueAuditRef = regexp.MustCompile(`^call:[a-f0-9]{64}$`)
