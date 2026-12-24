@@ -251,16 +251,24 @@ func (s *Store) deleteLastEphemeralAssistantTurn(sessionID string) error {
 	if !ok {
 		return nil
 	}
+	idx := -1
 	for i := len(entry.turns) - 1; i >= 0; i-- {
 		if entry.turns[i].Role == "assistant" {
-			delete(entry.messages.pages, entry.turns[i].ID)
-			delete(s.ephTurnToSess, entry.turns[i].ID)
-			entry.turns = append(entry.turns[:i], entry.turns[i+1:]...)
-			entry.revision++
-			pruneEphemeralChaptersLocked(entry)
+			idx = i
 			break
 		}
 	}
+	if idx < 0 {
+		return nil
+	}
+	if err := entry.guardWorldSuffix(entry.turns[idx].ID); err != nil {
+		return err
+	}
+	delete(entry.messages.pages, entry.turns[idx].ID)
+	delete(s.ephTurnToSess, entry.turns[idx].ID)
+	entry.turns = append(entry.turns[:idx], entry.turns[idx+1:]...)
+	entry.revision++
+	pruneEphemeralChaptersLocked(entry)
 	return nil
 }
 
@@ -300,6 +308,9 @@ func (s *Store) updateEphemeralTurnContent(turnID int64, content string) (*Turn,
 			if entry.turns[i].Content == content {
 				cp := entry.turns[i]
 				return &cp, nil
+			}
+			if err := entry.guardWorldSuffix(turnID); err != nil {
+				return nil, err
 			}
 			var st TurnState
 			if entry.turns[i].StateJSON != "" {
@@ -344,6 +355,9 @@ func (s *Store) deleteEphemeralTurn(turnID int64, truncateAfter bool) error {
 	}
 	if idx < 0 {
 		return sql.ErrNoRows
+	}
+	if err := entry.guardWorldSuffix(turnID); err != nil {
+		return err
 	}
 	var removed, remaining []Turn
 	if truncateAfter {
@@ -609,6 +623,9 @@ func (s *Store) switchEphemeralTurnSwipe(turnID int64, targetIdx int) (*Turn, *S
 		if i < len(entry.turns)-1 && (entry.pageEdited(turnID) || swipeCandidatesHaveState(&st, st.Swipes)) {
 			return nil, nil, ErrHistoricalSwipeNeedsFork
 		}
+		if err := entry.guardWorldHistorySuffix(turnID, i == len(entry.turns)-1); err != nil {
+			return nil, nil, err
+		}
 		st.SwipeIndex = idx
 		cand := st.Swipes[idx]
 		st.Traces = cand.Traces
@@ -668,6 +685,10 @@ func (s *Store) forkEphemeralSession(newID, srcSessionID string, upToTurnID int6
 			}
 		}
 	}
+	srcLedger, err := src.worldLedger(upToTurnID)
+	if err != nil {
+		return nil, err
+	}
 	now := time.Now().UnixMilli()
 	next := &ephemeralEntry{
 		session: Session{
@@ -688,11 +709,21 @@ func (s *Store) forkEphemeralSession(newID, srcSessionID string, upToTurnID int6
 		turns:       make([]Turn, 0, len(src.turns)),
 	}
 	turnIDMap := make(map[int64]int64, len(src.turns))
+	var newHandles []int64
+	cleanup := true
+	defer func() {
+		if cleanup {
+			for _, id := range newHandles {
+				delete(s.ephTurnToSess, id)
+			}
+		}
+	}()
 	for _, t := range src.turns {
 		if upToTurnID > 0 && t.ID > upToTurnID {
 			break
 		}
 		tid := s.allocEphemeralTurnIDLocked(newID)
+		newHandles = append(newHandles, tid)
 		turnIDMap[t.ID] = tid
 		pages, err := src.messages.read(t.ID)
 		if err != nil {
@@ -726,6 +757,7 @@ func (s *Store) forkEphemeralSession(newID, srcSessionID string, upToTurnID int6
 		}
 		cp := ch
 		cp.ID = s.allocEphemeralTurnIDLocked(newID)
+		newHandles = append(newHandles, cp.ID)
 		cp.SessionID = newID
 		cp.StartTurnID = startID
 		cp.EndTurnID = endID
@@ -742,7 +774,22 @@ func (s *Store) forkEphemeralSession(newID, srcSessionID string, upToTurnID int6
 		}
 		next.varEvents = append(next.varEvents, cp)
 	}
+	nextLedger := &worldLedger{sid: newID, revision: next.revision}
+	for _, t := range next.turns {
+		if t.Role == "system" {
+			continue
+		}
+		if err = nextLedger.addTurn(t.ID, t.StateJSON, next.messages.pages[t.ID]); err != nil {
+			return nil, err
+		}
+	}
+	events, err := remapLedger(srcLedger, nextLedger, turnIDMap)
+	if err != nil {
+		return nil, err
+	}
+	next.world.events = events
 	s.ephSessions[newID] = next
+	cleanup = false
 	return cloneSession(next.session), nil
 }
 
@@ -763,6 +810,9 @@ func (s *Store) ResetEphemeralSessionWithSwipes(_ context.Context, sessionID str
 	entry, ok := s.ephSessions[sessionID]
 	if !ok {
 		return nil, nil, sql.ErrNoRows
+	}
+	if err := entry.guardWorldAny(); err != nil {
+		return nil, nil, err
 	}
 	for _, t := range entry.turns {
 		delete(s.ephTurnToSess, t.ID)
@@ -812,6 +862,9 @@ func (s *Store) replaceEphemeralTurnSwipes(turnID int64, swipes []string, swipeI
 			continue
 		}
 		t := &entry.turns[i]
+		if err := entry.guardWorldSuffix(turnID); err != nil {
+			return nil, nil, err
+		}
 		var st TurnState
 		if t.StateJSON != "" {
 			_ = json.Unmarshal([]byte(t.StateJSON), &st)
@@ -973,6 +1026,10 @@ func (s *Store) PromoteSession(ctx context.Context, tmpSessionID, permID, custom
 	if !ok {
 		return nil, nil, sql.ErrNoRows
 	}
+	srcLedger, err := entry.worldLedger(0)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	title := strings.TrimSpace(customTitle)
 	if title == "" {
@@ -1057,6 +1114,9 @@ func (s *Store) PromoteSession(ctx context.Context, tmpSessionID, permID, custom
 		if err != nil {
 			return nil, nil, err
 		}
+	}
+	if err := copyWorldTx(ctx, tx, srcLedger, permID, turnIDMap); err != nil {
+		return nil, nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, nil, err
