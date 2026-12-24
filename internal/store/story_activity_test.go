@@ -208,7 +208,7 @@ func TestStoryActivityRevokeIdempotentReplayAndEphemeral(t *testing.T) {
 		t.Fatalf("ephemeral Commit: %v", err)
 	}
 	var count int
-	if err := st.db.QueryRow(`SELECT COUNT(*) FROM activity WHERE session_id IN ('s_story') AND run_id=?`, ephTx.RunID).Scan(&count); err != nil || count != 0 {
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM activity WHERE run_id=?`, ephTx.RunID).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("ephemeral activity persisted: %d err=%v", count, err)
 	}
 }

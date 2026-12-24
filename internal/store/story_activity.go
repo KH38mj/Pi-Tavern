@@ -12,21 +12,6 @@ import (
 
 const storyActivitySourceVersion = "v1"
 
-// storyActivityReadyTx reports whether the mainline-installed activity schema
-// exists. Until that migration runs, formal turn transactions keep working
-// without activity rows; tests install activitySchema explicitly.
-func storyActivityReadyTx(ctx context.Context, tx *sql.Tx) (bool, error) {
-	var one int
-	err := tx.QueryRowContext(ctx, `SELECT 1 FROM sqlite_master WHERE type='table' AND name='activity'`).Scan(&one)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
 func storyOperationID(runID string) string {
 	return "story:" + runID
 }
@@ -57,10 +42,6 @@ func appendStoryStage(ctx context.Context, tx *sql.Tx, sessionID, runID string) 
 	if IsEphemeralSession(sessionID) {
 		return nil
 	}
-	ready, err := storyActivityReadyTx(ctx, tx)
-	if err != nil || !ready {
-		return err
-	}
 	now := time.Now().UnixMilli()
 	return appendActivityTx(ctx, tx, newStoryActivityEvent(sessionID, runID, activity.ActionStage, activity.ResultStaging, 0, "", now, false))
 }
@@ -71,12 +52,8 @@ func appendStoryCommitForTurn(ctx context.Context, tx *sql.Tx, sessionID, runID 
 	if IsEphemeralSession(sessionID) {
 		return nil
 	}
-	ready, err := storyActivityReadyTx(ctx, tx)
-	if err != nil || !ready {
-		return err
-	}
 	var candidateID string
-	err = tx.QueryRowContext(ctx, `SELECT candidate_id FROM message_candidates WHERE session_id=? AND turn_id=? AND slot=?`, sessionID, turnID, slot).Scan(&candidateID)
+	err := tx.QueryRowContext(ctx, `SELECT candidate_id FROM message_candidates WHERE session_id=? AND turn_id=? AND slot=?`, sessionID, turnID, slot).Scan(&candidateID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("%w: selected story candidate is missing", activity.ErrInvalidShape)
 	}
@@ -93,10 +70,6 @@ func appendStoryCommit(ctx context.Context, tx *sql.Tx, sessionID, runID string,
 	if turnID <= 0 || candidateID == "" {
 		return fmt.Errorf("%w: story commit requires a real turnId and candidateId", activity.ErrInvalidShape)
 	}
-	ready, err := storyActivityReadyTx(ctx, tx)
-	if err != nil || !ready {
-		return err
-	}
 	now := time.Now().UnixMilli()
 	return appendActivityTx(ctx, tx, newStoryActivityEvent(sessionID, runID, activity.ActionCommit, activity.ResultCommitted, turnID, candidateID, now, true))
 }
@@ -107,10 +80,6 @@ func appendStoryCommit(ctx context.Context, tx *sql.Tx, sessionID, runID string,
 func appendStoryRevoke(ctx context.Context, tx *sql.Tx, sid, runID string) error {
 	if IsEphemeralSession(sid) {
 		return nil
-	}
-	ready, err := storyActivityReadyTx(ctx, tx)
-	if err != nil || !ready {
-		return err
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT action, turn_id, candidate_id FROM activity WHERE session_id=? AND run_id=? AND action IN ('story.stage','story.commit','story.reject','story.revoke') ORDER BY seq ASC`, sid, runID)
 	if err != nil {
@@ -148,4 +117,48 @@ func appendStoryRevoke(ctx context.Context, tx *sql.Tx, sid, runID string) error
 	}
 	now := time.Now().UnixMilli()
 	return appendActivityTx(ctx, tx, newStoryActivityEvent(sid, runID, activity.ActionRevoke, activity.ResultRevoked, turnID, candidateID, now, true))
+}
+
+// A restart cannot replay external effects. Recover status, interruption,
+// audit and the story terminal together, or fail Open and leave staging intact.
+func (s *Store) recoverStagedTurns(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	const reason = "interrupted: process restarted before commit"
+	now := time.Now().UnixMilli()
+	rows, err := tx.QueryContext(ctx, `UPDATE turn_transactions SET status='revoked',reason=?,revoked_at=?,updated_at=? WHERE status='staging' RETURNING run_id,session_id`, reason, now, now)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	type interrupted struct{ run, sid string }
+	var runs []interrupted
+	for rows.Next() {
+		var x interrupted
+		if err = rows.Scan(&x.run, &x.sid); err != nil {
+			return err
+		}
+		runs = append(runs, x)
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	if err = rows.Close(); err != nil {
+		return err
+	}
+	for _, x := range runs {
+		if _, err = tx.ExecContext(ctx, `UPDATE turn_tool_calls SET status='interrupted',updated_at=? WHERE run_id=? AND status='running'`, now, x.run); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO turn_audit(run_id,session_id,call_id,tool_name,action,allowed,detail,created_at) VALUES(?,?,'','','recover_revoke',1,?,?)`, x.run, x.sid, reason, now); err != nil {
+			return err
+		}
+		if err = appendStoryRevoke(ctx, tx, x.sid, x.run); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }

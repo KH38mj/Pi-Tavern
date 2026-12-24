@@ -313,28 +313,7 @@ func (s *Store) migrate() error {
 	if err := s.installMessagePages(); err != nil {
 		return err
 	}
-	// A process crash/forced termination cannot leave a prior turn in staging:
-	// no external side effects may be replayed after restart. Mark leftovers
-	// revoked and keep their audit trail for inspection.
-	now := time.Now().UnixMilli()
-	rows, err := s.db.Query(`SELECT run_id, session_id FROM turn_transactions WHERE status='staging'`)
-	if err == nil {
-		type staleTx struct{ runID, sessionID string }
-		var stale []staleTx
-		for rows.Next() {
-			var x staleTx
-			if rows.Scan(&x.runID, &x.sessionID) == nil {
-				stale = append(stale, x)
-			}
-		}
-		_ = rows.Close()
-		for _, x := range stale {
-			_, _ = s.db.Exec(`UPDATE turn_transactions SET status='revoked', reason=?, revoked_at=?, updated_at=? WHERE run_id=? AND status='staging'`, "interrupted: process restarted before commit", now, now, x.runID)
-			_, _ = s.db.Exec(`UPDATE turn_tool_calls SET status='interrupted', updated_at=? WHERE run_id=? AND status='running'`, now, x.runID)
-			_, _ = s.db.Exec(`INSERT INTO turn_audit(run_id,session_id,call_id,tool_name,action,allowed,detail,created_at) VALUES(?,?,?,?,?,?,?,?)`, x.runID, x.sessionID, "", "", "recover_revoke", 1, "interrupted: process restarted before commit", now)
-		}
-	}
-	return nil
+	return s.recoverStagedTurns(context.Background())
 }
 
 // UpsertCardSummaries batch-saves scanned card metadata inside a single WAL transaction.
