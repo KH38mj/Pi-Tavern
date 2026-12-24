@@ -79,6 +79,15 @@ function watchPanelText(meta) {
 }
 
 /* Sandboxed TavernHelper/SillyTavern host bridge document builder. */
+const normalizeMessagePage = page => {
+  if (!page || typeof page !== 'object' || Array.isArray(page)) return null;
+  if (page.turnId === undefined || page.turnId === null || page.turnId === '') return null;
+  const slot = Number(page.slot), revision = Number(page.revision);
+  if (!Number.isInteger(slot) || slot < 0 || !Number.isInteger(revision) || revision < 0) return null;
+  const origin = typeof page.origin === 'string' ? page.origin : 'missing';
+  const value = page.value && typeof page.value === 'object' && !Array.isArray(page.value) ? page.value : {};
+  return { turnId: page.turnId, slot, revision, origin, value };
+};
 export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => {
       const bridgeCfg = {
         vars: varsObj || { stat_data: {} },
@@ -95,6 +104,7 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         frameKey: opts.frameKey || '',
         messageId: typeof opts.messageId === 'number' && Number.isFinite(opts.messageId) ? opts.messageId : -1,
         iframeName: typeof opts.iframeName === 'string' ? opts.iframeName : '',
+        messagePage: normalizeMessagePage(opts.messagePage),
         roleName: opts.isHost ? 'script-host' : (opts.isInline ? 'inline-frame' : 'canvas-frame')
       };
       return `<script>(()=>{
@@ -121,6 +131,8 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
       window.__ptLore=cfg.worldbookEntries;
       window.__ptScriptId=cfg.scriptId;
       window.__ptButtons=cfg.buttons;
+      const pageState=cfg.messagePage?{turnId:cfg.messagePage.turnId,slot:cfg.messagePage.slot,revision:cfg.messagePage.revision,origin:cfg.messagePage.origin,value:structuredClone(cfg.messagePage.value??{})}:null;
+      const pageValueCopy=()=>structuredClone(pageState?.value??{});
       let reqSeq=0;
       const pending=new Map();
       const askParent=(payload,timeoutMs=15000)=>new Promise(resolve=>{
@@ -227,7 +239,33 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
           ||(option?.swipe_index!=null&&option.swipe_index!==requested))throw invalidVarScopeError();
         return swipeVars(st,selected,requested);
       };
+      const resolveMessageTarget=(option)=>{
+        const total=window.__ptTurns.length;
+        const rawId=option?.message_id;
+        const requested=rawId===undefined||rawId==='latest'?-1:rawId;
+        const numeric=typeof requested==='string'&&/^-?\\d+$/.test(requested.trim())?Number(requested.trim()):requested;
+        if(total<=0||!Number.isInteger(numeric)||numeric< -total||numeric>=total){
+          throw Error('提供的消息楼层号 '+JSON.stringify(rawId)+' 超出了范围 ['+(-total)+', '+total+')');
+        }
+        let index;
+        if(rawId===undefined||rawId==='latest'){
+          index=-1;
+          for(let i=total-1;i>=0;i--){if(window.__ptTurns[i]?.role!=='system'){index=i;break}}
+        }else index=numeric<0?total+numeric:numeric;
+        const turn=index<0?null:window.__ptTurns[index];
+        const st=turn?parseTurnState(turn):{};
+        const selected=messageSwipeIndex(st,st.swipes||[]);
+        const slot=option?.swipe_id??option?.swipe_index??selected;
+        const swipeCount=Math.max(1,st.swipes?.length||0);
+        if(!Number.isInteger(slot)||slot<0||slot>=swipeCount||(option?.swipe_index!=null&&option.swipe_index!==slot))throw invalidVarScopeError();
+        return {index,slot};
+      };
+      const isFrozenPage=(turn,slot)=>!!pageState&&turn!=null&&String(turn.id)===String(pageState.turnId)&&slot===pageState.slot;
       const snapshotVarsForMessage=(option)=>{
+        if(pageState){
+          const target=resolveMessageTarget(option);
+          if(target.index>=0&&isFrozenPage(window.__ptTurns[target.index],target.slot))return pageValueCopy();
+        }
         const total=window.__ptTurns.length;
         const rawId=option?.message_id;
         const requested=rawId===undefined||rawId==='latest'?-1:rawId;
@@ -263,12 +301,99 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
         return kinds.size===1?[...kinds][0]:'chat';
       };
       const rejectMessageWrite=(option)=>{if(resolveVarScope(option)==='message')throw messageWriteError()};
+      const messageWriteInvalid=()=>new Error('消息变量必须是完整且可序列化的普通 JSON 对象。');
+      const clonePlainJson=(input)=>{
+        const seen=new Set();
+        const walk=(value,depth)=>{
+          if(depth>32)throw messageWriteInvalid();
+          if(value===null||typeof value==='string'||typeof value==='boolean')return value;
+          if(typeof value==='number'){if(!Number.isFinite(value))throw messageWriteInvalid();return value}
+          if(typeof value!=='object')throw messageWriteInvalid();
+          if(seen.has(value))throw messageWriteInvalid();
+          seen.add(value);
+          let out;
+          if(Array.isArray(value)){
+            out=[];
+            for(let i=0;i<value.length;i++){if(!(i in value))throw messageWriteInvalid();out.push(walk(value[i],depth+1))}
+          }else{
+            const proto=Object.getPrototypeOf(value);
+            if(proto!==Object.prototype&&proto!==null)throw messageWriteInvalid();
+            if(Object.getOwnPropertySymbols(value).length)throw messageWriteInvalid();
+            out={};
+            for(const key of Object.keys(value)){
+              if(key==='__proto__'||key==='constructor'||key==='prototype')throw messageWriteInvalid();
+              const item=value[key];
+              if(item===undefined)throw messageWriteInvalid();
+              out[key]=walk(item,depth+1);
+            }
+          }
+          seen.delete(value);
+          return out;
+        };
+        if(input===null||typeof input!=='object'||Array.isArray(input))throw messageWriteInvalid();
+        const cloned=walk(input,0);
+        const text=JSON.stringify(cloned);
+        let bytes=text.length*3;
+        try{bytes=typeof TextEncoder==='function'?new TextEncoder().encode(text).length:unescape(encodeURIComponent(text)).length}catch{}
+        if(bytes>262144)throw new Error('消息变量超过单页 256 KiB 上限，写入已拒绝。');
+        return cloned;
+      };
+      const activeFrozenTarget=()=>{
+        if(!pageState)return null;
+        const list=Array.isArray(window.__ptTurns)?window.__ptTurns:[];
+        let index=-1;
+        for(let i=list.length-1;i>=0;i--){if(list[i]?.role!=='system'){index=i;break}}
+        if(index<0)return null;
+        const turn=list[index];
+        if(String(turn?.id)!==String(pageState.turnId))return null;
+        const st=parseTurnState(turn);
+        if(messageSwipeIndex(st,st.swipes||[])!==pageState.slot)return null;
+        return {index,turn};
+      };
+      const captureMessageWriteContext=(option,kind)=>{
+        if(!pageState)throw messageWriteError();
+        const target=resolveMessageTarget(option);
+        const active=activeFrozenTarget();
+        if(!active||target.index!==active.index||target.slot!==pageState.slot||String(active.turn.id)!==String(pageState.turnId))throw new Error('只能写入当前选中的非系统末页，目标不匹配或旧页不可写。');
+        let action;
+        if(pageState.origin!=='stored'){
+          if(kind!=='replace'||option?.initialize!==true)throw new Error('该消息页没有已存独立数据，仅 replaceVariables 且 initialize:true 可以初始化。');
+          action='message.initialize';
+        }else{
+          if(option?.initialize===true)throw new Error('已存消息页不能重复初始化。');
+          action='message.replace';
+        }
+        return {turnId:pageState.turnId,slot:pageState.slot,revision:pageState.revision,action};
+      };
+      const sendMessageWrite=(ctx,value)=>{
+        let cloned;
+        try{cloned=clonePlainJson(value)}catch(err){return Promise.reject(err)}
+        if(!pageState||pageState.revision!==ctx.revision)return Promise.reject(new Error('消息页版本已变化，请重新读取后再写。'));
+        const active=activeFrozenTarget();
+        if(!active||String(active.turn.id)!==String(ctx.turnId)||ctx.slot!==pageState.slot)return Promise.reject(new Error('消息页已切换或失效，写入已取消。'));
+        return askParent({type:'pi-tavern-page-write',turnId:ctx.turnId,slot:ctx.slot,baseRevision:ctx.revision,action:ctx.action,value:structuredClone(cloned)}).then(res=>{
+          const current=activeFrozenTarget();
+          if(!res||res.ok!==true||!Number.isFinite(Number(res.revision)))throw new Error('消息页写入未获宿主确认。');
+          if(!pageState||pageState.revision!==ctx.revision||!current||String(current.turn.id)!==String(ctx.turnId)||ctx.slot!==pageState.slot)throw new Error('消息页已切换，迟到的写入结果已丢弃。');
+          pageState.revision=Number(res.revision);
+          pageState.origin='stored';
+          pageState.value=structuredClone(cloned);
+          const payload={turnId:ctx.turnId,slot:ctx.slot,revision:pageState.revision,operationId:res.operationId,action:ctx.action};
+          for(const fn of [...(listeners.get('message_state_committed')||[])]){try{fn(payload)}catch(err){console.error(err)}}
+          return pageValueCopy();
+        });
+      };
       window.getVariables=option=>resolveVarScope(option)==='message'?snapshotVarsForMessage(option):structuredClone(window.__ptVars||{});
       // postVarsJson is a complete historical chat snapshot, not TH per-message
       // overrides. Merging it would resurrect deleted fields and mask live edits.
       window.getAllVariables=option=>window.getVariables(option);
       window.getVariable=(k,o)=>window.getvar(k,o);
       window.replaceVariables=(next,option)=>{
+        if(pageState&&resolveVarScope(option)==='message')return new Promise((resolve,reject)=>{
+          let ctx;
+          try{ctx=captureMessageWriteContext(option,'replace')}catch(err){reject(err);return}
+          sendMessageWrite(ctx,next).then(resolve,reject);
+        });
         rejectMessageWrite(option);
         if(next&&typeof next==='object'){window.__ptVars=panelVars(structuredClone(next))}
         return askParent({type:'pi-tavern-vars',vars:window.__ptVars}).then(()=>window.__ptVars);
@@ -279,6 +404,14 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
       window.deleteVariable=(key,option)=>{rejectMessageWrite(option);const target=window.__ptVars.stat_data||window.__ptVars;if(target&&typeof key==='string'){const parts=key.replace(/^stat_data\\./,'').split('.').filter(Boolean);let c=target;for(let i=0;i<parts.length-1;i++){if(c==null||typeof c!=='object')return window.__ptVars;c=c[parts[i]]}if(c&&parts.length)delete c[parts[parts.length-1]];askParent({type:'pi-tavern-vars',vars:window.__ptVars})}return window.__ptVars};
       window.registerVariableSchema=()=>true;
       window.updateVariablesWith=(fn,option)=>{
+        if(pageState&&resolveVarScope(option)==='message')return new Promise((resolve,reject)=>{
+          let ctx,next;
+          try{
+            ctx=captureMessageWriteContext(option,'replace');
+            next=fn(pageValueCopy());
+          }catch(err){reject(err);return}
+          Promise.resolve(next).then(v=>sendMessageWrite(ctx,v)).then(resolve,reject);
+        });
         rejectMessageWrite(option);
         let next;
         try{next=fn(structuredClone(window.__ptVars||{}))}catch(e){return Promise.reject(e)}
@@ -304,7 +437,7 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
           let swipes=Array.isArray(st.swipes)?st.swipes.map(sc=>String(sc?.content??'')):[];
           if(!swipes.length)swipes=[t.content||''];
           const swipeId=messageSwipeIndex(st,swipes);
-          const swipesData=swipes.map((_,j)=>swipeVars(st,swipeId,j));
+          const swipesData=swipes.map((_,j)=>isFrozenPage(t,j)?pageValueCopy():swipeVars(st,swipeId,j));
           const base={message_id:i,id:t.id,name:t.role==='user'?window.__ptMeta.user:window.__ptMeta.char,role:t.role,is_user:t.role==='user',is_hidden:false,swipe_id:swipeId,swipes,swipes_data:swipesData,variables:structuredClone(swipesData)};
           if(includeSwipes)return base;
           return Object.assign(base,{message:t.content||'',data:structuredClone(swipesData[swipeId]||{})});
@@ -356,6 +489,11 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
           return structuredClone(window.__ptVars||{stat_data:{}});
         },
         replaceMvuData:(nextData,option)=>{
+          if(pageState&&resolveVarScope(option)==='message')return new Promise((resolve,reject)=>{
+            let ctx;
+            try{ctx=captureMessageWriteContext(option,'replace')}catch(err){reject(err);return}
+            sendMessageWrite(ctx,nextData).then(resolve,reject);
+          });
           rejectMessageWrite(option);
           if(nextData&&typeof nextData==='object')window.__ptVars=panelVars(structuredClone(nextData));
           return askParent({type:'pi-tavern-vars',vars:window.__ptVars}).then(()=>window.__ptVars);
