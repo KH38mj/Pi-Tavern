@@ -40,6 +40,7 @@ import {
     let starting = true;
     let active = null, detail = null, worldbookEntries = [], greetings = [], turns = [], greeting = 0;
     let prevVars = {}, currVars = {}, rules = [], settings = null;
+    const pendingReceipts = new Map();
     let generation = 0, activeGeneration = -1, sending = false, abortCtrl = null, inline = false, inlineFrame = null;
     let canvasItems = [], activeCanvasIdx = 0, inlineLiveFrames = new Map(), canvasItemByKey = new Map();
     let activeStreamRow = null;
@@ -1863,8 +1864,9 @@ import {
       }
       const btnSend = $('btnSend');
       $('composerInput').disabled = starting && !active;
-      btnSend.disabled = !active;
-      btnSend.textContent = sending ? '■ 停止' : '↑ 发送';
+      const checking = awaitingReceipt(active?.id);
+      btnSend.disabled = !active || checking;
+      btnSend.textContent = checking ? '核对中…' : sending ? '■ 停止' : '↑ 发送';
       uiHost.sync(active?.id, sending);
     }
     function cancelSendForNavigation() {
@@ -2790,6 +2792,21 @@ import {
       else { canvas(); shell.classList.add('right-collapsed'); }
       bottom();
       $('cacheStatusBadge').textContent = active.ephemeral ? '临时无痕 · 已就绪' : '已就绪';
+      // Navigation stops the old reader, not the send's unresolved receipt.
+      const pending = pendingReceipts.get(id);
+      if (awaitingReceipt(id)) run(async () => {
+        const current = () => generation === token && active?.id === id && pendingReceipts.get(id) === pending;
+        if (!current()) return;
+        reportStatus('正在核对上次发送…');
+        const row = await readInterruptedRun(id, pending.runId, current);
+        if (!current() || !row) return;
+        await refreshReceiptHistory(id, current);
+        if (!current()) return;
+        pendingReceipts.delete(id);
+        reportStatus(receiptStatus(row));
+        chrome();
+        loadUsage();
+      });
     }
     async function create(cardId, index = 0, ephemeral = false) {
       const token = ++generation;
@@ -3394,32 +3411,51 @@ import {
       refreshActiveTurnRegexRendering();
       $('settingsStatusText').textContent = `已导入并应用预设：${settings.activePresetName}`;
     }
-    // Probe only the last observed run. A local budget replan may start another
-    // transaction. Never re-submit the command or replay tool/iframe callbacks.
-    async function readInterruptedRun(sessionId, runId, signal, current) {
-      let after = 0;
-      for (const delay of [0, 150, 400, 900, 1600]) {
+    function awaitingReceipt(id) {
+      const entry = pendingReceipts.get(id);
+      return !!entry && (!abortCtrl || entry.owner !== abortCtrl);
+    }
+    function receiptStatus(row) {
+      const counts = row.batches ? ` · 归档已占额 ${row.batches} 次，已保存 ${row.archived || 0} 批` : '';
+      return (row.status === 'committed' ? '连接中断，已补读提交结果' : '连接中断，剧情未提交，未重发') + counts;
+    }
+    async function refreshReceiptHistory(id, current) {
+      const data = await api(`sessions/detail?id=${encodeURIComponent(id)}`).catch(() => null);
+      if (!current() || !data?.turns) return;
+      active = data.session;
+      turns = data.turns;
+      sessionChapters = data.chapters || [];
+      try { currVars = objectJSON(active.varsJson); } catch {}
+      resetMessageWindow({stickToBottom:messageVirtual.stickToBottom});
+      diff(); syncCanvasVars(); loadVarsLedger(); loadLongTermMemories();
+    }
+    // GET-only. A slow response or an outage is never evidence of rollback.
+    async function readInterruptedRun(sessionId, runId, current) {
+      let after = 0, delay = 0;
+      while (current()) {
         if (delay) await new Promise(resolve => setTimeout(resolve, delay));
-        if (signal.aborted || !current()) break;
+        if (!current()) break;
+        delay = Math.min(5000, delay ? 2 * delay : 150);
         const query = new URLSearchParams({sessionId, runId, after});
         const timeout = new AbortController();
-        const cancel = () => timeout.abort();
-        const timer = setTimeout(cancel, 1200);
-        signal.addEventListener('abort', cancel, {once:true});
+        const timer = setTimeout(() => timeout.abort(), 4000);
         try {
           const res = await fetch(`/api/turn/transactions?${query}`, {cache:'no-store', signal:timeout.signal});
           if (!res.ok) continue;
           const row = (await res.json()).transactions?.[0];
-          if (row?.runId !== runId || !Number.isSafeInteger(row.seq) || row.seq <= after) continue;
-          after = row.seq;
+          if (!current() || row?.runId !== runId || !Number.isSafeInteger(row.seq) || row.seq <= after) continue;
           if (row.status === 'revoked' || (row.status === 'committed' && row.turnId > 0)) return row;
-        } catch { /* Transient outage: bounded, GET-only retry. */ }
-        finally { clearTimeout(timer); signal.removeEventListener('abort', cancel); }
+          if (row.status !== 'staging') continue;
+          after = row.seq;
+          if (row.batches) reportStatus(`正在核对归档：已占额 ${row.batches} 次，已保存 ${row.archived || 0} 批`);
+        } catch { /* Back off while the service is unavailable. */ }
+        finally { clearTimeout(timer); }
       }
       return null;
     }
 
     async function send(content, fromComposer = false, regenerate = false, triggerExisting = false, trustedSubmit = false) {
+      if (awaitingReceipt(active?.id)) return;
       if (sending) {
         if (!triggerExisting) abortCtrl?.abort();
         return;
@@ -3541,8 +3577,10 @@ import {
             try { ev = JSON.parse(raw); } catch { continue; }
             if (!current()) return;
 
+            if (ev.type === 'done' || ev.type === 'error') pendingReceipts.delete(id);
             if (ev.type === 'run_started') {
               runId = typeof ev.runId === 'string' ? ev.runId : '';
+              if (runId) pendingReceipts.set(id, {runId, owner:controller});
             } else if (ev.type === 'user_turn' && ev.turn) {
               const pendingIdx = turns.findIndex(t => t.__pending);
               if (pendingIdx >= 0) {
@@ -3684,11 +3722,13 @@ import {
         if (current() && !completed) throw new Error('生成连接提前结束');
       } catch (err) {
         if (!current()) return;
-        if (!completed && !terminalError && runId && !controller.signal.aborted) {
+        if (!completed && !terminalError && runId) {
+          pendingReceipts.set(id, {runId, owner:null});
+          chrome();
           reportStatus('连接中断，正在核对存档…');
-          interrupted = await readInterruptedRun(id, runId, controller.signal, current);
+          interrupted = await readInterruptedRun(id, runId, current);
           if (!current()) return;
-          if (!controller.signal.aborted && !interrupted) reportStatus('连接中断，提交状态待核对，未重发');
+          pendingReceipts.delete(id);
         }
         if (controller.signal.aborted || err.name === 'AbortError') {
           $('cacheStatusBadge').textContent = '已手动停止';
@@ -3721,12 +3761,12 @@ import {
           if (Array.isArray(refreshed?.chapters)) sessionChapters = refreshed.chapters;
           if (interrupted?.status === 'committed') {
             const visible = refreshed?.turns?.some(t => t.id === interrupted.turnId && t.role === 'assistant');
-            reportStatus(visible ? '连接中断，已补读提交结果' : '已提交，当前楼层待核对');
+            reportStatus(visible ? receiptStatus(interrupted) : '已提交，当前楼层待核对');
             publish('chat.committed');
             loadVarsLedger();
             loadLongTermMemories();
           } else {
-            if (interrupted?.status === 'revoked') reportStatus('连接中断，剧情未提交，未重发');
+            if (interrupted?.status === 'revoked') reportStatus(receiptStatus(interrupted));
             publish('chat.aborted');
           }
           if (refreshed?.session) {
@@ -3734,7 +3774,7 @@ import {
             try { currVars = objectJSON(active.varsJson); } catch {}
             diff();
           }
-          if (interrupted?.status !== 'committed' && optimisticTurn && fromComposer && !$('composerInput').value && !turns.some(t => t.role === 'user' && !existingTurnIds.has(t.id) && t.content === text)) {
+          if (interrupted?.status !== 'committed' && !interrupted?.batches && refreshed?.turns && optimisticTurn && fromComposer && !$('composerInput').value && !turns.some(t => t.role === 'user' && !existingTurnIds.has(t.id) && t.content === text)) {
             $('composerInput').value = text;
             pendingImages = [...attachedImages, ...pendingImages];
             renderPendingImages();

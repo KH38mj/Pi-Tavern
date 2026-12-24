@@ -11,13 +11,13 @@ composer = runpy.run_path(str(Path(__file__).with_name('test-catchup-live.py')))
 mh = activity['MH']
 
 # Pass the actual service stream to the UI, except for the final business frame.
-# First status read also fails: recovery must retry only that GET.
+# The first five status reads fail: recovery must retry only that GET.
 CUT = r"""
 window.probe={sends:0,reads:0,drops:0};
 const original=window.fetch.bind(window);
 window.fetch=async (path,options)=>{
   if(String(path).startsWith('/api/turn/transactions?')){
-    if(++probe.reads===1)throw new TypeError('temporary outage');
+    if(++probe.reads<=5)throw new TypeError('temporary outage');
   }
   const response=await original(path,options);
   if(path!=='/api/chat/stream')return response;
@@ -51,6 +51,10 @@ def run(args):
                 server.expected=marker
                 server.reset_count()
                 composer['send_from_composer'](b,marker)
+                if i==1:
+                    b.until('probe.reads>=5','outage beyond original retry window',10)
+                    assert b.js("btnSend.disabled && !composerInput.value"), 'unknown outcome unlocked resend'
+                    b.js("composerInput.value='DO_NOT_SEND';composerForm.requestSubmit();true")
                 b.until(f"probe.drops==={i} && cacheStatusBadge.textContent.includes('{label}')",'recover '+marker,15)
                 assert b.js('probe.sends')==i and b.js('probe.reads')>=i+1
                 assert server.count()==2, 'unexpected provider replay'
