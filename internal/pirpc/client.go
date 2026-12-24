@@ -642,7 +642,7 @@ func (c *Client) startBridgeHTTP() error {
 		st.mu.Lock()
 		st.estimates = append(st.estimates, est)
 		if singleBatch {
-			badMeter := v.Reply <= 0 || v.Tools || (maxOutSet && (maxOut <= 0 || v.Reply != maxOut))
+			badMeter := v.Reply <= 0 || v.Tools || !maxOutSet || maxOut <= 0 || v.Reply != maxOut
 			if st.singleBatchConsumed || badMeter || est.Input > active.SingleBatchInput {
 				st.overBudget = true
 			}
@@ -898,6 +898,16 @@ func (c *Client) resolveSource() (PiSource, error) {
 	policy := c.sourcePolicy
 	c.policyMu.RUnlock()
 	return ResolvePiSourceWithPolicy(policy)
+}
+
+// SupportsSingleBatch checks the actual source, including environment overrides.
+// Only the isolated runtime lets the host enforce output and retry caps.
+func (c *Client) SupportsSingleBatch() bool {
+	if c == nil {
+		return false
+	}
+	src, err := c.resolveSource()
+	return err == nil && src.Isolated
 }
 
 // SetSourcePolicy switches the explicit runtime source. If the policy changes
@@ -2016,6 +2026,9 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 	c.runMu.Lock()
 	defer c.runMu.Unlock()
 
+	if req.SingleBatchInput > 0 && (!c.SupportsSingleBatch() || req.ProviderParams == nil || req.ProviderParams.MaxTokens == nil || *req.ProviderParams.MaxTokens <= 0) {
+		return TurnResult{}, errors.New("单批归档需要随包 Pi 与明确的输出上限")
+	}
 	// 1. Reset Pi ephemeral transcript so history comes strictly from TurnContext
 	if nsResp, err := c.sendCmd(ctx, map[string]any{"type": "new_session"}); err != nil {
 		return TurnResult{}, err
@@ -2037,6 +2050,9 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 	src, err := c.resolveSource()
 	if err != nil {
 		return TurnResult{}, err
+	}
+	if req.SingleBatchInput > 0 && !src.Isolated {
+		return TurnResult{}, errors.New("单批归档运行源已变更")
 	}
 	if src.Isolated {
 		for _, command := range []string{"set_auto_compaction", "set_auto_retry"} {

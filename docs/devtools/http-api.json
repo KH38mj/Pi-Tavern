@@ -1927,7 +1927,7 @@
           "in": "body",
           "type": "string",
           "required": true,
-          "description": "目标会话 id；仅启用整理、已知上下文窗口、存在默认模型且摘要模型为空或与默认模型相同、且为正式非 scratch 局可授权"
+          "description": "目标会话 id；仅启用整理、已知上下文窗口、存在默认模型且摘要模型为空或与默认模型相同、且为正式非 scratch 局可授权（限直连或随包 Pi，外部 Pi 不可授权）"
         },
         {
           "name": "scope",

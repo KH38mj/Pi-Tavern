@@ -40,6 +40,9 @@ func (e *Engine) CatchupScope(ctx context.Context, sid string) (store.AppSetting
 	}
 	proto := "chat"
 	if e.UsePiRPC(cfg) {
+		if !e.PiClient().SupportsSingleBatch() {
+			return cfg, "", ""
+		}
 		proto = "pi"
 	} else if strings.EqualFold(cfg.ProviderType, "gemini") {
 		proto = "gemini"

@@ -87,6 +87,7 @@ func TestSingleBatchBudgetRejectsOverCapToolsMissingOrMismatchedMetering(t *test
 		reply     int
 		tools     bool
 	}{
+		{"no-authorized-output", 1000, nil, 900, 200, false},
 		{"over-input-cap", 300, intPtr(200), 3000, 200, false},
 		{"tools-enabled", 1000, intPtr(200), 900, 200, true},
 		{"missing-reply", 1000, intPtr(200), 900, 0, false},
