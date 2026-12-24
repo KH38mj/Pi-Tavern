@@ -25,7 +25,27 @@ type pageLeaseBook struct {
 	lease        *pageGrant
 	frame        *pageFrame
 	retiredFrame string
-	revokedGrant string
+
+	revocationSeq int64
+	revocations   []pageRevocation
+}
+
+const pageRevocationLogLimit = 128
+
+// pageRevocation is the only recorded shape of a retirement: no session,
+// frame, grant identifier, credential or message content.
+type pageRevocation struct {
+	Sequence   int64  `json:"sequence"`
+	GrantEpoch int64  `json:"grantEpoch"`
+	RevokedAt  int64  `json:"revokedAt"`
+	Reason     string `json:"reason"`
+}
+
+var pageRetireReasons = map[string]struct{}{
+	"explicit":       {},
+	"replaced":       {},
+	"expired":        {},
+	"source_changed": {},
 }
 
 type pageGrant struct {
@@ -81,6 +101,45 @@ func validPageLeaseID(id string) bool {
 	return true
 }
 
+// retireLocked clears the active lease and frame and appends one bounded,
+// sanitized record when something was retired. Callers must hold b.mu.
+func (b *pageLeaseBook) retireLocked(reason string) {
+	if b.lease == nil && b.frame == nil {
+		return
+	}
+	epoch := b.grantEpoch
+	if b.lease != nil {
+		epoch = b.lease.epoch
+	}
+	b.grantEpoch++
+	b.frameEpoch++
+	b.lease = nil
+	b.frame = nil
+	b.retiredFrame = ""
+	if _, ok := pageRetireReasons[reason]; !ok {
+		return
+	}
+	b.revocationSeq++
+	b.revocations = append(b.revocations, pageRevocation{
+		Sequence:   b.revocationSeq,
+		GrantEpoch: epoch,
+		RevokedAt:  time.Now().UnixMilli(),
+		Reason:     reason,
+	})
+	if len(b.revocations) > pageRevocationLogLimit {
+		b.revocations = append([]pageRevocation(nil), b.revocations[1:]...)
+	}
+}
+
+// revocationLog returns a copy of the bounded retirement log for package tests.
+func (b *pageLeaseBook) revocationLog() []pageRevocation {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]pageRevocation, len(b.revocations))
+	copy(out, b.revocations)
+	return out
+}
+
 // grant installs the single active authorization for the local main window,
 // replacing any prior grant and invalidating its frame. The operator check and
 // recognized card script-host source set are enforced by the trusted caller.
@@ -98,6 +157,9 @@ func (b *pageLeaseBook) grant(sid, sourceVersion string, until time.Time) (strin
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.lease != nil || b.frame != nil {
+		b.retireLocked("replaced")
+	}
 	b.grantEpoch++
 	b.frameEpoch++
 	b.lease = &pageGrant{id: id, sessionID: sid, sourceVersion: sourceVersion, expiresAt: expiresAt, epoch: b.grantEpoch}
@@ -116,6 +178,7 @@ func (b *pageLeaseBook) bind(grantID, sourceVersion string, p store.MessagePage)
 		return "", store.ErrMessageDenied
 	}
 	if time.Now().UnixMilli() >= g.expiresAt {
+		b.retireLocked("expired")
 		return "", store.ErrMessageDenied
 	}
 	if p.SessionID != g.sessionID {
@@ -154,12 +217,7 @@ func (b *pageLeaseBook) revoke(grantID string) error {
 	if b.lease == nil || grantID == "" || grantID != b.lease.id {
 		return store.ErrMessageDenied
 	}
-	b.revokedGrant = grantID
-	b.grantEpoch++
-	b.frameEpoch++
-	b.lease = nil
-	b.frame = nil
-	b.retiredFrame = ""
+	b.retireLocked("explicit")
 	return nil
 }
 
@@ -188,6 +246,7 @@ func (b *pageLeaseBook) write(frameHandle, sourceVersion string, m store.Message
 	}
 	now := time.Now().UnixMilli()
 	if g.expiresAt <= 0 || g.expiresAt <= now {
+		b.retireLocked("expired")
 		return zero, store.ErrMessageDenied
 	}
 	if sourceVersion == "" || sourceVersion != g.sourceVersion || f.sourceVersion != g.sourceVersion {
