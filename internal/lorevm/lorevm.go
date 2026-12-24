@@ -150,6 +150,7 @@ type EvalContext struct {
 	UserName        string
 	CharName        string
 	ChatID          string
+	MessagePage     func(index int) (map[string]any, bool)
 	Injected        []InjectedPrompt
 	VarsChanged     bool
 	wiCallDepth     int
@@ -651,6 +652,28 @@ func (ec *EvalContext) Eval(content string) string {
 	_ = ctxObj.Set("__hostMarkVarsDirty", func() {
 		ec.VarsChanged = true
 	})
+	_ = ctxObj.Set("__hostHasMessagePage", ec.MessagePage != nil)
+	if ec.MessagePage != nil {
+		messagePage := ec.MessagePage
+		_ = ctxObj.Set("__hostReadMessagePage", func(index int) string {
+			page, ok := messagePage(index)
+			if !ok {
+				return ""
+			}
+			cloned := deepCloneMap(page)
+			if cloned == nil {
+				if page != nil {
+					return ""
+				}
+				cloned = make(map[string]any)
+			}
+			b, err := json.Marshal(cloned)
+			if err != nil {
+				return ""
+			}
+			return string(b)
+		})
+	}
 
 	msgsBytes, _ := json.Marshal(ec.Messages)
 	_ = vm.Set("__turnCtx", ctxObj)
@@ -717,14 +740,82 @@ func (ec *EvalContext) Eval(content string) string {
 				}
 			}
 
+			const hasMessagePage = c.__hostHasMessagePage === true;
+			function explicitMessageRead(opts) {
+				if (!hasMessagePage || opts === undefined || opts === null) return false;
+				if (typeof opts === 'string') return isMessageScope(normalizeScope(opts));
+				if (typeof opts !== 'object') return false;
+				for (const key of ['scope', 'type']) {
+					if (!(key in opts)) continue;
+					const v = opts[key];
+					if (v === undefined || v === null || v === '') continue;
+					if (isMessageScope(normalizeScope(v))) return true;
+				}
+				for (const key of ['message_id', 'messageId', 'turn_id', 'turnId', 'swipe_id', 'swipeId', 'swipe_index', 'swipeIndex', 'candidate_id', 'candidateId']) {
+					if (opts[key] !== undefined && opts[key] !== null) return true;
+				}
+				return false;
+			}
+			function resolveMessageIndex(opts) {
+				const total = chatMsgs.length;
+				if (total <= 0) return -1;
+				const obj = (opts && typeof opts === 'object') ? opts : {};
+				for (const key of ['turn_id', 'turnId', 'swipe_id', 'swipeId', 'swipe_index', 'swipeIndex', 'candidate_id', 'candidateId']) {
+					if (obj[key] !== undefined && obj[key] !== null) return -1;
+				}
+				let raw;
+				if (obj.message_id !== undefined && obj.message_id !== null) raw = obj.message_id;
+				else if (obj.messageId !== undefined && obj.messageId !== null) raw = obj.messageId;
+				if (raw === undefined || raw === null || raw === 'latest') {
+					for (let i = total - 1; i >= 0; i--) {
+						if (normalizeScope(chatMsgs[i] && chatMsgs[i].role) !== 'system') return i;
+					}
+					return -1;
+				}
+				let numeric = raw;
+				if (typeof raw === 'string') {
+					const trimmed = raw.trim();
+					if (!/^-?\d+$/.test(trimmed)) return -1;
+					numeric = Number(trimmed);
+				}
+				if (typeof numeric !== 'number' || !isFinite(numeric) || Math.floor(numeric) !== numeric) return -1;
+				const index = numeric < 0 ? total + numeric : numeric;
+				return index >= 0 && index < total ? index : -1;
+			}
+			function readMessagePage(opts) {
+				const index = resolveMessageIndex(opts);
+				if (index < 0) return undefined;
+				let raw;
+				try { raw = c.__hostReadMessagePage(index); } catch (e) { return undefined; }
+				if (!raw) return undefined;
+				try {
+					const parsed = JSON.parse(raw);
+					if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+				} catch (e) {}
+				return undefined;
+			}
+			function getFromMessagePage(page, path) {
+				if (!path) return page;
+				let val = _.get(page, path);
+				if (val === undefined && page && page.stat_data && String(path).indexOf('stat_data') !== 0) {
+					val = _.get(page.stat_data, path);
+				}
+				return val;
+			}
 			c.getvar = function(path, opts) {
+				const def = (opts && typeof opts === 'object' && 'defaults' in opts) ? opts.defaults : undefined;
+				if (explicitMessageRead(opts)) {
+					const page = readMessagePage(opts);
+					if (page === undefined) return def;
+					const val = getFromMessagePage(page, path);
+					return val === undefined ? def : val;
+				}
 				if (!path) return c.variables;
 				const root = resolveScopeRoot(opts);
 				let val = _.get(root, path);
 				if (val === undefined && root === c.variables && c.variables.stat_data && String(path).indexOf('stat_data') !== 0) {
 					val = _.get(c.variables.stat_data, path);
 				}
-				const def = (opts && typeof opts === 'object' && 'defaults' in opts) ? opts.defaults : undefined;
 				return val === undefined ? def : val;
 			};
 			c.setvar = function(path, val, opts) {
@@ -787,17 +878,31 @@ func (ec *EvalContext) Eval(content string) string {
 			// ST-Prompt-Template standard variable aliases
 			c.getLocalVar = function(p, d) { return c.getvar(p, { scope: 'local', defaults: d }); };
 			c.setLocalVar = function(p, v) { return c.setvar(p, v, { scope: 'local' }); };
-			c.getMessageVar = function(p, d) {
-				let res = c.getvar(p, { scope: 'message', defaults: undefined });
-				if (res === undefined && (p === 'stat_data' || !p)) {
-					res = c.variables.stat_data !== undefined ? c.variables.stat_data : c.variables;
+			c.getMessageVar = function(p, d, opts) {
+				let res;
+				if (hasMessagePage) {
+					let readOpts = { scope: 'message' };
+					if (opts && typeof opts === 'object') readOpts = Object.assign({}, opts, { scope: 'message', type: undefined });
+					const page = readMessagePage(readOpts);
+					if (page !== undefined) res = getFromMessagePage(page, p);
+				} else {
+					res = c.getvar(p, { scope: 'message', defaults: undefined });
+					if (res === undefined && (p === 'stat_data' || !p)) {
+						res = c.variables.stat_data !== undefined ? c.variables.stat_data : c.variables;
+					}
 				}
 				return res === undefined ? d : res;
 			};
 			c.setMessageVar = function(p, v) { return c.setvar(p, v, { scope: 'message' }); };
 			c.getGlobalVar = function(p, d) { return c.getvar(p, { scope: 'global', defaults: d }); };
 			c.setGlobalVar = function(p, v) { return c.setvar(p, v, { scope: 'global' }); };
-			c.getVariables = function() { return c.variables; };
+			c.getVariables = function(opts) {
+				if (explicitMessageRead(opts)) {
+					const page = readMessagePage(opts);
+					return page === undefined ? {} : page;
+				}
+				return c.variables;
+			};
 
 			// Worldbook cross-entry functions
 			c.getwi = function(a, b) {
