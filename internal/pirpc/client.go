@@ -22,6 +22,7 @@ import (
 
 	"github.com/pi-tavern/pi-tavern/internal/contextbudget"
 	"github.com/pi-tavern/pi-tavern/internal/meter"
+	"github.com/pi-tavern/pi-tavern/internal/toolcontract"
 )
 
 // HistoryMsg matches Pi's AgentMessage wire format for user/assistant history injection.
@@ -194,9 +195,10 @@ type TurnContext struct {
 	HasRecall         bool            `json:"hasRecall"`
 	HasPresetTools    bool            `json:"hasPresetTools"`
 	ProviderParams    *ProviderParams `json:"providerParams,omitempty"`
-	SingleBatchInput  int             `json:"singleBatchInput,omitempty"`
-	StrictView        bool            `json:"strictView,omitempty"`
-	ViewID            string          `json:"viewId,omitempty"`
+	SingleBatchInput   int      `json:"singleBatchInput,omitempty"`
+	StrictView         bool     `json:"strictView,omitempty"`
+	ViewID             string   `json:"viewId,omitempty"`
+	StrictAllowedTools []string `json:"strictAllowedTools,omitempty"`
 }
 
 type ToolHandlers struct {
@@ -263,6 +265,9 @@ type StreamCallbacks struct {
 	OnThinkingDelta func(delta string)
 	OnToolStart     func(callID, name string, args map[string]any)
 	OnToolEnd       func(callID, name, resultText string, isErr bool)
+	// OnBeforeRequest runs before Pi dispatches a provider request in strict
+	// view so the host can re-verify the world anchor mid-turn.
+	OnBeforeRequest func() error
 	// OnBeforeTool runs after the bridge's existing resource approval checks
 	// pass and before Pi executes any tool. It is invoked without holding client
 	// mutexes. Returning an error blocks execution with a sanitized reason;
@@ -351,10 +356,11 @@ type TurnRequest struct {
 	HasRecall        bool
 	HasPresetTools   bool
 	ProviderParams   *ProviderParams
-	SingleBatchInput int
-	StrictView       bool   `json:"strictView,omitempty"`
-	ViewID           string `json:"viewId,omitempty"`
-	ResourceApproval *ResourceApproval
+	SingleBatchInput   int
+	StrictView         bool     `json:"strictView,omitempty"`
+	ViewID             string   `json:"viewId,omitempty"`
+	StrictAllowedTools []string `json:"strictAllowedTools,omitempty"`
+	ResourceApproval   *ResourceApproval
 	Handlers         ToolHandlers
 	Callbacks        StreamCallbacks
 }
@@ -681,12 +687,38 @@ func (c *Client) startBridgeHTTP() error {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]bool{"allow": allow})
 	}))
+	// Strict-view anchor re-verification before every provider request.
+	mux.HandleFunc("/strict-verify", authWrap(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ViewID string `json:"viewId"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		c.turnMu.RLock()
+		active := c.activeTurn.Active
+		strictView := c.activeTurn.StrictView
+		activeViewID := strings.TrimSpace(c.activeTurn.ViewID)
+		beforeReq := c.streamCB.OnBeforeRequest
+		c.turnMu.RUnlock()
+		if !active || !strictView || activeViewID == "" || strings.TrimSpace(body.ViewID) != activeViewID {
+			_ = json.NewEncoder(w).Encode(map[string]any{"allow": false, "reason": "严格视角标识无效或已过期"})
+			return
+		}
+		if beforeReq != nil {
+			if err := beforeReq(); err != nil {
+				_ = json.NewEncoder(w).Encode(map[string]any{"allow": false, "reason": err.Error()})
+				return
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"allow": true})
+	}))
+
 	// Pre-execution approval gate for every Pi tool call (native MCP, skills,
 	// host tools and proxy tools). Revocation is sticky for the turn snapshot.
 	mux.HandleFunc("/tool/approval", authWrap(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			ToolName   string          `json:"toolName"`
 			ToolCallID string          `json:"toolCallId"`
+			ViewID     string          `json:"viewId"`
 			Input      json.RawMessage `json:"input"`
 		}
 		decodeErr := json.NewDecoder(r.Body).Decode(&body)
@@ -695,13 +727,40 @@ func (c *Client) startBridgeHTTP() error {
 		active := c.activeTurn.Active
 		singleBatch := c.activeTurn.SingleBatchInput > 0
 		strictView := c.activeTurn.StrictView
+		activeViewID := strings.TrimSpace(c.activeTurn.ViewID)
+		strictAllowed := append([]string(nil), c.activeTurn.StrictAllowedTools...)
 		beforeTool := c.streamCB.OnBeforeTool
 		c.turnMu.RUnlock()
 		allowed := true
 		reason := ""
 		if strictView {
-			allowed = false
-			reason = "严格视角模式禁用所有工具"
+			if activeViewID == "" || (strings.TrimSpace(body.ViewID) != "" && strings.TrimSpace(body.ViewID) != activeViewID) {
+				allowed = false
+				reason = "严格视角标识无效或已过期"
+			} else if len(strictAllowed) == 0 {
+				allowed = false
+				reason = "严格视角模式禁用所有工具"
+			} else {
+				inAllowlist := false
+				for _, name := range strictAllowed {
+					if name == body.ToolName {
+						inAllowlist = true
+						break
+					}
+				}
+				if !inAllowlist || !toolcontract.IsStrictViewEligible(body.ToolName) {
+					allowed = false
+					reason = "严格视角仅允许白名单只读检索工具"
+				} else if body.ToolName == toolcontract.ToolMemoryStore {
+					var memInput struct {
+						Action string `json:"action"`
+					}
+					if decodeErr != nil || json.Unmarshal(body.Input, &memInput) != nil || !strings.EqualFold(strings.TrimSpace(memInput.Action), "search") {
+						allowed = false
+						reason = "严格视角仅允许 memory_store 的只读 search 操作"
+					}
+				}
+			}
 		} else if singleBatch {
 			allowed = false
 			reason = "单批请求不允许工具调用"
@@ -855,8 +914,13 @@ func (c *Client) startBridgeHTTP() error {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		c.turnMu.RLock()
+		strictView := c.activeTurn.StrictView
 		fn, fnCall := c.activeTools.OnMemoryStore, c.activeTools.OnMemoryStoreCall
 		c.turnMu.RUnlock()
+		if strictView && !strings.EqualFold(strings.TrimSpace(body.Action), "search") {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: 严格视角仅允许 memory_store 的只读 search 操作", "isError": true})
+			return
+		}
 		if fn == nil && fnCall == nil {
 			_ = json.NewEncoder(w).Encode(map[string]any{"result": "长期记忆工具未绑定"})
 			return
@@ -2113,7 +2177,29 @@ func buildActiveTurn(req TurnRequest, isolated bool, providerParams *ProviderPar
 		tc.StrictView = true
 		tc.ViewID = req.ViewID
 		approval = nil
-		tools = ToolHandlers{}
+		allowedSet := make(map[string]bool, len(req.StrictAllowedTools))
+		var allowed []string
+		for _, name := range req.StrictAllowedTools {
+			if toolcontract.IsStrictViewEligible(name) && !allowedSet[name] {
+				allowedSet[name] = true
+				allowed = append(allowed, name)
+			}
+		}
+		tc.StrictAllowedTools = allowed
+		filtered := ToolHandlers{}
+		if allowedSet[toolcontract.ToolCardLore] {
+			filtered.OnCardLore = req.Handlers.OnCardLore
+			filtered.OnCardLoreCall = req.Handlers.OnCardLoreCall
+		}
+		if allowedSet[toolcontract.ToolRecallHistory] {
+			filtered.OnRecallHistory = req.Handlers.OnRecallHistory
+			filtered.OnRecallHistoryCall = req.Handlers.OnRecallHistoryCall
+		}
+		if allowedSet[toolcontract.ToolMemoryStore] {
+			filtered.OnMemoryStore = req.Handlers.OnMemoryStore
+			filtered.OnMemoryStoreCall = req.Handlers.OnMemoryStoreCall
+		}
+		tools = filtered
 	}
 	return tc, approval, tools
 }

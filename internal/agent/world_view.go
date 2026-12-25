@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/pi-tavern/pi-tavern/internal/store"
+	"github.com/pi-tavern/pi-tavern/internal/toolcontract"
 	"github.com/pi-tavern/pi-tavern/internal/world"
 )
 
@@ -35,9 +36,11 @@ func turnViewFromContext(ctx context.Context) TurnView {
 
 // strictTurnView is the trusted host snapshot verified again before any send.
 type strictTurnView struct {
-	viewID string
-	anchor store.WorldAnchor
-	block  string
+	viewID    string
+	anchor    store.WorldAnchor
+	present   []string
+	knowledge world.Knowledge
+	block     string
 }
 
 type strictTurnViewKey struct{}
@@ -71,9 +74,11 @@ func prepareStrictTurnView(ctx context.Context, st *store.Store, sessionID strin
 		return nil, fmt.Errorf("严格视角读取知情范围失败: %w", err)
 	}
 	return &strictTurnView{
-		viewID: viewID,
-		anchor: anchor,
-		block:  formatWorldViewBlock(viewID, worldView, knowledge),
+		viewID:    viewID,
+		anchor:    anchor,
+		present:   append([]string(nil), view.Present...),
+		knowledge: knowledge,
+		block:     formatWorldViewBlock(viewID, worldView, knowledge),
 	}, nil
 }
 
@@ -95,7 +100,7 @@ func (v *strictTurnView) verify(ctx context.Context, st *store.Store, sessionID 
 // strictViewSystemPrompt is the only host instruction for a strict turn.
 // Card lore, presets, history and regex scripts never enter it.
 const strictViewSystemPrompt = "[PI_TAVERN_STRICT_VIEW]\n" +
-	"你正在严格视角模式下回应。请只依据本回合 <world_view> 中的公开状态与当前用户消息作答，不要假设或引用本回合未提供的信息。"
+	"你正在严格视角模式下回应。只有本回合 <world_view> 与宿主机白名单允许的只读检索工具（card_lore、recall_history、只读 memory_store）返回的内容具有权威性；请只依据这些信息与当前用户消息作答，不要假设或引用本回合未提供的信息。"
 
 // formatWorldViewBlock renders only public state plus facts and speech visible
 // to every present participant. Sealed letter bodies never enter Job projection;
@@ -138,4 +143,73 @@ func wvEscape(s string) string {
 	var buf bytes.Buffer
 	_ = xml.EscapeText(&buf, []byte(s))
 	return buf.String()
+}
+
+func activeOpenAIToolDefs(ctx context.Context, extraTools []map[string]any) []map[string]any {
+	if strictTurnViewFromContext(ctx) != nil {
+		return toolcontract.StrictViewOpenAIToolDefs()
+	}
+	return append(openAIToolDefs(), extraTools...)
+}
+
+// executeStrictRecallHistoryTool searches only speech lines proven visible to
+// the frozen strict-view audience on the active candidate path. Raw untagged
+// turns are never inspected.
+func executeStrictRecallHistoryTool(view *strictTurnView, startFloor, endFloor int, query string) (string, TraceRecord) {
+	if view == nil || len(view.knowledge.Speech) == 0 {
+		return "当前视角下暂无可检索的历史对话记录。", TraceRecord{
+			ToolName: "recall_history",
+			Title:    "严格视角回溯历史（0 条可见）",
+			Detail:   "当前视角无可见对话记录",
+		}
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	terms := strings.FieldsFunc(q, func(r rune) bool {
+		return r == ' ' || r == ',' || r == '，' || r == '、' || r == '/'
+	})
+	if len(terms) == 0 && q != "" {
+		terms = []string{q}
+	}
+	var sb strings.Builder
+	matched := 0
+	for i, line := range view.knowledge.Speech {
+		floor := i + 1
+		if startFloor > 0 && floor < startFloor {
+			continue
+		}
+		if endFloor > 0 && floor > endFloor {
+			continue
+		}
+		if len(terms) > 0 {
+			hay := strings.ToLower(line.Speaker + " " + line.Text)
+			hit := false
+			for _, t := range terms {
+				if t != "" && strings.Contains(hay, t) {
+					hit = true
+					break
+				}
+			}
+			if !hit {
+				continue
+			}
+		}
+		matched++
+		fmt.Fprintf(&sb, "[#%d minute=%d] %s: %s\n", floor, line.Minute, line.Speaker, line.Text)
+		if matched >= 20 {
+			break
+		}
+	}
+	if matched == 0 {
+		return "当前视角下未检索到匹配的历史对话记录。", TraceRecord{
+			ToolName: "recall_history",
+			Title:    fmt.Sprintf("严格视角回溯历史 · %s（0 命中）", strings.TrimSpace(query)),
+			Detail:   "当前视角无匹配记录",
+		}
+	}
+	res := strings.TrimSpace(sb.String())
+	return res, TraceRecord{
+		ToolName: "recall_history",
+		Title:    fmt.Sprintf("严格视角回溯历史（命中 %d 条）", matched),
+		Detail:   res,
+	}
 }

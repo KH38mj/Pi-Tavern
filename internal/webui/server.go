@@ -27,6 +27,7 @@ import (
 	"github.com/pi-tavern/pi-tavern/internal/pirpc"
 	"github.com/pi-tavern/pi-tavern/internal/store"
 	"github.com/pi-tavern/pi-tavern/internal/thinking"
+	"github.com/pi-tavern/pi-tavern/internal/world"
 )
 
 //go:embed static/*
@@ -1203,8 +1204,10 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		extEntries, activeWBs := st.ResolveActiveWorldbookEntries(r.Context(), sess)
 		cfg, _ := st.GetSettings(r.Context(), false)
 		effName, effDesc, effAvatar, effPersona := st.ResolveEffectivePersona(r.Context(), sess, cfg)
+		viewSess := *sess
+		viewSess.VarsJSON = st.ProjectSessionVars(r.Context(), sess.ID, sess.VarsJSON)
 		writeJSON(w, http.StatusOK, map[string]any{
-			"session":            sess,
+			"session":            &viewSess,
 			"turns":              turns,
 			"chapters":           chapters,
 			"externalWorldbooks": activeWBs,
@@ -1371,6 +1374,10 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			beforeJSON = cur.VarsJSON
 		}
 		if err := st.UpdateSessionVars(r.Context(), req.SessionID, req.VarsJSON); err != nil {
+			if errors.Is(err, world.ErrWorldOwnedPath) {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
+				return
+			}
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}

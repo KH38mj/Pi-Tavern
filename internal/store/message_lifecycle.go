@@ -76,13 +76,14 @@ func (e *ephemeralEntry) pageTarget(tid int64) (*Turn, error) {
 	return nil, ErrMessageDenied
 }
 func (s *Store) writeEphemeralMessage(m MessageWrite, current, presented MessageBinding) (MessageReceipt, error) {
+	spec := s.SessionWorldSpec(context.Background(), m.SessionID)
 	s.ephMu.Lock()
 	defer s.ephMu.Unlock()
 	e := s.ephSessions[m.SessionID]
 	if _, err := e.pageTarget(m.TurnID); err != nil {
 		return MessageReceipt{}, err
 	}
-	return e.messages.write(m, current, presented, true)
+	return e.messages.writeWithWorld(m, current, presented, true, spec)
 }
 
 func promotePages(ctx context.Context, tx *sql.Tx, sid string, tid int64, pages []MessagePage) error {

@@ -9,6 +9,8 @@ import (
 	"maps"
 	"strings"
 	"time"
+
+	"github.com/pi-tavern/pi-tavern/internal/world"
 )
 
 // CommitTurnTransaction atomically applies all staged memory/variable/turn facts.
@@ -180,6 +182,13 @@ func (s *Store) CommitTurnTransaction(ctx context.Context, tx *TurnTransaction, 
 	finalVars := payload.VarsJSON
 	if finalVars == "" {
 		finalVars = curVars
+	}
+	if finalVars != curVars {
+		if spec := loadCardWorldSpec(ctx, sqlTx, cardID); spec != nil {
+			if err := world.CheckVarsMutation(spec, curVars, finalVars); err != nil {
+				return nil, err
+			}
+		}
 	}
 	finalWI := payload.WIStateJSON
 	if finalWI == "" {
@@ -369,6 +378,7 @@ func writeMemoryTx(ctx context.Context, tx *sql.Tx, cardID, category, content, s
 }
 
 func (s *Store) commitEphemeralTurnTransaction(ctx context.Context, tx *TurnTransaction, payload TurnCommitPayload) (*Turn, error) {
+	spec := s.SessionWorldSpec(ctx, tx.SessionID)
 	s.ephMu.Lock()
 	defer s.ephMu.Unlock()
 	entry, ok := s.ephSessions[tx.SessionID]
@@ -450,7 +460,7 @@ func (s *Store) commitEphemeralTurnTransaction(ctx context.Context, tx *TurnTran
 	}
 	entry.syncPages(*saved, "append", payload.Message.Initial)
 	if len(payload.WorldCommands) > 0 {
-		if err := entry.commitWorldRAM(ctx, tx.RunID, saved.ID, payload.WorldCommands); err != nil {
+		if err := entry.commitWorldRAM(ctx, tx.RunID, saved.ID, payload.WorldCommands, world.ProfileFromSpec(spec)); err != nil {
 			if len(entry.turns) > len(live.turns) {
 				delete(s.ephTurnToSess, saved.ID)
 			}
@@ -460,6 +470,14 @@ func (s *Store) commitEphemeralTurnTransaction(ctx context.Context, tx *TurnTran
 	finalVars := payload.VarsJSON
 	if finalVars == "" {
 		finalVars = entry.session.VarsJSON
+	}
+	if finalVars != entry.session.VarsJSON && spec != nil {
+		if err := world.CheckVarsMutation(spec, entry.session.VarsJSON, finalVars); err != nil {
+			if len(entry.turns) > len(live.turns) {
+				delete(s.ephTurnToSess, saved.ID)
+			}
+			return nil, err
+		}
 	}
 	finalWI := payload.WIStateJSON
 	if finalWI == "" {

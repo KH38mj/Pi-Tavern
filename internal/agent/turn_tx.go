@@ -9,6 +9,7 @@ import (
 	"github.com/pi-tavern/pi-tavern/internal/card"
 	"github.com/pi-tavern/pi-tavern/internal/pirpc"
 	"github.com/pi-tavern/pi-tavern/internal/store"
+	"github.com/pi-tavern/pi-tavern/internal/toolcontract"
 )
 
 type turnApprovalCheckKey struct{}
@@ -45,11 +46,32 @@ func checkTurnApproval(ctx context.Context) error {
 // executeTool wraps the legacy tool implementation with per-turn authorization,
 // durable call idempotency (runId+callId) and audit completion.
 func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *card.ParsedCard, allTurns []store.Turn, coldCutIdx int, currVarsJSON, lastUserMsg, userName string, tc toolCall, extraTools ...map[string]*presetToolRuntime) (string, TraceRecord, string) {
+	name := tc.Function.Name
+	if strictView := strictTurnViewFromContext(ctx); strictView != nil {
+		if err := strictView.verify(ctx, e.store, sessionID); err != nil {
+			out := "工具调用被拒绝: " + err.Error()
+			return out, TraceRecord{ToolName: name, Title: "工具调用被拒绝 · " + name, Detail: err.Error()}, ""
+		}
+		if !toolcontract.IsStrictViewEligible(name) {
+			reason := fmt.Sprintf("严格视角仅允许只读检索工具，已拒绝 %s", name)
+			out := "工具调用被拒绝: " + reason
+			return out, TraceRecord{ToolName: name, Title: "工具调用被拒绝 · " + name, Detail: reason}, ""
+		}
+		if name == toolcontract.ToolMemoryStore {
+			var memArgs struct {
+				Action string `json:"action"`
+			}
+			if err := json.Unmarshal([]byte(tc.Function.Arguments), &memArgs); err != nil || !strings.EqualFold(strings.TrimSpace(memArgs.Action), "search") {
+				reason := "严格视角仅允许 memory_store 的只读 search 操作"
+				out := "工具调用被拒绝: " + reason
+				return out, TraceRecord{ToolName: name, Title: "工具调用被拒绝 · " + name, Detail: reason}, ""
+			}
+		}
+	}
 	tx := store.TurnTransactionFromContext(ctx)
 	if tx == nil {
 		return e.executeToolInner(ctx, sessionID, cardID, pc, allTurns, coldCutIdx, currVarsJSON, lastUserMsg, userName, tc, extraTools...)
 	}
-	name := tc.Function.Name
 	if err := checkTurnApproval(ctx); err != nil {
 		_ = e.store.RevokeTurnTransaction(context.Background(), tx.RunID, "runtime resource approval revoked: "+err.Error())
 		out := "工具调用被拒绝: " + err.Error()

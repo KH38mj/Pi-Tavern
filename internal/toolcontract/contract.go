@@ -13,21 +13,27 @@ const (
 	ToolMemoryStore   = "memory_store"
 	ToolRecallHistory = "recall_history"
 	ToolPresetTool    = "preset_tool"
+	ToolWorkspaceRead = "workspace_read"
 )
 
 type Spec struct {
-	Name        string
-	Label       string
-	Description string
-	Parameters  map[string]any
+	Name                 string
+	Label                string
+	Description          string
+	Parameters           map[string]any
+	ReadOnly             bool
+	StrictViewEligible   bool
+	StrictViewParameters map[string]any
 }
 
 func CanonicalSpecs() []Spec {
 	return []Spec{
 		{
-			Name:  ToolCardLore,
-			Label: "Card Lore",
-			Description: "按关键词检索当前角色卡的世界书（设定、地点、人物、技能、势力、规则）。",
+			Name:               ToolCardLore,
+			Label:              "Card Lore",
+			Description:        "按关键词检索当前角色卡的世界书（设定、地点、人物、技能、势力、规则）。",
+			ReadOnly:           true,
+			StrictViewEligible: true,
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -37,9 +43,11 @@ func CanonicalSpecs() []Spec {
 			},
 		},
 		{
-			Name:  ToolUpdateVars,
-			Label: "Update Variables",
-			Description: "结构化增量更新当前会话的状态栏变量（如好感度、金钱、生命值、位置、物品清单），无需在正文手写变量代码。",
+			Name:               ToolUpdateVars,
+			Label:              "Update Variables",
+			Description:        "结构化增量更新当前会话的状态栏变量（如好感度、金钱、生命值、位置、物品清单），无需在正文手写变量代码。",
+			ReadOnly:           false,
+			StrictViewEligible: false,
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -49,9 +57,11 @@ func CanonicalSpecs() []Spec {
 			},
 		},
 		{
-			Name:  ToolMemoryStore,
-			Label: "Memory Store",
-			Description: "检索、保存或遗忘跨回合的重要剧情记忆与事实约定；相同事实不会重复堆积。",
+			Name:               ToolMemoryStore,
+			Label:              "Memory Store",
+			Description:        "检索、保存或遗忘跨回合的重要剧情记忆与事实约定；相同事实不会重复堆积。",
+			ReadOnly:           false,
+			StrictViewEligible: true,
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -65,11 +75,21 @@ func CanonicalSpecs() []Spec {
 				},
 				"required": []string{"action"},
 			},
+			StrictViewParameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action": map[string]any{"type": "string", "enum": []string{"search"}},
+					"query":  map[string]any{"type": "string", "description": "search 时的查询词"},
+				},
+				"required": []string{"action"},
+			},
 		},
 		{
-			Name:  ToolRecallHistory,
-			Label: "Recall History",
-			Description: "当早先对话已折叠进章节归档时，按楼层区间或关键词翻阅原始逐字对话记录（如核对百楼前的约定台词或细节）。",
+			Name:               ToolRecallHistory,
+			Label:              "Recall History",
+			Description:        "当早先对话已折叠进章节归档时，按楼层区间或关键词翻阅原始逐字对话记录（如核对百楼前的约定台词或细节）。",
+			ReadOnly:           true,
+			StrictViewEligible: true,
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -80,13 +100,15 @@ func CanonicalSpecs() []Spec {
 			},
 		},
 		{
-			Name:  ToolPresetTool,
-			Label: "Preset Tool",
-			Description: "Invoke a preset-defined custom tool by name. Only use names listed under <available_preset_tools> in the system prompt, and pass their arguments object as the arguments field.",
+			Name:               ToolPresetTool,
+			Label:              "Preset Tool",
+			Description:        "Invoke a preset-defined custom tool by name. Only use names listed under <available_preset_tools> in the system prompt, and pass their arguments object as the arguments field.",
+			ReadOnly:           false,
+			StrictViewEligible: false,
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"name": map[string]any{"type": "string", "description": "Preset tool name from <available_preset_tools>"},
+					"name":      map[string]any{"type": "string", "description": "Preset tool name from <available_preset_tools>"},
 					"arguments": map[string]any{"type": "object", "description": "Arguments object matching the preset tool parameters"},
 				},
 				"required": []string{"name"},
@@ -115,6 +137,85 @@ func IsHostToolName(name string) bool {
 	default:
 		return false
 	}
+}
+
+// IsStrictViewEligible reports whether a tool is on the host's read-only
+// strict-view retrieval allowlist.
+func IsStrictViewEligible(name string) bool {
+	switch name {
+	case ToolCardLore, ToolMemoryStore, ToolRecallHistory, ToolWorkspaceRead:
+		return true
+	default:
+		return false
+	}
+}
+
+// StrictViewSpecs returns the canonical read-only retrieval tool specs exposed
+// under strictView, excluding mutating tools and restricting memory_store to
+// action="search".
+func StrictViewSpecs() []Spec {
+	specs := HostSpecs()
+	out := make([]Spec, 0, len(specs))
+	for _, spec := range specs {
+		if !spec.StrictViewEligible {
+			continue
+		}
+		cp := spec
+		if cp.StrictViewParameters != nil {
+			cp.Parameters = cp.StrictViewParameters
+		}
+		cp.ReadOnly = true
+		out = append(out, cp)
+	}
+	return out
+}
+
+// StrictViewToolNames returns the canonical ordered list of strict-view
+// allowlisted retrieval tool names.
+func StrictViewToolNames() []string {
+	specs := StrictViewSpecs()
+	names := make([]string, 0, len(specs))
+	for _, spec := range specs {
+		names = append(names, spec.Name)
+	}
+	return names
+}
+
+// StrictViewOpenAIToolDefs returns OpenAI-format tool declarations for
+// strict-view turns, excluding mutating tools and restricting memory_store to search.
+func StrictViewOpenAIToolDefs() []map[string]any {
+	specs := StrictViewSpecs()
+	defs := make([]map[string]any, 0, len(specs))
+	for _, spec := range specs {
+		defs = append(defs, map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        spec.Name,
+				"description": spec.Description,
+				"parameters":  spec.Parameters,
+			},
+		})
+	}
+	return defs
+}
+
+// StrictBridgeSpecsJSON returns the JSON-encoded strict-view tool schemas
+// embedded in the Pi RPC bridge so Pi enforces the exact same read-only
+// schemas as the Direct HTTP kernel.
+func StrictBridgeSpecsJSON() string {
+	specs := StrictViewSpecs()
+	type bridgeSpec struct {
+		Name        string         `json:"name"`
+		Label       string         `json:"label"`
+		Description string         `json:"description"`
+		Parameters  map[string]any `json:"parameters"`
+	}
+	out := make([]bridgeSpec, 0, len(specs))
+	for _, spec := range specs {
+		out = append(out, bridgeSpec{Name: spec.Name, Label: spec.Label, Description: spec.Description, Parameters: spec.Parameters})
+	}
+	raw, _ := json.Marshal(out)
+	return string(raw)
 }
 
 func OpenAIToolDefs() []map[string]any {

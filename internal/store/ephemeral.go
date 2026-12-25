@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/pi-tavern/pi-tavern/internal/world"
 )
 
 const (
@@ -202,11 +204,17 @@ func (s *Store) appendEphemeralTurn(sessionID, role, content, stateJSON string) 
 }
 
 func (s *Store) updateEphemeralVars(sessionID, varsJSON string) error {
+	spec := s.SessionWorldSpec(context.Background(), sessionID)
 	s.ephMu.Lock()
 	defer s.ephMu.Unlock()
 	entry, ok := s.ephSessions[sessionID]
 	if !ok {
 		return sql.ErrNoRows
+	}
+	if spec != nil {
+		if err := world.CheckVarsMutation(spec, entry.session.VarsJSON, varsJSON); err != nil {
+			return err
+		}
 	}
 	entry.session.VarsJSON = varsJSON
 	entry.session.UpdatedAt = time.Now().UnixMilli()

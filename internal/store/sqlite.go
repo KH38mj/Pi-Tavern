@@ -16,6 +16,7 @@ import (
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
 	"github.com/pi-tavern/pi-tavern/internal/thinking"
+	"github.com/pi-tavern/pi-tavern/internal/world"
 	_ "modernc.org/sqlite"
 )
 
@@ -301,6 +302,7 @@ func (s *Store) migrate() error {
 	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN confidence REAL NOT NULL DEFAULT 0.8`)
 	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN source_swipe_index INTEGER NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN active INTEGER NOT NULL DEFAULT 1`)
+	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN audience_json TEXT NOT NULL DEFAULT ''`)
 	if _, err := s.db.Exec(revisionSchema); err != nil {
 		return err
 	}
@@ -573,6 +575,15 @@ func (s *Store) AppendTurn(ctx context.Context, sessionID, role, content, stateJ
 func (s *Store) UpdateSessionVars(ctx context.Context, sessionID, varsJSON string) error {
 	if IsEphemeralSession(sessionID) {
 		return s.updateEphemeralVars(sessionID, varsJSON)
+	}
+	if spec := s.SessionWorldSpec(ctx, sessionID); spec != nil {
+		var curVars string
+		if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(vars_json, '{}') FROM sessions WHERE id = ?`, sessionID).Scan(&curVars); err != nil {
+			return err
+		}
+		if err := world.CheckVarsMutation(spec, curVars, varsJSON); err != nil {
+			return err
+		}
 	}
 	now := time.Now().UnixMilli()
 	_, err := s.db.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, varsJSON, now, sessionID)
@@ -945,9 +956,35 @@ type MemoryItem struct {
 	SourceSwipeIdx  int     `json:"sourceSwipeIndex,omitempty"`
 	Importance      int     `json:"importance,omitempty"`
 	Confidence      float64 `json:"confidence,omitempty"`
-	MatchReason     string  `json:"matchReason,omitempty"`
-	CreatedAt       int64   `json:"createdAt"`
-	UpdatedAt       int64   `json:"updatedAt,omitempty"`
+	MatchReason     string          `json:"matchReason,omitempty"`
+	Audience        *world.Audience `json:"audience,omitempty"`
+	CreatedAt       int64           `json:"createdAt"`
+	UpdatedAt       int64           `json:"updatedAt,omitempty"`
+}
+
+// SetMemoryAudience records the trusted visibility audience for an existing memory.
+func (s *Store) SetMemoryAudience(ctx context.Context, memoryID int64, aud world.Audience) error {
+	if !aud.Valid() {
+		return world.ErrInvalidCommand
+	}
+	raw, err := json.Marshal(aud)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `UPDATE memories SET audience_json = ? WHERE id = ?`, string(raw), memoryID)
+	return err
+}
+
+func parseMemoryAudienceJSON(raw string) *world.Audience {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var aud world.Audience
+	if json.Unmarshal([]byte(raw), &aud) != nil || !aud.Valid() {
+		return nil
+	}
+	return &aud
 }
 
 // AddMemory preserves the original card-scoped API while routing through the
@@ -1097,7 +1134,7 @@ func searchMemoryRows(ctx context.Context, db interface {
 	args = append(args, forgetArgs...)
 	if query == "" {
 		rows, err := db.QueryContext(ctx, `
-			SELECT m.id, m.card_id, m.category, COALESCE(h.content,m.content), m.source_session_id, m.source_turn_id, COALESCE(m.source_swipe_index,0), m.importance, m.confidence, m.created_at, m.updated_at, COALESCE(o.chapter_id,0), o.memory_id IS NULL AND m.source_turn_id>0
+			SELECT m.id, m.card_id, m.category, COALESCE(h.content,m.content), m.source_session_id, m.source_turn_id, COALESCE(m.source_swipe_index,0), m.importance, m.confidence, m.created_at, m.updated_at, COALESCE(o.chapter_id,0), o.memory_id IS NULL AND m.source_turn_id>0, COALESCE(m.audience_json,'')
 			FROM memories m LEFT JOIN memory_heads h ON h.session_id=? AND h.memory_id=m.id LEFT JOIN memory_origins o ON o.memory_id=m.id WHERE `+where+` ORDER BY m.id DESC LIMIT ?
 		`, append(args, limit)...)
 		if err != nil {
@@ -1107,9 +1144,11 @@ func searchMemoryRows(ctx context.Context, db interface {
 		out := make([]MemoryItem, 0, limit)
 		for rows.Next() {
 			var m MemoryItem
-			if err := rows.Scan(&m.ID, &m.CardID, &m.Category, &m.Content, &m.SourceSessionID, &m.SourceTurnID, &m.SourceSwipeIdx, &m.Importance, &m.Confidence, &m.CreatedAt, &m.UpdatedAt, &m.SourceChapterID, &m.NeedsReview); err != nil {
+			var audRaw string
+			if err := rows.Scan(&m.ID, &m.CardID, &m.Category, &m.Content, &m.SourceSessionID, &m.SourceTurnID, &m.SourceSwipeIdx, &m.Importance, &m.Confidence, &m.CreatedAt, &m.UpdatedAt, &m.SourceChapterID, &m.NeedsReview, &audRaw); err != nil {
 				return nil, err
 			}
+			m.Audience = parseMemoryAudienceJSON(audRaw)
 			out = append(out, m)
 		}
 		return out, rows.Err()
@@ -1117,7 +1156,7 @@ func searchMemoryRows(ctx context.Context, db interface {
 	// Relevance-scored retrieval in Go: exact phrase > term hits > CJK bigram overlap.
 	// This keeps Chinese multi-keyword recall working without requiring an FTS tokenizer.
 	rows, err := db.QueryContext(ctx, `
-		SELECT m.id, m.card_id, m.category, COALESCE(h.content,m.content), m.source_session_id, m.source_turn_id, COALESCE(m.source_swipe_index,0), m.importance, m.confidence, m.created_at, m.updated_at, COALESCE(o.chapter_id,0), o.memory_id IS NULL AND m.source_turn_id>0
+		SELECT m.id, m.card_id, m.category, COALESCE(h.content,m.content), m.source_session_id, m.source_turn_id, COALESCE(m.source_swipe_index,0), m.importance, m.confidence, m.created_at, m.updated_at, COALESCE(o.chapter_id,0), o.memory_id IS NULL AND m.source_turn_id>0, COALESCE(m.audience_json,'')
 		FROM memories m LEFT JOIN memory_heads h ON h.session_id=? AND h.memory_id=m.id LEFT JOIN memory_origins o ON o.memory_id=m.id WHERE `+where+` ORDER BY m.id DESC
 	`, args...)
 	if err != nil {
@@ -1127,9 +1166,11 @@ func searchMemoryRows(ctx context.Context, db interface {
 	var all []MemoryItem
 	for rows.Next() {
 		var m MemoryItem
-		if err := rows.Scan(&m.ID, &m.CardID, &m.Category, &m.Content, &m.SourceSessionID, &m.SourceTurnID, &m.SourceSwipeIdx, &m.Importance, &m.Confidence, &m.CreatedAt, &m.UpdatedAt, &m.SourceChapterID, &m.NeedsReview); err != nil {
+		var audRaw string
+		if err := rows.Scan(&m.ID, &m.CardID, &m.Category, &m.Content, &m.SourceSessionID, &m.SourceTurnID, &m.SourceSwipeIdx, &m.Importance, &m.Confidence, &m.CreatedAt, &m.UpdatedAt, &m.SourceChapterID, &m.NeedsReview, &audRaw); err != nil {
 			return nil, err
 		}
+		m.Audience = parseMemoryAudienceJSON(audRaw)
 		all = append(all, m)
 	}
 	if err := rows.Err(); err != nil {

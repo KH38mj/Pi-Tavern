@@ -13,6 +13,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/pi-tavern/pi-tavern/internal/world"
 )
 
 var pngMagic = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
@@ -45,9 +47,10 @@ type CardSummary struct {
 	RegexCount      int      `json:"regexCount"`
 	HasWorldbook    bool     `json:"hasWorldbook"`
 	HasEJS          bool     `json:"hasEjs"`
-	HasMVU          bool     `json:"hasMvu"`
-	HasRegexHTML    bool     `json:"hasRegexHtml"`
-	HasTavernHelper bool     `json:"hasTavernHelper"`
+	HasMVU          bool        `json:"hasMvu"`
+	HasRegexHTML    bool        `json:"hasRegexHtml"`
+	HasTavernHelper bool        `json:"hasTavernHelper"`
+	WorldSpec       *world.Spec `json:"worldSpec,omitempty"`
 }
 
 // RegexRule represents a card-embedded SillyTavern regex_script item (1:1 with extensions/regex/engine.js).
@@ -131,9 +134,10 @@ type LoreEntrySummary struct {
 	MatchCharacterDepthPrompt bool     `json:"matchCharacterDepthPrompt,omitempty"`
 	MatchScenario             bool     `json:"matchScenario,omitempty"`
 	MatchCreatorNotes         bool     `json:"matchCreatorNotes,omitempty"`
-	CharLength                int      `json:"charLength"`
-	Preview                   string   `json:"preview,omitempty"`
-	Content                   string   `json:"content,omitempty"`
+	CharLength                int             `json:"charLength"`
+	Preview                   string          `json:"preview,omitempty"`
+	Content                   string          `json:"content,omitempty"`
+	Audience                  *world.Audience `json:"audience,omitempty"`
 }
 
 // ParsedCard contains both fast summary metadata and full normalized CCv1/V2/V3 payload.
@@ -154,6 +158,7 @@ type ParsedCard struct {
 	TavernScripts    []TavernScript     `json:"tavernScripts,omitempty"`
 	TavernScriptVars map[string]any     `json:"tavernScriptVars,omitempty"`
 	ExtraWorlds      []string           `json:"extraWorlds,omitempty"`
+	WorldSpec        *world.Spec        `json:"worldSpec,omitempty"`
 	RawJSON          json.RawMessage    `json:"rawJson,omitempty"`
 }
 
@@ -495,6 +500,14 @@ func ParseCardBytes(rawJSON []byte, filePath string, fileSize int64, mtimeNs int
 					pc.TavernScriptVars = v
 				}
 			}
+			if rawWorld, ok := extMap["pi_tavern_world"]; ok && len(bytes.TrimSpace(rawWorld)) > 0 {
+				spec, err := world.ParseSpecJSON(rawWorld)
+				if err != nil {
+					return nil, fmt.Errorf("invalid extensions.pi_tavern_world: %w", err)
+				}
+				pc.WorldSpec = spec
+				sum.WorldSpec = spec
+			}
 		}
 	}
 
@@ -821,7 +834,8 @@ func inspectWorldbook(rawBook json.RawMessage, sum *CardSummary, fallbackWorld s
 			MatchCharacterDepthPrompt bool     `json:"matchCharacterDepthPrompt"`
 			MatchScenario             bool     `json:"matchScenario"`
 			MatchCreatorNotes         bool     `json:"matchCreatorNotes"`
-			Content                   string   `json:"content"`
+			Content                   string          `json:"content"`
+			Audience                  *world.Audience `json:"audience"`
 			Extensions                struct {
 				Position                  any      `json:"position"`
 				Depth                     *int     `json:"depth"`
@@ -849,8 +863,9 @@ func inspectWorldbook(rawBook json.RawMessage, sum *CardSummary, fallbackWorld s
 				MatchCharacterDescription bool     `json:"match_character_description"`
 				MatchCharacterPersonality bool     `json:"match_character_personality"`
 				MatchCharacterDepthPrompt bool     `json:"match_character_depth_prompt"`
-				MatchScenario             bool     `json:"match_scenario"`
-				MatchCreatorNotes         bool     `json:"match_creator_notes"`
+				MatchScenario             bool            `json:"match_scenario"`
+				MatchCreatorNotes         bool            `json:"match_creator_notes"`
+				PiTavernAudience          *world.Audience `json:"pi_tavern_audience"`
 			} `json:"extensions"`
 		}
 		if json.Unmarshal(raw, &item) != nil {
@@ -1012,6 +1027,16 @@ func inspectWorldbook(rawBook json.RawMessage, sum *CardSummary, fallbackWorld s
 		if len(runes) > 180 {
 			preview = string(runes[:180]) + "…"
 		}
+		var aud *world.Audience
+		if item.Audience != nil && item.Audience.Valid() {
+			cp := *item.Audience
+			cp.Readers = append([]string(nil), item.Audience.Readers...)
+			aud = &cp
+		} else if item.Extensions.PiTavernAudience != nil && item.Extensions.PiTavernAudience.Valid() {
+			cp := *item.Extensions.PiTavernAudience
+			cp.Readers = append([]string(nil), item.Extensions.PiTavernAudience.Readers...)
+			aud = &cp
+		}
 		out = append(out, LoreEntrySummary{
 			UID:                       uid,
 			World:                     worldName,
@@ -1053,6 +1078,7 @@ func inspectWorldbook(rawBook json.RawMessage, sum *CardSummary, fallbackWorld s
 			CharLength:                len(runes),
 			Preview:                   preview,
 			Content:                   strings.Trim(item.Content, "\r\n"),
+			Audience:                  aud,
 		})
 	}
 	return out

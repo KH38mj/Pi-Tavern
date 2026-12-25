@@ -175,7 +175,8 @@ func (s *Store) WriteMessage(ctx context.Context, m MessageWrite, current, prese
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return zero, err
 	}
-	op, err := planPageWrite(p, m, current, presented, time.Now().UnixMilli(), x.tail, prior)
+	spec := loadSessionWorldSpecTx(ctx, tx, m.SessionID)
+	op, err := planPageWriteWithWorld(p, m, current, presented, time.Now().UnixMilli(), x.tail, prior, spec)
 	if err != nil {
 		return zero, err
 	}

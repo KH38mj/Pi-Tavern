@@ -13,6 +13,7 @@ import (
 	"github.com/pi-tavern/pi-tavern/internal/gateway"
 	"github.com/pi-tavern/pi-tavern/internal/pirpc"
 	"github.com/pi-tavern/pi-tavern/internal/store"
+	"github.com/pi-tavern/pi-tavern/internal/toolcontract"
 )
 
 func toPiImages(atts []store.MediaAttachment) []pirpc.ImageContent {
@@ -382,9 +383,33 @@ func (e *Engine) runTurnViaPiRPC(
 					emit(StreamEvent{Type: "delta", Delta: chunk})
 				}
 			},
+			OnBeforeRequest: func() error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if strictView != nil {
+					return strictView.verify(ctx, e.store, sess.ID)
+				}
+				return nil
+			},
 			OnBeforeTool: func(callID, name string, args map[string]any) error {
 				if err := ctx.Err(); err != nil {
 					return err
+				}
+				if strictView != nil {
+					if err := strictView.verify(ctx, e.store, sess.ID); err != nil {
+						return err
+					}
+					if !toolcontract.IsStrictViewEligible(name) {
+						return fmt.Errorf("严格视角仅允许只读检索工具，已拒绝 %s", name)
+					}
+					if name == toolcontract.ToolMemoryStore {
+						action, _ := args["action"].(string)
+						if !strings.EqualFold(strings.TrimSpace(action), "search") {
+							return fmt.Errorf("严格视角仅允许 memory_store 的只读 search 操作")
+						}
+					}
+					return nil
 				}
 				// Host calls already have a transactional gate. Built-in skill_read
 				// only reads approved local resources. Other Pi tools may act externally.
@@ -498,11 +523,23 @@ func (e *Engine) runTurnViaPiRPC(
 	if strictView != nil {
 		piReq.StrictView = true
 		piReq.ViewID = strictView.viewID
+		piReq.StrictAllowedTools = toolcontract.StrictViewToolNames()
 		piReq.HasCardLore = false
 		piReq.HasMVU = false
 		piReq.HasRecall = false
 		piReq.HasPresetTools = false
-		piReq.Handlers = pirpc.ToolHandlers{}
+		piReq.Handlers = pirpc.ToolHandlers{
+			OnCardLore: func(query string) (string, error) { return handleCardLore("", query) },
+			OnCardLoreCall: handleCardLore,
+			OnMemoryStore: func(action, query, category, content string, id int64) (string, error) {
+				return handleMemoryStore("", action, query, category, content, id, 0, 0)
+			},
+			OnMemoryStoreCall: handleMemoryStore,
+			OnRecallHistory: func(startFloor, endFloor int, query string) (string, error) {
+				return handleRecallHistory("", startFloor, endFloor, query)
+			},
+			OnRecallHistoryCall: handleRecallHistory,
+		}
 		piReq.ResourceApproval = nil
 	}
 	res, err := e.piClient.RunTurn(ctx, piReq)

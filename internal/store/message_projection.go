@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+
+	"github.com/pi-tavern/pi-tavern/internal/world"
 )
 
 const (
@@ -49,7 +51,20 @@ func (s *Store) BoundMessageView(ctx context.Context, sid string, tid int64) (Me
 	if err != nil {
 		return zero, 0, nil, err
 	}
-	return x.pages[x.state.SwipeIndex], x.state.SwipeIndex, views, nil
+	page := x.pages[x.state.SwipeIndex]
+	if spec := loadSessionWorldSpecTx(ctx, tx, sid); spec != nil && len(spec.Bindings) > 0 {
+		if l, wErr := readWorldLedger(ctx, tx, sid, 0); wErr == nil {
+			if wv, vErr := l.view(); vErr == nil {
+				page.Value = projectMessageRawValue(spec, wv.Projection, page.Value)
+				for i := range views {
+					if views[i].TurnID == page.TurnID && views[i].Slot == x.state.SwipeIndex {
+						views[i].Value = projectMessageRawValue(spec, wv.Projection, views[i].Value)
+					}
+				}
+			}
+		}
+	}
+	return page, x.state.SwipeIndex, views, nil
 }
 
 func readBoundStoredViews(ctx context.Context, tx *sql.Tx, sid string) ([]MessageView, error) {
@@ -149,5 +164,18 @@ func (s *Store) boundEphemeralMessageView(sid string, tid int64) (MessagePage, i
 			})
 		}
 	}
-	return pages[slot], slot, views, nil
+	page := pages[slot]
+	if spec := loadCardWorldSpec(context.Background(), s.db, e.session.CardID); spec != nil && len(spec.Bindings) > 0 {
+		if l, wErr := e.worldLedger(0, world.ProfileFromSpec(spec)); wErr == nil {
+			if wv, vErr := l.view(); vErr == nil {
+				page.Value = projectMessageRawValue(spec, wv.Projection, page.Value)
+				for i := range views {
+					if views[i].TurnID == page.TurnID && views[i].Slot == slot {
+						views[i].Value = projectMessageRawValue(spec, wv.Projection, views[i].Value)
+					}
+				}
+			}
+		}
+	}
+	return page, slot, views, nil
 }
