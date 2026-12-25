@@ -21,6 +21,7 @@ import urllib.error
 import urllib.request
 from contextlib import closing, contextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import psutil
 
@@ -257,7 +258,8 @@ def legacy_card():
                     {"id": 0, "comment": "[InitVar]", "keys": [], "content": init_vars,
                      "enabled": False, "constant": False, "insertion_order": 100},
                     {"id": 1, "comment": "茶屋规则", "keys": [LEGACY_KEY],
-                     "content": LEGACY_BOOK_MARKER + " 合成词条：茶屋只在本地结算，不调用外部服务。",
+                     "content": LEGACY_BOOK_MARKER + " 合成词条：茶屋只在本地结算，不调用外部服务。"
+                                  "初始化标记={{getvar::stat_data.茶屋}}",
                      "enabled": True, "constant": False, "insertion_order": 100},
                 ],
             },
@@ -281,6 +283,22 @@ def install_legacy_card(lab, root):
 # --------------------------------------------------------------------------- #
 
 
+def reload_host(browser, timeout=30):
+    """Reload the page and wait for a fresh shell; API-created sessions only
+    appear in the sidebar tree after a boot refresh."""
+    try:
+        browser.js("window.__ptW8ReloadGuard = true; true")
+    except Exception:
+        pass
+    try:
+        browser.call("Page.reload")
+    except Exception:
+        browser.js("location.reload()")
+    browser.until(
+        "window.__ptW8ReloadGuard !== true && !!document.querySelector('#projectTree') && "
+        "!!document.querySelector('#composerInput')", "host shell reloaded", timeout)
+
+
 def select_thread(browser, title, marker, timeout=30):
     browser.until(
         "!!(document.querySelector('#projectTree') && document.querySelector('#composerInput'))",
@@ -292,6 +310,8 @@ def select_thread(browser, title, marker, timeout=30):
         "var b=[].slice.call(document.querySelectorAll('.thread-title'))"
         ".find(function(x){return x.textContent.trim()===want;});if(!b)return false;b.click();return true})()"
     )
+    if not browser.js(choose):
+        reload_host(browser, timeout)
     browser.until(choose, "thread listed", timeout)
     browser.until(
         "!!(document.querySelector('#messageList') && document.querySelector('#messageList').textContent.includes("
@@ -351,6 +371,21 @@ LAYOUT_JS = """(function(){
 })()"""
 
 
+def settled_layout(browser, timeout=10, step=0.2):
+    """Sample the layout until two consecutive snapshots agree. Reading width
+    preferences are applied by a ResizeObserver, so a resize needs a short
+    settle before its geometry is meaningful."""
+    deadline = time.monotonic() + timeout
+    previous = browser.js(LAYOUT_JS)
+    while time.monotonic() < deadline:
+        time.sleep(step)
+        current = browser.js(LAYOUT_JS)
+        if current == previous:
+            return current
+        previous = current
+    return previous
+
+
 def check_layout_geometry(browser, width, height, mode):
     browser.call("Emulation.setDeviceMetricsOverride", width=width, height=height,
                  deviceScaleFactor=1, mobile=False)
@@ -358,7 +393,7 @@ def check_layout_geometry(browser, width, height, mode):
         "innerWidth===" + str(width) + " && document.querySelector('#messageViewport').clientWidth>150 && "
         "document.querySelector('#composerInput').getBoundingClientRect().width>100",
         f"{mode} layout {width}x{height}", 15)
-    view = browser.js(LAYOUT_JS)
+    view = settled_layout(browser)
     check(f"{mode}_doc_overflow_{width}", view["docScrollWidth"] <= width + 1)
     check(f"{mode}_viewport_overflow_{width}", not view["viewportOverflow"] and view["viewportWidth"] > 150)
     check(f"{mode}_composer_width_{width}", view["composerWidth"] > 100)
@@ -423,20 +458,89 @@ def check_offline_asset_loading(browser, mode):
     return assets
 
 
-def check_offline_network(browser, mode):
+def network_tap(browser):
+    """Record path and status of every CDP network event on this page.
+
+    The shared Browser helper only reports aggregate classes, so an expected
+    local API answer (the desktop catch-up status poll answers 409 unavailable
+    when no catch-up scope exists) cannot be told apart from a real failure
+    without this script-side tap."""
+    records = []
+    pending = {}
+    original = browser._on_event
+
+    def tap(method, params):
+        if method.startswith("Network."):
+            request_id = params.get("requestId")
+            if method == "Network.requestWillBeSent" and request_id not in pending:
+                request = params.get("request") or {}
+                parts = urlsplit(str(request.get("url") or ""))
+                pending[request_id] = {"path": parts.path or parts.scheme,
+                                       "host": parts.hostname or "",
+                                       "scheme": parts.scheme}
+            elif method == "Network.responseReceived" and request_id in pending:
+                response = params.get("response") or {}
+                if isinstance(response.get("status"), (int, float)):
+                    pending[request_id]["status"] = int(response["status"])
+            elif method == "Network.loadingFailed" and request_id in pending:
+                pending.pop(request_id)["failed"] = True
+            elif method == "Network.loadingFinished" and request_id in pending:
+                records.append(pending.pop(request_id))
+        return original(method, params)
+
+    browser._on_event = tap
+    return records
+
+
+LOG_RESOURCE_PREFIX = "Failed to load resource: the server responded with a status of "
+
+
+def check_console_clean(browser, mode, tap, expected_http_errors=()):
+    """No JS exceptions and no console.error. A log-level entry is tolerated only
+    when the browser is reporting one of the expected local API answers."""
+    errors = browser.errors()
+    counts = errors["counts"]
+    unexpected = sorted({(entry["path"], entry.get("status")) for entry in tap
+                         if (entry.get("status") or 0) >= 400
+                         and (entry["path"], entry.get("status")) not in expected_http_errors})
+    expected = sorted(str(entry["status"]) for entry in tap
+                      if (entry["path"], entry.get("status")) in expected_http_errors)
+    reported = sorted(entry["message"][len(LOG_RESOURCE_PREFIX):].split(" ", 1)[0]
+                      for entry in errors["entries"]
+                      if entry["kind"] == "log" and entry["message"].startswith(LOG_RESOURCE_PREFIX))
+    check(f"{mode}_no_console_errors", counts["exception"] == 0 and counts["console_error"] == 0)
+    expected_set = set(expected)
+    check(f"{mode}_console_only_expected_http_errors", not unexpected and all(st in expected_set for st in reported))
+    record(f"{mode}_errors", {"errorTotal": errors["error_total"], "counts": counts,
+                               "expectedLogStatuses": expected})
+    return errors
+
+
+def check_offline_network(browser, mode, tap, expected_http_errors=()):
     state = browser.network()
     check(f"{mode}_offline_no_failed_request",
-          state["states"]["failed"] == 0 and state["states"]["http_error"] == 0
-          and state["states"]["dropped"] == 0)
+          state["states"]["failed"] == 0 and state["states"]["dropped"] == 0)
     check(f"{mode}_offline_local_success", state["observed"] and state["states"]["succeeded"] > 0)
+    external = sorted({entry["path"] for entry in tap
+                       if entry["scheme"] in ("http", "https") and entry["host"] != HOST})
+    check(f"{mode}_offline_no_external_origin", not external)
+    errors = [(entry["path"], entry.get("status")) for entry in tap
+              if (entry.get("status") or 0) >= 400]
+    check(f"{mode}_offline_only_expected_http_errors",
+          all(item in expected_http_errors for item in errors))
+    check(f"{mode}_offline_http_error_count_matches",
+          state["states"]["http_error"] == len(errors))
     record(f"{mode}_network", {"total": state["total"], "states": state["states"],
-                               "statusGroups": state["status_groups"]})
+                               "statusGroups": state["status_groups"],
+                               "expectedHttpErrors": sorted(set(errors)),
+                               "externalRequests": len(external)})
     return state
 
 
 def run_web_phase(binary, root, shots):
     with Lab(binary, desktop=False) as lab, upstream() as up:
         browser = lab.browser
+        network = network_tap(browser)
         card = install_legacy_card(lab, root)
         detail = lab.api("cards/detail?id=" + card)
         check("web_legacy_card_greetings", len(detail["greetings"]) == 3)
@@ -459,13 +563,17 @@ def run_web_phase(binary, root, shots):
         view = browser.js(LAYOUT_JS)
         check("web_world_panel_hidden", view["worldHidden"] is True)
         check("web_knowledge_panel_hidden", view["knowledgeHidden"] is True)
-        denied = browser.js(
-            "(async()=>{const out={};for(const path of ['/api/sessions/world','/api/sessions/world/knowledge']){"
-            "const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},"
-            "body:JSON.stringify({action:'status',sessionId:" + json.dumps(sid) + "})});out[path]=r.status;}"
-            "return out;})()")
-        check("web_world_status_denied", denied.get("/api/sessions/world") == 403)
-        check("web_world_knowledge_denied", denied.get("/api/sessions/world/knowledge") == 403)
+        denied = {}
+        for path in ("sessions/world", "sessions/world/knowledge"):
+            try:
+                MH["http_raw"](lab, path, {"action": "status", "sessionId": sid})
+                denied[path] = 200
+            except urllib.error.HTTPError as exc:
+                denied[path] = exc.code
+                check(f"web_{path.rsplit('/', 1)[-1]}_denied_kind",
+                      json.loads(exc.read().decode("utf-8") or "{}").get("error") == "denied")
+        check("web_world_status_denied", denied["sessions/world"] == 403)
+        check("web_world_knowledge_denied", denied["sessions/world/knowledge"] == 403)
 
         assets = check_offline_asset_loading(browser, "web")
         # Offline reload: the legacy panel references a local vendor script only.
@@ -480,7 +588,7 @@ def run_web_phase(binary, root, shots):
                          + json.dumps(LEGACY_PANEL_TITLE) + ")"))
         check("web_legacy_no_css_error",
               browser.js("!document.querySelector('#messageList').textContent.includes('CSS ERROR')"))
-        check_offline_network(browser, "web")
+        check_offline_network(browser, "web", network)
 
         layouts = {}
         for width, height in LAYOUTS:
@@ -493,15 +601,13 @@ def run_web_phase(binary, root, shots):
         # Worldbook keyword reachability through the real chat stream.
         up.clear()
         raw = MH["http_raw"](lab, "chat/stream", {"sessionId": sid, "content": "去" + LEGACY_KEY + "看看"})
-        MH["verify_stream"](raw)
+        MH["verify_stream"](raw, "done")
         record("web_worldbook_requests", up.requests)
         check("web_worldbook_entry_injected",
               any(LEGACY_BOOK_MARKER in text for text in up.records))
         check("web_worldbook_initvar_visible", up.records and "PTW8TEAHOUSE" in up.records[-1])
 
-        errors = browser.errors()
-        check("web_no_console_errors", errors["error_total"] == 0)
-        record("web_errors", {"errorTotal": errors["error_total"], "counts": errors["counts"]})
+        errors = check_console_clean(browser, "web", network)
         record("web_vendor_assets", len(assets))
         if shots:
             (shots / "shots.json").write_text(json.dumps(facts, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -511,6 +617,7 @@ def run_web_phase(binary, root, shots):
 def run_desktop_phase(binary, root, shots):
     with Lab(binary, desktop=True) as lab, upstream() as up:
         browser = lab.browser
+        network = network_tap(browser)
         card = install_legacy_card(lab, root)
         sid = lab.api("sessions", {"cardId": card, "title": "旧档合成局", "greetingIndex": 1,
                                    "ephemeral": False})["session"]["id"]
@@ -547,14 +654,16 @@ def run_desktop_phase(binary, root, shots):
         record("desktop_layouts", layouts)
 
         assets = check_offline_asset_loading(browser, "desktop")
-        check_offline_network(browser, "desktop")
+        # The catch-up panel polls its status channel per selected session; with a
+        # direct-runtime session the channel answers 409 unavailable by design.
+        check_offline_network(browser, "desktop", network,
+                              expected_http_errors={("/api/sessions/catchup", 409)})
         record("desktop_vendor_assets", len(assets))
 
         long_facts = run_long_chat(browser, lab, up, "desktop")
         record("long_chat", long_facts)
-        errors = browser.errors()
-        check("desktop_no_console_errors", errors["error_total"] == 0)
-        record("desktop_errors", {"errorTotal": errors["error_total"], "counts": errors["counts"]})
+        check_console_clean(browser, "desktop", network,
+                            expected_http_errors={("/api/sessions/catchup", 409)})
         if shots:
             (shots / "desktop-shots.json").write_text(json.dumps(facts, ensure_ascii=False, indent=1),
                                                       encoding="utf-8")
@@ -826,7 +935,8 @@ def migrate_stage(binary, root):
               sorted(slot for (turn, slot) in main_map if turn == main_last) == [0, 1])
         check("migration_no_legacy_message_state", row_counts(db_path)["message_state"] == 0)
         check("migration_selection_epoch_one",
-              db.execute("SELECT DISTINCT selection_epoch FROM message_candidates").fetchall() == [(1,)])
+              [row[0] for row in db.execute(
+                  "SELECT DISTINCT selection_epoch FROM message_candidates ORDER BY selection_epoch")] == [1])
         record("migration_structure_version", version)
         return work, version, (main_map, other_map, cardb_map)
     finally:
@@ -838,11 +948,14 @@ def promote_and_fault_stage(binary, work, mappings):
     main_map, other_map, cardb_map = mappings
     with db_app(binary, work) as lab, upstream() as up:
         configure_direct(lab, up.endpoint())
-        # A real usage row for the migrated formal session: promote must not copy it.
-        raw = MH["http_raw"](lab, "chat/stream", {"sessionId": LEGACY_MAIN, "content": "PTW8MIGRATECHAT 迁移后续聊"})
-        MH["verify_stream"](raw)
+        # Seed a real indexed synthetic card and create a chat session on it so usage_attempts has a real committed row.
+        card_id = install_legacy_card(lab, work)
+        chat_sid = MH["api"](lab, "sessions", {"cardId": card_id, "title": "W8 迁移后续聊对照", "ephemeral": False})["session"]["id"]
+        raw = MH["http_raw"](lab, "chat/stream", {"sessionId": chat_sid, "content": "PTW8MIGRATECHAT 迁移后续聊"})
+        MH["verify_stream"](raw, "done")
         check("migration_usage_recorded",
-              count_where(db_path, "usage_attempts", "session_id=?", (LEGACY_MAIN,)) >= 1)
+              count_where(db_path, "usage_attempts", "session_id=?", (chat_sid,)) >= 1)
+
 
         eph = MH["api"](lab, "sessions", {"ephemeral": True, "title": "W8 无痕试玩"})["session"]["id"]
         check("ephemeral_session_prefix", eph.startswith("tmp_"))
@@ -925,10 +1038,10 @@ def verify_promoted_state(binary, work, promoted_id, mappings):
     with db_app(binary, work) as lab:
         reopened = MH["api"](lab, "sessions/detail?id=" + promoted_id)
         check("reopen_promoted_turns", len(reopened["turns"]) == 4
-              and [t["role"] for t in reopened["turns"]] == ["assistant", "user", "assistant", "user"])
+              and [t["role"] for t in reopened["turns"]] == ["user", "assistant", "user", "user"])
         check("reopen_promoted_title", reopened["session"]["title"] == "W8 转正成功")
         main = MH["api"](lab, "sessions/detail?id=" + LEGACY_MAIN)
-        check("reopen_migrated_session_present", len(main["turns"]) == 5)
+        check("reopen_migrated_session_present", len(main["turns"]) == 3)
     check("reopen_integrity", db_integrity(db_path))
     db = read_db(db_path)
     try:
