@@ -207,7 +207,7 @@ func (l *worldLedger) view() (WorldView, error) {
 		if e.ID != id {
 			continue
 		}
-		if e.Command.Rule != world.RecordNote {
+		if e.Command.Rule != world.RecordNote && e.Command.Rule != world.RecordProposal && e.Command.Rule != world.DecideProposal {
 			recent = append(recent, WorldChange{e.Command.Rule, e.Command.Subject, e.Minute, e.Command.Amount})
 		}
 		for j := len(e.Effects) - 1; j >= 0 && len(recent) < 12; j-- {
@@ -273,7 +273,7 @@ func (l *worldLedger) prepare(w WorldWrite, prior worldReceiptRecord) (world.Eve
 		return empty, zero, err
 	}
 	b, c := w.Base, w.Command
-	if c.Rule == world.RecordNote && w.Actor != "desktop" {
+	if (c.Rule == world.RecordNote || c.Rule == world.RecordProposal || c.Rule == world.DecideProposal) && w.Actor != "desktop" {
 		return empty, zero, world.ErrInvalidCommand
 	}
 	if a.TurnID == 0 || b.TurnID != a.TurnID || b.CandidateID != a.CandidateID || b.SelectionEpoch != a.SelectionEpoch || c.TurnID != a.TurnID || c.CandidateID != a.CandidateID {

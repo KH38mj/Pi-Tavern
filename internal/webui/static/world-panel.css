@@ -1,18 +1,21 @@
 /* W5 world state panel. Host markup: <details id="worldPanel" hidden><summary>世界状态</summary></details>
    placed before the session variable editor. Tokens come from the cue-desk design system. */
 
-#worldPanel {
+#worldPanel,
+#worldKnowledgePanel {
   margin: 12px 0;
   border: 1px solid var(--hairline, rgba(255, 255, 255, 0.1));
   border-radius: 10px;
   background: var(--bg, rgba(255, 255, 255, 0.025));
 }
 
-#worldPanel[hidden] {
+#worldPanel[hidden],
+#worldKnowledgePanel[hidden] {
   display: none !important;
 }
 
-#worldPanel > summary {
+#worldPanel > summary,
+#worldKnowledgePanel > summary {
   padding: 9px 12px;
   font-size: 0.82rem;
   font-weight: 600;
@@ -20,7 +23,8 @@
   cursor: pointer;
 }
 
-#worldPanel > summary:focus-visible {
+#worldPanel > summary:focus-visible,
+#worldKnowledgePanel > summary:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
   border-radius: 10px;

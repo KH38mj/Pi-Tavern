@@ -934,6 +934,20 @@
           "type": "string",
           "required": false,
           "description": "附件文件名"
+        },
+        {
+          "name": "strictView",
+          "in": "body",
+          "type": "boolean",
+          "required": false,
+          "description": "可选；仅桌面可信通道携带 X-PT-Operator 时允许开启严格知情视角过滤，隔离世界书/回忆/历史/工具并在发往上游前校验"
+        },
+        {
+          "name": "present",
+          "in": "body",
+          "type": "array",
+          "required": false,
+          "description": "可选；strictView=true 时的在场角色 ID 列表，空列表代表未知在场（仅允许公开知识）"
         }
       ],
       "success": {
@@ -3561,6 +3575,105 @@
       "sideEffects": [
         "向直连上游或 Pi 发起一次文本生成请求；不追加楼层、不修改会话变量与设置"
       ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/sessions/world/knowledge",
+      "group": "world",
+      "summary": "桌面可信通道读写世界事实、角色台词、互斥冲突与修订提议，按在场集合严格过滤",
+      "params": [
+        {
+          "name": "X-PT-Operator",
+          "in": "header",
+          "type": "string",
+          "required": true,
+          "description": "桌面顶层可信窗口预载的每进程操作者凭证；DesktopOperator.Allows 校验同源与凭证；Web/LAN 与脚本一律 403"
+        },
+        {
+          "name": "action",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "操作：inspect、recordFact/record_fact、recordSpeech/record_speech、lock、unlock、revise、propose 或 decide"
+        },
+        {
+          "name": "sessionId",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "目标会话 id"
+        },
+        {
+          "name": "present",
+          "in": "body",
+          "type": "array",
+          "required": false,
+          "description": "在场角色 ID 列表；空列表表示未知在场，仅返回公开条目；写操作作为受众范围"
+        },
+        {
+          "name": "exclusive",
+          "in": "body",
+          "type": "array",
+          "required": false,
+          "description": "inspect 时参与互斥冲突检测的谓词列表"
+        },
+        {
+          "name": "scope",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "可选；上次响应返回的锚点作用域令牌，变更时拒绝 409 stale_target"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "sessionId",
+          "scope",
+          "viewId",
+          "minute",
+          "version",
+          "facts",
+          "speech",
+          "conflicts",
+          "proposals"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "invalid_shape",
+          "when": "JSON 非法、包含未知或重复键、action 非法或字段校验失败"
+        },
+        {
+          "status": 403,
+          "error": "denied",
+          "when": "缺少或无效 X-PT-Operator、非桌面顶层可信窗口、Web/LAN 或脚本请求"
+        },
+        {
+          "status": 409,
+          "error": "stale_target",
+          "when": "scope 或世界锚点过期、会话无有效楼层"
+        },
+        {
+          "status": 409,
+          "error": "revision_conflict",
+          "when": "事实已锁定、版本不匹配或提议已终态"
+        },
+        {
+          "status": 409,
+          "error": "operation_conflict",
+          "when": "重复操作号冲突"
+        }
+      ],
+      "sideEffects": [
+        "仅桌面顶层可信窗口预载 X-PT-Operator 时可用；Web/LAN 与脚本一律 403",
+        "读操作按 present 取受众交集，不可见事实/台词/冲突/提议零回显、不泄露计数或 ID",
+        "写操作写入隔离的私有世界事件账本，不污染公共 WorldView、剧情正文或会话变量"
+      ],
+      "notes": "返回当前锚点对应的 viewId、分钟、版本及对 present 全员可见的 facts、speech、conflicts、proposals。",
+      "mutating": true
     }
   ]
 }

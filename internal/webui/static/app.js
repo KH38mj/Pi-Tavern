@@ -1,4 +1,5 @@
 import { setupWorld } from './world-panel.js';
+import { setupWorldKnowledgePanel } from './world-knowledge-panel.js';
 import { activityReport } from './activity-report.js';
 import { setupCatchup } from './catchup-panel.js';
 import { setupMessageAccess } from './message-access.js';
@@ -1180,9 +1181,15 @@ import {
     const worldRoot = $('worldPanel');
     const worldPanel = setupWorld({root:worldRoot, request:archiveChannel?.world,
       current:()=>active?.id || '', busy:()=>sending || varsBusy || awaitingReceipt(active?.id)});
+    const worldKnowledgeRoot = $('worldKnowledgePanel');
+    if (worldKnowledgeRoot && archiveChannel?.worldKnowledge) worldKnowledgeRoot.hidden = false;
+    const worldKnowledgePanel = setupWorldKnowledgePanel({root:worldKnowledgeRoot, request:archiveChannel?.worldKnowledge,
+      currentSession:()=>active?.id || '', busy:()=>sending || varsBusy || awaitingReceipt(active?.id)});
     function syncWorld() {
       worldPanel.reset();
+      worldKnowledgePanel.reset();
       if (worldRoot.open && active) worldPanel.refresh();
+      if (worldKnowledgeRoot?.open && active) worldKnowledgePanel.refresh();
     }
     const catchup = setupCatchup({send:archiveChannel?.request, current:()=>active?.id || '', notice:showToast});
     const messageAccess = setupMessageAccess({
@@ -1900,6 +1907,7 @@ import {
       activeGeneration = -1;
       active = detail = artifact = null;
       worldPanel.reset();
+      worldKnowledgePanel.reset();
       worldbookEntries = [];
       loreOverrides = {};
       expandedLoreKeys.clear();
@@ -2706,6 +2714,7 @@ import {
     async function select(id, loaded, index, token = ++generation, opts = {}) {
       if (token !== generation) return;
       worldPanel.reset();
+      worldKnowledgePanel.reset();
       if (!opts.keepScriptHost || id !== active?.id) messageAccess.drop();
       cancelSendForNavigation();
       const data = loaded || await api(`sessions/detail${query(id)}`);

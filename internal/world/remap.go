@@ -34,7 +34,10 @@ func Remap(src, dst string, events []Event, turns map[int64]int64, candidates ma
 	oldIDs := make(map[string]struct{}, 2*len(events))
 	oldOps := make(map[string]struct{}, len(events))
 	notes := make(map[int]Note)
+	propNotes := make(map[int]ProposalNote)
+	decNotes := make(map[int]DecisionNote)
 	factIDs := make(map[string]string)
+	propIDs := make(map[string]string)
 	for i := range events {
 		e := &events[i]
 		if e.SessionID != src {
@@ -56,7 +59,8 @@ func Remap(src, dst string, events []Event, turns map[int64]int64, candidates ma
 		}
 		oldOps[e.Command.OperationID] = struct{}{}
 		oldIDs[e.Command.OperationID] = struct{}{}
-		if e.Command.Rule == RecordNote {
+		switch e.Command.Rule {
+		case RecordNote:
 			n, err := decodeNote(e.Command)
 			if err != nil {
 				return nil, err
@@ -65,6 +69,22 @@ func Remap(src, dst string, events []Event, turns map[int64]int64, candidates ma
 				notes[i] = n
 				oldIDs[n.FactID] = struct{}{}
 			}
+		case RecordProposal:
+			p, err := decodeProposalNote(e.Command)
+			if err != nil {
+				return nil, err
+			}
+			propNotes[i] = p
+			oldIDs[p.ProposalID] = struct{}{}
+			oldIDs[p.TargetFactID] = struct{}{}
+		case DecideProposal:
+			d, err := decodeDecisionNote(e.Command)
+			if err != nil {
+				return nil, err
+			}
+			decNotes[i] = d
+			oldIDs[d.ProposalID] = struct{}{}
+			oldIDs[d.TargetFactID] = struct{}{}
 		}
 	}
 	out := make([]Event, len(events))
@@ -176,6 +196,37 @@ func Remap(src, dst string, events []Event, turns map[int64]int64, candidates ma
 			}
 			n.FactID = mapped
 			cmd.Knowledge, err = EncodeNote(n)
+			if err != nil {
+				return nil, err
+			}
+		} else if p, ok := propNotes[i]; ok {
+			mappedFact := factIDs[p.TargetFactID]
+			if mappedFact == "" {
+				return nil, ErrMissingMapping
+			}
+			mappedProp := propIDs[p.ProposalID]
+			if mappedProp == "" {
+				mappedProp, err = nextID()
+				if err != nil {
+					return nil, err
+				}
+				propIDs[p.ProposalID] = mappedProp
+			}
+			p.TargetFactID = mappedFact
+			p.ProposalID = mappedProp
+			cmd.Knowledge, err = EncodeProposalNote(p)
+			if err != nil {
+				return nil, err
+			}
+		} else if d, ok := decNotes[i]; ok {
+			mappedFact := factIDs[d.TargetFactID]
+			mappedProp := propIDs[d.ProposalID]
+			if mappedFact == "" || mappedProp == "" {
+				return nil, ErrMissingMapping
+			}
+			d.TargetFactID = mappedFact
+			d.ProposalID = mappedProp
+			cmd.Knowledge, err = EncodeDecisionNote(d)
 			if err != nil {
 				return nil, err
 			}

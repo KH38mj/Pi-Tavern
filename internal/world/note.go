@@ -69,8 +69,11 @@ func (n Note) line(id string, minute int64) Speech {
 
 // This state is private to one replay. No notes are part of Projection.
 type noteLog struct {
-	records []KnowledgeRecord
-	latest  map[string]FactRevision
+	records         []KnowledgeRecord
+	latest          map[string]FactRevision
+	scopes          map[string]Audience
+	proposalsByFact map[string][]Proposal
+	proposalByID    map[string]string
 }
 
 func decodeNote(c Command) (Note, error) {
@@ -124,6 +127,16 @@ func (l *noteLog) append(e *Event) error {
 		if l.latest == nil {
 			l.latest = make(map[string]FactRevision)
 		}
+		if l.scopes == nil {
+			l.scopes = make(map[string]Audience)
+		}
+		effScope := n.Scope
+		if old.Revision != 0 {
+			if prevScope, ok := l.scopes[old.Evidence]; ok {
+				effScope = CommonAudience([]Audience{prevScope, n.Scope})
+			}
+		}
+		l.scopes[e.ID] = effScope
 		l.latest[n.FactID] = f
 		r.Fact = &f
 	}

@@ -141,7 +141,7 @@ func restore(session, head string, events []Event) (*replayState, error) {
 
 func (s *replayState) apply(session, head string, c Command, id string, at int64) (Event, error) {
 	if !validKey(id) || !validKey(c.OperationID) || !validKey(c.TriggerID) || !validKey(c.CandidateID) || c.TurnID <= 0 || at <= 0 ||
-		(c.Rule != RecordNote && c.Knowledge != "") || (c.Rule != AdvanceClock && c.Rule != RecordNote && !validKey(c.Subject)) || (c.Rule != UndoItem && c.Target != "") {
+		(!isPrivateRule(c.Rule) && c.Knowledge != "") || (c.Rule != AdvanceClock && !isPrivateRule(c.Rule) && !validKey(c.Subject)) || (c.Rule != UndoItem && c.Target != "") {
 		return Event{}, ErrInvalidCommand
 	}
 	key := trigger{c.TurnID, c.CandidateID, c.Rule, c.TriggerID}
@@ -153,6 +153,14 @@ func (s *replayState) apply(session, head string, c Command, id string, at int64
 	switch c.Rule {
 	case RecordNote:
 		if err := s.notes.append(&e); err != nil {
+			return Event{}, err
+		}
+	case RecordProposal:
+		if err := s.notes.appendProposal(&e); err != nil {
+			return Event{}, err
+		}
+	case DecideProposal:
+		if err := s.notes.appendDecision(&e); err != nil {
 			return Event{}, err
 		}
 	case AdvanceClock:

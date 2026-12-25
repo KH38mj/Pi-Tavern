@@ -369,6 +369,8 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 	mux := http.NewServeMux()
 	var worlds worldChannel
 	mux.HandleFunc("POST /api/sessions/world", func(w http.ResponseWriter, r *http.Request) { worlds.serve(w, r, st, opts.Operator) })
+	var worldKnowledge worldKnowledgeChannel
+	mux.HandleFunc("POST /api/sessions/world/knowledge", func(w http.ResponseWriter, r *http.Request) { worldKnowledge.serve(w, r, st, opts.Operator) })
 	var catchups catchupBook
 	mux.HandleFunc("POST /api/sessions/catchup", func(w http.ResponseWriter, r *http.Request) { catchups.serve(w, r, st, eng, opts.Operator) })
 
@@ -824,12 +826,14 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 	// Real-time SSE Agent Streaming + Tool Execution Loop (card_lore / update_vars / memory_store + Multimodal Images)
 	mux.HandleFunc("POST /api/chat/stream", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			SessionID     string  `json:"sessionId"`
-			Content       string  `json:"content"`
-			Model         string  `json:"model"`
-			Regenerate    bool    `json:"regenerate"`
-			CatchupScope  string  `json:"catchupScope"`
-			ThinkingLevel *string `json:"thinkingLevel"`
+			SessionID     string   `json:"sessionId"`
+			Content       string   `json:"content"`
+			Model         string   `json:"model"`
+			Regenerate    bool     `json:"regenerate"`
+			CatchupScope  string   `json:"catchupScope"`
+			StrictView    bool     `json:"strictView"`
+			Present       []string `json:"present"`
+			ThinkingLevel *string  `json:"thinkingLevel"`
 			Images        []struct {
 				DataURL  string `json:"dataUrl"`
 				Data     string `json:"data"`
@@ -843,6 +847,16 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		}
 
 		turnCtx := r.Context()
+		if req.StrictView {
+			if !opts.Operator.Allows(r) {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "denied"})
+				return
+			}
+			turnCtx = agent.WithTurnView(turnCtx, agent.TurnView{
+				Strict:  true,
+				Present: append([]string(nil), req.Present...),
+			})
+		}
 		if req.CatchupScope != "" {
 			a, ok := catchups.lookup(req.SessionID, req.CatchupScope)
 			if !ok || req.Regenerate || !opts.Operator.Allows(r) || strings.TrimSpace(req.Content) == "" && len(req.Images) == 0 {

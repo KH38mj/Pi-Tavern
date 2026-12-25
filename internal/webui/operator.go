@@ -129,7 +129,13 @@ func (o *DesktopOperator) Preload() string {
    if(!res.ok)throw {status:res.status,code:value.error};
    return value;
   };
-  return {world,request:async body=>{const res=await post('/api/sessions/catchup',body);if(!res.ok)throw {status:res.status};return res.json()},stream:(body,signal)=>post('/api/chat/stream',body,signal)};
+  const worldKnowledge=async body=>{
+   const res=await post('/api/sessions/world/knowledge',body);
+   const value=await res.json();
+   if(!res.ok)throw {status:res.status,code:value.error};
+   return value;
+  };
+  return {world,worldKnowledge,request:async body=>{const res=await post('/api/sessions/catchup',body);if(!res.ok)throw {status:res.status};return res.json()},stream:(body,signal)=>post('/api/chat/stream',body,signal)};
  }});
  Object.defineProperty(window,'__ptClaimMessageChannel',{configurable:true,value:()=>{
   delete window.__ptClaimMessageChannel;
