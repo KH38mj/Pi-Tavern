@@ -83,6 +83,9 @@ type Options struct {
 	PickFiles     func() ([]string, error)
 	// PiRuntime optionally injects a Pi Runtime adapter (tests / SDK backend).
 	PiRuntime pirpc.Runtime
+	// WebAuthToken enables bearer-token and signed HttpOnly cookie authentication
+	// on all /api/* routes (except GET /api/health and POST /api/auth/login).
+	WebAuthToken string
 }
 
 type piModelsManagedState struct {
@@ -367,6 +370,10 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 	}
 
 	mux := http.NewServeMux()
+	auth := newWebAuth(opts.WebAuthToken)
+	mux.HandleFunc("POST /api/auth/login", auth.handleLogin)
+	mux.HandleFunc("POST /api/auth/logout", auth.handleLogout)
+
 	var worlds worldChannel
 	mux.HandleFunc("POST /api/sessions/world", func(w http.ResponseWriter, r *http.Request) { worlds.serve(w, r, st, opts.Operator) })
 	var worldKnowledge worldKnowledgeChannel
@@ -2193,7 +2200,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		}
 		staticServer.ServeHTTP(w, r)
 	}))
-	return protectBrowserAPI(mux)
+	return protectBrowserAPI(auth.middleware(mux))
 }
 
 // Opaque-origin card frames only use the explicit postMessage bridge. Reject

@@ -129,13 +129,87 @@ import {
         if (files.length) run(() => consume(files));
       });
     }
-    async function api(path, body, method = body === undefined ? 'GET' : 'POST') {
+    let authPromptPromise = null;
+    function promptWebAuth() {
+      if (authPromptPromise) return authPromptPromise;
+      const dlg = $('authLoginDialog');
+      const form = $('authLoginForm');
+      const input = $('authTokenInput');
+      const errEl = $('authLoginError');
+      const submitBtn = $('authLoginSubmit');
+      if (!dlg || !form || !input) {
+        return Promise.reject(new Error('需要身份验证'));
+      }
+      authPromptPromise = new Promise(resolve => {
+        const showError = msg => {
+          errEl.textContent = msg;
+          errEl.hidden = !msg;
+        };
+        const onCancel = e => {
+          e.preventDefault();
+        };
+        const onSubmit = async e => {
+          e.preventDefault();
+          const token = input.value.trim();
+          input.value = '';
+          if (!token) {
+            showError('请输入访问令牌');
+            input.focus();
+            return;
+          }
+          submitBtn.disabled = true;
+          showError('');
+          try {
+            const res = await fetch('/api/auth/login', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ token }),
+              credentials: 'same-origin',
+              cache: 'no-store'
+            });
+            if (res.ok) {
+              dlg.removeEventListener('cancel', onCancel);
+              form.removeEventListener('submit', onSubmit);
+              dlg.close();
+              authPromptPromise = null;
+              resolve();
+              return;
+            }
+            if (res.status === 429) {
+              showError('登录尝试过于频繁，请稍后再试');
+            } else {
+              showError('令牌无效，请检查启动终端输出或配置的令牌');
+            }
+            input.focus();
+          } catch {
+            showError('网络错误，无法连接到 Pi-Tavern 服务');
+            input.focus();
+          } finally {
+            submitBtn.disabled = false;
+          }
+        };
+        dlg.addEventListener('cancel', onCancel);
+        form.addEventListener('submit', onSubmit);
+        showError('');
+        input.value = '';
+        if (!dlg.open) dlg.showModal();
+        input.focus();
+      });
+      return authPromptPromise;
+    }
+
+    async function api(path, body, method = body === undefined ? 'GET' : 'POST', retried = false) {
       const res = await fetch(`/api/${path}`, {
         method,
+        credentials: 'same-origin',
         headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
         body: body === undefined ? undefined : JSON.stringify(body)
       });
       const route = path.split('?')[0];
+      if (res.status === 401 && route !== 'auth/login' && !retried) {
+        await promptWebAuth();
+        return api(path, body, method, true);
+      }
       if (!res.ok) {
         if (res.status === 409 && (route === 'turns/swipe' || route === 'turns/swipes')) {
           throw new Error('该楼之后还有剧情，请先从该楼分支后再切换或替换候选');

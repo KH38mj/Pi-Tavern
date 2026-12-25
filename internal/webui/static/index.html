@@ -965,6 +965,23 @@
     <textarea id="send_textarea" tabindex="-1" aria-hidden="true" style="position:fixed;left:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;"></textarea>
     <button id="send_but" type="button" tabindex="-1" aria-hidden="true" hidden></button>
     <iframe id="scriptHostFrame" class="script-host-frame" sandbox="allow-scripts" title="角色脚本宿主" tabindex="-1" aria-hidden="true"></iframe>
+    <dialog id="authLoginDialog" class="auth-login-dialog" aria-labelledby="authLoginTitle">
+      <form id="authLoginForm" class="auth-login-form" method="dialog" novalidate>
+        <header class="auth-login-head">
+          <h2 id="authLoginTitle">需要访问令牌</h2>
+        </header>
+        <p class="auth-login-note">当前服务已绑定非回环地址。请输入启动终端打印的一次性令牌，或通过 <code>PI_TAVERN_WEB_TOKEN</code> / <code>--web-token-file</code> 配置的令牌以建立安全会话。</p>
+        <label class="auth-login-field" for="authTokenInput">
+          <span>访问令牌</span>
+          <input id="authTokenInput" type="password" autocomplete="current-password" spellcheck="false" placeholder="粘贴访问令牌" required>
+        </label>
+        <p id="authLoginError" class="auth-login-error" role="alert" aria-live="polite" hidden></p>
+        <footer class="auth-login-actions">
+          <button type="submit" id="authLoginSubmit" class="btn-primary-action">验证并进入</button>
+        </footer>
+      </form>
+    </dialog>
+
     <div id="toastBar" class="toast-bar" role="status" aria-live="polite" hidden></div>
     <div id="dropOverlay" class="drop-overlay" hidden>
       <div class="drop-card">
