@@ -284,11 +284,14 @@ import {
       bar.replaceChildren();
       for (const d of dirs) {
         const chip = node('span', 'dir-chip');
+        const label = d.dirPath || d.id;
+        const ref = d.id ? { id: d.id } : { dir: d.dirPath };
+        const delQuery = d.id ? `id=${encodeURIComponent(d.id)}` : `dir=${encodeURIComponent(d.dirPath)}`;
         chip.append(
-          node('span', '', `${d.dirPath} (${d.cardCount})`),
-          button('', '↻', () => mountDir(d.dirPath), '重新扫描该目录'),
+          node('span', '', `${label} (${d.cardCount})`),
+          button('', '↻', () => mountDir(ref), '重新扫描该目录'),
           button('', '×', async () => {
-            await api(`cards/dirs?dir=${encodeURIComponent(d.dirPath)}`, undefined, 'DELETE');
+            await api(`cards/dirs?${delQuery}`, undefined, 'DELETE');
             await Promise.all([refreshCards(), loadDirs()]);
           }, '移除该目录')
         );
@@ -298,12 +301,13 @@ import {
         bar.append(button('dir-chip dir-chip-detected', `+ 一键挂载酒馆目录：${cand}`, () => mountDir(cand)));
       }
     }
-    async function mountDir(dir) {
+    async function mountDir(target) {
       if (scanBusy) return;
       scanBusy = true;
       $('scanStatusText').textContent = '正在扫描文件夹…';
       try {
-        const { stats, indexed } = await api('cards/scan', { dir });
+        const payload = typeof target === 'string' ? { dir: target } : target;
+        const { stats, indexed } = await api('cards/scan', payload);
         await Promise.all([refreshCards(), loadDirs()]);
         $('scanStatusText').textContent = `已挂载 ${indexed} 张卡 · ${stats.elapsedMs} ms`;
         reportStatus(`已导入 ${indexed} 张卡`);
