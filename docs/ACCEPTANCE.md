@@ -66,7 +66,7 @@ if ($LASTEXITCODE) { throw 'Browser regression failed' }
 
 ## W 系列专项门禁
 
-**状态：W1 宿主存储、W2–W4 限定范围通过隔离专项；W5–W8 未签收。** 这是 [World State & Agent 设计](WORLD_STATE.md) 的实现验收表，不是 G0 文档检查结果。按[前置条件](IMPLEMENTATION_PLAN.md)逐项附证。W 实现均过 G0 代码基线；触及权限、提交或工具的分别加 G2、G3、G4 和独立复核。运行时装配变动再加 G1。W8 不取代 G5，也不自动授权发版。
+**状态：W1 宿主存储、W2–W4 限定范围通过隔离专项；W5–W8 隔离合成专项通过，未签收（缺口见下）。** 这是 [World State & Agent 设计](WORLD_STATE.md) 的实现验收表，不是 G0 文档检查结果。按[前置条件](IMPLEMENTATION_PLAN.md)逐项附证。W 实现均过 G0 代码基线；触及权限、提交或工具的分别加 G2、G3、G4 和独立复核。运行时装配变动再加 G1。W8 不取代 G5，也不自动授权发版。
 
 **判据。** 同一新构建、独立数据目录和 Pi/浏览器配置、仅合成输入与本地回环服务。对照正式 UI 或 HTTP/SSE 响应、重开后 SQLite 行和业务版本、最终发往回环上游的请求数量与内容断言。无痕另查内存结果和正式库、缓存、日志零增量；证据只保留分类、数量和合成哨兵是否命中。失败时业务状态不得部分提交；已保存用户楼、此前已提交的独立批次、拒绝审计及已发生的费用分列。每项需有成功对照，不能靠全拒绝通过。
 
@@ -80,6 +80,13 @@ if ($LASTEXITCODE) { throw 'Browser regression failed' }
 | W6 事实 | 同一偏好变化、亲属纠错、撒谎台词产生三种不同结果。锁定事实、失效证据、拒绝及竞态提议不改权威值。给私信植入唯一哨兵：获准视角可见，离场/未知在场视角在宏、世界书、工具、历史、召回、两级摘要、缓存、活动视图及两路最终请求均无哨兵，不能只检查模型回复。 |
 | W7 示范 | 第 1440 分钟分支，推进到 4320：A 取回后投递 0，B 于 2880 投递 1 次；信文不进信使请求。两支回看、重开、切候选、结算的额外调用均为 0。相同输入独立跑至少三次，扣除生成 ID 与真实时间后业务轨迹一致。 |
 | W8 集成 | 同构建跑 Edge 和桌面 WebView2、四套布局、老卡合成夹具、长聊与断网回退；复测 G3 历史矩阵和下述迁移故障。按 G5 的真机高刷与至少两小时桌面长稳重新取数。另列已授权真实重卡、模型回复质量、缓存命中、调用与账单；缺样本、费用授权或环境标未验，不签完整通过。 |
+
+**W5–W8 隔离合成实测（2026-12-25，`03df9a6` 同构建 `dist/world-dev/w8-rc.exe`）。** 基线：Go 全量 582 项通过，外部 Pi 专项 4 项另跑通过；HTTP 合同 69/69 + 13 项单测；浏览器回归 33/33；[世界面板](../scripts/test-world-panel.mjs)与[知识面板](../scripts/test-world-knowledge-panel.mjs) JS 单测通过。全部为隔离合成输入与本地回环上游，未推送、未替换日用程序。
+
+- **W5 部分通过。** [桌面世界面板](../scripts/test-world-live.py)（WebView2）6 动作、8 提交、2 结算、2 取消，1440 与 360 宽度，额外请求 0。**未补缺口**：卡片声明式规则解析器与 `stat_data` 字段所有权兼容镜像未实现；当前为宿主固定规则 + 独立世界事件账本，补前不勾完整通过。
+- **W6 通过（隔离合成）。** 严格视角 F1–F4 已修复并过负向零泄漏回归（[视图隔离](../internal/agent/world_view_test.go)、[Pi 严格视图](../internal/pirpc/strict_view_test.go)）；knowledge 写操作须带当前锚点 scope，缺失 400 `invalid_shape`，复用旧 scope 或未签发 scope 为 409 `stale_target`。
+- **W7 通过（隔离合成）。** [限时信双路径](../scripts/test-w7-letter-e2e.py)直连与随包 `pi_rpc` 各 3 轮、每轮 22/22 检查，扣除生成 ID 与真实时间后轨迹一致；A 支投递 0，B 支 2880 投递 1 次，重开额外请求 0；信使与未知视角的原始 HTTP 请求体 0 命中私密信文哨兵。
+- **W8 部分通过。** [集成脚本](../scripts/test-w8-integration.py) 251/251：Edge 与 WebView2 四套布局 1440/1280/1024/360 无溢出、无 console 错误；老卡多开场/InitVar/MVU/世界书合成夹具；18 份本地 `/vendor/*` 均 200 且离线无外网；旧库迁移完整性与转正失败注入回滚不留半份、不复制费用；601 楼流式滚动 507 个 rAF 采点 p50=4.2 ms、p95=4.3 ms、liveFrames≤2、DOM 行≤14。[DevTools](../scripts/devtools.py) `test all`（Edge+Desktop）、[桥策略](../scripts/test-bridge-policy.py)（Edge+Desktop）、[活动双路径](../scripts/test-activity-live.py) 92/92、[追赶](../scripts/test-catchup-live.py)与[长聊追赶](../scripts/test-catchup-long.py)（601 楼 / 8192 窗口双路径）、[上下文](../scripts/test-context-budget.py)、[重试](../scripts/test-budget-retry.py)、[用量](../scripts/test-usage-live.py)、[历史](../scripts/test-memory-history.py)（含前版 exe）、[断流](../scripts/test-disconnect-live.py)及活动/预算面板均通过。**未验/未授权**：两小时真机桌面长稳（`scripts/desktop_soak.py --duration 7200`）未跑；rAF 采点不能替代真实屏幕高刷呈现；真实第三方重卡、真实付费模型回复质量、上游真实缓存命中率与账单复核须主人另行授权。缺项保留未验，不签完整通过。
 
 **迁移故障必测。** 隔离副本旧库→新库→旧程序只读副本或恢复旧备份→新版；各阶段记录结构版本、行数、候选映射、完整性与分支引用。注入增表中断、映射缺项、转正中途失败及切换后迟到写；失败不留半份，临时局仍可用。重开、重试不重复迁移、不沿用授权或复制费用，另局与另卡均不变。
 

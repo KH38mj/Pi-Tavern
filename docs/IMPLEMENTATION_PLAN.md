@@ -4,7 +4,7 @@
 
 ## W 系列施工顺序
 
-**共用准备、W1 宿主存储及 W2–W4 限定范围已通过专项。** W2 已接入桌面操作者绑定；仅靠同源或回环地址不能授权。W2–W4 的[实测与未验范围](WORLD_STATE.md)分开记录。 按 [v1 合同](WORLD_STATE.md) 和 [W 验收矩阵](ACCEPTANCE.md) 交付。先冻结身份、作用域和失败结果，再并行开发。首个可审查交付是合成旧库的候选寻址及拒绝写入回归，不是先打开脚本写权限。
+**共用准备、W1 宿主存储及 W2–W4 限定范围已通过专项。** W2 已接入桌面操作者绑定；仅靠同源或回环地址不能授权。W2–W4 的[实测与未验范围](WORLD_STATE.md)分开记录。W5–W8 隔离合成专项已在 `03df9a6` 同构建通过，未签收：W5 卡片声明式规则与 `stat_data` 字段所有权兼容镜像、W8 两小时桌面长稳/真机物理高刷与真实重卡/付费模型/缓存账单仍未验，见末段记录。 按 [v1 合同](WORLD_STATE.md) 和 [W 验收矩阵](ACCEPTANCE.md) 交付。先冻结身份、作用域和失败结果，再并行开发。首个可审查交付是合成旧库的候选寻址及拒绝写入回归，不是先打开脚本写权限。
 
 | 工作包 | 前置条件 | 实现者负责的范围与合入条件 |
 |---|---|---|
@@ -81,3 +81,11 @@
 **B5 RC2（2026-12-21，长稳通过）**：`ef3a58f` 处理 WebView2 机器登记错位；`6cc0243` 防止无效模型误投当前上游。断网沙箱默认桌面首配、真实模型 Web/桌面与直连、重卡重启、迁移回退和高刷对照见[RC2 复核](qa/B5_WINDOWS_CANDIDATE.md)。桌面长稳 7,200.5 秒、340 轮通过，退出后逐楼复核 341 条一致。G5 待最终独立复核，不发版、不进入 C。
 
 **B5 RC4（2026-12-21，部分通过）**：RC2 的独立复核发现并发流、历史候选、模型错投三组阻断。`86ad694` 的[修复复验](qa/B5_WINDOWS_CANDIDATE.md)通过；RC4 桌面长稳 7200 秒、340 轮，341 楼逐条核对一致。RC2 实机证据不可替代 RC4，G5 尚未签收。
+
+**W5–W8 进展记录（2026-12-25，隔离合成通过，未签收）**：`03df9a6` 同构建 `dist/world-dev/w8-rc.exe`，隔离数据目录与合成上游。G0 基线：Go 全量 582 项通过，外部 Pi 专项 4 项另跑通过；HTTP 合同 69/69 + 13 项单测；浏览器回归 33/33；[世界面板](../scripts/test-world-panel.mjs)与[知识面板](../scripts/test-world-knowledge-panel.mjs) JS 单测全绿。
+
+- **W5（部分通过）**：[桌面世界面板](../scripts/test-world-live.py)在 WebView2 执行 6 动作、8 提交、2 结算、2 取消，1440 与 360 宽度，额外请求 0。缺口：卡片声明式规则解析器与 `stat_data` 字段所有权兼容镜像未实现，当前为宿主固定规则 + 独立世界事件账本；补齐前不勾完整通过。
+- **W6（通过）**：严格视角 F1–F4 全部修复，负向零泄漏回归通过（包含 `card_lore`、历史与预设钩子隔离）；knowledge 写操作必须携带当前锚点 scope，缺失返回 400 `invalid_shape`，复用旧 scope 或未签发 scope 返回 409 `stale_target`。
+- **W7（通过）**：[限时信双路径](../scripts/test-w7-letter-e2e.py)在直连与随包 `pi_rpc` 两路各跑 3 轮，每轮 22/22 检查，扣除生成 ID 与真实时间后轨迹一致；A 支 0 投递，B 支 2880 投递 1 次，重开额外请求 0；信使与未知视角的原始 HTTP 请求体 0 命中私密信文哨兵。
+- **W8（部分通过）**：[集成脚本](../scripts/test-w8-integration.py) 251/251：Edge 与 WebView2 四套布局 1440/1280/1024/360 无溢出、无 console 错误；老卡多开场/InitVar/MVU/世界书合成夹具；18 份本地 `/vendor/*` 均 200 且离线无外网；旧库迁移完整性、转正失败注入回滚不留半份、不复制费用；601 楼流式滚动 507 个 rAF 采点 p50=4.2 ms、p95=4.3 ms、liveFrames≤2、DOM 行≤14。另经 [DevTools](../scripts/devtools.py) `test all`（Edge+Desktop）、[桥策略](../scripts/test-bridge-policy.py)（Edge+Desktop）、[活动双路径](../scripts/test-activity-live.py) 92/92、[追赶](../scripts/test-catchup-live.py)与[长聊追赶](../scripts/test-catchup-long.py)（601 楼 / 8192 窗口双路径）、[上下文](../scripts/test-context-budget.py)、[重试](../scripts/test-budget-retry.py)、[用量](../scripts/test-usage-live.py)、[历史](../scripts/test-memory-history.py)（含前版 exe）、[断流](../scripts/test-disconnect-live.py)及活动/预算面板回归。
+- **未验与未授权（保留未签收）**：① W5 卡片声明式规则解析器与 `stat_data` 字段所有权兼容镜像未实现；② W8 未跑 `scripts/desktop_soak.py --duration 7200` 两小时真机桌面长稳，rAF 采点不能替代真实屏幕物理高刷呈现；③ 真实第三方重卡、真实付费模型回复质量、上游真实缓存命中率与账单复核未做，须主人另行授权。未推送、未替换日用程序。
