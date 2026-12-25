@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""W7 sealed-letter end-to-end matrix over an isolated ptdev Lab.
+"""W7 sealed-letter end-to-end matrix over an isolated desktop ptdev Lab.
 
 Each round uses a fresh --data-dir, imports the synthetic
 scripts/fixtures/w7_sealed_letter_card.json card and a loopback synthetic
@@ -7,17 +7,23 @@ upstream that records every HTTP request body and total request count. The
 matrix covers minute 1440 A/B branching, local settlement with zero model
 requests, restarting the same database without duplicate delivery, and strict
 view /api/chat/stream capture on direct and optional bundled Pi paths.
+
+World rule actions, the knowledge channel and strict-view chat all require the
+desktop operator credential, which only exists inside the WebView2 window, so
+each round drives the desktop app and keeps its one-shot preload channel in
+window.__w7Channel instead of sending unauthenticated HTTP.
 """
 import argparse
 from contextlib import contextmanager
 import http.server
 import json
 from pathlib import Path
+import re
 import sqlite3
 import sys
 import threading
+import traceback
 from urllib.parse import urlsplit
-import urllib.error
 import urllib.request
 
 import ptdev.lab as labmod
@@ -29,14 +35,34 @@ HERE = Path(__file__).resolve().parent
 FIXTURE = HERE / "fixtures" / "w7_sealed_letter_card.json"
 CARD_NAME = "雾港杂货铺"
 DEFAULT_MODEL = "ptdev"
-ROUNDS = 3
+DEFAULT_ROUNDS = 3
 LETTER_SUBJECT = "sealed-letter"
 SENTINEL = "W7-SEALED-LETTER-INNER-SENTINEL-9c41"
 PUBLIC_PAIR = ["player", "clerk"]
 PUBLIC_MESSENGER = ["messenger"]
 PUBLIC_NONE = []
-PUBLIC_DELIVERY_MARKERS = ("letter.delivered", "信件送达", "已送达", "delivered")
+# The model-facing public projection of a delivered letter: the job settles at
+# its due minute and never carries the sealed body.
+DELIVERED_JOB_MARKER = '<job id="sealed-letter" status="settled" due_at="2880"/>'
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+# Keeps the one-shot desktop operator channel reachable for the test. The
+# preload runs before page scripts, but the wrap also covers the reverse order.
+OPERATOR_CAPTURE = r"""(() => {
+  const alias = fn => function () { const channel = fn(); window.__w7Channel = channel; return channel; };
+  if (typeof window.__ptClaimCatchup === 'function') {
+    Object.defineProperty(window, '__ptClaimCatchup', { configurable: true, value: alias(window.__ptClaimCatchup) });
+    return;
+  }
+  const define = Object.defineProperty;
+  Object.defineProperty = function (target, key, desc) {
+    if (target === window && key === '__ptClaimCatchup' && desc && typeof desc.value === 'function') {
+      desc = Object.assign({}, desc, { value: alias(desc.value) });
+    }
+    return define.call(Object, target, key, desc);
+  };
+})()"""
+OPERATOR_READY_JS = ("!!window.__w7Channel && document.readyState==='complete' "
+                     "&& !!document.querySelector('#appShell')?.dataset.theme")
 
 
 def flatten_text(value):
@@ -61,6 +87,13 @@ def request_text(body):
 
 class W7Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
+
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except ConnectionResetError:
+            if getattr(self, "raw_requestline", b""):
+                raise
 
     def log_message(self, *args):
         pass
@@ -156,6 +189,26 @@ def api(lab, path, data=None, method=None, timeout=120):
     return json.loads(body.decode("utf-8")) if body else {}
 
 
+def channel_call(lab, method, payload):
+    """Call one desktop operator channel method; surface its error code."""
+    code = ("(async()=>{try{const value=await window.__w7Channel.%s(%s);"
+            "return {ok:true,value:value};}"
+            "catch(e){return {ok:false,status:Number(e&&e.status)||0,error:String((e&&e.code)||e)};}})()"
+            ) % (method, json.dumps(payload, ensure_ascii=False))
+    result = lab.browser.js(code)
+    if not isinstance(result, dict) or not result.get("ok"):
+        raise RuntimeError("channel_%s_%s_%s" % (method, (result or {}).get("status"),
+                                                str((result or {}).get("error"))[:80]))
+    return result["value"]
+
+
+def claim_operator(lab):
+    """Reload the desktop window with a script that keeps the operator channel."""
+    lab.browser.call("Page.addScriptToEvaluateOnNewDocument", source=OPERATOR_CAPTURE)
+    lab.browser.call("Page.reload", ignoreCache=True)
+    lab.browser.until(OPERATOR_READY_JS, "operator channel", 40)
+
+
 def configure(lab, mode, endpoint):
     payload = {
         "runtimeMode": mode,
@@ -196,12 +249,12 @@ def create_session(lab, card_id):
 
 
 def world_status(lab, session_id):
-    return api(lab, "sessions/world", {"action": "status", "sessionId": session_id})
+    return channel_call(lab, "world", {"action": "status", "sessionId": session_id})
 
 
 def world_apply(lab, session_id, rule, subject, amount):
     status = world_status(lab, session_id)
-    return api(lab, "sessions/world", {
+    return channel_call(lab, "world", {
         "action": "apply", "sessionId": session_id, "scope": status["scope"],
         "rule": rule, "subject": subject, "amount": amount,
     })
@@ -210,7 +263,7 @@ def world_apply(lab, session_id, rule, subject, amount):
 def knowledge_action(lab, session_id, action, present, **fields):
     payload = {"action": action, "sessionId": session_id, "present": list(present)}
     payload.update(fields)
-    return api(lab, "sessions/world/knowledge", payload)
+    return channel_call(lab, "worldKnowledge", payload)
 
 
 def fork_session(lab, session_id):
@@ -224,26 +277,20 @@ def fork_session(lab, session_id):
 
 def restart_same_db(lab):
     args = [lab.binary, "--data-dir", lab.tmp / "data"]
-    if lab.desktop:
-        lab.browser.close()
-        _terminate(lab.proc)
-        port = free_port()
-        lab.env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
-            f"--remote-debugging-port={port} --remote-debugging-address={HOST} --no-first-run "
-            "--disable-background-networking --no-proxy-server")
-        lab.proc = lab.viewer = lab.launch(*args)
-        ws, lab.origin = wait_for(lab.proc, lambda: discover(lab.proc, port, True), "desktop restart")
-        from ptdev.cdp import Browser
-        lab.browser = lab.stack.enter_context(Browser(ws))
-    else:
-        port = urlsplit(lab.origin).port
-        _terminate(lab.proc)
-        lab.proc = lab.launch(*args, "--web", f"{HOST}:{port}")
-        wait_for(lab.proc, lambda: owns_port(lab.proc, port), "web restart")
-        lab.browser.call("Page.reload", ignoreCache=True)
+    lab.browser.close()
+    _terminate(lab.proc)
+    port = free_port()
+    lab.env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
+        f"--remote-debugging-port={port} --remote-debugging-address={HOST} --no-first-run "
+        "--disable-background-networking --no-proxy-server")
+    lab.proc = lab.viewer = lab.launch(*args)
+    ws, lab.origin = wait_for(lab.proc, lambda: discover(lab.proc, port, True), "desktop restart")
+    from ptdev.cdp import Browser
+    lab.browser = lab.stack.enter_context(Browser(ws))
     lab.browser.until(
         "document.readyState==='complete' && !!document.querySelector('#appShell')?.dataset.theme",
         "shell restored after restart", 40)
+    claim_operator(lab)
 
 
 def query_rows(lab, sql, params=()):
@@ -289,6 +336,11 @@ def parse_sse(raw):
     return {"types": types, "hasDone": "done" in types, "hasError": bool(errors)}
 
 
+def view_jobs_excerpt(text):
+    match = re.search(r"<jobs>.*?</jobs>", text, re.S)
+    return match.group(0)[:300] if match else ""
+
+
 def strict_chat(lab, server, session_id, present, marker):
     before = len(server.snapshot())
     payload = {
@@ -297,30 +349,35 @@ def strict_chat(lab, server, session_id, present, marker):
         "strictView": True,
         "present": list(present),
     }
-    request = urllib.request.Request(
-        lab.origin + "/api/chat/stream",
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={"Content-Type": "application/json"}, method="POST")
+    code = ("(async()=>{try{const res=await window.__w7Channel.stream(%s);"
+            "return {ok:true,status:res.status,body:await res.text()};}"
+            "catch(e){return {ok:false,status:Number(e&&e.status)||0,error:String((e&&e.code)||e)};}})()"
+            ) % json.dumps(payload, ensure_ascii=False)
+    timeout, lab.browser.timeout = lab.browser.timeout, 180
     try:
-        with OPENER.open(request, timeout=180) as response:
-            status, raw = response.status, response.read()
-    except urllib.error.HTTPError as exc:
-        status, raw = exc.code, exc.read()
+        result = lab.browser.js(code)
+    finally:
+        lab.browser.timeout = timeout
+    if not isinstance(result, dict) or not result.get("ok"):
+        raise RuntimeError("strict_stream_%s_%s" % ((result or {}).get("status"),
+                                                   str((result or {}).get("error"))[:80]))
+    raw = str(result.get("body") or "").encode("utf-8")
     trailing = server.snapshot()[before:]
     posts = [record for record in trailing if record["method"] == "POST" and record["path"] == "/v1/chat/completions"]
     final = posts[-1] if posts else {"raw": "", "text": ""}
     return {
-        "status": status,
+        "status": result["status"],
         "sse": parse_sse(raw),
         "requestCount": len(posts),
         "rawBody": final["raw"],
         "text": final["text"],
         "allBodies": "\n".join(record["raw"] for record in trailing),
+        "allText": "\n".join(record["text"] for record in trailing),
     }
 
 
 def has_public_delivery(text):
-    return any(marker in text for marker in PUBLIC_DELIVERY_MARKERS)
+    return DELIVERED_JOB_MARKER in text
 
 
 def snapshot_trajectory(lab, sid_a, sid_b, server_before, server_after, strict_results):
@@ -349,12 +406,12 @@ def snapshot_trajectory(lab, sid_a, sid_b, server_before, server_after, strict_r
             },
             "messenger": {
                 "sentinelHit": SENTINEL in strict_results["messenger"]["allBodies"],
-                "publicStatus": has_public_delivery(strict_results["messenger"]["rawBody"]),
+                "publicStatus": has_public_delivery(strict_results["messenger"]["text"]),
                 "requestCount": strict_results["messenger"]["requestCount"],
             },
             "public": {
                 "sentinelHit": SENTINEL in strict_results["public"]["allBodies"],
-                "publicStatus": has_public_delivery(strict_results["public"]["rawBody"]),
+                "publicStatus": has_public_delivery(strict_results["public"]["text"]),
                 "requestCount": strict_results["public"]["requestCount"],
             },
         },
@@ -376,8 +433,8 @@ class Checks:
 
 
 @contextmanager
-def w7_lab(binary, desktop, runtime):
-    lab = Lab(binary, desktop=desktop)
+def w7_lab(binary, runtime):
+    lab = Lab(binary, desktop=True)
     if runtime is None:
         with lab:
             yield lab
@@ -402,14 +459,15 @@ def completion_count(server):
                if record["method"] == "POST" and record["path"] == "/v1/chat/completions")
 
 
-def run_round(binary, runtime, mode, desktop, round_index):
+def run_round(binary, runtime, mode, round_index):
     checks = Checks()
     facts = {"round": round_index, "mode": mode}
     server = W7Server()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        with w7_lab(binary, desktop, runtime) as lab:
+        with w7_lab(binary, runtime) as lab:
+            claim_operator(lab)
             saved = configure(lab, mode, server.endpoint())
             if mode == "pi_rpc":
                 pi = saved.get("pi") or {}
@@ -441,7 +499,7 @@ def run_round(binary, runtime, mode, desktop, round_index):
             hidden = knowledge_action(lab, sid, "inspect", PUBLIC_MESSENGER)
             checks.add("sealed_sentinel_only_pair",
                        any(fact.get("value") == SENTINEL for fact in sealed.get("facts", []))
-                       and not any(SENTINEL in json.dumps(hidden, ensure_ascii=False)),
+                       and SENTINEL not in json.dumps(hidden, ensure_ascii=False),
                        {"pairFacts": len(sealed.get("facts", [])), "messengerFacts": len(hidden.get("facts", []))})
 
             world_apply(lab, sid, "clock.advance", "", 1440)
@@ -492,6 +550,19 @@ def run_round(binary, runtime, mode, desktop, round_index):
                         "delivered": delivered_effects(events_b_after),
                         "newCompletions": completions_after_restart - completions_before})
 
+            review_before = completion_count(server)
+            detail_b = api(lab, "sessions/detail?id=" + sid_b)
+            status_review = world_status(lab, sid_b)
+            review_hidden = knowledge_action(lab, sid_b, "inspect", PUBLIC_MESSENGER)
+            checks.add("review_after_reopen_zero_model_requests",
+                       completion_count(server) == review_before
+                       and status_review.get("minute") == 4320
+                       and len(delivered_effects(world_events(lab, sid_b))) == 1
+                       and SENTINEL not in json.dumps(review_hidden, ensure_ascii=False),
+                       {"newCompletions": completion_count(server) - review_before,
+                        "minute": status_review.get("minute"),
+                        "turns": len(detail_b.get("turns", []))})
+
             strict_results = {}
             for key, present, marker in [
                 ("playerClerk", PUBLIC_PAIR, "W7-STRICT-PAIR"),
@@ -501,7 +572,7 @@ def run_round(binary, runtime, mode, desktop, round_index):
                 result = strict_chat(lab, server, sid_b, present, marker)
                 strict_results[key] = result
                 checks.add(f"strict_{key}_done",
-                           result["status"] == 200 and result["requestCount"] >= 1 and not result["sse"]["hasError"],
+                           result["status"] == 200 and result["requestCount"] == 1 and not result["sse"]["hasError"],
                            {"status": result["status"], "posts": result["requestCount"], "types": result["sse"]["types"]})
             checks.add("strict_pair_hits_sentinel",
                        SENTINEL in strict_results["playerClerk"]["rawBody"],
@@ -509,19 +580,25 @@ def run_round(binary, runtime, mode, desktop, round_index):
             for key in ("messenger", "public"):
                 result = strict_results[key]
                 checks.add(f"strict_{key}_no_sentinel",
-                           SENTINEL not in result["allBodies"] and SENTINEL not in result["rawBody"],
+                           SENTINEL not in result["allBodies"] and SENTINEL not in result["allText"],
                            {"hit": SENTINEL in result["allBodies"]})
                 checks.add(f"strict_{key}_public_delivery",
-                           has_public_delivery(result["rawBody"]) and has_public_delivery(result["text"]),
-                           {"markers": [marker for marker in PUBLIC_DELIVERY_MARKERS if marker in result["rawBody"]]})
+                           has_public_delivery(result["text"]) and has_public_delivery(result["allText"]),
+                           {"jobs": view_jobs_excerpt(result["text"])})
+            checks.add("strict_turns_no_world_side_effects",
+                       world_status(lab, sid_b).get("minute") == 4320
+                       and delivered_effects(world_events(lab, sid_b)) == [{"subject": LETTER_SUBJECT, "minute": 2880}],
+                       {"delivered": delivered_effects(world_events(lab, sid_b))})
 
             facts["trajectory"] = snapshot_trajectory(
                 lab, sid_a, sid_b, completions_before, completions_after_restart, strict_results)
             facts["requests"] = len(server.snapshot())
     except Exception as exc:
+        frames = traceback.extract_tb(exc.__traceback__)
+        where = ("%s:%d:%s" % (Path(frames[-1].filename).name, frames[-1].lineno, frames[-1].name)) if frames else ""
         return {"round": round_index, "mode": mode, "ok": False,
                 "red": checks.red() + ["runtime_error"], "error": type(exc).__name__,
-                "checks": checks.items, "facts": facts}
+                "errorDetail": str(exc)[:120], "errorWhere": where, "checks": checks.items, "facts": facts}
     finally:
         server.shutdown()
         server.server_close()
@@ -543,7 +620,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, help="isolated pi-tavern executable path")
     parser.add_argument("--runtime", default="", help="optional bundled Pi runtime directory; adds the local pi_rpc path")
-    parser.add_argument("--desktop", action="store_true", help="drive WebView2 desktop instead of headless Edge")
+    parser.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS, help="repeat count per path")
+    parser.add_argument("--desktop", action="store_true", help="drive WebView2 desktop; required for the operator channel")
     args = parser.parse_args()
     try:
         runtime = resolve_runtime(args.runtime)
@@ -553,12 +631,18 @@ def main():
     if not FIXTURE.is_file():
         print(json.dumps({"ok": False, "error": "fixture_missing"}, separators=(",", ":")))
         return 2
+    if not args.desktop:
+        print(json.dumps({"ok": False, "error": "desktop_required"}, separators=(",", ":")))
+        return 2
+    if args.rounds < 1:
+        print(json.dumps({"ok": False, "error": "rounds_invalid"}, separators=(",", ":")))
+        return 2
     modes = ["direct"] + (["pi_rpc"] if runtime is not None else [])
     results = []
     try:
         for mode in modes:
-            rounds = [run_round(args.binary, runtime, mode, args.desktop, index)
-                      for index in range(1, ROUNDS + 1)]
+            rounds = [run_round(args.binary, runtime, mode, index)
+                      for index in range(1, args.rounds + 1)]
             trajectories = [item["facts"].get("trajectory") for item in rounds]
             consistent = trajectories[0] is not None and all(item == trajectories[0] for item in trajectories)
             results.append({"mode": mode, "ok": all(item["ok"] for item in rounds) and consistent,
@@ -567,7 +651,7 @@ def main():
         print(json.dumps({"ok": False, "error": type(exc).__name__}, separators=(",", ":")))
         return 2
     ok = bool(results) and all(item["ok"] for item in results) and len(results) == len(modes)
-    print(json.dumps({"ok": ok, "rounds": ROUNDS, "paths": results}, ensure_ascii=False, separators=(",", ":")))
+    print(json.dumps({"ok": ok, "rounds": args.rounds, "paths": results}, ensure_ascii=False, separators=(",", ":")))
     return 0 if ok else 1
 
 
