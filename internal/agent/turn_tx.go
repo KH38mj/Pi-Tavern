@@ -155,7 +155,14 @@ func (e *Engine) searchMemoriesForTurn(ctx context.Context, tx *store.TurnTransa
 }
 
 func turnTxAllowedTools(presetTools []*presetToolRuntime) []string {
+	return turnTxAllowedToolsWithWorkspace(presetTools, false)
+}
+
+func turnTxAllowedToolsWithWorkspace(presetTools []*presetToolRuntime, includeWorkspace bool) []string {
 	allowed := []string{"card_lore", "update_vars", "memory_store", "recall_history"}
+	if includeWorkspace {
+		allowed = append(allowed, "workspace_list", "workspace_read", "workspace_search")
+	}
 	for _, rt := range presetTools {
 		if rt != nil && rt.name != "" {
 			allowed = append(allowed, rt.name)

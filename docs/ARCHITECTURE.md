@@ -34,6 +34,7 @@ Pi 工具调用 → 可信 Tavern 桥 → 当前回合的受限操作 → Go 账
 2. 固定模型、卡、预设、章节和能力集合下保持稳定前缀；时钟、状态和动态召回进入尾部。不得为接入 Pi 丢失技能目录、重复历史或强推每轮压缩。见 [回合语义](SESSION_LIFECYCLE.md)。
 3. 老卡、预设、直连、桌面和 Web 路径都要保留。流式预览不反复重挂历史 iframe，不抢走上翻位置或编辑焦点。兼容失败须可见，禁止以放宽隔离换兼容。
 4. 文件、环境、网络和外部工具权限由宿主和运行环境限制，不由角色提示词决定。见 [安全模型](SECURITY_MODEL.md)。
+5. **Phase 1 只读工作区覆盖与 D03 边界**：可选的卡片工作区（`<data-dir>/cards/<cardId>/workspace/`）默认关闭（`legacy` 模式，零额外工具跳数），仅在显式切换为 `hybrid` 或 `workspace_first` 且目录有效时暴露只读工具（`workspace_list` / `workspace_read` / `workspace_search`），缺失时自动回退至 `card_lore`。Phase 1 工作区严格只读，**暂缓 Phase 2 代理磁盘写权限**；跨回合可变记忆与剧情状态唯一由 SQLite `memory_store` 事务管理，确保 Swipe、删楼、重生成与分支切换严格遵守 [决策 D03](DECISIONS.md)。
 
 ## 改动定位
 

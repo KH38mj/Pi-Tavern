@@ -105,6 +105,12 @@ func (s *Store) migrate() error {
 	);
 	CREATE INDEX IF NOT EXISTS idx_card_name ON card_index(name);
 
+	CREATE TABLE IF NOT EXISTS card_workspace_settings (
+		card_id TEXT PRIMARY KEY,
+		mode TEXT NOT NULL DEFAULT 'legacy',
+		updated_at INTEGER NOT NULL
+	);
+
 	CREATE TABLE IF NOT EXISTS sessions (
 		id TEXT PRIMARY KEY,
 		card_id TEXT NOT NULL,

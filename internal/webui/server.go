@@ -283,6 +283,9 @@ func NewHandler(st *store.Store) http.Handler {
 // NewHandlerWithOptions wires embedded static UI + JSON API endpoints + native OS dialogs & drag-drop import.
 func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 	eng := agent.NewEngine(st)
+	if opts.DataDir != "" {
+		eng.SetDataDir(opts.DataDir)
+	}
 	if opts.PiRuntime != nil {
 		eng.SetRuntime(opts.PiRuntime)
 	}
@@ -325,17 +328,25 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		}
 	}()
 
-	scanAndRemember := func(ctx context.Context, dir string) (*card.ScanStats, int, error) {
+	scanAndRemember := func(ctx context.Context, dir string) (*card.ScanStats, int, []scanCardReport, error) {
 		clean := filepath.Clean(strings.TrimSpace(dir))
 		summaries, stats, err := card.ScanDirectory(ctx, clean, 0)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, nil, err
 		}
 		if err := st.UpsertCardSummaries(ctx, summaries); err != nil {
-			return nil, 0, err
+			return nil, 0, nil, err
 		}
 		_ = st.UpsertWatchedDir(ctx, clean, len(summaries))
-		return &stats, len(summaries), nil
+		reports := make([]scanCardReport, 0, len(summaries))
+		for _, s := range summaries {
+			reports = append(reports, scanCardReport{
+				ID:            s.ID,
+				Name:          s.Name,
+				Compatibility: s.Compatibility,
+			})
+		}
+		return &stats, len(summaries), reports, nil
 	}
 
 	importLocalFiles := func(ctx context.Context, paths []string) ([]card.CardSummary, error) {
@@ -447,12 +458,12 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			writeJSON(w, http.StatusOK, map[string]any{"canceled": true})
 			return
 		}
-		stats, indexed, err := scanAndRemember(r.Context(), chosen)
+		stats, indexed, reports, err := scanAndRemember(r.Context(), chosen)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"dir": chosen, "stats": stats, "indexed": indexed})
+		writeJSON(w, http.StatusOK, map[string]any{"dir": chosen, "stats": stats, "indexed": indexed, "reports": reports})
 	})
 
 	// Native OS Multi-File Picker -> zero manual path typing!
@@ -494,20 +505,36 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		}
 		files := r.MultipartForm.File["files"]
 		imported := make([]card.CardSummary, 0, len(files))
+		rejected := make([]uploadRejection, 0)
 		for _, fh := range files {
 			base := filepath.Base(fh.Filename)
 			ext := strings.ToLower(filepath.Ext(base))
 			if ext != ".png" && ext != ".json" && ext != ".charx" {
+				rejected = append(rejected, uploadRejection{
+					Filename: base,
+					Code:     "unsupported_extension",
+					Reason:   "仅支持 .png、.json、.charx 角色卡文件",
+				})
 				continue
 			}
 			src, err := fh.Open()
 			if err != nil {
+				rejected = append(rejected, uploadRejection{
+					Filename: base,
+					Code:     "open_failed",
+					Reason:   err.Error(),
+				})
 				continue
 			}
 			dstPath := uniqueDestPath(managedCardsDir, base)
 			dst, err := os.Create(dstPath)
 			if err != nil {
 				_ = src.Close()
+				rejected = append(rejected, uploadRejection{
+					Filename: base,
+					Code:     "write_failed",
+					Reason:   err.Error(),
+				})
 				continue
 			}
 			_, copyErr := io.Copy(dst, src)
@@ -515,12 +542,22 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			_ = src.Close()
 			if copyErr != nil {
 				_ = os.Remove(dstPath)
+				rejected = append(rejected, uploadRejection{
+					Filename: base,
+					Code:     "copy_failed",
+					Reason:   copyErr.Error(),
+				})
 				continue
 			}
-			if sum, ok := parseSingleSummary(dstPath); ok {
+			if sum, rejCode, rejReason, ok := parseSingleSummaryWithReason(dstPath); ok {
 				imported = append(imported, sum)
 			} else {
 				_ = os.Remove(dstPath)
+				rejected = append(rejected, uploadRejection{
+					Filename: base,
+					Code:     rejCode,
+					Reason:   rejReason,
+				})
 			}
 		}
 		if len(imported) > 0 {
@@ -529,7 +566,11 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 				return
 			}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"imported": imported, "count": len(imported)})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"imported": imported,
+			"count":    len(imported),
+			"rejected": rejected,
+		})
 	})
 
 	// Scan a mounted or auto-detected directory (used by 1-click SillyTavern discovery & refresh buttons)
@@ -541,12 +582,12 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing dir"})
 			return
 		}
-		stats, indexed, err := scanAndRemember(r.Context(), req.Dir)
+		stats, indexed, reports, err := scanAndRemember(r.Context(), req.Dir)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"stats": stats, "indexed": indexed})
+		writeJSON(w, http.StatusOK, map[string]any{"stats": stats, "indexed": indexed, "reports": reports})
 	})
 
 	mux.HandleFunc("GET /api/cards/avatar", func(w http.ResponseWriter, r *http.Request) {
@@ -556,12 +597,26 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			return
 		}
 		filePath, err := st.GetCardPath(r.Context(), id)
-		if err != nil || strings.ToLower(filepath.Ext(filePath)) != ".png" {
+		if err != nil {
 			http.NotFound(w, r)
 			return
 		}
-		w.Header().Set("Cache-Control", "public, max-age=86400")
-		http.ServeFile(w, r, filePath)
+		switch strings.ToLower(filepath.Ext(filePath)) {
+		case ".png":
+			w.Header().Set("Cache-Control", "public, max-age=86400")
+			http.ServeFile(w, r, filePath)
+		case ".charx":
+			avatarBytes, ct, _, aErr := card.ExtractCharxAvatar(filePath)
+			if aErr != nil || len(avatarBytes) == 0 {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", ct)
+			w.Header().Set("Cache-Control", "public, max-age=86400")
+			_, _ = w.Write(avatarBytes)
+		default:
+			http.NotFound(w, r)
+		}
 	})
 
 	mux.HandleFunc("GET /api/cards/detail", func(w http.ResponseWriter, r *http.Request) {
@@ -614,13 +669,38 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		for i := range parsed.LoreEntries {
 			parsed.LoreEntries[i].Content = ""
 		}
+		hasAvatar := strings.ToLower(filepath.Ext(filePath)) == ".png"
+		if !hasAvatar && parsed.Compatibility != nil && parsed.Compatibility.HasEmbeddedAvatar {
+			hasAvatar = true
+		}
+		wsMode, _ := st.GetCardWorkspaceMode(r.Context(), id)
+		wsAvail := card.HasValidWorkspace(opts.DataDir, id)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"card":                parsed,
 			"scriptSourceVersion": scriptSourceVersion(id, parsed.TavernScripts),
 			"greetings":           greetings,
 			"worldbookEntries":    worldbookEntries,
-			"hasAvatar":           strings.ToLower(filepath.Ext(filePath)) == ".png",
+			"hasAvatar":           hasAvatar,
+			"compatibility":       parsed.Compatibility,
+			"workspaceMode":       wsMode,
+			"workspaceAvailable":  wsAvail,
 		})
+	})
+
+	mux.HandleFunc("GET /api/cards/sidecar", func(w http.ResponseWriter, r *http.Request) {
+		handleCardSidecarGet(w, r, st, opts.DataDir)
+	})
+	mux.HandleFunc("PUT /api/cards/sidecar", func(w http.ResponseWriter, r *http.Request) {
+		handleCardSidecarPut(w, r, st, opts.DataDir)
+	})
+	mux.HandleFunc("GET /api/cards/workspace", func(w http.ResponseWriter, r *http.Request) {
+		handleCardWorkspaceGet(w, r, st, opts.DataDir)
+	})
+	mux.HandleFunc("PUT /api/cards/workspace/mode", func(w http.ResponseWriter, r *http.Request) {
+		handleCardWorkspaceModePut(w, r, st, opts.DataDir)
+	})
+	mux.HandleFunc("POST /api/cards/workspace/export", func(w http.ResponseWriter, r *http.Request) {
+		handleCardWorkspaceExportPost(w, r, st, opts.DataDir)
 	})
 
 	mux.HandleFunc("POST /api/pi/extension-ui-response", func(w http.ResponseWriter, r *http.Request) {
@@ -1354,7 +1434,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"turn": turn})
 	})
 
-	var leases pageLeaseBook
+	leases := pageLeaseBook{dataDir: opts.DataDir}
 	mux.HandleFunc("POST /api/sessions/message-state", func(w http.ResponseWriter, r *http.Request) { leases.serve(w, r, st, opts.Operator) })
 	mux.HandleFunc("POST /api/sessions/vars", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -1364,6 +1444,13 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.SessionID == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid payload"})
+			return
+		}
+		if ownedPath, ownErr := verifyWorldOwnedValue(r.Context(), st, opts.DataDir, req.SessionID, json.RawMessage(req.VarsJSON)); ownErr != nil {
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"error":     "world_owned_field",
+				"ownedPath": ownedPath,
+			})
 			return
 		}
 		beforeJSON := ""

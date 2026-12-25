@@ -8,11 +8,14 @@ import (
 )
 
 const (
-	ToolCardLore      = "card_lore"
-	ToolUpdateVars    = "update_vars"
-	ToolMemoryStore   = "memory_store"
-	ToolRecallHistory = "recall_history"
-	ToolPresetTool    = "preset_tool"
+	ToolCardLore        = "card_lore"
+	ToolUpdateVars      = "update_vars"
+	ToolMemoryStore     = "memory_store"
+	ToolRecallHistory   = "recall_history"
+	ToolPresetTool      = "preset_tool"
+	ToolWorkspaceList   = "workspace_list"
+	ToolWorkspaceRead   = "workspace_read"
+	ToolWorkspaceSearch = "workspace_search"
 )
 
 type Spec struct {
@@ -117,8 +120,74 @@ func IsHostToolName(name string) bool {
 	}
 }
 
+// WorkspaceSpecs returns the opt-in Phase 1 read-only workspace tools exposed only
+// when a card explicitly enables hybrid or workspace_first mode with a valid workspace.
+func WorkspaceSpecs() []Spec {
+	return []Spec{
+		{
+			Name:        ToolWorkspaceList,
+			Label:       "Workspace List",
+			Description: "列出当前角色卡只读工作区目录中的静态设定文档与子目录（仅只读，不可写入）。",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path": map[string]any{"type": "string", "description": "可选：工作区内的相对目录路径，留空表示根目录"},
+				},
+			},
+		},
+		{
+			Name:        ToolWorkspaceRead,
+			Label:       "Workspace Read",
+			Description: "读取当前角色卡只读工作区中的单个静态设定文档内容（如 index.md 或 world/*.md）。",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path": map[string]any{"type": "string", "description": "工作区内的相对文件路径"},
+				},
+				"required": []string{"path"},
+			},
+		},
+		{
+			Name:        ToolWorkspaceSearch,
+			Label:       "Workspace Search",
+			Description: "按关键词检索当前角色卡只读工作区中的静态设定文档。",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query": map[string]any{"type": "string", "description": "检索关键词"},
+					"limit": map[string]any{"type": "integer", "description": "可选：最多返回条数（默认 8）"},
+				},
+				"required": []string{"query"},
+			},
+		},
+	}
+}
+
+// IsWorkspaceToolName reports whether name is one of the opt-in read-only workspace tools.
+func IsWorkspaceToolName(name string) bool {
+	switch name {
+	case ToolWorkspaceList, ToolWorkspaceRead, ToolWorkspaceSearch:
+		return true
+	default:
+		return false
+	}
+}
+
 func OpenAIToolDefs() []map[string]any {
-	specs := HostSpecs()
+	return openAIToolDefsFromSpecs(HostSpecs())
+}
+
+// OpenAIToolDefsForMode returns the canonical host tools, appending read-only
+// workspace tools only when includeWorkspace is true (never in legacy mode).
+func OpenAIToolDefsForMode(includeWorkspace bool) []map[string]any {
+	if !includeWorkspace {
+		return OpenAIToolDefs()
+	}
+	specs := append(HostSpecs(), WorkspaceSpecs()...)
+	return openAIToolDefsFromSpecs(specs)
+}
+
+func openAIToolDefsFromSpecs(specs []Spec) []map[string]any {
 	defs := make([]map[string]any, 0, len(specs))
 	for _, spec := range specs {
 		defs = append(defs, map[string]any{

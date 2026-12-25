@@ -40,9 +40,10 @@ type PresetSampling struct {
 // PresetCompatibility records honest mapping gaps for a parsed preset so the
 // workbench can show what is applied and what has not been ported yet.
 type PresetCompatibility struct {
-	SamplingMapped   []string `json:"samplingMapped,omitempty"`
-	SamplingWarnings []string `json:"samplingWarnings,omitempty"`
-	ScriptWarnings   []string `json:"scriptWarnings,omitempty"`
+	SamplingMapped    []string           `json:"samplingMapped,omitempty"`
+	SamplingWarnings  []string           `json:"samplingWarnings,omitempty"`
+	ScriptWarnings    []string           `json:"scriptWarnings,omitempty"`
+	ScriptDiagnostics []ScriptDiagnostic `json:"scriptDiagnostics,omitempty"`
 }
 
 // ParsedPreset holds the full topology of a SillyTavern Chat Completion preset:
@@ -590,6 +591,7 @@ func buildPresetCompatibility(obj map[string]any, exts map[string]json.RawMessag
 	if hasLittleWhiteBoxScript(exts) {
 		report.ScriptWarnings = append(report.ScriptWarnings, "小白X 任务脚本：依赖浏览器 DOM 宿主，直连与 Pi 路径均不执行")
 	}
+	report.ScriptDiagnostics = DiagnosePresetScripts(exts)
 	return report
 }
 

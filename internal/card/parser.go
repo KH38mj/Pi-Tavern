@@ -1,7 +1,6 @@
 package card
 
 import (
-	"archive/zip"
 	"bytes"
 	"compress/zlib"
 	"encoding/base64"
@@ -46,8 +45,9 @@ type CardSummary struct {
 	HasWorldbook    bool     `json:"hasWorldbook"`
 	HasEJS          bool     `json:"hasEjs"`
 	HasMVU          bool     `json:"hasMvu"`
-	HasRegexHTML    bool     `json:"hasRegexHtml"`
-	HasTavernHelper bool     `json:"hasTavernHelper"`
+	HasRegexHTML    bool                     `json:"hasRegexHtml"`
+	HasTavernHelper bool                     `json:"hasTavernHelper"`
+	Compatibility   *CardCompatibilityReport `json:"compatibility,omitempty"`
 }
 
 // RegexRule represents a card-embedded SillyTavern regex_script item (1:1 with extensions/regex/engine.js).
@@ -152,9 +152,10 @@ type ParsedCard struct {
 	RegexScripts     []RegexRule        `json:"regexScripts,omitempty"`
 	LoreEntries      []LoreEntrySummary `json:"loreEntries,omitempty"`
 	TavernScripts    []TavernScript     `json:"tavernScripts,omitempty"`
-	TavernScriptVars map[string]any     `json:"tavernScriptVars,omitempty"`
-	ExtraWorlds      []string           `json:"extraWorlds,omitempty"`
-	RawJSON          json.RawMessage    `json:"rawJson,omitempty"`
+	TavernScriptVars map[string]any           `json:"tavernScriptVars,omitempty"`
+	ExtraWorlds      []string                 `json:"extraWorlds,omitempty"`
+	Compatibility    *CardCompatibilityReport `json:"compatibility,omitempty"`
+	RawJSON          json.RawMessage          `json:"rawJson,omitempty"`
 }
 
 // ParseFile parses a .png (tEXt/zTXt/iTXt chara/ccv3), .json, or .charx file.
@@ -165,6 +166,7 @@ func ParseFile(path string) (*ParsedCard, error) {
 	}
 	ext := strings.ToLower(filepath.Ext(path))
 	var rawJSON []byte
+	var charx *charxInspection
 
 	switch ext {
 	case ".png":
@@ -178,15 +180,16 @@ func ParseFile(path string) (*ParsedCard, error) {
 			return nil, err
 		}
 	case ".charx":
-		rawJSON, err = extractCharxJSON(path)
+		charx, err = inspectCharxArchive(path)
 		if err != nil {
 			return nil, err
 		}
+		rawJSON = charx.CardJSON
 	default:
 		return nil, fmt.Errorf("unsupported file extension: %s", ext)
 	}
 
-	return ParseCardBytes(rawJSON, path, info.Size(), info.ModTime().UnixNano())
+	return parseCardBytesWithCharx(rawJSON, path, info.Size(), info.ModTime().UnixNano(), charx)
 }
 
 // ExtractPNGCardJSON reads only PNG metadata chunks (skipping IDAT pixel decompression!)
@@ -328,26 +331,19 @@ func decodePNGTextChunk(chunkType string, data []byte) (string, []byte, bool) {
 }
 
 func extractCharxJSON(path string) ([]byte, error) {
-	zr, err := zip.OpenReader(path)
+	insp, err := inspectCharxArchive(path)
 	if err != nil {
 		return nil, err
 	}
-	defer zr.Close()
-	for _, f := range zr.File {
-		if f.Name == "card.json" {
-			rc, err := f.Open()
-			if err != nil {
-				return nil, err
-			}
-			defer rc.Close()
-			return io.ReadAll(rc)
-		}
-	}
-	return nil, errors.New("card.json not found in .charx archive")
+	return insp.CardJSON, nil
 }
 
 // ParseCardBytes normalizes V1 legacy, CCv2, CCv3, standalone worldbooks, and presets.
 func ParseCardBytes(rawJSON []byte, filePath string, fileSize int64, mtimeNs int64) (*ParsedCard, error) {
+	return parseCardBytesWithCharx(rawJSON, filePath, fileSize, mtimeNs, nil)
+}
+
+func parseCardBytesWithCharx(rawJSON []byte, filePath string, fileSize int64, mtimeNs int64, charx *charxInspection) (*ParsedCard, error) {
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(rawJSON, &top); err != nil {
 		return nil, err
@@ -439,8 +435,8 @@ func ParseCardBytes(rawJSON []byte, filePath string, fileSize int64, mtimeNs int
 	}
 
 	// Inspect extensions (regex_scripts, external world, depth_prompt, both new & legacy TavernHelper keys)
+	var extMap map[string]json.RawMessage
 	if rawExt, ok := dataMap["extensions"]; ok && len(rawExt) > 2 {
-		var extMap map[string]json.RawMessage
 		if json.Unmarshal(rawExt, &extMap) == nil {
 			_ = json.Unmarshal(extMap["world"], &sum.ExternalWorld)
 			_ = json.Unmarshal(extMap["extra_worlds"], &pc.ExtraWorlds)
@@ -527,6 +523,8 @@ func ParseCardBytes(rawJSON []byte, filePath string, fileSize int64, mtimeNs int
 			}
 		}
 	}
+	pc.Compatibility = buildCardCompatibilityReport(&pc, filePath, extMap, charx)
+	pc.Summary.Compatibility = pc.Compatibility
 	pc.RawJSON = rawJSON
 	return &pc, nil
 }

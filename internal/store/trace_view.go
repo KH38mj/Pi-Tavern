@@ -17,6 +17,7 @@ type ToolTrace struct {
 
 var traceLabels = map[string]string{
 	"card_lore": "查阅世界书", "update_vars": "更新状态变量", "memory_store": "长期记忆操作", "recall_history": "翻阅历史楼层",
+	"workspace_list": "浏览只读工作区", "workspace_read": "读取只读工作区文档", "workspace_search": "检索只读工作区",
 	"worldinfo_auto": "世界书自动激活", "worldinfo_depth": "世界书深度注入", "memory_flashback": "远古原文闪回", "long_term_recall": "长期记忆自动召回",
 	"mvu_settle": "MVU 脚本变量自动结算", "context_prefix": "宿主前缀变化", "context_reduce": "缩减可选上下文",
 	"preset_tool_binding": "预设工具绑定未装载 · 已跳过", "preset_chat_squash": "预设历史压缩", "preset_message_injections": "预设消息注入",

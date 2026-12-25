@@ -114,6 +114,9 @@ func (b *pageLeaseBook) apply(ctx context.Context, st *store.Store, p leaseReque
 				b.retireLocked("source_changed")
 				return store.MessageReceipt{}, err
 			}
+			if _, ownErr := verifyWorldOwnedValue(ctx, st, b.dataDir, p.write.SessionID, p.write.Value); ownErr != nil {
+				return store.MessageReceipt{}, store.ErrMessageDenied
+			}
 			return st.WriteMessage(ctx, p.write, current, presented)
 		})
 		result["receipt"] = receipt
