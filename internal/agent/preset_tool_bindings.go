@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -41,13 +42,19 @@ func presetScriptRuntime() *goja.Runtime {
 	return rt
 }
 
-func compilePresetToolRuntimes(bindings []card.PresetToolBinding) ([]*presetToolRuntime, []string) {
+func compilePresetToolRuntimes(ctx context.Context, bindings []card.PresetToolBinding) ([]*presetToolRuntime, []string) {
 	out := make([]*presetToolRuntime, 0, len(bindings))
 	warnings := make([]string, 0)
 	seen := make(map[string]bool)
 	for _, b := range bindings {
+		if err := validatePresetScriptSize(b.Code); err != nil {
+			warnings = append(warnings, fmt.Sprintf("%s: 编译失败: %v", b.Name, err))
+			continue
+		}
 		rt := presetScriptRuntime()
-		value, err := rt.RunString("(function(){\n" + b.Code + "\n})()")
+		value, err := runWithGojaTimeout(ctx, rt, presetScriptTimeout, func() (goja.Value, error) {
+			return rt.RunString("(function(){\n" + b.Code + "\n})()")
+		})
 		if err != nil {
 			warnings = append(warnings, fmt.Sprintf("%s: 编译失败: %v", b.Name, err))
 			continue
@@ -124,7 +131,7 @@ func presetToolRuntimeMap(runtimes []*presetToolRuntime) map[string]*presetToolR
 	return m
 }
 
-func (p *presetToolRuntime) invoke(argsJSON string) (string, error) {
+func (p *presetToolRuntime) invoke(ctx context.Context, argsJSON string) (string, error) {
 	if p == nil || p.action == nil {
 		return "", fmt.Errorf("预设工具未初始化")
 	}
@@ -132,11 +139,14 @@ func (p *presetToolRuntime) invoke(argsJSON string) (string, error) {
 	if argsJSON == "" {
 		argsJSON = "{}"
 	}
-	argVal, err := p.rt.RunString("(" + argsJSON + ")")
-	if err != nil {
+	var decoded any
+	if err := json.Unmarshal([]byte(argsJSON), &decoded); err != nil {
 		return "", fmt.Errorf("工具参数不是合法 JSON: %w", err)
 	}
-	res, err := p.action(goja.Undefined(), argVal)
+	argVal := p.rt.ToValue(decoded)
+	res, err := runWithGojaTimeout(ctx, p.rt, presetScriptTimeout, func() (goja.Value, error) {
+		return p.action(goja.Undefined(), argVal)
+	})
 	if err != nil {
 		return "", err
 	}

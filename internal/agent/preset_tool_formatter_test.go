@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
 	"github.com/pi-tavern/pi-tavern/internal/store"
@@ -80,5 +81,45 @@ func TestPresetToolCallFormatterConsumesReplyToolIntoText(t *testing.T) {
 	last := turns[len(turns)-1]
 	if last.Role != "assistant" || !strings.Contains(last.Content, "<game>\n雨夜正文\n</game>") {
 		t.Fatalf("formatted text not persisted: %+v", last)
+	}
+}
+
+func TestPresetToolCallFormatterTimeoutCancelAndSizeGuard(t *testing.T) {
+	ctx := context.Background()
+
+	// Oversized script rejected
+	oversized := "({ defaultText }) => defaultText // " + strings.Repeat("z", presetScriptMaxBytes)
+	if _, err := newPresetToolCallFormatter(ctx, oversized); err == nil {
+		t.Fatalf("expected oversized formatter script to be rejected")
+	}
+
+	// Infinite loop at compile time terminates promptly
+	start := time.Now()
+	if _, err := newPresetToolCallFormatter(ctx, `(() => { while (true) {} })()`); err == nil {
+		t.Fatalf("expected compile-time infinite loop to error")
+	} else if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("compile-time infinite loop took too long: %v", elapsed)
+	}
+
+	// Infinite loop during Format terminates promptly on timeout and canceled context
+	f, err := newPresetToolCallFormatter(ctx, `({ calls }) => { while (true) {} }`)
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	calls := []toolCall{{ID: "c1", Function: toolFunction{Name: "reply", Arguments: `{}`}}}
+	start = time.Now()
+	if _, err := f.Format(ctx, calls, "fallback"); err == nil {
+		t.Fatalf("expected timeout error from formatter infinite loop")
+	} else if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("formatter infinite loop took too long: %v", elapsed)
+	}
+
+	cctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	start = time.Now()
+	if _, err := f.Format(cctx, calls, "fallback"); err == nil {
+		t.Fatalf("expected cancellation error from formatter")
+	} else if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+		t.Fatalf("canceled formatter took too long: %v", elapsed)
 	}
 }
