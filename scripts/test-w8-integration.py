@@ -1046,7 +1046,7 @@ def verify_promoted_state(binary, work, promoted_id, mappings):
     db = read_db(db_path)
     try:
         check("reopen_candidate_mapping_stable",
-              candidate_map(db, LEGACY_MAIN) == candidate_map(db, LEGACY_MAIN)
+              candidate_map(db, LEGACY_MAIN) == main_map
               and len(candidate_map(db, promoted_id)) == 4)
     finally:
         db.close()

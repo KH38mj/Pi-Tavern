@@ -342,8 +342,7 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 					turnUser.content = [...turnUser.content, { type: "text", text: "\n\n" + ctx.tailContext }];
 				}
 			}
-			const history = Array.isArray(ctx.historyMessages) ? ctx.historyMessages : [];
-			return { messages: [...history, turnUser] };
+			return { messages: [turnUser] };
 		}
 		const currentMsgs = Array.isArray(event.messages) ? [...event.messages] : [];
 		if (ctx.tailContext && currentMsgs.length > 0 && currentMsgs[0]?.role === "user") {

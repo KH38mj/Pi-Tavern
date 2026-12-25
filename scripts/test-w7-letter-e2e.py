@@ -610,7 +610,8 @@ def run_round(binary, runtime, mode, round_index):
                 result = strict_chat(lab, server, sid_b, present, marker)
                 strict_results[key] = result
                 checks.add(f"strict_{key}_done",
-                           result["status"] == 200 and result["requestCount"] == 1 and not result["sse"]["hasError"],
+                           result["status"] == 200 and result["requestCount"] == 1
+                           and result["sse"]["hasDone"] and not result["sse"]["hasError"],
                            {"status": result["status"], "posts": result["requestCount"], "types": result["sse"]["types"]})
             checks.add("strict_pair_hits_sentinel",
                        SENTINEL in strict_results["playerClerk"]["rawBody"],

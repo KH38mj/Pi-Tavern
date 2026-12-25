@@ -2060,6 +2060,9 @@ func (c *Client) validateStrictView(src PiSource, req TurnRequest) error {
 	if strings.TrimSpace(req.ViewID) == "" {
 		return errors.New("严格视角模式需要非空的视角标识")
 	}
+	if len(req.HistoryMessages) > 0 {
+		return errors.New("严格视角模式拒绝携带未过滤的历史消息")
+	}
 	agentDir := resolvePiAgentDir(c.dataDir, src)
 	res, err := loadRuntimeResources(agentDir)
 	if err != nil {

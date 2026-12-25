@@ -262,7 +262,7 @@ assert.equal(blocked?.reason, "严格视角模式禁用所有工具");
 
 func strictViewNodeHarnessB() string {
 	return `
-// 2. context keeps only the turn's user message + tail, prepends host history.
+// 2. context keeps only the turn's user message + tail and ignores host history in strictView.
 const ctxResult = await on("context")({
   messages: [
     { role: "system", content: "injected system" },
@@ -273,7 +273,6 @@ const ctxResult = await on("context")({
 });
 assert.deepEqual(ctxResult, {
   messages: [
-    { role: "user", content: "history-1" },
     { role: "user", content: "real prompt\n\nTAIL" },
   ],
 });
