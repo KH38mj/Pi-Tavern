@@ -189,17 +189,33 @@ def api(lab, path, data=None, method=None, timeout=120):
     return json.loads(body.decode("utf-8")) if body else {}
 
 
-def channel_call(lab, method, payload):
-    """Call one desktop operator channel method; surface its error code."""
+def channel_result(lab, method, payload):
+    """Call one desktop operator channel method; return ok/status/error/value."""
     code = ("(async()=>{try{const value=await window.__w7Channel.%s(%s);"
             "return {ok:true,value:value};}"
             "catch(e){return {ok:false,status:Number(e&&e.status)||0,error:String((e&&e.code)||e)};}})()"
             ) % (method, json.dumps(payload, ensure_ascii=False))
     result = lab.browser.js(code)
-    if not isinstance(result, dict) or not result.get("ok"):
-        raise RuntimeError("channel_%s_%s_%s" % (method, (result or {}).get("status"),
-                                                str((result or {}).get("error"))[:80]))
+    if not isinstance(result, dict):
+        raise RuntimeError("channel_%s_bad_result" % method)
+    return result
+
+
+def channel_call(lab, method, payload):
+    """Call one desktop operator channel method; surface its error code."""
+    result = channel_result(lab, method, payload)
+    if not result.get("ok"):
+        raise RuntimeError("channel_%s_%s_%s" % (method, result.get("status"),
+                                                str(result.get("error"))[:80]))
     return result["value"]
+
+
+def knowledge_rejection(lab, payload):
+    """Call the knowledge channel expecting a rejection; return status and code."""
+    result = channel_result(lab, "worldKnowledge", payload)
+    if result.get("ok"):
+        return {"rejected": False, "status": None, "error": None}
+    return {"rejected": True, "status": result.get("status"), "error": result.get("error")}
 
 
 def claim_operator(lab):
@@ -486,9 +502,31 @@ def run_round(binary, runtime, mode, round_index):
             completions_before = completion_count(server)
             total_before = server.count()
             world_apply(lab, sid, "letter.left", LETTER_SUBJECT, 0)
-            knowledge_action(lab, sid, "recordFact", PUBLIC_PAIR,
-                             factId="letter.sealed.content", subject="letter",
-                             predicate="sealedContent", value=SENTINEL)
+            missing_scope = knowledge_rejection(lab, {
+                "action": "recordFact", "sessionId": sid, "present": list(PUBLIC_PAIR),
+                "factId": "letter.sealed.content", "subject": "letter",
+                "predicate": "sealedContent", "value": SENTINEL,
+            })
+            checks.add("knowledge_write_omitting_scope_400",
+                       missing_scope["rejected"] and missing_scope["status"] == 400
+                       and missing_scope["error"] == "invalid_shape", missing_scope)
+            initial_scope = knowledge_action(lab, sid, "inspect", PUBLIC_PAIR).get("scope")
+            recorded = knowledge_action(lab, sid, "recordFact", PUBLIC_PAIR, scope=initial_scope,
+                                        factId="letter.sealed.content", subject="letter",
+                                        predicate="sealedContent", value=SENTINEL)
+            rotated_scope = recorded.get("scope")
+            old_scope = knowledge_rejection(lab, {
+                "action": "recordFact", "sessionId": sid, "present": list(PUBLIC_PAIR),
+                "scope": initial_scope,
+                "factId": "letter.sealed.content", "subject": "letter",
+                "predicate": "sealedContent", "value": SENTINEL,
+            })
+            checks.add("knowledge_write_reusing_old_scope_409",
+                       old_scope["rejected"] and old_scope["status"] == 409
+                       and old_scope["error"] == "stale_target"
+                       and bool(rotated_scope) and rotated_scope != initial_scope,
+                       {"status": old_scope["status"], "error": old_scope["error"],
+                        "scopeRotated": rotated_scope != initial_scope})
             status0 = world_status(lab, sid)
             checks.add("minute0_letter_pending",
                        status0.get("minute") == 0

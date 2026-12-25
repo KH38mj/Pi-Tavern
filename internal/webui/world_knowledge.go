@@ -69,9 +69,12 @@ func parseWorldKnowledge(raw []byte) (worldKnowledgeRequest, bool) {
 		}
 	}
 	switch q.Action {
-	case "inspect", "recordFact", "record_fact", "recordSpeech", "record_speech",
-		"lock", "unlock", "revise", "propose", "decide":
+	case "inspect":
 		return q, true
+	case "recordFact", "record_fact", "recordSpeech", "record_speech",
+		"lock", "unlock", "revise", "propose", "decide":
+		// Write actions must carry the scope token; a missing one is a shape error.
+		return q, strings.TrimSpace(q.Scope) != ""
 	}
 	return q, false
 }
@@ -196,7 +199,8 @@ func (c *worldKnowledgeChannel) run(r *http.Request, db *store.Store, q worldKno
 	}
 
 	if q.Action != "inspect" {
-		if q.Scope != "" && (c.anchor.SessionID != q.SessionID || q.Scope != c.scope || c.anchor != v.WorldAnchor) {
+		// Writes must echo the scope token issued for the current world anchor.
+		if c.anchor.SessionID != q.SessionID || q.Scope != c.scope || c.anchor != v.WorldAnchor {
 			return 409, nil, "stale_target"
 		}
 		opID := store.NewWorldOperation(q.SessionID)

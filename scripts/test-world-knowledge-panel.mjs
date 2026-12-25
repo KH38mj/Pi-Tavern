@@ -56,6 +56,7 @@ const allText = root => walk(root).map(node => node.textContent).join(' | ');
 function baseResponse(sessionId, extra = {}) {
   return {
     sessionId,
+    scope: 'k-scope-1',
     minute: 1440,
     version: 4,
     facts: [
@@ -217,8 +218,8 @@ assert.match(jsSource, /export\s+function\s+setupWorldKnowledgePanel\b/, 'named 
   await settle();
   assert.equal(ui.calls.length, 2);
   assert.deepEqual(ui.calls[1], {
-    action: 'decide', sessionId: 's1', present: [], proposalId: 'p1', targetFactId: 'clerk.mood',
-    baseRevision: 1, decision: 'accepted'
+    action: 'decide', sessionId: 's1', present: [], scope: 'k-scope-1', proposalId: 'p1',
+    targetFactId: 'clerk.mood', baseRevision: 1, decision: 'accepted'
   });
   assert.match(allText(ui.proposals), /已接受/);
   assert.equal(findButtons().length, 0, 'terminal proposal has no decision buttons');
@@ -239,32 +240,36 @@ assert.match(jsSource, /export\s+function\s+setupWorldKnowledgePanel\b/, 'named 
   assert.match(allText(rejectUi.proposals), /已拒绝/);
 }
 
-// propose, record fact/speech and lock/unlock send exact action payloads.
+// propose, record fact/speech and lock/unlock send exact action payloads,
+// each carrying the newest scope returned by the previous response.
 {
   let minute = 1440;
+  let scopeSeq = 0;
+  const nextScope = () => `k-scope-${++scopeSeq}`;
   const ui = await boot({
     request: async body => {
       ui.calls.push(body);
       minute += 1;
+      const scope = nextScope();
       if (body.action === 'recordFact') {
         const facts = baseResponse('s1').facts.concat([{ factId: body.factId, subject: body.subject,
           predicate: body.predicate, value: body.value, locked: false, revision: 1 }]);
-        return baseResponse(body.sessionId, { facts, minute });
+        return baseResponse(body.sessionId, { facts, minute, scope });
       }
       if (body.action === 'recordSpeech') {
-        return baseResponse(body.sessionId, { speech: [{ speaker: body.speaker, text: body.text, minute: 1 }], minute });
+        return baseResponse(body.sessionId, { speech: [{ speaker: body.speaker, text: body.text, minute: 1 }], minute, scope });
       }
       if (body.action === 'propose') {
         return baseResponse(body.sessionId, { proposals: [{ proposalId: 'p-new', targetFactId: body.targetFactId,
-          value: body.value, baseRevision: body.baseRevision, status: 'proposed', evidence: 'e2' }], minute });
+          value: body.value, baseRevision: body.baseRevision, status: 'proposed', evidence: 'e2' }], minute, scope });
       }
       if (body.action === 'lock' || body.action === 'unlock') {
         const facts = baseResponse('s1').facts.map(fact => fact.factId === body.factId
           ? { ...fact, locked: body.action === 'lock', revision: body.baseRevision + 1 }
           : fact);
-        return baseResponse(body.sessionId, { facts, minute });
+        return baseResponse(body.sessionId, { facts, minute, scope });
       }
-      return baseResponse(body.sessionId, { minute });
+      return baseResponse(body.sessionId, { minute, scope });
     }
   });
   await openReady(ui);
@@ -275,7 +280,7 @@ assert.match(jsSource, /export\s+function\s+setupWorldKnowledgePanel\b/, 'named 
   await ui.recordFactBtn.click({ isTrusted: true });
   await settle();
   assert.deepEqual(ui.calls.at(-1), {
-    action: 'recordFact', sessionId: 's1', present: [],
+    action: 'recordFact', sessionId: 's1', present: [], scope: 'k-scope-1',
     factId: 'f-new', subject: 'keeper', predicate: 'mood', value: 'calm'
   });
   assert.match(allText(ui.facts), /f-new · keeper.mood = calm · 未锁定/);
@@ -284,7 +289,7 @@ assert.match(jsSource, /export\s+function\s+setupWorldKnowledgePanel\b/, 'named 
   await ui.recordSpeechBtn.click({ isTrusted: true });
   await settle();
   assert.deepEqual(ui.calls.at(-1), {
-    action: 'recordSpeech', sessionId: 's1', present: [], speaker: 'clerk', text: '信已封好。'
+    action: 'recordSpeech', sessionId: 's1', present: [], scope: 'k-scope-2', speaker: 'clerk', text: '信已封好。'
   });
   ui.targetFact.value = 'clerk.mood';
   ui.revision.value = '1';
@@ -292,23 +297,97 @@ assert.match(jsSource, /export\s+function\s+setupWorldKnowledgePanel\b/, 'named 
   await ui.proposeBtn.click({ isTrusted: true });
   await settle();
   assert.deepEqual(ui.calls.at(-1), {
-    action: 'propose', sessionId: 's1', present: [], targetFactId: 'clerk.mood', baseRevision: 1, value: 'worried'
+    action: 'propose', sessionId: 's1', present: [], scope: 'k-scope-3',
+    targetFactId: 'clerk.mood', baseRevision: 1, value: 'worried'
   });
   assert.match(allText(ui.proposals), /p-new → clerk.mood = worried/);
   ui.revision.value = '';
   await ui.lockBtn.click({ isTrusted: true });
   await settle();
   assert.deepEqual(ui.calls.at(-1), {
-    action: 'lock', sessionId: 's1', present: [], factId: 'clerk.mood', baseRevision: 1
+    action: 'lock', sessionId: 's1', present: [], scope: 'k-scope-4', factId: 'clerk.mood', baseRevision: 1
   });
   assert.match(allText(ui.facts), /clerk.mood · clerk.mood = calm · 已锁定/);
   ui.revision.value = '2';
   await ui.unlockBtn.click({ isTrusted: true });
   await settle();
   assert.deepEqual(ui.calls.at(-1), {
-    action: 'unlock', sessionId: 's1', present: [], factId: 'clerk.mood', baseRevision: 2
+    action: 'unlock', sessionId: 's1', present: [], scope: 'k-scope-5', factId: 'clerk.mood', baseRevision: 2
   });
   assert.match(allText(ui.facts), /clerk.mood · clerk.mood = calm · 未锁定/);
+}
+
+// Server-side scope gate: writes always send the newest scope, a stale scope
+// returns 409 stale_target without auto retry, and a manual refresh recovers.
+{
+  let serverScope = 'k-scope-1';
+  let scopeSeq = 1;
+  let minute = 1440;
+  const missingScope = [];
+  const staleScopes = [];
+  const ui = await boot({
+    request: async body => {
+      ui.calls.push(body);
+      if (body.action === 'inspect') {
+        return baseResponse(body.sessionId, { scope: serverScope, minute });
+      }
+      if (typeof body.scope !== 'string' || body.scope === '') {
+        missingScope.push(body.action);
+        throw { status: 400, code: 'invalid_shape' };
+      }
+      if (body.scope !== serverScope) {
+        staleScopes.push({ action: body.action, scope: body.scope });
+        throw { status: 409, code: 'stale_target' };
+      }
+      minute += 1;
+      serverScope = `k-scope-${++scopeSeq}`;
+      return baseResponse(body.sessionId, { scope: serverScope, minute });
+    }
+  });
+  await openReady(ui);
+  ui.factId.value = 'f-scope';
+  ui.subject.value = 'keeper';
+  ui.predicate.value = 'mood';
+  ui.value.value = 'calm';
+  await ui.recordFactBtn.click({ isTrusted: true });
+  await settle();
+  assert.deepEqual(missingScope, [], 'writes never omit scope');
+  assert.deepEqual(staleScopes, []);
+  assert.equal(ui.calls.at(-1).scope, 'k-scope-1');
+  assert.match(ui.clock.textContent, /1441/);
+  // The world anchor advanced on the server; the cached scope is now stale.
+  serverScope = 'k-scope-external';
+  await ui.recordFactBtn.click({ isTrusted: true });
+  await settle();
+  assert.deepEqual(missingScope, []);
+  assert.equal(ui.calls.at(-1).scope, 'k-scope-2');
+  assert.deepEqual(staleScopes, [{ action: 'recordFact', scope: 'k-scope-2' }]);
+  assert.match(ui.status.textContent, /世界事实或提议已变化/);
+  assert.match(ui.status.textContent, /请手动刷新后重试/);
+  const staleCalls = ui.calls.length;
+  await ui.refresh.click({ isTrusted: true });
+  await settle();
+  assert.equal(ui.calls.length, staleCalls + 1, 'stale write is not retried automatically');
+  assert.equal(ui.calls.at(-1).action, 'inspect');
+  await ui.recordFactBtn.click({ isTrusted: true });
+  await settle();
+  assert.deepEqual(staleScopes, [{ action: 'recordFact', scope: 'k-scope-2' }]);
+  assert.equal(ui.calls.at(-1).scope, 'k-scope-external');
+  assert.match(ui.clock.textContent, /1442/);
+}
+
+// A view response without a scope token never enables the write forms.
+{
+  const ui = await boot({
+    request: async body => {
+      ui.calls.push(body);
+      return baseResponse(body.sessionId, { scope: '' });
+    }
+  });
+  await openReady(ui);
+  assert.equal(ui.calls.length, 1);
+  assert.match(ui.status.textContent, /知识视图请求失败/);
+  assert.equal(ui.factId.disabled, true, 'unscoped view keeps write form disabled');
 }
 
 // Local validation rejects missing fields before any network write.

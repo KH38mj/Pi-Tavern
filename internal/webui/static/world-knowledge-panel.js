@@ -48,6 +48,9 @@ function normalize(raw, sessionId) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || raw.sessionId !== sessionId) {
     throw { status: 500 };
   }
+  // Every write echoes the scope token, so a view without one cannot enable writes.
+  const scope = stringValue(raw.scope);
+  if (!scope) throw { status: 500 };
   const minute = safeInt(raw.minute) ?? 0;
   const version = safeInt(raw.version) ?? 0;
   const facts = (Array.isArray(raw.facts) ? raw.facts : [])
@@ -88,7 +91,7 @@ function normalize(raw, sessionId) {
       evidence: stringValue(item.evidence)
     }))
     .filter(item => item.proposalId);
-  return { sessionId, session: sessionId, minute, version, facts, speech, conflicts, proposals };
+  return { sessionId, session: sessionId, scope, minute, version, facts, speech, conflicts, proposals };
 }
 
 function proposalStatusLabel(status) {
@@ -191,7 +194,7 @@ export function setupWorldKnowledgePanel({ root, request, currentSession, busy }
     speakerInput, speechInput, targetFactInput, revisionInput];
   const writeButtons = [recordFactBtn, recordSpeechBtn, lockBtn, unlockBtn, proposeBtn];
   const emptyState = session => ({
-    session, kind: 'idle', minute: 0, version: 0, facts: [], speech: [], conflicts: [], proposals: []
+    session, scope: '', kind: 'idle', minute: 0, version: 0, facts: [], speech: [], conflicts: [], proposals: []
   });
   let state = emptyState('');
   let notice = '';
@@ -342,7 +345,7 @@ export function setupWorldKnowledgePanel({ root, request, currentSession, busy }
     const s = session();
     if (!s) { notice = '请先选择存档。'; render(); return null; }
     if (applying || isBusy()) { notice = ERRORS.busy; render(); return null; }
-    if (state.session !== s || state.kind !== 'ready') {
+    if (state.session !== s || state.kind !== 'ready' || !state.scope) {
       notice = '请先手动刷新知识视图后再操作。';
       render();
       return null;
@@ -391,7 +394,7 @@ export function setupWorldKnowledgePanel({ root, request, currentSession, busy }
       const predicate = keyText(predicateInput.value);
       const value = keyText(valueInput.value);
       if (!factId || !subject || !predicate || !value) return null;
-      return { action: 'recordFact', sessionId: s, present: [...currentView().present],
+      return { action: 'recordFact', sessionId: s, scope: state.scope, present: [...currentView().present],
         factId, subject, predicate, value };
     });
   }
@@ -400,7 +403,8 @@ export function setupWorldKnowledgePanel({ root, request, currentSession, busy }
       const speaker = keyText(speakerInput.value);
       const text = speechText(speechInput.value);
       if (!speaker || !text) return null;
-      return { action: 'recordSpeech', sessionId: s, present: [...currentView().present], speaker, text };
+      return { action: 'recordSpeech', sessionId: s, scope: state.scope, present: [...currentView().present],
+        speaker, text };
     });
   }
   function mutateFact(action) {
@@ -408,7 +412,7 @@ export function setupWorldKnowledgePanel({ root, request, currentSession, busy }
       const factId = keyText(targetFactInput.value);
       const baseRevision = factId ? parseRevision(revisionInput.value, factId) : null;
       if (!factId || baseRevision === null) return null;
-      return { action, sessionId: s, present: [...currentView().present], factId, baseRevision };
+      return { action, sessionId: s, scope: state.scope, present: [...currentView().present], factId, baseRevision };
     });
   }
   function proposeFact() {
@@ -417,7 +421,7 @@ export function setupWorldKnowledgePanel({ root, request, currentSession, busy }
       const baseRevision = targetFactId ? parseRevision(revisionInput.value, targetFactId) : null;
       const value = keyText(valueInput.value);
       if (!targetFactId || baseRevision === null || !value) return null;
-      return { action: 'propose', sessionId: s, present: [...currentView().present],
+      return { action: 'propose', sessionId: s, scope: state.scope, present: [...currentView().present],
         targetFactId, baseRevision, value };
     });
   }
@@ -425,7 +429,7 @@ export function setupWorldKnowledgePanel({ root, request, currentSession, busy }
     return writeAction(s => {
       if (!proposal || !keyText(proposal.proposalId) || !keyText(proposal.targetFactId)) return null;
       if (decision !== 'accepted' && decision !== 'rejected') return null;
-      return { action: 'decide', sessionId: s, present: [...currentView().present],
+      return { action: 'decide', sessionId: s, scope: state.scope, present: [...currentView().present],
         proposalId: proposal.proposalId, targetFactId: proposal.targetFactId,
         baseRevision: proposal.baseRevision, decision };
     });

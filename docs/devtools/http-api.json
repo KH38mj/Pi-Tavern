@@ -3622,7 +3622,7 @@
           "in": "body",
           "type": "string",
           "required": false,
-          "description": "可选；上次响应返回的锚点作用域令牌，变更时拒绝 409 stale_target"
+          "description": "inspect 可省略；其余写操作必填，由 inspect 或上一次写响应提供，绑定当前世界锚点与版本并在每次成功写入后轮换；写操作省略返回 400 invalid_shape，过期或不匹配返回 409 stale_target"
         }
       ],
       "success": {
@@ -3644,7 +3644,7 @@
         {
           "status": 400,
           "error": "invalid_shape",
-          "when": "JSON 非法、包含未知或重复键、action 非法或字段校验失败"
+          "when": "JSON 非法、包含未知或重复键、action 非法、写操作缺少 scope 或字段校验失败"
         },
         {
           "status": 403,
@@ -3654,7 +3654,7 @@
         {
           "status": 409,
           "error": "stale_target",
-          "when": "scope 或世界锚点过期、会话无有效楼层"
+          "when": "写操作的 scope 过期或与当前会话/世界锚点不匹配、世界锚点过期或会话无有效楼层"
         },
         {
           "status": 409,
@@ -3672,7 +3672,7 @@
         "读操作按 present 取受众交集，不可见事实/台词/冲突/提议零回显、不泄露计数或 ID",
         "写操作写入隔离的私有世界事件账本，不污染公共 WorldView、剧情正文或会话变量"
       ],
-      "notes": "返回当前锚点对应的 viewId、分钟、版本及对 present 全员可见的 facts、speech、conflicts、proposals。",
+      "notes": "返回当前锚点对应的 viewId、分钟、版本及对 present 全员可见的 facts、speech、conflicts、proposals。除 inspect 外的写操作必须携带最近一次响应返回的 scope；每次成功写入后锚点变化并轮换 scope，客户端须重新取用。",
       "mutating": true
     }
   ]
