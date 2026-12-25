@@ -9,8 +9,10 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -36,11 +38,24 @@ func resolveDefaultDataDir() string {
 	return filepath.Join(exeDir, "data")
 }
 
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.Unmap().IsLoopback()
+}
+
 func main() {
 	var (
-		dataDir   = flag.String("data-dir", resolveDefaultDataDir(), "Isolated directory for SQLite DB, cards, sessions, and memories")
-		webAddr   = flag.String("web", "", "Run in headless HTTP/LAN server mode (e.g. 127.0.0.1:4329 or 0.0.0.0:4329) instead of opening desktop window")
-		benchScan = flag.String("bench-scan", "", "Benchmark concurrent card scan + SQLite index on a directory and exit")
+		dataDir               = flag.String("data-dir", resolveDefaultDataDir(), "Isolated directory for SQLite DB, cards, sessions, and memories")
+		webAddr               = flag.String("web", "", "Run in headless HTTP/LAN server mode (e.g. 127.0.0.1:4329 or 0.0.0.0:4329) instead of opening desktop window")
+		allowLoopbackUpstream = flag.Bool("allow-loopback-upstream", false, "Allow outbound LLM requests to loopback addresses (127.0.0.1/::1) when bound strictly to loopback or in desktop mode")
+		benchScan             = flag.String("bench-scan", "", "Benchmark concurrent card scan + SQLite index on a directory and exit")
 	)
 	flag.Parse()
 
@@ -82,8 +97,17 @@ func main() {
 
 	// Headless / LAN Web Server Mode (automatically falls back to browser file/folder picker & drag-drop)
 	if *webAddr != "" {
+		allowLoopback := false
+		if *allowLoopbackUpstream {
+			if isLoopbackListenAddr(*webAddr) {
+				allowLoopback = true
+			} else {
+				log.Printf("WARNING: ignoring -allow-loopback-upstream because -web %q is not bound strictly to loopback", *webAddr)
+			}
+		}
 		handler := webui.NewHandlerWithOptions(st, webui.Options{
-			DataDir: *dataDir,
+			DataDir:               *dataDir,
+			AllowLoopbackUpstream: allowLoopback,
 		})
 		log.Printf("Pi-Tavern listening on http://%s (isolated data: %s)", *webAddr, *dataDir)
 		if err := http.ListenAndServe(*webAddr, handler); err != nil {
@@ -105,8 +129,9 @@ func main() {
 	var mainWin atomic.Pointer[mygo.Window]
 
 	handler := webui.NewHandlerWithOptions(st, webui.Options{
-		DataDir:  *dataDir,
-		Operator: operator,
+		DataDir:               *dataDir,
+		Operator:              operator,
+		AllowLoopbackUpstream: *allowLoopbackUpstream,
 		PickDirectory: func() (string, error) {
 			paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
 				Parent:      mainWin.Load(),

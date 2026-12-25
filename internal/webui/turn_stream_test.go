@@ -92,7 +92,7 @@ func TestChatStreamFormalEntrySuccessAndFailureInjection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
-	srv := httptest.NewServer(NewHandlerWithOptions(st, Options{DataDir: ""}))
+	srv := httptest.NewServer(NewHandlerWithOptions(st, Options{DataDir: "", AllowLoopbackUpstream: true}))
 	defer srv.Close()
 
 	post := func(content string) (types []string, errorsSeen []string) {
@@ -189,7 +189,7 @@ func TestChatStreamFormalEntrySuccessAndFailureInjection(t *testing.T) {
 	// Reopen after the committed stream: a fresh server on the same store must
 	// return the same turns without re-running the model or appending duplicates.
 	reqBeforeReopen := reqCount
-	srvReopen := httptest.NewServer(NewHandlerWithOptions(st, Options{DataDir: ""}))
+	srvReopen := httptest.NewServer(NewHandlerWithOptions(st, Options{DataDir: "", AllowLoopbackUpstream: true}))
 	defer srvReopen.Close()
 	respReopen, err := http.Get(srvReopen.URL + "/api/sessions/detail?id=" + sess.ID)
 	if err != nil {

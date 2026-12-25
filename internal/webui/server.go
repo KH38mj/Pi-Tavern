@@ -12,6 +12,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -77,10 +78,11 @@ var ErrDialogUnavailable = errors.New("native dialog unavailable in headless mod
 
 // Options configures optional desktop native pickers and managed storage directory.
 type Options struct {
-	Operator      *DesktopOperator
-	DataDir       string
-	PickDirectory func() (string, error)
-	PickFiles     func() ([]string, error)
+	Operator              *DesktopOperator
+	DataDir               string
+	AllowLoopbackUpstream bool
+	PickDirectory         func() (string, error)
+	PickFiles             func() ([]string, error)
 	// PiRuntime optionally injects a Pi Runtime adapter (tests / SDK backend).
 	PiRuntime pirpc.Runtime
 }
@@ -275,6 +277,44 @@ func cardStableID(absPath string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
+func sanitizeProbeError(err error, secrets ...string) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, agent.ErrOutboundBlocked) {
+		return agent.ErrOutboundBlocked.Error()
+	}
+	if errors.Is(err, agent.ErrOutboundRedirectBlocked) {
+		return agent.ErrOutboundRedirectBlocked.Error()
+	}
+	msg := err.Error()
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		if ue.Err != nil {
+			msg = "上游请求失败: " + ue.Err.Error()
+		} else {
+			msg = "上游请求失败"
+		}
+	}
+	for _, s := range secrets {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		msg = strings.ReplaceAll(msg, s, "[REDACTED]")
+		if esc := url.QueryEscape(s); esc != "" && esc != s {
+			msg = strings.ReplaceAll(msg, esc, "[REDACTED]")
+		}
+	}
+	if idx := strings.Index(msg, "?key="); idx >= 0 {
+		msg = msg[:idx]
+	}
+	if len(msg) > 256 {
+		msg = msg[:256]
+	}
+	return msg
+}
+
 // NewHandler preserves backward compatibility for tests/callers with default options.
 func NewHandler(st *store.Store) http.Handler {
 	return NewHandlerWithOptions(st, Options{DataDir: "./data"})
@@ -283,6 +323,9 @@ func NewHandler(st *store.Store) http.Handler {
 // NewHandlerWithOptions wires embedded static UI + JSON API endpoints + native OS dialogs & drag-drop import.
 func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 	eng := agent.NewEngine(st)
+	if opts.AllowLoopbackUpstream {
+		eng.SetAllowLoopbackUpstream(true)
+	}
 	if opts.PiRuntime != nil {
 		eng.SetRuntime(opts.PiRuntime)
 	}
@@ -814,7 +857,11 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		// falls back to cached Pi lists or mutates saved settings.
 		models, err := eng.FetchModels(r.Context(), probe)
 		if err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			status := http.StatusBadGateway
+			if errors.Is(err, agent.ErrInvalidOutboundURL) || errors.Is(err, agent.ErrOutboundBlocked) {
+				status = http.StatusBadRequest
+			}
+			writeJSON(w, status, map[string]any{"error": sanitizeProbeError(err, probe.APIKey, stored.APIKey)})
 			return
 		}
 		if models == nil {

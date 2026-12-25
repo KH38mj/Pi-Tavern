@@ -61,6 +61,7 @@ func (e *Engine) dispatchArchive(ctx context.Context, c store.CatchupCharge, sys
 		client := *e.httpClient
 		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 		single := &Engine{httpClient: &client, store: e.store}
+		single.allowLoopback.Store(e.allowLoopback.Load())
 		send := single.streamOpenAIOnce
 		if proto == "gemini" {
 			send = single.streamGeminiOnce

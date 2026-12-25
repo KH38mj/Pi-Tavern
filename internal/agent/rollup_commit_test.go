@@ -76,7 +76,7 @@ func TestRollupSessionChapterCommitsTailCandidateAndRejectsLateEdit(t *testing.T
 		_, _ = st.AppendTurn(ctx, sess.ID, "assistant", "后一楼回复", "")
 		turns, _ := st.ListTurns(ctx, sess.ID)
 		tail := turns[3]
-		ch, err := NewEngine(st).RollupSessionChapter(ctx, sess.ID, true)
+		ch, err := newLoopbackTestEngine(st).RollupSessionChapter(ctx, sess.ID, true)
 		if err != nil || ch == nil {
 			t.Fatalf("RollupSessionChapter: ch=%+v err=%v", ch, err)
 		}
@@ -121,7 +121,7 @@ func TestRollupSessionChapterCommitsTailCandidateAndRejectsLateEdit(t *testing.T
 		}
 		turns, _ := st.ListTurns(ctx, sess.ID)
 		editTurnID = turns[1].ID
-		ch, err := NewEngine(st).RollupSessionChapter(ctx, sess.ID, true)
+		ch, err := newLoopbackTestEngine(st).RollupSessionChapter(ctx, sess.ID, true)
 		if !errors.Is(err, store.ErrChapterRollupConflict) || ch != nil {
 			t.Fatalf("expected ErrChapterRollupConflict and nil chapter, got ch=%+v err=%v", ch, err)
 		}

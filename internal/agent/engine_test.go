@@ -113,7 +113,7 @@ func TestEngineStreamingWithToolLoop(t *testing.T) {
 	}
 	_, _ = st.AppendTurn(context.Background(), sess.ID, "user", "帮我查查黑市燃料价格并扣款", "")
 
-	eng := NewEngine(st)
+	eng := newLoopbackTestEngine(st)
 	models, err := eng.FetchModels(context.Background(), store.AppSettings{
 		ProviderType: "openai",
 		BaseURL:      mockUpstream.URL + "/v1",
@@ -268,7 +268,7 @@ func TestScratchModeAndEphemeralMemoryIsolation(t *testing.T) {
 		UserName:     "信徒",
 	})
 
-	eng := NewEngine(st)
+	eng := newLoopbackTestEngine(st)
 
 	// Part A: Cardless __scratch__ ephemeral inspiration chat
 	scratchSess, err := st.CreateEphemeralSession(context.Background(), "tmp_scratch_1", store.ScratchCardID, store.ScratchActiveName, "灵感随手聊", "", "{}", "你是一只毒舌小猫导演")
@@ -388,7 +388,7 @@ func TestLoreOverridesEndToEndInEngine(t *testing.T) {
 	}
 	_, _ = st.AppendTurn(context.Background(), sess.ID, "user", "你好呀凛", "")
 
-	eng := NewEngine(st)
+	eng := newLoopbackTestEngine(st)
 	if err := eng.RunTurn(context.Background(), sess.ID, "", false, func(ev StreamEvent) {}); err != nil {
 		t.Fatalf("RunTurn: %v", err)
 	}
@@ -473,7 +473,7 @@ func TestMagicContextEnginePrefixFlashbackAndMVUAvoidance(t *testing.T) {
 	_, _ = st.AppendTurn(ctx, sess.ID, "user", "那我们先点两杯麦酒休息一下。", "")
 	_, _ = st.AppendTurn(ctx, sess.ID, "assistant", "麦酒泡沫细腻，窗外雨声渐小。", "")
 
-	eng := NewEngine(st)
+	eng := newLoopbackTestEngine(st)
 	// Manual rollup -> freezes floors #1~#4 into Chapter 1 while noticing MVU stat_data exists!
 	ch, err := eng.RollupSessionChapter(ctx, sess.ID, true)
 	if err != nil || ch == nil {

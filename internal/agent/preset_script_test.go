@@ -135,7 +135,7 @@ func TestOutputPreprocessingExecutesInEngineAndPersistsAcrossStore(t *testing.T)
 	_, _ = st.AppendTurn(ctx, sess.ID, "user", "请回应", "")
 
 	var deltaText strings.Builder
-	if err := NewEngine(st).RunTurn(ctx, sess.ID, "", false, func(ev StreamEvent) {
+	if err := newLoopbackTestEngine(st).RunTurn(ctx, sess.ID, "", false, func(ev StreamEvent) {
 		if ev.Type == "delta" {
 			deltaText.WriteString(ev.Delta)
 		}

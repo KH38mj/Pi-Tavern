@@ -254,7 +254,7 @@ func TestReviewFetchModelsCredentialScopeAndNoPersist(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(NewHandlerWithOptions(st, Options{DataDir: tmp}))
+	srv := httptest.NewServer(NewHandlerWithOptions(st, Options{DataDir: tmp, AllowLoopbackUpstream: true}))
 	defer srv.Close()
 	postModels := func(baseURL, key, provider string) (int, map[string]any) {
 		body, _ := json.Marshal(store.AppSettings{
