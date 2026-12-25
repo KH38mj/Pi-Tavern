@@ -104,8 +104,10 @@ func (s PiSource) Info() PiSourceInfo {
 }
 
 type cachedRuntime struct {
-	manifestSHA string
-	source      PiSource
+	manifestSHA  string
+	manifestMeta fileMeta
+	cachedAt     time.Time
+	source       PiSource
 }
 
 // Model discovery and the first message may arrive together after the window
@@ -295,7 +297,22 @@ func resolveBundledSource(root string) (PiSource, error) {
 	if err != nil {
 		return PiSource{}, fmt.Errorf("内置 Pi 运行时路径无效: %w", err)
 	}
-	raw, err := os.ReadFile(filepath.Join(absRoot, runtimeManifestName))
+	manifestPath := filepath.Join(absRoot, runtimeManifestName)
+	info, statErr := os.Stat(manifestPath)
+	if statErr != nil {
+		return PiSource{}, fmt.Errorf("内置 Pi 运行时清单不可读 (%s): %w", runtimeManifestName, statErr)
+	}
+	now := time.Now()
+	meta := fileMetaFromInfo(info)
+	if info.Mode().IsRegular() {
+		if cached, ok := runtimeValidationCache.Load(absRoot); ok {
+			if c := cached.(cachedRuntime); c.manifestMeta == meta && isMetadataCacheable(info.ModTime(), c.cachedAt, now) {
+				return c.source, nil
+			}
+		}
+	}
+	bundledManifestReads.Add(1)
+	raw, err := os.ReadFile(manifestPath)
 	if err != nil {
 		return PiSource{}, fmt.Errorf("内置 Pi 运行时清单不可读 (%s): %w", runtimeManifestName, err)
 	}
@@ -303,6 +320,11 @@ func resolveBundledSource(root string) (PiSource, error) {
 	manifestSHA := hex.EncodeToString(sum[:])
 	if cached, ok := runtimeValidationCache.Load(absRoot); ok {
 		if c := cached.(cachedRuntime); c.manifestSHA == manifestSHA {
+			if info.Mode().IsRegular() && isModTimeCacheable(info.ModTime(), now) {
+				c.manifestMeta = meta
+				c.cachedAt = now
+				runtimeValidationCache.Store(absRoot, c)
+			}
 			return c.source, nil
 		}
 	}
@@ -310,7 +332,12 @@ func resolveBundledSource(root string) (PiSource, error) {
 	if err != nil {
 		return PiSource{}, err
 	}
-	runtimeValidationCache.Store(absRoot, cachedRuntime{manifestSHA: manifestSHA, source: src})
+	entry := cachedRuntime{manifestSHA: manifestSHA, source: src}
+	if info.Mode().IsRegular() && isModTimeCacheable(info.ModTime(), now) {
+		entry.manifestMeta = meta
+		entry.cachedAt = now
+	}
+	runtimeValidationCache.Store(absRoot, entry)
 	return src, nil
 }
 

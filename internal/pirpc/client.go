@@ -403,6 +403,7 @@ type Client struct {
 	pendingMu       sync.Mutex
 	pendingResp     map[string]chan rpcResponse
 	reqSeq          atomic.Int64
+	freshCheckCount atomic.Int64
 	lastErr         string
 }
 
@@ -993,6 +994,7 @@ func (c *Client) failPendingResponses(message string) {
 // resource manifest/MCP/provider files changed since launch. Revocation and
 // reuse callers therefore never keep talking to a stale process.
 func (c *Client) ensureFreshProcess() {
+	c.freshCheckCount.Add(1)
 	src, err := c.resolveSource()
 	if err != nil {
 		return
@@ -1750,7 +1752,6 @@ func (c *Client) sendCmd(ctx context.Context, payload map[string]any) (rpcRespon
 // Never replay a discovered command on a replacement process: unregistered
 // slash commands become ordinary, potentially billable model prompts.
 func (c *Client) sendToProcess(ctx context.Context, payload map[string]any, expected chan struct{}) (rpcResponse, error) {
-	c.ensureFreshProcess()
 	c.procMu.Lock()
 	if err := c.ensureProcessLocked(); err != nil {
 		c.procMu.Unlock()
@@ -1795,6 +1796,13 @@ func (c *Client) sendToProcess(ctx context.Context, payload map[string]any, expe
 // ListModels returns the union of all models registered in `pi --mode rpc` AND all profile
 // groups stored in `~/.pi/agent/provider-profiles.json` (read-only), formatted as `<provider>/<modelId>`.
 func (c *Client) ListModels(ctx context.Context) ([]ModelInfo, string, error) {
+	return c.listModels(ctx, true)
+}
+
+func (c *Client) listModels(ctx context.Context, checkFresh bool) ([]ModelInfo, string, error) {
+	if checkFresh {
+		c.ensureFreshProcess()
+	}
 	cmdCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 
@@ -1951,7 +1959,7 @@ func (c *Client) profileSwitchProcess(ctx context.Context, provider, modelID str
 	if err != nil || src.Kind != "external" || len(strings.Fields(provider)) != 1 {
 		return nil
 	}
-	models, _, err := c.ListModels(ctx)
+	models, _, err := c.listModels(ctx, false)
 	if err != nil {
 		return nil
 	}
@@ -1992,12 +2000,19 @@ func hasSwitchCommand(data json.RawMessage) bool {
 // SelectModel activates `<provider>/<modelId>` inside `pi --mode rpc` (running `/switch <provider>`
 // first if the group lives in `provider-profiles.json` and isn't registered yet).
 func (c *Client) SelectModel(ctx context.Context, spec string) (string, error) {
+	return c.selectModel(ctx, spec, true)
+}
+
+func (c *Client) selectModel(ctx context.Context, spec string, checkFresh bool) (string, error) {
+	if checkFresh {
+		c.ensureFreshProcess()
+	}
 	provider, modelID := splitProviderModel(spec)
 	if modelID == "" {
 		return "", nil
 	}
 	if provider == "" {
-		models, _, err := c.ListModels(ctx)
+		models, _, err := c.listModels(ctx, false)
 		if err != nil {
 			return "", err
 		}
@@ -2123,6 +2138,7 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 	c.runMu.Lock()
 	defer c.runMu.Unlock()
 
+	c.ensureFreshProcess()
 	src, err := c.resolveSource()
 	if err != nil {
 		return TurnResult{}, err
@@ -2145,7 +2161,7 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 	// 2. Ensure requested model & thinking level are selected
 	activeModel := strings.TrimSpace(req.Model)
 	if activeModel != "" {
-		if resolved, mErr := c.SelectModel(ctx, activeModel); mErr != nil {
+		if resolved, mErr := c.selectModel(ctx, activeModel, false); mErr != nil {
 			return TurnResult{}, mErr
 		} else if resolved != "" {
 			activeModel = resolved

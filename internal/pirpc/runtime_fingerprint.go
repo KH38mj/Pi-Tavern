@@ -33,9 +33,9 @@ func runtimeFingerprint(agentDir string, src PiSource, extPath string) string {
 	// Known config files are hashed byte-for-byte even if temporarily invalid,
 	// so both additions and removals invalidate an old instance.
 	for _, name := range []string{runtimeResourcesFile, "mcp.json", "models.json", "provider-profiles.json"} {
-		raw, err := os.ReadFile(filepath.Join(agentDir, name))
+		digest, err := cachedFileDigest(filepath.Join(agentDir, name))
 		if err == nil {
-			write("file:"+name, string(raw))
+			write("file:"+name, digest)
 		} else {
 			write("file-missing:"+name, "")
 		}
@@ -56,8 +56,8 @@ func runtimeFingerprint(agentDir string, src PiSource, extPath string) string {
 			return
 		}
 		if !info.IsDir() {
-			if raw, err := os.ReadFile(path); err == nil {
-				write(label, path+"\x00"+string(raw))
+			if digest, err := cachedFileDigestWithInfo(path, info); err == nil {
+				write(label, path+"\x00"+digest)
 			}
 			return
 		}
@@ -73,8 +73,8 @@ func runtimeFingerprint(agentDir string, src PiSource, extPath string) string {
 		})
 		sort.Strings(files)
 		for _, f := range files {
-			raw, _ := os.ReadFile(f)
-			write(label+":"+f, string(raw))
+			digest, _ := cachedFileDigest(f)
+			write(label+":"+f, digest)
 		}
 	}
 	for _, p := range res.Extensions {

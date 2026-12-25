@@ -70,19 +70,29 @@ func (a *ResourceApproval) Revoked() error {
 		return nil
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.revoked {
-		return errors.New(a.revokedReason)
-	}
-	if reason := a.checkLocked(); reason != "" {
-		a.revoked = true
-		a.revokedReason = reason
+		reason := a.revokedReason
+		a.mu.Unlock()
 		return errors.New(reason)
 	}
-	return nil
+	a.mu.Unlock()
+
+	reason := a.check()
+	if reason == "" {
+		return nil
+	}
+
+	a.mu.Lock()
+	if !a.revoked {
+		a.revoked = true
+		a.revokedReason = reason
+	}
+	stickyReason := a.revokedReason
+	a.mu.Unlock()
+	return errors.New(stickyReason)
 }
 
-func (a *ResourceApproval) checkLocked() string {
+func (a *ResourceApproval) check() string {
 	current, err := loadRuntimeResources(a.agentDir)
 	if err != nil {
 		return "runtime resource approval unreadable"
@@ -130,19 +140,18 @@ func requireApprovedPaths(label string, approved, current []string) string {
 }
 
 func approvalPathDigest(path string) string {
-	h := sha256.New()
 	info, err := os.Stat(path)
 	if err != nil {
 		return "missing"
 	}
 	if !info.IsDir() {
-		raw, err := os.ReadFile(path)
+		digest, err := cachedFileDigestWithInfo(path, info)
 		if err != nil {
 			return "unreadable"
 		}
-		h.Write(raw)
-		return hex.EncodeToString(h.Sum(nil))
+		return digest
 	}
+	h := sha256.New()
 	var files []string
 	_ = filepath.WalkDir(path, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -158,11 +167,11 @@ func approvalPathDigest(path string) string {
 		rel, _ := filepath.Rel(path, f)
 		h.Write([]byte(rel))
 		h.Write([]byte{0})
-		raw, err := os.ReadFile(f)
+		digest, err := cachedFileDigest(f)
 		if err != nil {
 			h.Write([]byte("unreadable"))
 		} else {
-			h.Write(raw)
+			h.Write([]byte(digest))
 		}
 		h.Write([]byte{0})
 	}
