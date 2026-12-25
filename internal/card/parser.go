@@ -154,6 +154,7 @@ type ParsedCard struct {
 	TavernScripts    []TavernScript     `json:"tavernScripts,omitempty"`
 	TavernScriptVars map[string]any     `json:"tavernScriptVars,omitempty"`
 	ExtraWorlds      []string           `json:"extraWorlds,omitempty"`
+	CharxEntries     []CharxEntry       `json:"charxEntries,omitempty"`
 	RawJSON          json.RawMessage    `json:"rawJson,omitempty"`
 }
 
@@ -165,6 +166,7 @@ func ParseFile(path string) (*ParsedCard, error) {
 	}
 	ext := strings.ToLower(filepath.Ext(path))
 	var rawJSON []byte
+	var charxEntries []CharxEntry
 
 	switch ext {
 	case ".png":
@@ -178,7 +180,7 @@ func ParseFile(path string) (*ParsedCard, error) {
 			return nil, err
 		}
 	case ".charx":
-		rawJSON, err = extractCharxJSON(path)
+		rawJSON, charxEntries, err = extractCharxJSONAndEntries(path)
 		if err != nil {
 			return nil, err
 		}
@@ -186,7 +188,14 @@ func ParseFile(path string) (*ParsedCard, error) {
 		return nil, fmt.Errorf("unsupported file extension: %s", ext)
 	}
 
-	return ParseCardBytes(rawJSON, path, info.Size(), info.ModTime().UnixNano())
+	pc, err := ParseCardBytes(rawJSON, path, info.Size(), info.ModTime().UnixNano())
+	if err != nil {
+		return nil, err
+	}
+	if len(charxEntries) > 0 {
+		pc.CharxEntries = charxEntries
+	}
+	return pc, nil
 }
 
 // ExtractPNGCardJSON reads only PNG metadata chunks (skipping IDAT pixel decompression!)
@@ -1171,5 +1180,3 @@ func ParseWorldbookBytes(rawJSON []byte, fallbackName string) (string, []LoreEnt
 	}
 	return wbName, entries, nil
 }
-
-

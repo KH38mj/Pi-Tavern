@@ -22,6 +22,7 @@ import (
 
 	"github.com/pi-tavern/pi-tavern/internal/contextbudget"
 	"github.com/pi-tavern/pi-tavern/internal/meter"
+	"github.com/pi-tavern/pi-tavern/internal/workspace"
 )
 
 // HistoryMsg matches Pi's AgentMessage wire format for user/assistant history injection.
@@ -208,11 +209,14 @@ type ToolHandlers struct {
 
 	// Call-id aware variants used by the real RPC bridge. Legacy fields above
 	// remain for older callers/tests.
-	OnCardLoreCall      func(callID, query string) (string, error)
-	OnUpdateVarsCall    func(callID string, updates map[string]any) (string, error)
-	OnRecallHistoryCall func(callID string, startFloor, endFloor int, query string) (string, error)
-	OnMemoryStoreCall   func(callID, action, query, category, content string, id int64, importance int, confidence float64) (string, error)
-	OnPresetToolCall    func(callID, name string, args map[string]any) (string, error)
+	OnCardLoreCall        func(callID, query string) (string, error)
+	OnUpdateVarsCall      func(callID string, updates map[string]any) (string, error)
+	OnRecallHistoryCall   func(callID string, startFloor, endFloor int, query string) (string, error)
+	OnMemoryStoreCall     func(callID, action, query, category, content string, id int64, importance int, confidence float64) (string, error)
+	OnPresetToolCall      func(callID, name string, args map[string]any) (string, error)
+	OnWorkspaceListCall   func(callID string, req workspace.ListRequest) (string, error)
+	OnWorkspaceReadCall   func(callID string, req workspace.ReadRequest) (string, error)
+	OnWorkspaceSearchCall func(callID string, req workspace.SearchRequest) (string, error)
 }
 
 type ModelInfo struct {
@@ -354,6 +358,9 @@ type TurnRequest struct {
 	SingleBatchInput int
 	StrictView       bool   `json:"strictView,omitempty"`
 	ViewID           string `json:"viewId,omitempty"`
+	CardID           string
+	CardVersion      string
+	SessionID        string
 	ResourceApproval *ResourceApproval
 	Handlers         ToolHandlers
 	Callbacks        StreamCallbacks
@@ -400,6 +407,7 @@ type Client struct {
 	procDone        chan struct{}
 	procFingerprint string
 	procResources   RuntimeResources
+	activeScope     ResourceScope
 	pendingMu       sync.Mutex
 	pendingResp     map[string]chan rpcResponse
 	reqSeq          atomic.Int64
@@ -566,6 +574,14 @@ func NewClient(dataDir string) (*Client, error) {
 		return nil, err
 	}
 	return c, nil
+}
+
+// DataDir returns the isolated Tavern data directory configured on this client.
+func (c *Client) DataDir() string {
+	if c == nil {
+		return ""
+	}
+	return c.dataDir
 }
 
 func resolvePiAgentDir(dataDir string, source PiSource) string {
@@ -875,6 +891,170 @@ func (c *Client) startBridgeHTTP() error {
 		_ = json.NewEncoder(w).Encode(map[string]any{"result": out})
 	}))
 
+	mux.HandleFunc("/tool/skill_read", authWrap(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			CallID string `json:"callId"`
+			Name   string `json:"name"`
+			ID     string `json:"id"`
+			Path   string `json:"path"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&body); err != nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: invalid skill_read request", "isError": true})
+			return
+		}
+		c.turnMu.RLock()
+		approval := c.activeApproval
+		strictView := c.activeTurn.StrictView
+		singleBatch := c.activeTurn.SingleBatchInput > 0
+		window := c.activeTurn.window
+		c.turnMu.RUnlock()
+		if strictView {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: 严格视角模式禁用所有工具", "isError": true})
+			return
+		}
+		if singleBatch {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: 单批请求不允许工具调用", "isError": true})
+			return
+		}
+		selector := strings.TrimSpace(body.Name)
+		if selector == "" {
+			selector = strings.TrimSpace(body.ID)
+		}
+		if selector == "" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: skill name is required", "isError": true})
+			return
+		}
+		res, err := approval.ReadApprovedSkill(selector, body.Path, window)
+		if err != nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: " + err.Error(), "isError": true})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": res.Content})
+	}))
+
+	mux.HandleFunc("/tool/workspace_list", authWrap(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			CallID string `json:"callId"`
+			workspace.ListRequest
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&body); err != nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: invalid workspace_list request", "isError": true})
+			return
+		}
+		c.turnMu.RLock()
+		strictView := c.activeTurn.StrictView
+		singleBatch := c.activeTurn.SingleBatchInput > 0
+		approval := c.activeApproval
+		fn := c.activeTools.OnWorkspaceListCall
+		c.turnMu.RUnlock()
+		if strictView {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: 严格视角模式禁用所有工具", "isError": true})
+			return
+		}
+		if singleBatch {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: 单批请求不允许工具调用", "isError": true})
+			return
+		}
+		if approval != nil {
+			if err := approval.Revoked(); err != nil {
+				_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: " + err.Error(), "isError": true})
+				return
+			}
+		}
+		if fn == nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: workspace_list tool is not bound", "isError": true})
+			return
+		}
+		out, err := fn(body.CallID, body.ListRequest)
+		if err != nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: " + err.Error(), "isError": true})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": out})
+	}))
+
+	mux.HandleFunc("/tool/workspace_read", authWrap(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			CallID string `json:"callId"`
+			workspace.ReadRequest
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&body); err != nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: invalid workspace_read request", "isError": true})
+			return
+		}
+		c.turnMu.RLock()
+		strictView := c.activeTurn.StrictView
+		singleBatch := c.activeTurn.SingleBatchInput > 0
+		approval := c.activeApproval
+		fn := c.activeTools.OnWorkspaceReadCall
+		c.turnMu.RUnlock()
+		if strictView {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: 严格视角模式禁用所有工具", "isError": true})
+			return
+		}
+		if singleBatch {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: 单批请求不允许工具调用", "isError": true})
+			return
+		}
+		if approval != nil {
+			if err := approval.Revoked(); err != nil {
+				_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: " + err.Error(), "isError": true})
+				return
+			}
+		}
+		if fn == nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: workspace_read tool is not bound", "isError": true})
+			return
+		}
+		out, err := fn(body.CallID, body.ReadRequest)
+		if err != nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: " + err.Error(), "isError": true})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": out})
+	}))
+
+	mux.HandleFunc("/tool/workspace_search", authWrap(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			CallID string `json:"callId"`
+			workspace.SearchRequest
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&body); err != nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: invalid workspace_search request", "isError": true})
+			return
+		}
+		c.turnMu.RLock()
+		strictView := c.activeTurn.StrictView
+		singleBatch := c.activeTurn.SingleBatchInput > 0
+		approval := c.activeApproval
+		fn := c.activeTools.OnWorkspaceSearchCall
+		c.turnMu.RUnlock()
+		if strictView {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: 严格视角模式禁用所有工具", "isError": true})
+			return
+		}
+		if singleBatch {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: 单批请求不允许工具调用", "isError": true})
+			return
+		}
+		if approval != nil {
+			if err := approval.Revoked(); err != nil {
+				_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: " + err.Error(), "isError": true})
+				return
+			}
+		}
+		if fn == nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: workspace_search tool is not bound", "isError": true})
+			return
+		}
+		out, err := fn(body.CallID, body.SearchRequest)
+		if err != nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: " + err.Error(), "isError": true})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": out})
+	}))
+
 	c.bridgeSrv = &http.Server{Handler: mux}
 	go func() { _ = c.bridgeSrv.Serve(ln) }()
 	return nil
@@ -990,16 +1170,18 @@ func (c *Client) failPendingResponses(message string) {
 }
 
 // ensureFreshProcess stops a running Pi instance when the host-approved
-// resource manifest/MCP/provider files changed since launch. Revocation and
-// reuse callers therefore never keep talking to a stale process.
+// resource manifest, active card/version scope, or MCP/provider files changed
+// since launch. Revocation and card switches therefore never keep talking to a
+// stale process.
 func (c *Client) ensureFreshProcess() {
 	src, err := c.resolveSource()
 	if err != nil {
 		return
 	}
 	agentDir := resolvePiAgentDir(c.dataDir, src)
-	fp := runtimeFingerprint(agentDir, src, c.extPath)
 	c.procMu.Lock()
+	scope := c.activeScope
+	fp := runtimeFingerprintForScope(agentDir, src, c.extPath, scope, time.Now())
 	if c.cmd == nil || c.stdin == nil || c.procFingerprint == fp {
 		c.procMu.Unlock()
 		return
@@ -1032,6 +1214,13 @@ func (c *Client) ensureFreshProcess() {
 	c.failPendingResponses("pi rpc process restarted: runtime resources changed")
 }
 
+func (c *Client) setActiveScope(scope ResourceScope) {
+	c.procMu.Lock()
+	c.activeScope = scope
+	c.procMu.Unlock()
+	c.ensureFreshProcess()
+}
+
 func (c *Client) GetStatus(ctx context.Context) Status {
 	c.ensureFreshProcess()
 	src, err := c.resolveSource()
@@ -1056,7 +1245,7 @@ func (c *Client) GetStatus(ctx context.Context) Status {
 	if lastErr != "" {
 		st.ErrorMessage = lastErr
 	}
-	caps := &RuntimeCapabilities{BridgeTools: []string{"card_lore", "update_vars", "recall_history", "memory_store", "preset_tool"}}
+	caps := &RuntimeCapabilities{BridgeTools: []string{"card_lore", "update_vars", "recall_history", "memory_store", "workspace_list", "workspace_read", "workspace_search", "preset_tool"}}
 	if res, rErr := loadRuntimeResources(agentDir); rErr != nil {
 		caps.Error = rErr.Error()
 	} else {
@@ -1105,12 +1294,13 @@ func (c *Client) ensureProcessLocked() error {
 		return err
 	}
 	agentDir := resolvePiAgentDir(c.dataDir, src)
-	resources, err := loadRuntimeResources(agentDir)
+	now := time.Now()
+	resources, _, err := loadRuntimeResourcesForScope(agentDir, c.activeScope, now)
 	if err != nil {
 		c.lastErr = err.Error()
 		return err
 	}
-	fingerprint := runtimeFingerprint(agentDir, src, c.extPath)
+	fingerprint := runtimeFingerprintForScope(agentDir, src, c.extPath, c.activeScope, now)
 	args := buildRPCArgsWithResources(src, c.extPath, resources)
 	cmdEnv, err := prepareChildEnv(c.dataDir, src, agentDir, c.bridgeURL, c.bridgeToken)
 	if err != nil {
@@ -2135,6 +2325,13 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 	if req.SingleBatchInput > 0 && (!c.SupportsSingleBatch() || req.ProviderParams == nil || req.ProviderParams.MaxTokens == nil || *req.ProviderParams.MaxTokens <= 0) {
 		return TurnResult{}, errors.New("单批归档需要随包 Pi 与明确的输出上限")
 	}
+	// 0. Rebind Pi RPC process whenever the active card, card version, or
+	// resolved grant set changes so prior card grants never leak across turns.
+	c.setActiveScope(ResourceScope{
+		CardID:      req.CardID,
+		CardVersion: req.CardVersion,
+		SessionID:   req.SessionID,
+	})
 	// 1. Reset Pi ephemeral transcript so history comes strictly from TurnContext
 	if nsResp, err := c.sendCmd(ctx, map[string]any{"type": "new_session"}); err != nil {
 		return TurnResult{}, err

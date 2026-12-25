@@ -13,8 +13,8 @@ import (
 
 func TestCanonicalToolContractCoversBothKernels(t *testing.T) {
 	specs := canonicalToolSpecs()
-	if len(specs) != 4 {
-		t.Fatalf("expected 4 canonical host tools, got %d", len(specs))
+	if len(specs) != 7 {
+		t.Fatalf("expected 7 canonical host tools, got %d", len(specs))
 	}
 	defs := openAIToolDefs()
 	if len(defs) != len(specs) {
