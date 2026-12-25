@@ -52,6 +52,7 @@ type TraceRecord = store.ToolTrace
 type Engine struct {
 	prefixes   prefixMonitor
 	store      *store.Store
+	dataDir    string
 	httpClient *http.Client
 	piClient   pirpc.Runtime
 
@@ -85,6 +86,22 @@ func NewEngine(st *store.Store) *Engine {
 
 func (e *Engine) SetPiClient(c *pirpc.Client) {
 	e.piClient = c
+}
+
+// SetDataDir sets the isolated data directory used to locate card workspaces
+// (data/cards/<cardId>/workspace/hooks.json).
+func (e *Engine) SetDataDir(dir string) {
+	e.dataDir = strings.TrimSpace(dir)
+}
+
+func (e *Engine) effectiveDataDir() string {
+	if e.dataDir != "" {
+		return e.dataDir
+	}
+	if e.store != nil {
+		return e.store.DataDir()
+	}
+	return ""
 }
 
 // SetRuntime injects a Runtime adapter (used by tests and future SDK backend).
@@ -661,6 +678,78 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		traces = append(traces, tr)
 		emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
 	}
+
+	// Host-evaluated declarative hooks.json (card workspace + preset-embedded).
+	// Evaluated once in Go before the Direct vs. Pi RPC split; never mutates msgs[0].
+	var (
+		wsHooksCfg              *card.HooksConfig
+		presetHooksCfg          *card.HooksConfig
+		presetHooksReplaceLegacy bool
+		hookEvalIn              hookEvalInput
+		hookRes                 hookEvalResult
+	)
+	if strictView == nil && recovery == nil {
+		runtimeMode := "direct"
+		if usePi {
+			runtimeMode = "pi_rpc"
+		}
+		wsDir, loadedWS, wsErr := loadCardWorkspaceHooks(e.effectiveDataDir(), sess.CardID)
+		if wsErr != nil {
+			tr := TraceRecord{
+				ToolName: "declarative_hooks",
+				Title:    "声明式钩子校验失败 · 已拒绝加载工作区 hooks.json",
+				Detail:   wsErr.Error(),
+			}
+			traces = append(traces, tr)
+			emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+		} else {
+			wsHooksCfg = loadedWS
+		}
+		if activePreset != nil {
+			if activePreset.Scripts.DeclarativeHooks != nil {
+				presetHooksCfg = activePreset.Scripts.DeclarativeHooks
+				presetHooksReplaceLegacy = presetHooksCfg.HasActiveRules()
+			} else if len(activePreset.Compatibility.DeclarativeHooksWarnings) > 0 {
+				tr := TraceRecord{
+					ToolName: "declarative_hooks",
+					Title:    "声明式钩子校验失败 · 已拒绝加载预设 hooks.json",
+					Detail:   strings.Join(activePreset.Compatibility.DeclarativeHooksWarnings, "；"),
+				}
+				traces = append(traces, tr)
+				emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+			}
+		}
+		hookEvalIn = hookEvalInput{
+			SessionID:    sessionID,
+			CardID:       sess.CardID,
+			WorkspaceDir: wsDir,
+			RuntimeMode:  runtimeMode,
+			TurnDepth:    len(promptTurns),
+			LastUserMsg:  lastUserMsg,
+			Vars:         varsMap,
+			MacroEnv:     macroEnv,
+			PriorTurns:   promptTurns,
+			Ephemeral:    store.IsEphemeralSession(sessionID),
+			Scratch:      isScratch,
+			StrictView:   strictView != nil,
+			SingleBatch:  recovery != nil,
+		}
+		hookRes = evaluatePreSendHooks(hookEvalIn, wsHooksCfg, presetHooksCfg)
+		if len(hookRes.TailRequired) > 0 {
+			reqBlock := strings.Join(hookRes.TailRequired, "\n\n")
+			if strings.TrimSpace(dynamicContextBlock) != "" {
+				dynamicContextBlock += "\n\n" + reqBlock
+			} else {
+				dynamicContextBlock = reqBlock
+			}
+		}
+		applyHookSamplingOverrides(&cfg, hookRes)
+		if hookRes.hasActivity() {
+			tr := hookRes.buildTrace("pre_send")
+			traces = append(traces, tr)
+			emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+		}
+	}
 	tail := optionalTail{required: dynamicContextBlock, encoded: cfg.EnableZhuyinCodec}
 	if coldCutIdx > 0 {
 		flashQuery := lastUserMsg
@@ -728,6 +817,17 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 				traces = append(traces, tr)
 				emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
 			}
+		}
+	}
+	if len(hookRes.TailOptional) > 0 {
+		optBlock := strings.Join(hookRes.TailOptional, "\n\n")
+		if dynamicContextBlock != tail.required {
+			tail.noOptHooks = dynamicContextBlock
+		}
+		if strings.TrimSpace(dynamicContextBlock) != "" {
+			dynamicContextBlock += "\n\n" + optBlock
+		} else {
+			dynamicContextBlock = optBlock
 		}
 	}
 	if evalCtx.VarsChanged || macroEnv.VarsChanged {
@@ -838,7 +938,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	if dynamicContextBlock != tail.full {
 		tail.post = strings.TrimPrefix(dynamicContextBlock, strings.TrimSpace(tail.full))
 	}
-	if strictView == nil && activePreset != nil && strings.TrimSpace(activePreset.Scripts.FinalRequestProcessing) != "" {
+	if strictView == nil && !presetHooksReplaceLegacy && activePreset != nil && strings.TrimSpace(activePreset.Scripts.FinalRequestProcessing) != "" {
 		reqProc, reqErr := newPresetRequestProcessor(activePreset.Scripts.FinalRequestProcessing)
 		if reqErr != nil {
 			tr := TraceRecord{ToolName: "preset_request_script", Title: "请求改写脚本编译失败 · 已回退原请求", Detail: reqErr.Error()}
@@ -908,7 +1008,8 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		recovery.injected = injectedChapters
 		recovery.reads = pages.commit
 		recovery.revision = turnTx.BaseRevision
-		if activePreset == nil || (activePreset.Scripts.ChatSquash == nil && activePreset.Scripts.FinalRequestProcessing == "") {
+		legacyFRP := activePreset != nil && activePreset.Scripts.FinalRequestProcessing != "" && !presetHooksReplaceLegacy
+		if activePreset == nil || (activePreset.Scripts.ChatSquash == nil && !legacyFRP) {
 			recovery.ledger = ledger
 		}
 	}
@@ -926,7 +1027,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			return false
 		}
 		local := errors.Is(failure, contextbudget.ErrLocal)
-		keptAll := local && tail.noFlash != ""
+		keptAll := local && (tail.noOptHooks != "" || tail.noFlash != "")
 		target, title := tail.next(local)
 		smaller, required, ok := tail.shrink(msgs, target)
 		if !ok {
@@ -971,7 +1072,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			return nil
 		}
 	} else {
-		if strictView == nil && activePreset != nil && len(activePreset.Scripts.TavernHelperScripts) > 0 {
+		if strictView == nil && !presetHooksReplaceLegacy && activePreset != nil && len(activePreset.Scripts.TavernHelperScripts) > 0 {
 			var currentStops []string
 			if cfg.Sampling != nil {
 				currentStops = cfg.Sampling.Stop
@@ -1188,6 +1289,12 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	if finalText == "" {
 		return errors.New("上游返回了空响应（未生成正文）")
 	}
+	if afterTraces := evaluateAfterResponseHooks(hookEvalIn, wsHooksCfg, presetHooksCfg, finalText); len(afterTraces) > 0 {
+		for _, tr := range afterTraces {
+			traces = append(traces, tr)
+			emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+		}
+	}
 
 	// Auto-settle legacy MVU <UpdateVariable> blocks if emitted by card instructions
 	if strings.Contains(strings.ToLower(finalText), "<updatevariable") {
@@ -1227,12 +1334,17 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	}
 	stateJSON := ""
 	if !regenerate {
+		var appliedHookRules []string
+		if !isScratch && !store.IsEphemeralSession(sessionID) && len(hookRes.AppliedRules) > 0 {
+			appliedHookRules = hookRes.AppliedRules
+		}
 		stateBytes, _ := json.Marshal(store.TurnState{
-			Traces:          tracesRaw,
-			PreVarsJSON:     preVarsJSON,
-			PreWIStateJSON:  preWIStateJSON,
-			PostVarsJSON:    currVarsJSON,
-			PostWIStateJSON: nextWIStateJSON,
+			Traces:           tracesRaw,
+			PreVarsJSON:      preVarsJSON,
+			PreWIStateJSON:   preWIStateJSON,
+			PostVarsJSON:     currVarsJSON,
+			PostWIStateJSON:  nextWIStateJSON,
+			AppliedHookRules: appliedHookRules,
 		})
 		stateJSON = string(stateBytes)
 	}

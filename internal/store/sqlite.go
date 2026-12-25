@@ -22,6 +22,7 @@ import (
 // Store manages Pi-Tavern's physically isolated SQLite (WAL) database:
 // card shelf index, isolated chat sessions/turns, session variable trees, and long-term memories.
 type Store struct {
+	dataDir       string
 	messages      *messageNamespace
 	closeOnce     sync.Once
 	db            *sql.DB
@@ -29,6 +30,14 @@ type Store struct {
 	ephSessions   map[string]*ephemeralEntry
 	ephTurnToSess map[int64]string
 	ephNextTurnID int64
+}
+
+// DataDir returns the isolated data directory associated with the store, if any.
+func (s *Store) DataDir() string {
+	if s == nil {
+		return ""
+	}
+	return s.dataDir
 }
 
 type Session struct {
@@ -72,7 +81,11 @@ func Open(dbPath string) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1)
 
-	s := &Store{db: db}
+	dataDir := ""
+	if dbPath != ":memory:" {
+		dataDir = filepath.Dir(dbPath)
+	}
+	s := &Store{db: db, dataDir: dataDir}
 	if err := s.migrate(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -1286,10 +1299,11 @@ type TurnState struct {
 	Traces          json.RawMessage   `json:"traces,omitempty"`
 	Swipes          []SwipeCandidate  `json:"swipes,omitempty"`
 	SwipeIndex      int               `json:"swipeIndex"`
-	PreVarsJSON     string            `json:"preVarsJson,omitempty"`
-	PreWIStateJSON  string            `json:"preWiStateJson,omitempty"`
-	PostVarsJSON    string            `json:"postVarsJson,omitempty"`
-	PostWIStateJSON string            `json:"postWiStateJson,omitempty"`
+	PreVarsJSON      string            `json:"preVarsJson,omitempty"`
+	PreWIStateJSON   string            `json:"preWiStateJson,omitempty"`
+	PostVarsJSON     string            `json:"postVarsJson,omitempty"`
+	PostWIStateJSON  string            `json:"postWiStateJson,omitempty"`
+	AppliedHookRules []string          `json:"appliedHookRules,omitempty"`
 }
 
 func (s *Store) GetTurn(ctx context.Context, turnID int64) (*Turn, error) {

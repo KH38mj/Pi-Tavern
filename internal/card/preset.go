@@ -40,9 +40,12 @@ type PresetSampling struct {
 // PresetCompatibility records honest mapping gaps for a parsed preset so the
 // workbench can show what is applied and what has not been ported yet.
 type PresetCompatibility struct {
-	SamplingMapped   []string `json:"samplingMapped,omitempty"`
-	SamplingWarnings []string `json:"samplingWarnings,omitempty"`
-	ScriptWarnings   []string `json:"scriptWarnings,omitempty"`
+	SamplingMapped           []string `json:"samplingMapped,omitempty"`
+	SamplingWarnings         []string `json:"samplingWarnings,omitempty"`
+	ScriptWarnings           []string `json:"scriptWarnings,omitempty"`
+	DeclarativeHooksCount    int      `json:"declarativeHooksCount,omitempty"`
+	DeclarativeHooksStatus   string   `json:"declarativeHooksStatus,omitempty"`
+	DeclarativeHooksWarnings []string `json:"declarativeHooksWarnings,omitempty"`
 }
 
 // ParsedPreset holds the full topology of a SillyTavern Chat Completion preset:
@@ -109,6 +112,7 @@ type PresetScripts struct {
 	ChatSquash              *PresetChatSquash          `json:"chatSquash,omitempty"`
 	MessageInjections       []PresetMessageInjection   `json:"messageInjections,omitempty"`
 	TavernHelperScripts     []PresetTavernHelperScript `json:"tavernHelperScripts,omitempty"`
+	DeclarativeHooks        *HooksConfig               `json:"declarativeHooks,omitempty"`
 }
 
 type PresetTavernHelperScript struct {
@@ -131,6 +135,7 @@ type ParsedPreset struct {
 	Sampling         PresetSampling      `json:"sampling,omitempty"`
 	Compatibility    PresetCompatibility `json:"compatibility,omitempty"`
 	Scripts          PresetScripts       `json:"scripts,omitempty"`
+	Hooks            *HooksConfig        `json:"hooks,omitempty"`
 	PromptCount      int                 `json:"promptCount"`
 }
 
@@ -197,6 +202,7 @@ func ParsePresetBytes(raw []byte, fallbackName string) (*ParsedPreset, error) {
 			} `json:"order"`
 		} `json:"prompt_order"`
 		Extensions map[string]json.RawMessage `json:"extensions"`
+		Hooks      json.RawMessage            `json:"hooks"`
 	}
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		return nil, err
@@ -339,6 +345,7 @@ func ParsePresetBytes(raw []byte, fallbackName string) (*ParsedPreset, error) {
 
 	regexRules := extractPresetRegexRules(decoded.Extensions)
 	hasScript, scriptHint := detectPresetRequestScripts(decoded.Extensions)
+	parsedHooks, hooksErr := extractPresetHooks(decoded.Hooks, decoded.Extensions)
 
 	temp := decoded.Temperature
 	if temp <= 0 || temp > 2 {
@@ -348,6 +355,12 @@ func ParsePresetBytes(raw []byte, fallbackName string) (*ParsedPreset, error) {
 		fallbackName = "导入预设"
 	}
 
+	compat := buildPresetCompatibility(obj, decoded.Extensions)
+	applyDeclarativeHooksCompatibility(&compat, parsedHooks, hooksErr)
+
+	scripts := extractPresetScripts(decoded.Extensions)
+	scripts.DeclarativeHooks = parsedHooks
+
 	out := &ParsedPreset{
 		Name:             fallbackName,
 		Temperature:      temp,
@@ -356,8 +369,9 @@ func ParsePresetBytes(raw []byte, fallbackName string) (*ParsedPreset, error) {
 		HasRequestScript: hasScript,
 		ScriptHint:       scriptHint,
 		Sampling:         parsePresetSampling(obj),
-		Compatibility:    buildPresetCompatibility(obj, decoded.Extensions),
-		Scripts:          extractPresetScripts(decoded.Extensions),
+		Compatibility:    compat,
+		Scripts:          scripts,
+		Hooks:            parsedHooks,
 		PromptCount:      enabledCount,
 	}
 	out.StylePrompt = RenderPreHistoryPrompt(entries)
@@ -591,6 +605,49 @@ func buildPresetCompatibility(obj map[string]any, exts map[string]json.RawMessag
 		report.ScriptWarnings = append(report.ScriptWarnings, "小白X 任务脚本：依赖浏览器 DOM 宿主，直连与 Pi 路径均不执行")
 	}
 	return report
+}
+
+func extractPresetHooks(topRaw json.RawMessage, exts map[string]json.RawMessage) (*HooksConfig, error) {
+	raw := topRaw
+	if len(bytesTrimSpace(raw)) == 0 || string(bytesTrimSpace(raw)) == "null" {
+		if exts != nil {
+			raw = exts["hooks"]
+		}
+	}
+	trimmed := bytesTrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return nil, nil
+	}
+	return ParseHooksJSON(trimmed, HookSourcePreset)
+}
+
+func bytesTrimSpace(b []byte) []byte {
+	return []byte(strings.TrimSpace(string(b)))
+}
+
+func applyDeclarativeHooksCompatibility(report *PresetCompatibility, hooks *HooksConfig, hooksErr error) {
+	if report == nil {
+		return
+	}
+	if hooksErr != nil {
+		report.DeclarativeHooksStatus = "invalid"
+		report.DeclarativeHooksWarnings = append(report.DeclarativeHooksWarnings, "声明式 hooks.json 校验失败（已拒绝加载）："+hooksErr.Error())
+		return
+	}
+	if hooks != nil {
+		enabled := 0
+		for _, r := range hooks.Rules {
+			if r.IsEnabled() {
+				enabled++
+			}
+		}
+		report.DeclarativeHooksCount = enabled
+		if enabled > 0 {
+			report.DeclarativeHooksStatus = "active"
+		} else {
+			report.DeclarativeHooksStatus = "disabled"
+		}
+	}
 }
 
 type presetFinalRequestState struct {
