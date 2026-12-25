@@ -92,8 +92,15 @@ func (v *strictTurnView) verify(ctx context.Context, st *store.Store, sessionID 
 	return nil
 }
 
+// strictViewSystemPrompt is the only host instruction for a strict turn.
+// Card lore, presets, history and regex scripts never enter it.
+const strictViewSystemPrompt = "[PI_TAVERN_STRICT_VIEW]\n" +
+	"你正在严格视角模式下回应。请只依据本回合 <world_view> 中的公开状态与当前用户消息作答，不要假设或引用本回合未提供的信息。"
+
 // formatWorldViewBlock renders only public state plus facts and speech visible
-// to every present participant. Sealed letter bodies never enter Job projection.
+// to every present participant. Sealed letter bodies never enter Job projection;
+// public world changes stay explicit so a view without private knowledge still
+// sees settled delivery state.
 func formatWorldViewBlock(viewID string, view store.WorldView, knowledge world.Knowledge) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, `<world_view policy="%s" view_id="%s">`, world.ViewPolicyVersion, wvEscape(viewID))
@@ -108,7 +115,14 @@ func formatWorldViewBlock(viewID string, view store.WorldView, knowledge world.K
 		job := view.Jobs[id]
 		fmt.Fprintf(&b, `<job id="%s" status="%s" due_at="%d"/>`, wvEscape(id), wvEscape(job.Status), job.DueAt)
 	}
-	b.WriteString("</jobs><facts>")
+	b.WriteString("</jobs><events>")
+	for _, change := range view.Recent {
+		if strings.TrimSpace(change.Rule) == "" {
+			continue
+		}
+		fmt.Fprintf(&b, `<event rule="%s" subject="%s" minute="%d"/>`, wvEscape(change.Rule), wvEscape(change.Subject), change.Minute)
+	}
+	b.WriteString("</events><facts>")
 	for _, fact := range knowledge.Facts {
 		fmt.Fprintf(&b, `<fact subject="%s" predicate="%s" value="%s"/>`, wvEscape(fact.Subject), wvEscape(fact.Predicate), wvEscape(fact.Value))
 	}

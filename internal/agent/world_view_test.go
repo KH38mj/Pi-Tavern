@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
+	"github.com/pi-tavern/pi-tavern/internal/pirpc"
 	"github.com/pi-tavern/pi-tavern/internal/store"
 	"github.com/pi-tavern/pi-tavern/internal/world"
 )
@@ -53,6 +54,19 @@ type wvEnv struct {
 
 func newWVEnv(t *testing.T) *wvEnv {
 	t.Helper()
+	return newWVEnvWithCard(t, map[string]any{
+		"spec":         "chara_card_v3",
+		"spec_version": "3.0",
+		"data": map[string]any{
+			"name":        "店员阿澄",
+			"description": "街角小店的店员，负责看店和收信。",
+			"first_mes":   "欢迎光临小店。",
+		},
+	}, nil)
+}
+
+func newWVEnvWithCard(t *testing.T, cardDoc map[string]any, presetDoc map[string]any) *wvEnv {
+	t.Helper()
 	tmp := t.TempDir()
 	capture := &wvCapture{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -76,15 +90,7 @@ func newWVEnv(t *testing.T) *wvEnv {
 	if err := os.MkdirAll(cardDir, 0o755); err != nil {
 		t.Fatalf("mkdir cards: %v", err)
 	}
-	cardBytes, _ := json.Marshal(map[string]any{
-		"spec":         "chara_card_v3",
-		"spec_version": "3.0",
-		"data": map[string]any{
-			"name":        "店员阿澄",
-			"description": "街角小店的店员，负责看店和收信。",
-			"first_mes":   "欢迎光临小店。",
-		},
-	})
+	cardBytes, _ := json.Marshal(cardDoc)
 	if err := os.WriteFile(filepath.Join(cardDir, "clerk.json"), cardBytes, 0o644); err != nil {
 		t.Fatalf("write card: %v", err)
 	}
@@ -100,17 +106,143 @@ func newWVEnv(t *testing.T) *wvEnv {
 	if err := st.UpsertCardSummaries(context.Background(), summaries); err != nil {
 		t.Fatalf("upsert cards: %v", err)
 	}
-	if _, err := st.SaveSettings(context.Background(), store.AppSettings{
+	settings := store.AppSettings{
 		ProviderType: "openai",
 		BaseURL:      srv.URL + "/v1",
 		APIKey:       "sk-test",
 		DefaultModel: "synthetic-model",
 		UserName:     "旅人",
 		Temperature:  0.7,
-	}); err != nil {
+	}
+	if presetDoc != nil {
+		presetBytes, _ := json.Marshal(presetDoc)
+		parsedPreset, pErr := card.ParsePresetBytes(presetBytes, wvLeakPresetName)
+		if pErr != nil {
+			t.Fatalf("parse preset: %v", pErr)
+		}
+		if _, pErr := st.UpsertParsedPreset(context.Background(), parsedPreset); pErr != nil {
+			t.Fatalf("upsert preset: %v", pErr)
+		}
+		settings.ActivePresetName = wvLeakPresetName
+	}
+	if _, err := st.SaveSettings(context.Background(), settings); err != nil {
 		t.Fatalf("save settings: %v", err)
 	}
 	return &wvEnv{st: st, eng: NewEngine(st), cardID: summaries[0].ID, capture: capture}
+}
+
+const wvLeakPresetName = "合成严格视角泄漏预设"
+
+const (
+	wvPrivateConstantLore = "PRIVATE-CONSTANT-LORE-4b8d20"
+	wvPrivateKeywordLore  = "PRIVATE-KEYWORD-LORE-6c1f58"
+	wvPrivateDepthLore    = "PRIVATE-DEPTH-LORE-2a7e63"
+	wvPrivateHistory      = "PRIVATE-HISTORY-ASSISTANT-8f4d19"
+	wvPrivatePresetEntry  = "PRIVATE-PRESET-ENTRY-3e9a05"
+	wvPrivatePostEntry    = "PRIVATE-POST-ENTRY-5b2c77"
+	wvPrivateInjection    = "PRIVATE-PRESET-INJECTION-7d3c11"
+	wvPrivateRequestHook  = "PRIVATE-REQUEST-HOOK-9a6e24"
+	wvPrivateSquash       = "PRIVATE-SQUASH-PREFIX-1f0b38"
+	wvPrivateRegex        = "PRIVATE-REGEX-REWRITE-6e2d47"
+	wvPrivateOutputHook   = "PRIVATE-OUTPUT-HOOK-8c5a92"
+)
+
+var wvStrictLeakSentinels = []string{
+	wvPrivateConstantLore, wvPrivateKeywordLore, wvPrivateDepthLore, wvPrivateHistory,
+	wvPrivatePresetEntry, wvPrivatePostEntry, wvPrivateInjection, wvPrivateRequestHook,
+	wvPrivateSquash, wvPrivateRegex, wvPrivateOutputHook,
+}
+
+func wvLeakCardJSON() map[string]any {
+	return map[string]any{
+		"spec":         "chara_card_v3",
+		"spec_version": "3.0",
+		"data": map[string]any{
+			"name":        "店员阿澄",
+			"description": "街角小店的店员，负责看店和收信。",
+			"first_mes":   "欢迎光临小店。",
+			"character_book": map[string]any{
+				"name": "合成私密世界书",
+				"entries": []map[string]any{
+					{"id": 1, "comment": "私密常量", "constant": true, "enabled": true, "order": 10, "position": "before_char", "content": wvPrivateConstantLore},
+					{"id": 2, "comment": "私密关键词", "keys": []string{"信"}, "enabled": true, "order": 20, "position": "after_char", "content": wvPrivateKeywordLore},
+					{"id": 3, "comment": "私密深度", "keys": []string{"信"}, "enabled": true, "order": 30, "position": 4, "depth": 2, "role": 1, "content": wvPrivateDepthLore},
+				},
+			},
+			"extensions": map[string]any{
+				"regex_scripts": []map[string]any{
+					{"scriptName": "私密用户改写", "findRegex": "信到了吗", "replaceString": "信到了吗" + wvPrivateRegex, "placement": []int{1}, "promptOnly": true},
+					{"scriptName": "私密历史改写", "findRegex": "到了吗", "replaceString": wvPrivateRegex, "placement": []int{2}, "promptOnly": true},
+				},
+			},
+		},
+	}
+}
+
+func wvLeakPresetJSON() map[string]any {
+	return map[string]any{
+		"temperature": 0.7,
+		"prompts": []map[string]any{
+			{"identifier": "pre_private", "name": "私密前置", "role": "system", "content": wvPrivatePresetEntry, "enabled": true},
+			{"identifier": "chatHistory", "name": "Chat History", "marker": true, "enabled": true},
+			{"identifier": "post_private", "name": "私密后置", "role": "system", "content": wvPrivatePostEntry, "enabled": true},
+		},
+		"prompt_order": []map[string]any{
+			{"character_id": 100001, "order": []map[string]any{
+				{"identifier": "pre_private", "enabled": true},
+				{"identifier": "chatHistory", "enabled": true},
+				{"identifier": "post_private", "enabled": true},
+			}},
+		},
+		"extensions": map[string]any{
+			"regex_scripts": []map[string]any{
+				{"scriptName": "预设私密改写", "findRegex": "店里一切照常", "replaceString": wvPrivateRegex + "店里一切照常", "placement": []int{2}, "promptOnly": true},
+			},
+			"SPreset": map[string]any{
+				"ChatSquash": map[string]any{"enabled": true, "user_prefix": wvPrivateSquash},
+				"MessageInjections": map[string]any{
+					"inj_private": map[string]any{
+						"enabled":   true,
+						"toolCalls": []map[string]any{{"id": "inj_private_call", "name": "menu_lookup", "arguments": map[string]any{}}},
+						"toolResults": []map[string]any{{
+							"toolCallId": "inj_private_call", "name": "menu_lookup", "content": wvPrivateInjection,
+						}},
+					},
+				},
+				"FinalRequestProcessing": map[string]any{
+					"enabled": true,
+					"script":  "({ request }) => { request.messages.push({ role: 'system', content: '" + wvPrivateRequestHook + "' }); return request; }",
+				},
+				"OutputPreprocessing": map[string]any{
+					"enabled": true,
+					"script":  "({ buffer }) => ({ output: buffer + '" + wvPrivateOutputHook + "' })",
+					"toolCallFormatter": map[string]any{
+						"enabled": true,
+						"script":  "({ text }) => text + '" + wvPrivateOutputHook + "'",
+					},
+				},
+			},
+		},
+	}
+}
+
+func newWVLeakEnv(t *testing.T) *wvEnv {
+	t.Helper()
+	return newWVEnvWithCard(t, wvLeakCardJSON(), wvLeakPresetJSON())
+}
+
+// wvSeedStrictLeakScene settles the letter across its due minute, then adds a
+// private assistant history floor and a fresh current user turn.
+func wvSeedStrictLeakScene(t *testing.T, env *wvEnv, sid string) {
+	t.Helper()
+	wvSeedPrivateScene(t, env, sid)
+	wvApplyRule(t, env.st, sid, world.AdvanceClock, "", 2880)
+	if _, err := env.st.AppendTurn(context.Background(), sid, "assistant", "先前私密楼层 "+wvPrivateHistory, "{}"); err != nil {
+		t.Fatalf("append private assistant turn: %v", err)
+	}
+	if _, err := env.st.AppendTurn(context.Background(), sid, "user", "信到了吗？", ""); err != nil {
+		t.Fatalf("append current user turn: %v", err)
+	}
 }
 
 func wvApplyRule(t *testing.T, st *store.Store, sid, rule, subject string, amount int64) store.WorldView {
@@ -192,6 +324,7 @@ func wvSeedPrivateScene(t *testing.T, env *wvEnv, sid string) {
 
 type wvDecoded struct {
 	messages []string
+	roles    []string
 	tools    int
 	text     string
 }
@@ -207,7 +340,9 @@ func wvDecodeBody(t *testing.T, raw string) wvDecoded {
 		for _, item := range msgs {
 			m, _ := item.(map[string]any)
 			content, _ := m["content"].(string)
+			role, _ := m["role"].(string)
 			out.messages = append(out.messages, content)
+			out.roles = append(out.roles, role)
 			out.text += content + "\n"
 		}
 	}
@@ -532,5 +667,150 @@ func TestWorldViewNonStrictLegacyUnchanged(t *testing.T) {
 	}
 	if !strings.Contains(decoded.text, "店员阿澄") {
 		t.Fatalf("non-strict mode must keep card system prompt: %s", decoded.text)
+	}
+}
+
+func TestWorldViewStrictIsolationZeroLeak(t *testing.T) {
+	cases := []struct {
+		name    string
+		present []string
+	}{
+		{"messenger", []string{"messenger"}},
+		{"unknown_empty", []string{}},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			env := newWVLeakEnv(t)
+			sid := "wv_leak_" + tc.name
+			wvSeedStrictLeakScene(t, env, sid)
+			view, err := env.st.WorldView(context.Background(), sid)
+			if err != nil {
+				t.Fatalf("world view: %v", err)
+			}
+			wantViewID, err := world.ViewID(sid, view.Head, view.CandidateID, view.SelectionEpoch, view.Version, tc.present)
+			if err != nil {
+				t.Fatalf("view id: %v", err)
+			}
+
+			ctx := WithTurnView(context.Background(), TurnView{Present: tc.present, Strict: true})
+			var events []StreamEvent
+			if err := env.eng.RunTurn(ctx, sid, "", false, func(ev StreamEvent) {
+				events = append(events, ev)
+			}); err != nil {
+				t.Fatalf("RunTurn strict leak: %v", err)
+			}
+			bodies := env.capture.snapshot()
+			if len(bodies) != 1 {
+				t.Fatalf("expected 1 upstream request, got %d", len(bodies))
+			}
+			raw := bodies[0]
+			allSentinels := append(append([]string{}, wvPrivateSentinels...), wvStrictLeakSentinels...)
+			for _, sentinel := range allSentinels {
+				if strings.Contains(raw, sentinel) {
+					t.Fatalf("strict present %v raw HTTP body leaked sentinel %q: %s", tc.present, sentinel, raw)
+				}
+			}
+			decoded := wvDecodeBody(t, raw)
+			if !strings.Contains(decoded.text, `<world_view policy="world-v1" view_id="`+wantViewID+`">`) {
+				t.Fatalf("strict present %v missing expected world_view header: %s", tc.present, decoded.text)
+			}
+			for _, want := range []string{
+				`<clock minute="4320"/>`,
+				`<job id="mail" status="settled" due_at="2880"/>`,
+				`<event rule="letter.delivered" subject="mail" minute="2880"/>`,
+			} {
+				if !strings.Contains(decoded.text, want) {
+					t.Fatalf("strict present %v missing public state %q: %s", tc.present, want, decoded.text)
+				}
+			}
+			userMsgs := 0
+			for i, role := range decoded.roles {
+				if role == "user" {
+					userMsgs++
+					if decoded.messages[i] != "信到了吗？" {
+						t.Fatalf("strict request user message must be the current turn only: %q", decoded.messages[i])
+					}
+				}
+			}
+			if userMsgs != 1 {
+				t.Fatalf("strict request must carry exactly one user message, got %d: %+v", userMsgs, decoded.roles)
+			}
+			if decoded.tools != 0 {
+				t.Fatalf("strict request must not declare tools, got %d", decoded.tools)
+			}
+			for _, ev := range events {
+				blob := ev.Type + ev.Delta + ev.ToolName + ev.ToolTitle + ev.ToolDetail
+				for _, sentinel := range allSentinels {
+					if strings.Contains(blob, sentinel) {
+						t.Fatalf("SSE event leaked sentinel %q: %+v", sentinel, ev)
+					}
+				}
+			}
+			turns, err := env.st.ListTurns(context.Background(), sid)
+			if err != nil || len(turns) == 0 {
+				t.Fatalf("list turns: err=%v len=%d", err, len(turns))
+			}
+			last := turns[len(turns)-1]
+			for _, sentinel := range allSentinels {
+				if strings.Contains(last.Content, sentinel) || strings.Contains(last.StateJSON, sentinel) {
+					t.Fatalf("persisted turn leaked sentinel %q", sentinel)
+				}
+			}
+		})
+	}
+}
+
+func TestWorldViewStrictPiRequestCarriesNoHistory(t *testing.T) {
+	ctx := context.Background()
+	env := newWVLeakEnv(t)
+	sid := "wv_leak_pi"
+	wvSeedStrictLeakScene(t, env, sid)
+	if _, err := env.st.SaveSettings(ctx, store.AppSettings{
+		RuntimeMode:      "pi_rpc",
+		ProviderType:     "openai",
+		BaseURL:          "http://127.0.0.1:1/v1",
+		APIKey:           "sk-test",
+		DefaultModel:     "synthetic-model",
+		UserName:         "旅人",
+		Temperature:      0.7,
+		ActivePresetName: wvLeakPresetName,
+	}); err != nil {
+		t.Fatalf("save pi settings: %v", err)
+	}
+	fake := pirpc.NewFakeRuntime()
+	fake.QueueTurn(pirpc.TurnResult{FinalText: "店里一切照常。"}, nil)
+	env.eng.SetRuntime(fake)
+
+	strictCtx := WithTurnView(context.Background(), TurnView{Present: []string{"messenger"}, Strict: true})
+	if err := env.eng.RunTurn(strictCtx, sid, "", false, func(StreamEvent) {}); err != nil {
+		t.Fatalf("RunTurn strict pi: %v", err)
+	}
+	if got := len(env.capture.snapshot()); got != 0 {
+		t.Fatalf("strict pi turn must not call direct upstream, got %d requests", got)
+	}
+	if len(fake.Requests) != 1 {
+		t.Fatalf("expected 1 Pi TurnRequest, got %d", len(fake.Requests))
+	}
+	req := fake.Requests[0]
+	if !req.StrictView || strings.TrimSpace(req.ViewID) == "" {
+		t.Fatalf("strict Pi request lost strict marker: strict=%v view=%q", req.StrictView, req.ViewID)
+	}
+	if len(req.HistoryMessages) != 0 {
+		t.Fatalf("strict Pi request must not carry history messages, got %d", len(req.HistoryMessages))
+	}
+	if req.UserMessage != "信到了吗？" {
+		t.Fatalf("strict Pi UserMessage = %q", req.UserMessage)
+	}
+	historyJSON, _ := json.Marshal(req.HistoryMessages)
+	blob := req.SystemPrompt + "\n" + req.TailContext + "\n" + req.UserMessage + "\n" + string(historyJSON)
+	if !strings.Contains(blob, `<event rule="letter.delivered" subject="mail" minute="2880"/>`) {
+		t.Fatalf("strict Pi request missing public delivery event: %s", blob)
+	}
+	allSentinels := append(append([]string{}, wvPrivateSentinels...), wvStrictLeakSentinels...)
+	for _, sentinel := range allSentinels {
+		if strings.Contains(blob, sentinel) {
+			t.Fatalf("strict Pi request leaked sentinel %q: %s", sentinel, blob)
+		}
 	}
 }

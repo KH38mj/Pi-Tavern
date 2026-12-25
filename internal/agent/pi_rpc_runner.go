@@ -111,7 +111,8 @@ func (e *Engine) runTurnViaPiRPC(
 		}
 	}
 
-	for i := 1; i < len(msgs); i++ {
+	// Strict view turns never forward untagged conversation history.
+	for i := 1; strictView == nil && i < len(msgs); i++ {
 		if i == lastUserIdx {
 			continue
 		}
@@ -162,7 +163,7 @@ func (e *Engine) runTurnViaPiRPC(
 		decoder = gateway.NewStreamDecoder()
 	}
 	var outProc *presetOutputProcessor
-	if strings.TrimSpace(outputScript) != "" {
+	if strictView == nil && strings.TrimSpace(outputScript) != "" {
 		if proc, pErr := newPresetOutputProcessor(outputScript); pErr != nil {
 			tr := TraceRecord{ToolName: "preset_output_script", Title: "预输出脚本编译失败 · 已回退原文", Detail: pErr.Error()}
 			stateMu.Lock()

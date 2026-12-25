@@ -364,7 +364,9 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	activePreset, _ := e.store.GetPreset(ctx, cfg.ActivePresetName)
 	outputScript := ""
 	if activePreset != nil {
-		outputScript = activePreset.Scripts.OutputPreprocessing
+		if strictView == nil {
+			outputScript = activePreset.Scripts.OutputPreprocessing
+		}
 		if len(activePreset.Entries) > 0 {
 			cfg.StylePrompt = card.RenderPreHistoryPrompt(activePreset.Entries)
 		}
@@ -373,7 +375,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		}
 		samplingCopy := activePreset.Sampling
 		cfg.Sampling = &samplingCopy
-		if cs := activePreset.Scripts.ChatSquash; cs != nil && cs.Enabled && cs.EnableStopString && strings.TrimSpace(cs.StopString) != "" {
+		if cs := activePreset.Scripts.ChatSquash; strictView == nil && cs != nil && cs.Enabled && cs.EnableStopString && strings.TrimSpace(cs.StopString) != "" {
 			stops := []string{strings.TrimSpace(cs.StopString)}
 			var parsedStops []string
 			if json.Unmarshal([]byte(cs.StopString), &parsedStops) == nil && len(parsedStops) > 0 {
@@ -506,22 +508,25 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	if regenerate {
 		triggerType = "regenerate"
 	}
-	wiRes := worldinfo.CheckWorldInfo(worldinfo.ScanInput{
-		Entries:              parsedCard.LoreEntries,
-		Messages:             chatTexts,
-		DefaultScanDepth:     4,
-		Recursive:            true,
-		MaxRecursionSteps:    6,
-		TriggerType:          triggerType,
-		PersonaDescription:   cfg.UserPersona,
-		CharacterDescription: parsedCard.Description,
-		CharacterPersonality: parsedCard.Personality,
-		CharacterDepthPrompt: depthPromptText(parsedCard.DepthPrompt),
-		Scenario:             parsedCard.Scenario,
-		CreatorNotes:         parsedCard.CreatorNotes,
-		MacroEnv:             macroEnv,
-		Timed:                &wiTimed,
-	})
+	var wiRes worldinfo.Result
+	if strictView == nil {
+		wiRes = worldinfo.CheckWorldInfo(worldinfo.ScanInput{
+			Entries:              parsedCard.LoreEntries,
+			Messages:             chatTexts,
+			DefaultScanDepth:     4,
+			Recursive:            true,
+			MaxRecursionSteps:    6,
+			TriggerType:          triggerType,
+			PersonaDescription:   cfg.UserPersona,
+			CharacterDescription: parsedCard.Description,
+			CharacterPersonality: parsedCard.Personality,
+			CharacterDepthPrompt: depthPromptText(parsedCard.DepthPrompt),
+			Scenario:             parsedCard.Scenario,
+			CreatorNotes:         parsedCard.CreatorNotes,
+			MacroEnv:             macroEnv,
+			Timed:                &wiTimed,
+		})
+	}
 	nextWIStateJSON := preWIStateJSON
 	if wiRes.TimedChanged {
 		if tb, err := json.Marshal(wiTimed); err == nil {
@@ -564,7 +569,10 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	}
 
 	var sysPrompt string
-	if isScratch {
+	if strictView != nil {
+		// Strict turns derive every model-facing surface from the frozen view.
+		sysPrompt = strictViewSystemPrompt
+	} else if isScratch {
 		sysPrompt = buildScratchSystemPrompt(parsedCard, sess.ScratchPrompt, cfg, wiRes, macroEnv, evalCtx)
 	} else {
 		sysPrompt = buildStableSystemPrompt(parsedCard, cfg, wiRes, macroEnv, evalCtx)
@@ -635,7 +643,15 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			txCtx = withTurnResourceApproval(txCtx, approval)
 		}
 	}
-	dynamicContextBlock, dynamicTitles := renderDynamicWorldInfoTail(parsedCard, wiRes, macroEnv, evalCtx)
+	var (
+		dynamicContextBlock string
+		dynamicTitles       []string
+	)
+	if strictView != nil {
+		dynamicContextBlock = strictView.block
+	} else {
+		dynamicContextBlock, dynamicTitles = renderDynamicWorldInfoTail(parsedCard, wiRes, macroEnv, evalCtx)
+	}
 	if len(dynamicTitles) > 0 {
 		tr := TraceRecord{
 			ToolName: "worldinfo_auto",
@@ -644,13 +660,6 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		}
 		traces = append(traces, tr)
 		emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
-	}
-	if strictView != nil {
-		if strings.TrimSpace(dynamicContextBlock) != "" {
-			dynamicContextBlock = strictView.block + "\n\n" + dynamicContextBlock
-		} else {
-			dynamicContextBlock = strictView.block
-		}
 	}
 	tail := optionalTail{required: dynamicContextBlock, encoded: cfg.EnableZhuyinCodec}
 	if coldCutIdx > 0 {
@@ -729,12 +738,24 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	}
 
 	hotTurns := promptTurns[coldCutIdx:]
+	if strictView != nil {
+		// Only the current user turn is model-facing input; untagged history stays out.
+		hotTurns = nil
+		if n := len(promptTurns); n > 0 && promptTurns[n-1].Role == "user" {
+			hotTurns = promptTurns[n-1:]
+		}
+	}
 	msgs := make([]chatMsg, 0, len(hotTurns)+10)
 	msgs = append(msgs, chatMsg{Role: "system", Content: sysPrompt})
 	totalTurns := len(hotTurns)
 	for i, t := range hotTurns {
 		depth := totalTurns - 1 - i
-		cleaned := cleanTurnForPrompt(t.Content, t.Role, depth, parsedCard.RegexScripts, macroEnv)
+		var cleaned string
+		if strictView != nil {
+			cleaned = t.Content
+		} else {
+			cleaned = cleanTurnForPrompt(t.Content, t.Role, depth, parsedCard.RegexScripts, macroEnv)
+		}
 		turnImgs := store.ExtractTurnImages(t.StateJSON)
 		if strings.TrimSpace(cleaned) == "" && len(turnImgs) == 0 {
 			continue
@@ -755,7 +776,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		}
 		msgs = append(msgs, chatMsg{Role: role, Content: cleaned, Images: turnImgs})
 	}
-	if activePreset != nil && activePreset.Scripts.ChatSquash != nil && activePreset.Scripts.ChatSquash.Enabled {
+	if strictView == nil && activePreset != nil && activePreset.Scripts.ChatSquash != nil && activePreset.Scripts.ChatSquash.Enabled {
 		nextMsgs, merged, skipped, sqErr := applyPresetChatSquash(msgs, activePreset.Scripts.ChatSquash, macroEnv)
 		if sqErr != nil {
 			tr := TraceRecord{ToolName: "preset_chat_squash", Title: "ChatSquash 执行失败 · 已保留原历史", Detail: sqErr.Error()}
@@ -772,7 +793,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
 		}
 	}
-	if activePreset != nil && len(activePreset.Scripts.MessageInjections) > 0 {
+	if strictView == nil && activePreset != nil && len(activePreset.Scripts.MessageInjections) > 0 {
 		nextMsgs, injCalls, injResults := applyPresetMessageInjections(msgs, activePreset.Scripts.MessageInjections)
 		if injCalls > 0 {
 			msgs = nextMsgs
@@ -796,26 +817,28 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			msgs = append(msgs, chatMsg{Role: "system", Content: tailBlock, budgetTail: true})
 		}
 	}
-	depthInjects, depthTitles := collectDepthInjections(parsedCard, wiRes, macroEnv, evalCtx)
-	if len(depthTitles) > 0 {
-		var det strings.Builder
-		for _, di := range depthInjects {
-			fmt.Fprintf(&det, "[depth=%d role=%s]\n%s\n\n", di.Depth, di.Role, di.Content)
+	if strictView == nil {
+		depthInjects, depthTitles := collectDepthInjections(parsedCard, wiRes, macroEnv, evalCtx)
+		if len(depthTitles) > 0 {
+			var det strings.Builder
+			for _, di := range depthInjects {
+				fmt.Fprintf(&det, "[depth=%d role=%s]\n%s\n\n", di.Depth, di.Role, di.Content)
+			}
+			tr := TraceRecord{
+				ToolName: "worldinfo_depth",
+				Title:    fmt.Sprintf("深度注入 · 命中 %d 条（%s）", len(depthTitles), strings.Join(depthTitles[:min(4, len(depthTitles))], "、")),
+				Detail:   strings.TrimSpace(det.String()),
+			}
+			traces = append(traces, tr)
+			emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
 		}
-		tr := TraceRecord{
-			ToolName: "worldinfo_depth",
-			Title:    fmt.Sprintf("深度注入 · 命中 %d 条（%s）", len(depthTitles), strings.Join(depthTitles[:min(4, len(depthTitles))], "、")),
-			Detail:   strings.TrimSpace(det.String()),
-		}
-		traces = append(traces, tr)
-		emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+		msgs = applyDepthInjections(msgs, depthInjects, cfg.EnableZhuyinCodec)
+		msgs = applyPresetPostEntries(msgs, &dynamicContextBlock, activePreset, sessionID, macroEnv, evalCtx, cfg.EnableZhuyinCodec)
 	}
-	msgs = applyDepthInjections(msgs, depthInjects, cfg.EnableZhuyinCodec)
-	msgs = applyPresetPostEntries(msgs, &dynamicContextBlock, activePreset, sessionID, macroEnv, evalCtx, cfg.EnableZhuyinCodec)
 	if dynamicContextBlock != tail.full {
 		tail.post = strings.TrimPrefix(dynamicContextBlock, strings.TrimSpace(tail.full))
 	}
-	if activePreset != nil && strings.TrimSpace(activePreset.Scripts.FinalRequestProcessing) != "" {
+	if strictView == nil && activePreset != nil && strings.TrimSpace(activePreset.Scripts.FinalRequestProcessing) != "" {
 		reqProc, reqErr := newPresetRequestProcessor(activePreset.Scripts.FinalRequestProcessing)
 		if reqErr != nil {
 			tr := TraceRecord{ToolName: "preset_request_script", Title: "请求改写脚本编译失败 · 已回退原请求", Detail: reqErr.Error()}
@@ -869,7 +892,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	}
 	var callFormatter *presetToolCallFormatter
 	consumeCalls := false
-	if activePreset != nil && strings.TrimSpace(activePreset.Scripts.OutputToolCallFormatter) != "" {
+	if strictView == nil && activePreset != nil && strings.TrimSpace(activePreset.Scripts.OutputToolCallFormatter) != "" {
 		if cf, cfErr := newPresetToolCallFormatter(activePreset.Scripts.OutputToolCallFormatter); cfErr != nil {
 			tr := TraceRecord{ToolName: "preset_tool_formatter", Title: "工具调用格式化脚本编译失败 · 已回退原工具调用", Detail: cfErr.Error()}
 			traces = append(traces, tr)
@@ -988,7 +1011,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 				decoder = gateway.NewStreamDecoder()
 			}
 			var outProc *presetOutputProcessor
-			if strings.TrimSpace(outputScript) != "" {
+			if strictView == nil && strings.TrimSpace(outputScript) != "" {
 				if proc, pErr := newPresetOutputProcessor(outputScript); pErr != nil {
 					tr := TraceRecord{ToolName: "preset_output_script", Title: "预输出脚本编译失败 · 已回退原文", Detail: pErr.Error()}
 					traces = append(traces, tr)
