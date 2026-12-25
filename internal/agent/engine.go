@@ -55,8 +55,9 @@ type Engine struct {
 	httpClient *http.Client
 	piClient   pirpc.Runtime
 
-	uiMu      sync.Mutex
-	uiPending map[string]pendingExtensionUI
+	uiMu       sync.Mutex
+	uiPending  map[string]pendingExtensionUI
+	idleRollup *idleRollupScheduler
 }
 
 type pendingExtensionUI struct {
@@ -79,7 +80,8 @@ func NewEngine(st *store.Store) *Engine {
 			Timeout:   240 * time.Second,
 			Transport: tr,
 		},
-		uiPending: map[string]pendingExtensionUI{},
+		uiPending:  map[string]pendingExtensionUI{},
+		idleRollup: newIdleRollupScheduler(),
 	}
 }
 
@@ -398,6 +400,10 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		}
 	}
 	usePi := e.UsePiRPC(cfg)
+	if usePi {
+		endPiTurn := e.beginInteractiveTurn(sessionID, true)
+		defer endPiTurn()
+	}
 	model := resolveRequestedModel(cfg, modelOverride, usePi)
 	scopeBudget(&cfg, model, usePi)
 	if !usePi && strings.TrimSpace(cfg.BaseURL) == "" {
@@ -408,9 +414,6 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	if err != nil {
 		return err
 	}
-	// Prefix-cache guard: defer chapter rollup until the conversation has been
-	// idle longer than the cache TTL. The pending newest user turn is excluded
-	// from the rollup source so it can still be answered in this turn.
 	if recovery != nil {
 		if err := recovery.pin(turns); err != nil {
 			return err
@@ -420,20 +423,6 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		}
 		if _, _, scope := e.CatchupScope(ctx, sessionID); scope != ctx.Value(catchupKey{}).(CatchupApproval).Grant.Scope {
 			return store.ErrCatchupDenied
-		}
-	}
-	if recovery == nil && !regenerate && strictView == nil && cfg.MagicContextEnabled && cfg.CacheTTLSeconds > 0 {
-		if lastAssistant := lastAssistantTurnTime(turns); lastAssistant > 0 && time.Now().UnixMilli()-lastAssistant >= int64(cfg.CacheTTLSeconds)*1000 {
-			limitTurns := len(turns)
-			if limitTurns > 0 && turns[limitTurns-1].Role == "user" {
-				limitTurns--
-			}
-			if rolled, rErr := e.rollupSessionChapterLimited(ctx, sessionID, false, limitTurns); rErr == nil && rolled != nil {
-				emit(StreamEvent{Type: "chapter_rollup", Chapter: rolled})
-				if refreshed, lErr := e.store.ListTurns(ctx, sessionID); lErr == nil {
-					turns = refreshed
-				}
-			}
 		}
 	}
 	promptTurns := turns
@@ -1262,6 +1251,9 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		return err
 	}
 	txActive = false
+	if !regenerate && strictView == nil && cfg.MagicContextEnabled && cfg.CacheTTLSeconds > 0 {
+		e.scheduleIdleRollup(sessionID, time.Duration(cfg.CacheTTLSeconds)*time.Second)
+	}
 	if commitVars != "" {
 		emit(StreamEvent{Type: "vars_updated", VarsJSON: currVarsJSON})
 	}

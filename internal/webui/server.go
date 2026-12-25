@@ -2193,7 +2193,25 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		}
 		staticServer.ServeHTTP(w, r)
 	}))
-	return protectBrowserAPI(mux)
+	return closableHandler{
+		Handler: protectBrowserAPI(mux),
+		closeFn: func() error {
+			eng.Close()
+			return nil
+		},
+	}
+}
+
+type closableHandler struct {
+	http.Handler
+	closeFn func() error
+}
+
+func (h closableHandler) Close() error {
+	if h.closeFn != nil {
+		return h.closeFn()
+	}
+	return nil
 }
 
 // Opaque-origin card frames only use the explicit postMessage bridge. Reject
