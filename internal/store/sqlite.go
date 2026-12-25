@@ -222,6 +222,7 @@ func (s *Store) migrate() error {
 		created_at INTEGER NOT NULL,
 		updated_at INTEGER NOT NULL
 	);
+	CREATE INDEX IF NOT EXISTS idx_worldbooks_global_updated ON worldbooks(global_enabled, updated_at);
 
 	CREATE TABLE IF NOT EXISTS turn_transactions (
 		run_id TEXT PRIMARY KEY,
@@ -301,6 +302,9 @@ func (s *Store) migrate() error {
 	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN confidence REAL NOT NULL DEFAULT 0.8`)
 	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN source_swipe_index INTEGER NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN active INTEGER NOT NULL DEFAULT 1`)
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_memories_source_turn ON memories(source_session_id, source_turn_id)`); err != nil {
+		return err
+	}
 	if _, err := s.db.Exec(revisionSchema); err != nil {
 		return err
 	}
