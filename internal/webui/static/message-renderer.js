@@ -169,11 +169,25 @@ export function markdownRuleApplies(rule, placement, depth) {
   return true;
 }
 
+export const FORMAT_CACHE_LIMIT = 500;
+const formatCache = new Map();
+
+export function clearFormatCache() {
+  formatCache.clear();
+}
+
 export function formatSTMessage(rawText) {
   if (!rawText) return '';
+  const key = String(rawText);
+  const cached = formatCache.get(key);
+  if (cached !== undefined) {
+    formatCache.delete(key);
+    formatCache.set(key, cached);
+    return cached;
+  }
   installPurifierHooks();
   const showdown = getConverter();
-  let html = convertQuotes(String(rawText))
+  let html = convertQuotes(key)
     .replaceAll('\\begin{align*}', '$$')
     .replaceAll('\\end{align*}', '$$');
   html = showdown.makeHtml(html);
@@ -189,5 +203,10 @@ export function formatSTMessage(rawText) {
     MESSAGE_SANITIZE: true,
     ADD_TAGS: ['custom-style'],
   });
-  return decodeStyleTags(html, '.msg-prose ');
+  const result = decodeStyleTags(html, '.msg-prose ');
+  if (formatCache.size >= FORMAT_CACHE_LIMIT) {
+    formatCache.delete(formatCache.keys().next().value);
+  }
+  formatCache.set(key, result);
+  return result;
 }
