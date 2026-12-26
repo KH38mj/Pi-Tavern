@@ -216,7 +216,9 @@
   & #skyStart {
     position: relative;
     isolation: isolate;
-    overflow: hidden;
+    overflow: clip;
+    max-width: 100%;
+    box-sizing: border-box;
     background: linear-gradient(120deg,#a4f5ff66 30%,transparent 30% 68%,#fff4 68% 80%,transparent 80%),
       linear-gradient(165deg,#61e2ff,#23bcf3);
     color: #133c65;
@@ -225,16 +227,17 @@
     padding: .63em .85em;
     min-height: 2.6em;
     transform: skew(-11deg);
-    font-size: clamp(24px,2.65vw,60px);
+    font-size: clamp(20px,2.35vw,56px);
     font-weight: 950;
     white-space: nowrap;
     gap: .35em;
     border-radius: 12px;
     & span { transform: skew(6deg); }
-    & svg { width: 1.3em; height: 1.3em; transform: rotate(8deg); }
+    & svg { width: 1.3em; height: 1.3em; flex-shrink: 0; transform: rotate(8deg); }
     & i {
       width: .36em;
       height: .36em;
+      flex-shrink: 0;
       border: solid currentColor;
       border-width: .13em .13em 0 0;
       transform: rotate(45deg);
@@ -243,8 +246,10 @@
       position: absolute;
       content: "";
       inset: 0;
-      background: linear-gradient(110deg, transparent 39%, #fff7, transparent 61%);
-      translate: -100%;
+      pointer-events: none;
+      background: linear-gradient(110deg, transparent 39%, #fff7, transparent 61%) no-repeat;
+      background-size: 200% 100%;
+      background-position: -150% 0;
     }
     &:focus-visible { outline-offset: 7px; }
   }
@@ -357,7 +362,10 @@
 }
 @keyframes sky-rise { from { opacity: 0; translate: 0 26px; } }
 @keyframes sky-unfold { from { opacity: 0; scale: .91; } }
-@keyframes sky-glint { 30%, to { translate: 100%; } }
+@keyframes sky-glint {
+  0% { background-position: -150% 0; }
+  30%, to { background-position: 250% 0; }
+}
 @keyframes sky-shimmer {
   from { translate: 0 -3px; opacity: .84; }
   to { translate: 0 4px; opacity: 1; }

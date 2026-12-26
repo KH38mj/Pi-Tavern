@@ -583,12 +583,16 @@ import {
       const drawer = $('personaDrawer');
       if (!drawer) return;
       const nextOpen = typeof force === 'boolean' ? force : drawer.hidden;
+      if (nextOpen && mobileSidebarQuery?.matches) {
+        closeAllMobileOverlays({ except: 'persona' });
+      }
       drawer.hidden = !nextOpen;
       $('btnTopbarPersona')?.setAttribute('aria-expanded', String(nextOpen));
       if (nextOpen) {
         const curBound = personas.find(p => p.id === active?.personaId) || personas.find(p => p.isDefault) || personas[0] || null;
         selectPersonaForEdit(curBound);
       }
+      syncMobileScrim();
     }
     async function bindSessionPersona(personaId, silent = false) {
       if (!active) return;
@@ -870,6 +874,9 @@ import {
       }
     }
     function tab(name) {
+      if (mobileSidebarQuery?.matches) {
+        closeAllMobileOverlays({ except: 'right' });
+      }
       shell.classList.remove('right-collapsed');
       $('btnToggleRight').setAttribute('aria-expanded', 'true');
       for (const b of document.querySelectorAll('.tab-btn[data-tab]')) {
@@ -884,6 +891,7 @@ import {
       }
       rightTabs?.sync();
       refreshVisibleDirtyPanels();
+      syncMobileScrim();
     }
     function compile(list) {
       const out = [];
@@ -1184,12 +1192,36 @@ import {
       frame.srcdoc = withBridge(artifact.html, { iframeName, messageId: artifact.turnIndex });
       frameTurn = active.id;
     }
-    function makeTraceNode(title, detailText) {
-      const trace = node('details', 'tool-trace');
+    function makeTraceItem(title, detailText) {
+      const item = node('div', 'tool-trace-item');
+      item.append(node('div', 'tool-trace-item-title', title || '工具调用'));
       const body = node('div', 'tool-trace-body');
       body.append(node('pre', '', detailText || ''));
-      trace.append(node('summary', 'tool-trace-summary', title), body);
-      return trace;
+      item.append(body);
+      return item;
+    }
+    function appendTraceEntry(traceSlot, title, detailText) {
+      if (!traceSlot) return null;
+      let group = traceSlot.querySelector(':scope > details.tool-trace-group');
+      let summary, list;
+      if (!group) {
+        group = node('details', 'tool-trace-group');
+        summary = node('summary', 'tool-trace-chip', '工具与上下文 · 0 步');
+        list = node('div', 'tool-trace-list');
+        group.append(summary, list);
+        group.addEventListener('toggle', () => {
+          messageVirtual?.scheduleExtentUpdate?.();
+        });
+        traceSlot.append(group);
+      } else {
+        summary = group.querySelector(':scope > summary.tool-trace-chip');
+        list = group.querySelector(':scope > .tool-trace-list');
+      }
+      list.append(makeTraceItem(title, detailText));
+      const count = list.childElementCount;
+      if (summary) summary.textContent = `工具与上下文 · ${count} 步`;
+      traceSlot.hidden = false;
+      return group;
     }
     async function switchSwipe(turnId, nextIdx) {
       const token = generation, reqSessionId = active?.id;
@@ -1440,11 +1472,93 @@ import {
     }
     let scriptSourceVersion = '';
     const archiveChannel = window.__ptClaimCatchup?.();
+    const operatorAvailable = typeof archiveChannel?.stream === 'function';
+    const strictViewState = { enabled: false, present: [] };
+    function collectStrictPresent() {
+      const picked = new Set();
+      for (const cb of document.querySelectorAll('#strictPresentPresets input[name="strictPresent"]:checked')) {
+        const val = String(cb.value || '').trim();
+        if (val) picked.add(val);
+      }
+      const customRaw = String($('strictPresentCustomInput')?.value || '');
+      for (const part of customRaw.split(/[,，\s]+/)) {
+        const val = part.trim();
+        if (val) picked.add(val);
+      }
+      return [...picked];
+    }
+    function formatWindowShort(win) {
+      if (!Number.isInteger(win) || win <= 0) return '未知';
+      if (win >= 1000000) return `${(win / 1000000).toFixed(win % 1000000 === 0 ? 0 : 1)}M`;
+      if (win >= 1000) return `${Math.round(win / 1000)}k`;
+      return String(win);
+    }
+    function renderComposerContextStatus() {
+      const pill = $('composerContextPill');
+      const label = $('composerContextLabel');
+      const magicStateEl = $('composerMagicState');
+      const windowStateEl = $('composerWindowState');
+      const strictToggle = $('strictViewToggle');
+      const strictHint = $('strictViewHint');
+      const presentGroup = $('strictPresentGroup');
+      const customInput = $('strictPresentCustomInput');
+      const isOn = settings?.magicContextEnabled !== false;
+      const contextWindow = Number.isInteger(settings?.contextWindow) && settings.contextWindow >= 1024 && settings.contextWindow <= CONTEXT_WINDOW_MAX
+        ? settings.contextWindow
+        : 0;
+      const windowUnknown = contextWindow === 0;
+      if (!operatorAvailable) {
+        strictViewState.enabled = false;
+        strictViewState.present = [];
+      } else {
+        strictViewState.present = collectStrictPresent();
+      }
+      const strictActive = operatorAvailable && strictViewState.enabled;
+      const winLabel = windowUnknown ? '窗口未知' : `窗口 ${formatWindowShort(contextWindow)}`;
+      const strictLabel = strictActive
+        ? `严格视角: 开${strictViewState.present.length ? ` (${strictViewState.present.length})` : ''}`
+        : '严格视角: 关';
+      if (label) {
+        label.textContent = `${isOn ? 'Magic Context' : 'Magic Context: 关'} · ${winLabel}${operatorAvailable ? ` · ${strictLabel}` : ''}`;
+      }
+      if (pill) {
+        pill.classList.toggle('is-warn', windowUnknown);
+        pill.classList.toggle('is-off', !isOn);
+        pill.classList.toggle('is-strict', strictActive);
+      }
+      if (magicStateEl) {
+        magicStateEl.textContent = `Magic Context：${isOn ? '已开启' : '已暂停'}`;
+      }
+      if (windowStateEl) {
+        windowStateEl.textContent = windowUnknown
+          ? '上下文窗口：未知（0）— 建议在记忆长卷中设置实际窗口容量'
+          : `上下文窗口：${contextWindow.toLocaleString()} tokens（${formatWindowShort(contextWindow)}）`;
+        windowStateEl.classList.toggle('is-warn', windowUnknown);
+      }
+      if (strictToggle) {
+        strictToggle.disabled = !operatorAvailable;
+        strictToggle.checked = strictActive;
+      }
+      if (strictHint) {
+        strictHint.textContent = operatorAvailable
+          ? '仅检索在场参与者可见的世界事实与记忆。'
+          : '桌面端专属：浏览器（--web）模式不支持严格视角，请在桌面应用中使用。';
+      }
+      if (presentGroup) {
+        presentGroup.classList.toggle('is-disabled', !operatorAvailable || !strictActive);
+        for (const cb of presentGroup.querySelectorAll('input[type="checkbox"]')) {
+          cb.disabled = !operatorAvailable || !strictActive;
+        }
+      }
+      if (customInput) customInput.disabled = !operatorAvailable || !strictActive;
+    }
     const worldRoot = $('worldPanel');
     const worldPanel = setupWorld({root:worldRoot, request:archiveChannel?.world,
       current:()=>active?.id || '', busy:()=>sending || varsBusy || awaitingReceipt(active?.id)});
     const worldKnowledgeRoot = $('worldKnowledgePanel');
     if (worldKnowledgeRoot && archiveChannel?.worldKnowledge) worldKnowledgeRoot.hidden = false;
+    const worldWebNotice = $('worldWebNotice');
+    if (worldWebNotice) worldWebNotice.hidden = Boolean(archiveChannel?.world || archiveChannel?.worldKnowledge);
     const worldKnowledgePanel = setupWorldKnowledgePanel({root:worldKnowledgeRoot, request:archiveChannel?.worldKnowledge,
       currentSession:()=>active?.id || '', busy:()=>sending || varsBusy || awaitingReceipt(active?.id)});
     function syncWorld() {
@@ -1528,10 +1642,12 @@ import {
       metaRow.append(node('span', '', floorNum > 0 ? `${speakerLabel} · #${floorNum}` : speakerLabel));
       row.append(metaRow);
       const st = turnStateCache.get(t);
-      if (st && !user) {
-        for (const tr of st.traces || []) {
-          row.append(makeTraceNode(tr.title || tr.toolName, tr.detail || ''));
+      if (st && !user && Array.isArray(st.traces) && st.traces.length) {
+        const traceSlot = node('div', 'msg-traces');
+        for (const tr of st.traces) {
+          appendTraceEntry(traceSlot, tr.title || tr.toolName, tr.detail || '');
         }
+        row.append(traceSlot);
       }
       const turnImages = Array.isArray(t.images) && t.images.length ? t.images : (Array.isArray(st?.images) ? st.images : []);
       if (turnImages.length) {
@@ -2869,6 +2985,7 @@ import {
       if ($('memContextRetryInput')) $('memContextRetryInput').checked = settings?.contextRetry === true;
       if ($('memIdleRollupInput')) $('memIdleRollupInput').checked = settings?.idleRollupEnabled === true;
       if ($('memSummaryModelInput') && document.activeElement !== $('memSummaryModelInput')) $('memSummaryModelInput').value = settings?.summaryModel || '';
+      renderComposerContextStatus();
 
       const countBadge = $('tabMemoryCount');
       if (countBadge) {
@@ -3192,6 +3309,9 @@ import {
       const drawer = $('scratchPromptDrawer');
       if (!drawer || !active) return;
       const nextOpen = typeof force === 'boolean' ? force : drawer.hidden;
+      if (nextOpen && mobileSidebarQuery?.matches) {
+        closeAllMobileOverlays({ except: 'scratch' });
+      }
       drawer.hidden = !nextOpen;
       $('btnToggleScratchPrompt')?.setAttribute('aria-expanded', String(nextOpen));
       if (nextOpen) {
@@ -3199,6 +3319,7 @@ import {
         if (inp && !inp.value.trim()) inp.value = active.scratchPrompt || '';
         inp?.focus();
       }
+      syncMobileScrim();
     }
     async function saveScratchPrompt(silent = false) {
       if (!active) return;
@@ -3868,6 +3989,7 @@ import {
         if (assistRow || !current()) return;
         assistRow = node('article', 'msg-row msg-assistant');
         traceSlot = node('div', 'msg-traces');
+        traceSlot.hidden = true;
         proseNode = node('div', 'msg-prose stream-preview', '');
         assistRow.append(node('div', 'msg-meta', detail?.summary.name || '角色'), traceSlot, proseNode);
         assistRow.dataset.virtualIndex = String(turns.length);
@@ -3910,8 +4032,15 @@ import {
             regenerate,
             images: attachedImages.map(im => ({ dataUrl: im.dataUrl, mimeType: im.mimeType, name: im.name }))
         };
+        const useStrictView = operatorAvailable && strictViewState.enabled;
+        if (useStrictView) {
+          body.strictView = true;
+          body.present = collectStrictPresent();
+        }
         const scope = trustedSubmit && fromComposer && model === settings?.defaultModel && catchup.scope();
-        const res = scope ? await archiveChannel.stream({...body, catchupScope:scope}, controller.signal)
+        const useOperatorStream = operatorAvailable && (scope || useStrictView);
+        const res = useOperatorStream
+          ? await archiveChannel.stream(scope ? { ...body, catchupScope: scope } : body, controller.signal)
           : await fetch('/api/chat/stream', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body), signal:controller.signal});
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
@@ -3990,7 +4119,7 @@ import {
               }
             } else if (ev.type === 'tool_trace' || ev.type === 'context_budget') {
               ensureAssistantRow();
-              traceSlot.append(makeTraceNode(ev.toolTitle || ev.toolName, ev.toolDetail || ''));
+              appendTraceEntry(traceSlot, ev.toolTitle || ev.toolName, ev.toolDetail || '');
               messageVirtual.scheduleExtentUpdate({ stickToBottom: true });
             } else if (ev.type === 'vars_updated' && ev.varsJson) {
               active.varsJson = ev.varsJson;
@@ -4768,6 +4897,41 @@ import {
     on('btnCanvasReload', 'click', () => canvas(true));
     on('btnCanvasInlineToggle', 'click', () => { inline = !inline; canvas(true); bottom(); });
     const mobileSidebarQuery = window.matchMedia('(width < 820px)');
+    function syncMobileScrim() {
+      const scrim = $('mobileDrawerScrim');
+      if (!scrim) return;
+      if (!mobileSidebarQuery.matches) {
+        scrim.hidden = true;
+        shell.classList.remove('has-mobile-overlay');
+        return;
+      }
+      const leftOpen = !shell.classList.contains('left-collapsed');
+      const rightOpen = !shell.classList.contains('right-collapsed');
+      const personaOpen = !!($('personaDrawer') && !$('personaDrawer').hidden);
+      const scratchOpen = !!($('scratchPromptDrawer') && !$('scratchPromptDrawer').hidden);
+      const anyOpen = leftOpen || rightOpen || personaOpen || scratchOpen;
+      scrim.hidden = !anyOpen;
+      shell.classList.toggle('has-mobile-overlay', anyOpen);
+    }
+    function closeAllMobileOverlays({ except = '' } = {}) {
+      if (except !== 'left' && !shell.classList.contains('left-collapsed')) {
+        shell.classList.add('left-collapsed');
+        $('btnToggleLeft')?.setAttribute('aria-expanded', 'false');
+      }
+      if (except !== 'right' && !shell.classList.contains('right-collapsed')) {
+        shell.classList.add('right-collapsed');
+        $('btnToggleRight')?.setAttribute('aria-expanded', 'false');
+      }
+      if (except !== 'persona' && $('personaDrawer') && !$('personaDrawer').hidden) {
+        $('personaDrawer').hidden = true;
+        $('btnTopbarPersona')?.setAttribute('aria-expanded', 'false');
+      }
+      if (except !== 'scratch' && $('scratchPromptDrawer') && !$('scratchPromptDrawer').hidden) {
+        $('scratchPromptDrawer').hidden = true;
+        $('btnToggleScratchPrompt')?.setAttribute('aria-expanded', 'false');
+      }
+      syncMobileScrim();
+    }
     const syncSidebarForViewport = () => {
       const toggle = $('btnToggleLeft');
       if (!toggle) return;
@@ -4775,23 +4939,59 @@ import {
       const collapse = mobileSidebarQuery.matches || uiHost.isReading();
       shell.classList.toggle('left-collapsed', collapse);
       toggle.setAttribute('aria-expanded', String(!collapse));
+      if (mobileSidebarQuery.matches && !shell.classList.contains('right-collapsed')) {
+        shell.classList.add('right-collapsed');
+        $('btnToggleRight')?.setAttribute('aria-expanded', 'false');
+      }
+      syncMobileScrim();
     };
     syncSidebarForViewport();
     mobileSidebarQuery.addEventListener?.('change', syncSidebarForViewport);
+    on('mobileDrawerScrim', 'click', () => closeAllMobileOverlays());
+
+    on('strictViewToggle', 'change', e => {
+      if (!operatorAvailable) {
+        e.target.checked = false;
+        strictViewState.enabled = false;
+        renderComposerContextStatus();
+        return;
+      }
+      strictViewState.enabled = !!e.target.checked;
+      renderComposerContextStatus();
+    });
+    for (const cb of document.querySelectorAll('#strictPresentPresets input[name="strictPresent"]')) {
+      cb.addEventListener('change', () => renderComposerContextStatus());
+    }
+    on('strictPresentCustomInput', 'input', () => renderComposerContextStatus());
+    on('btnOpenMemoryFromComposer', 'click', () => {
+      $('composerContextPopover')?.hidePopover?.();
+      tab('memory');
+    });
+    renderComposerContextStatus();
 
     on('btnToggleLeft', 'click', () => {
-      shell.classList.toggle('left-collapsed');
-      $('btnToggleLeft').setAttribute('aria-expanded', String(!shell.classList.contains('left-collapsed')));
+      const willOpen = shell.classList.contains('left-collapsed');
+      if (willOpen && mobileSidebarQuery.matches) {
+        closeAllMobileOverlays({ except: 'left' });
+      }
+      shell.classList.toggle('left-collapsed', !willOpen);
+      $('btnToggleLeft').setAttribute('aria-expanded', String(willOpen));
+      syncMobileScrim();
     });
     on('btnToggleRight', 'click', () => {
-      shell.classList.toggle('right-collapsed');
-      const expanded = !shell.classList.contains('right-collapsed');
-      $('btnToggleRight').setAttribute('aria-expanded', String(expanded));
-      if (expanded) refreshVisibleDirtyPanels();
+      const willOpen = shell.classList.contains('right-collapsed');
+      if (willOpen && mobileSidebarQuery.matches) {
+        closeAllMobileOverlays({ except: 'right' });
+      }
+      shell.classList.toggle('right-collapsed', !willOpen);
+      $('btnToggleRight').setAttribute('aria-expanded', String(willOpen));
+      if (willOpen) refreshVisibleDirtyPanels();
+      syncMobileScrim();
     });
     on('btnCloseRight', 'click', () => {
       shell.classList.add('right-collapsed');
       $('btnToggleRight').setAttribute('aria-expanded', 'false');
+      syncMobileScrim();
     });
     setupReading(api);
     // Start on the conversation rather than an empty canvas; explicit panels open it on demand.
@@ -4834,9 +5034,26 @@ import {
     }, { passive: true, capture: true });
     document.addEventListener('keydown', e => {
       if (e.isComposing || shell.querySelector('dialog[open]') || (e.key === 'Escape' && shell.querySelector(':popover-open'))) return;
+      if (e.key === 'Escape') {
+        const personaOpen = !!($('personaDrawer') && !$('personaDrawer').hidden);
+        const scratchOpen = !!($('scratchPromptDrawer') && !$('scratchPromptDrawer').hidden);
+        const mobileOverlayOpen = mobileSidebarQuery.matches && (
+          !shell.classList.contains('left-collapsed') || !shell.classList.contains('right-collapsed')
+        );
+        if (personaOpen || scratchOpen || mobileOverlayOpen) {
+          e.preventDefault();
+          if (mobileSidebarQuery.matches) {
+            closeAllMobileOverlays();
+          } else {
+            if (personaOpen) togglePersonaDrawer(false);
+            if (scratchOpen) toggleScratchDrawer(false);
+          }
+        }
+        return;
+      }
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
       if (lower(e.key) === 'k') { e.preventDefault(); openModal(); }
-      if (lower(e.key) === 'b') { e.preventDefault(); shell.classList.toggle('left-collapsed'); }
+      if (lower(e.key) === 'b') { e.preventDefault(); shell.classList.toggle('left-collapsed'); syncMobileScrim(); }
     });
     function setupPaneResizer(resizer, container, pane, { minWidth = 240, maxRatio = 0.75, defaultWidth = 316 } = {}) {
       if (!resizer || !container || !pane) return;

@@ -755,6 +755,95 @@ body {
   white-space: pre;
 }
 
+.tool-trace-body pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  overflow-x: hidden;
+  margin: 0;
+}
+
+.msg-traces {
+  max-width: 100%;
+  margin: 6px 0 8px;
+}
+
+.msg-traces[hidden] {
+  display: none !important;
+}
+
+.tool-trace-group {
+  max-width: 100%;
+  font-size: 0.75rem;
+}
+
+.tool-trace-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 12px;
+  border: 1px solid var(--hairline);
+  border-radius: 999px;
+  background: var(--rail);
+  color: var(--secondary);
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1.4;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+
+.tool-trace-chip::-webkit-details-marker {
+  display: none;
+}
+
+.tool-trace-chip::after {
+  content: "▸";
+  font-size: 0.7rem;
+  opacity: 0.75;
+  transition: transform 0.15s ease;
+}
+
+.tool-trace-group[open] > .tool-trace-chip::after {
+  transform: rotate(90deg);
+}
+
+.tool-trace-chip:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.tool-trace-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  background: var(--rail);
+}
+
+.tool-trace-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.tool-trace-item + .tool-trace-item {
+  padding-top: 8px;
+  border-top: 1px dashed var(--hairline);
+}
+
+.tool-trace-item-title {
+  color: var(--secondary);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
 .tool-trace {
   max-width: 100%;
   margin-top: 10px;
@@ -929,13 +1018,34 @@ body {
 .right-pane > :where(div):has(> .tab-btn) {
   display: flex;
   flex: 0 0 auto;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 3px;
+  gap: 4px;
   min-width: 0;
 }
 
-.right-pane > :where(header, .right-header, .right-tabs, .pane-tabs, .tab-bar, .tabs, [role="tablist"]),
+.right-pane > .right-header {
+  flex-wrap: nowrap;
+  overflow: hidden;
+  min-height: var(--bar-height);
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.right-pane .right-header .tab-bar {
+  flex: 1 1 auto;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  min-width: 0;
+}
+
+.right-pane .right-header .tab-bar::-webkit-scrollbar {
+  display: none;
+}
+
+.right-pane > :where(header, .right-tabs, .pane-tabs, .tab-bar, .tabs, [role="tablist"]),
 .right-pane > :where(div):has(> .tab-btn) {
   min-height: var(--bar-height);
   padding: 6px 8px;
@@ -943,6 +1053,7 @@ body {
 }
 
 .app-shell .tab-btn {
+  flex: 0 0 auto;
   gap: 5px;
   padding-inline: 6px;
   border-color: transparent;
@@ -959,6 +1070,7 @@ body {
 }
 
 #btnCloseRight {
+  flex: 0 0 auto;
   margin-inline-start: auto;
 }
 
@@ -1832,6 +1944,10 @@ dialog.modal-dialog[open] {
 }
 
 /* Compact workbench: independent drawers keep the stream usable. */
+.mobile-drawer-scrim {
+  display: none;
+}
+
 @media (width < 820px) {
   html,
   body,
@@ -1839,10 +1955,18 @@ dialog.modal-dialog[open] {
     overflow-x: hidden;
   }
 
+  .mobile-drawer-scrim:not([hidden]) {
+    display: block;
+    position: fixed;
+    inset: var(--bar-height) 0 0 0;
+    z-index: 20;
+    background: var(--scrim);
+  }
+
   .left-sidebar,
   .right-pane {
     position: absolute;
-    z-index: 3;
+    z-index: 25;
     inset-block: var(--bar-height) 0;
     max-width: calc(100% - 32px);
     box-shadow: var(--shadow);
@@ -1854,10 +1978,23 @@ dialog.modal-dialog[open] {
   }
 
   .right-pane {
-    z-index: 4;
+    z-index: 26;
     inset-inline-end: 0;
     width: min(var(--right-width), calc(100% - 32px));
     border-inline-start: 1px solid var(--hairline);
+  }
+
+  .persona-drawer:not([hidden]),
+  .scratch-prompt-drawer:not([hidden]) {
+    position: fixed;
+    top: calc(var(--bar-height) + 8px);
+    inset-inline: 10px;
+    z-index: 28;
+    max-height: min(62dvh, calc(100dvh - var(--bar-height) - 24px));
+    overflow-y: auto;
+    border: 1px solid var(--hairline);
+    border-radius: 14px;
+    box-shadow: var(--shadow);
   }
 
   #rightResizer {
@@ -1868,6 +2005,40 @@ dialog.modal-dialog[open] {
     height: var(--bar-height);
     gap: 5px;
     padding-inline: 6px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .topbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .topbar > * {
+    flex-shrink: 0;
+  }
+
+  .topbar > .breadcrumb {
+    flex: 1 1 72px;
+    min-width: 72px;
+  }
+
+  .composer-toolbar {
+    gap: 6px;
+  }
+
+  .composer-toolbar #modelSelect {
+    max-width: 124px;
+  }
+
+  .composer-toolbar #chatThinking {
+    max-width: 96px;
+  }
+
+  .composer-context-pill {
+    max-width: 100%;
   }
 
   .message-viewport {
@@ -2113,8 +2284,12 @@ dialog.settings-dialog {
 }
 
 .settings-footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
   justify-content: space-between;
-  padding-top: 8px;
+  padding: 10px 0 6px;
+  background: var(--surface);
   border-top: 1px solid var(--hairline);
 }
 
@@ -2706,6 +2881,8 @@ dialog.settings-dialog {
 }
 
 .mem-flash-bar button {
+  flex-shrink: 0;
+  white-space: nowrap;
   min-height: 27px !important;
   padding: 3px 10px !important;
   font-size: 0.73rem;
@@ -2950,6 +3127,8 @@ dialog.settings-dialog {
 
 .pi-health-tag {
   display: inline-block;
+  flex-shrink: 0;
+  white-space: nowrap;
   padding: 1px 6px;
   border-radius: 999px;
   font-size: 0.75rem;
@@ -3849,7 +4028,200 @@ dialog.settings-dialog {
 .message-viewport { overflow-anchor: none; }
 .stream-preview { white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (pointer: coarse) {
-  .story-context-toggle, .app-shell :is(#btnPrevGreeting, #btnNextGreeting) { min-height: 44px; min-width: 44px; }
+  .story-context-toggle,
+  .app-shell :is(#btnPrevGreeting, #btnNextGreeting, #btnToggleLeft, #btnCloseRight, #btnAttachImage, #btnSend, #composerContextPill, #btnClosePersonaDrawer, #btnCloseScratchPrompt),
+  .topbar .topbar-pill {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
+
+/* Composer context status pill, popover, idle rollup helper, and desktop-only badges */
+.composer-context-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 4px 10px;
+  border: 1px solid var(--hairline);
+  border-radius: 999px;
+  background: var(--rail);
+  color: var(--secondary);
+  font-size: 0.75rem;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.composer-context-pill > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-context-pill.is-warn {
+  border-color: rgba(217, 130, 43, 0.55);
+  background: rgba(217, 130, 43, 0.12);
+  color: var(--text);
+}
+
+.composer-context-pill.is-strict {
+  border-color: var(--accent);
+  background: var(--accent-fill, rgba(217, 130, 43, 0.16));
+  color: var(--text);
+  font-weight: 600;
+}
+
+.composer-context-popover {
+  width: min(360px, calc(100vw - 24px));
+  margin: auto;
+  padding: 14px 16px;
+  border: 1px solid var(--hairline);
+  border-radius: 14px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow);
+  font-size: 0.8125rem;
+}
+
+.composer-context-popover::backdrop {
+  background: var(--scrim);
+}
+
+.composer-context-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 8px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.composer-context-head h2 {
+  margin: 0;
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.composer-context-status-block,
+.composer-context-strict-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.composer-context-strict-block {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--hairline);
+}
+
+.composer-context-row {
+  font-size: 0.78rem;
+  color: var(--secondary);
+}
+
+.composer-context-row.is-warn {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.composer-context-link {
+  align-self: flex-start;
+  padding: 2px 8px;
+  font-size: 0.75rem;
+}
+
+.composer-strict-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.composer-context-note {
+  margin: 0;
+  font-size: 0.75rem;
+  color: var(--secondary);
+  line-height: 1.45;
+}
+
+.composer-present-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.composer-present-group.is-disabled {
+  opacity: 0.55;
+}
+
+.composer-present-label {
+  font-size: 0.75rem;
+  color: var(--secondary);
+  font-weight: 600;
+}
+
+.composer-present-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.composer-present-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border: 1px solid var(--hairline);
+  border-radius: 999px;
+  background: var(--rail);
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+
+.composer-present-custom input {
+  width: 100%;
+  padding: 5px 8px;
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 0.75rem;
+}
+
+.mem-idle-rollup-field {
+  align-items: flex-start;
+}
+
+.mem-idle-rollup-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.mem-idle-helper {
+  font-size: 0.72rem;
+  color: var(--accent);
+  line-height: 1.4;
+}
+
+.desktop-only-badge {
+  margin: 6px 0;
+  padding: 7px 10px;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  background: var(--rail);
+  color: var(--secondary);
+  font-size: 0.74rem;
+  line-height: 1.45;
+}
+
+.desktop-only-badge[hidden] {
+  display: none !important;
 }
 
 /* Long-term memory ledger + variable audit ledger */
