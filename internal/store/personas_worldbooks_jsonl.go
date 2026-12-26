@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -492,25 +493,138 @@ func (s *Store) UpdateSessionWorldbooks(ctx context.Context, sessionID string, w
 	return s.GetSession(ctx, sessionID)
 }
 
+const activeWorldbookIDBatchSize = 500
+
+func scanWorldbookRows(rows *sql.Rows, includeEntries bool) ([]StandaloneWorldbook, error) {
+	out := make([]StandaloneWorldbook, 0)
+	for rows.Next() {
+		var wb StandaloneWorldbook
+		var globInt int
+		var rawEntries string
+		if err := rows.Scan(&wb.ID, &wb.Name, &wb.EntryCount, &globInt, &wb.CreatedAt, &wb.UpdatedAt, &rawEntries); err != nil {
+			return nil, err
+		}
+		wb.GlobalEnabled = globInt != 0
+		if includeEntries && rawEntries != "" {
+			_ = json.Unmarshal([]byte(rawEntries), &wb.Entries)
+		}
+		out = append(out, wb)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) listActiveWorldbooks(ctx context.Context, boundIDs []string) ([]StandaloneWorldbook, error) {
+	if len(boundIDs) == 0 {
+		rows, err := s.db.QueryContext(ctx, `
+			SELECT id, name, entry_count, global_enabled, created_at, updated_at, entries_json
+			FROM worldbooks
+			WHERE global_enabled < 0 OR global_enabled > 0
+			ORDER BY global_enabled DESC, updated_at DESC
+		`)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		return scanWorldbookRows(rows, true)
+	}
+	if len(boundIDs) <= activeWorldbookIDBatchSize {
+		placeholders := make([]string, len(boundIDs))
+		args := make([]any, len(boundIDs))
+		for i, id := range boundIDs {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+		query := `
+			SELECT id, name, entry_count, global_enabled, created_at, updated_at, entries_json
+			FROM worldbooks
+			WHERE global_enabled < 0 OR global_enabled > 0 OR id IN (` + strings.Join(placeholders, ",") + `)
+			ORDER BY global_enabled DESC, updated_at DESC
+		`
+		rows, err := s.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		return scanWorldbookRows(rows, true)
+	}
+
+	// Large bound ID lists: fetch globally enabled rows first, then non-global bound rows in batches.
+	out, err := s.listActiveWorldbooks(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	for start := 0; start < len(boundIDs); start += activeWorldbookIDBatchSize {
+		end := start + activeWorldbookIDBatchSize
+		if end > len(boundIDs) {
+			end = len(boundIDs)
+		}
+		chunk := boundIDs[start:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+		query := `
+			SELECT id, name, entry_count, global_enabled, created_at, updated_at, entries_json
+			FROM worldbooks
+			WHERE global_enabled = 0 AND id IN (` + strings.Join(placeholders, ",") + `)
+		`
+		rows, err := s.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		batch, scanErr := scanWorldbookRows(rows, true)
+		rows.Close()
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		out = append(out, batch...)
+	}
+	slices.SortStableFunc(out, func(a, b StandaloneWorldbook) int {
+		if a.GlobalEnabled != b.GlobalEnabled {
+			if a.GlobalEnabled {
+				return -1
+			}
+			return 1
+		}
+		if a.UpdatedAt > b.UpdatedAt {
+			return -1
+		}
+		if a.UpdatedAt < b.UpdatedAt {
+			return 1
+		}
+		return 0
+	})
+	return out, nil
+}
+
 // ResolveActiveWorldbookEntries returns all LoreEntrySummary items from (GlobalEnabled worldbooks ∪ Session.WorldbookIDs),
 // stamping deterministic prefixed UIDs (`ext:<wbID>:<uid>`) so they never collide with card-embedded UIDs in timed sticky/override maps.
 func (s *Store) ResolveActiveWorldbookEntries(ctx context.Context, sess *Session) ([]card.LoreEntrySummary, []StandaloneWorldbook) {
-	all, err := s.ListWorldbooks(ctx, true)
-	if err != nil || len(all) == 0 {
+	var boundIDs []string
+	if sess != nil && len(sess.WorldbookIDs) > 0 {
+		seen := make(map[string]struct{}, len(sess.WorldbookIDs))
+		boundIDs = make([]string, 0, len(sess.WorldbookIDs))
+		for _, raw := range sess.WorldbookIDs {
+			id := strings.TrimSpace(raw)
+			if id == "" {
+				continue
+			}
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			boundIDs = append(boundIDs, id)
+		}
+	}
+	active, err := s.listActiveWorldbooks(ctx, boundIDs)
+	if err != nil || len(active) == 0 {
 		return nil, nil
 	}
-	sessSet := make(map[string]bool)
-	if sess != nil {
-		for _, id := range sess.WorldbookIDs {
-			sessSet[strings.TrimSpace(id)] = true
-		}
-	}
 	var merged []card.LoreEntrySummary
-	var activeBooks []StandaloneWorldbook
-	for _, wb := range all {
-		if !wb.GlobalEnabled && !sessSet[wb.ID] {
-			continue
-		}
+	activeBooks := make([]StandaloneWorldbook, 0, len(active))
+	for _, wb := range active {
 		meta := wb
 		meta.Entries = nil
 		activeBooks = append(activeBooks, meta)
