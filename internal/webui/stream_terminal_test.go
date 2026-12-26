@@ -71,7 +71,7 @@ func TestReviewChatStreamRejectsTruncatedProtocolsWithoutCommit(t *testing.T) {
 		}
 	}))
 	defer upstream.Close()
-	srv := httptest.NewServer(NewHandlerWithOptions(st, Options{DataDir: ""}))
+	srv := httptest.NewServer(NewHandlerWithOptions(st, Options{DataDir: "", AllowLoopbackUpstream: true}))
 	defer srv.Close()
 	runCase := func(t *testing.T, provider, baseURL, content string, wantDone bool, wantErr string) {
 		t.Helper()

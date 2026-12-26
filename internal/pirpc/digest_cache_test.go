@@ -1,13 +1,8 @@
 package pirpc
 
 import (
-	"bufio"
-	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -116,19 +111,14 @@ func TestDigestCacheHitAndZeroRedundantReads(t *testing.T) {
 		t.Fatalf("unchanged manifest triggered %d redundant JSON parses", got-parsesAfterCold)
 	}
 
-	// approvalPathDigest and ResourceApproval.Revoked reuse the same shared cache.
+	// approvalPathDigest and ResourceApproval.Revoked always hash content directly
+	// from disk (never relying on writer-controlled metadata), while remaining valid.
 	approval := newTestResourceApproval(t, agentDir)
 	if err := approval.Revoked(); err != nil {
 		t.Fatalf("fresh approval unexpectedly revoked: %v", err)
 	}
-	if got := sharedDigestCache.diskReads.Load(); got != readsAfterCold {
-		t.Fatalf("approval checks over unchanged tree triggered %d redundant file reads", got-readsAfterCold)
-	}
 	if got := approvalPathDigest(skillDir); got == "" || got == "missing" {
 		t.Fatalf("unexpected skill digest: %q", got)
-	}
-	if got := sharedDigestCache.diskReads.Load(); got != readsAfterCold {
-		t.Fatalf("approvalPathDigest over unchanged skill dir triggered %d redundant file reads", got-readsAfterCold)
 	}
 }
 
@@ -178,16 +168,16 @@ func TestDigestCacheInvalidationAndSameTickSafety(t *testing.T) {
 		t.Fatal("editing provider-profiles.json must invalidate runtimeFingerprint")
 	}
 
-	// Deleting a referenced extension file must fail loadRuntimeResources (fail closed).
+	// Deleting a referenced extension file must fail loadRuntimeResourcesForScopeCached (fail closed).
 	ageTreeFiles(t, agentDir, time.Now().Add(-2*time.Second))
-	if _, err := loadRuntimeResources(agentDir); err != nil {
+	if _, _, err := loadRuntimeResourcesForScopeCached(agentDir, ResourceScope{}, time.Now()); err != nil {
 		t.Fatalf("expected valid resources before delete: %v", err)
 	}
 	if err := os.Remove(extPath); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := loadRuntimeResources(agentDir); err == nil {
-		t.Fatal("deleting referenced extension must fail loadRuntimeResources")
+	if _, _, err := loadRuntimeResourcesForScopeCached(agentDir, ResourceScope{}, time.Now()); err == nil {
+		t.Fatal("deleting referenced extension must fail loadRuntimeResourcesForScopeCached")
 	}
 	if fpDel := runtimeFingerprint(agentDir, src, extPath); fpDel == fpProf {
 		t.Fatal("deleting referenced extension must invalidate runtimeFingerprint")
@@ -197,12 +187,78 @@ func TestDigestCacheInvalidationAndSameTickSafety(t *testing.T) {
 	if err := os.Remove(filepath.Join(agentDir, runtimeResourcesFile)); err != nil {
 		t.Fatal(err)
 	}
-	emptyRes, err := loadRuntimeResources(agentDir)
+	emptyRes, _, err := loadRuntimeResourcesForScopeCached(agentDir, ResourceScope{}, time.Now())
 	if err != nil {
 		t.Fatalf("missing manifest should return empty resources, got err: %v", err)
 	}
 	if len(emptyRes.Extensions) != 0 || len(emptyRes.Skills) != 0 || emptyRes.MCPConfig != "" {
 		t.Fatalf("expected empty resources after manifest deletion, got %+v", emptyRes)
+	}
+}
+
+func TestRuntimeResourcesCacheScopeAndExpiryInvalidation(t *testing.T) {
+	resetDigestCache()
+	resetRuntimeResourcesCache()
+
+	agentDir := filepath.Join(t.TempDir(), "pi")
+	extDir := filepath.Join(agentDir, "extensions")
+	if err := os.MkdirAll(extDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	extA := filepath.Join(extDir, "a.ts")
+	extB := filepath.Join(extDir, "b.ts")
+	if err := os.WriteFile(extA, []byte("export default 'a';"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(extB, []byte("export default 'b';"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	baseNow := time.Now().UTC().Truncate(time.Second)
+	expiry := baseNow.Add(10 * time.Second)
+	manifest := fmt.Sprintf(`{"grants":[{"card_id":"card-a","expires_at":%q,"extensions":["extensions/a.ts"]},{"card_id":"card-b","extensions":["extensions/b.ts"]}]}`, expiry.Format(time.RFC3339))
+	if err := os.WriteFile(filepath.Join(agentDir, runtimeResourcesFile), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ageTreeFiles(t, agentDir, baseNow.Add(-5*time.Second))
+
+	scopeA := ResourceScope{CardID: "card-a"}
+	scopeB := ResourceScope{CardID: "card-b"}
+
+	resA1, expA1, err := loadRuntimeResourcesForScopeCached(agentDir, scopeA, baseNow)
+	if err != nil {
+		t.Fatalf("load scopeA failed: %v", err)
+	}
+	if len(resA1.Extensions) != 1 || filepath.Base(resA1.Extensions[0]) != "a.ts" || !expA1.Equal(expiry) {
+		t.Fatalf("unexpected scopeA resources: %+v exp=%v", resA1, expA1)
+	}
+	parsesAfterA := runtimeResourcesParseCount.Load()
+
+	// Cache hit for scopeA before expiry.
+	resA2, _, err := loadRuntimeResourcesForScopeCached(agentDir, scopeA, baseNow.Add(time.Second))
+	if err != nil {
+		t.Fatalf("cached load scopeA failed: %v", err)
+	}
+	if len(resA2.Extensions) != 1 || runtimeResourcesParseCount.Load() != parsesAfterA {
+		t.Fatalf("expected cache hit for scopeA before expiry, parses=%d", runtimeResourcesParseCount.Load())
+	}
+
+	// Different card scope must not receive scopeA's cached resources.
+	resB, _, err := loadRuntimeResourcesForScopeCached(agentDir, scopeB, baseNow.Add(time.Second))
+	if err != nil {
+		t.Fatalf("load scopeB failed: %v", err)
+	}
+	if len(resB.Extensions) != 1 || filepath.Base(resB.Extensions[0]) != "b.ts" {
+		t.Fatalf("unexpected scopeB resources: %+v", resB)
+	}
+
+	// Once expiry passes, scopeA cache entry must invalidate and drop expired extension.
+	resAExpired, _, err := loadRuntimeResourcesForScopeCached(agentDir, scopeA, expiry.Add(time.Second))
+	if err != nil {
+		t.Fatalf("post-expiry load scopeA failed: %v", err)
+	}
+	if len(resAExpired.Extensions) != 0 {
+		t.Fatalf("expected expired grant to be dropped, got %+v", resAExpired)
 	}
 }
 
@@ -242,57 +298,6 @@ func TestDigestEquivalenceCachedVsUncached(t *testing.T) {
 	}
 	if missingDigestCold != "missing" || missingDigestWarm != "missing" {
 		t.Fatalf("missing approvalPathDigest mismatch cold=%q warm=%q", missingDigestCold, missingDigestWarm)
-	}
-}
-
-func TestResolveBundledSourceMetadataCacheAndFreshValidation(t *testing.T) {
-	rt := writeSyntheticRuntime(t)
-	ResetRuntimeValidationCache()
-	resetDigestCache()
-
-	manifestPath := filepath.Join(rt.root, runtimeManifestName)
-	past := time.Now().Add(-2 * time.Second)
-	if err := os.Chtimes(manifestPath, past, past); err != nil {
-		t.Fatal(err)
-	}
-
-	src1, err := resolveBundledSource(rt.root)
-	if err != nil {
-		t.Fatalf("first resolveBundledSource failed: %v", err)
-	}
-	readsAfterFirst := bundledManifestReads.Load()
-	if readsAfterFirst != 1 {
-		t.Fatalf("expected 1 manifest read on cold resolve, got %d", readsAfterFirst)
-	}
-
-	// Subsequent calls should hit stat-validated metadata cache without reading manifest.json.
-	for i := 0; i < 5; i++ {
-		src2, err := resolveBundledSource(rt.root)
-		if err != nil {
-			t.Fatalf("cached resolveBundledSource failed: %v", err)
-		}
-		if src2.manifestSHA != src1.manifestSHA {
-			t.Fatalf("manifestSHA mismatch: got %q want %q", src2.manifestSHA, src1.manifestSHA)
-		}
-	}
-	if got := bundledManifestReads.Load(); got != readsAfterFirst {
-		t.Fatalf("unchanged manifest.json triggered %d redundant reads", got-readsAfterFirst)
-	}
-
-	// ValidateBundledRuntimeFresh must bypass cache and detect tampering on disk.
-	if err := os.WriteFile(filepath.Join(rt.root, "extensions", "probe.ts"), []byte("tampered"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ValidateBundledRuntimeFresh(rt.root); err == nil {
-		t.Fatal("ValidateBundledRuntimeFresh must detect disk tampering even when cache is warm")
-	}
-
-	// Mutating manifest.json itself must invalidate resolveBundledSource immediately.
-	if err := os.WriteFile(manifestPath, []byte(`{"schema":999}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := resolveBundledSource(rt.root); err == nil {
-		t.Fatal("mutated manifest.json must fail closed in resolveBundledSource")
 	}
 }
 
@@ -342,117 +347,6 @@ func TestResourceApprovalRevokedConcurrentAndSticky(t *testing.T) {
 	}
 }
 
-func newPipeBackedTestClient(tb testing.TB, agentDir string) (*Client, func()) {
-	tb.Helper()
-	fakeBin := filepath.Join(tb.TempDir(), "fake-pi")
-	if err := os.WriteFile(fakeBin, []byte("stub"), 0o755); err != nil {
-		tb.Fatal(err)
-	}
-	tb.Setenv(EnvPiRuntimeDir, "")
-	tb.Setenv(EnvPiBin, fakeBin)
-
-	dataDir := filepath.Dir(agentDir)
-	cli, err := NewClient(dataDir)
-	if err != nil {
-		tb.Fatal(err)
-	}
-
-	pr, pw := io.Pipe()
-	done := make(chan struct{})
-
-	src, err := cli.resolveSource()
-	if err != nil {
-		tb.Fatal(err)
-	}
-	resolvedAgentDir := resolvePiAgentDir(cli.dataDir, src)
-	fp := runtimeFingerprint(resolvedAgentDir, src, cli.extPath)
-
-	cli.procMu.Lock()
-	cli.cmd = &exec.Cmd{}
-	cli.stdin = pw
-	cli.procDone = done
-	cli.procFingerprint = fp
-	cli.procMu.Unlock()
-
-	go func() {
-		defer close(done)
-		sc := bufio.NewScanner(pr)
-		for sc.Scan() {
-			var req struct {
-				ID   string `json:"id"`
-				Type string `json:"type"`
-			}
-			if json.Unmarshal(sc.Bytes(), &req) != nil {
-				continue
-			}
-			switch req.Type {
-			case "get_available_models":
-				cli.dispatchLine([]byte(fmt.Sprintf(`{"id":%q,"type":"response","command":"get_available_models","success":true,"data":{"models":[{"provider":"qa","id":"m1","name":"M1","contextWindow":8192}]}}`, req.ID)))
-			case "get_state":
-				cli.dispatchLine([]byte(fmt.Sprintf(`{"id":%q,"type":"response","command":"get_state","success":true,"data":{"model":{"provider":"qa","id":"m1"}}}`, req.ID)))
-			case "prompt":
-				cli.dispatchLine([]byte(fmt.Sprintf(`{"id":%q,"type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}`, req.ID)))
-				cli.dispatchLine([]byte(`{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"ok"}]}}`))
-				cli.dispatchLine([]byte(`{"type":"agent_settled","aborted":false}`))
-			default:
-				cli.dispatchLine([]byte(fmt.Sprintf(`{"id":%q,"type":"response","command":%q,"success":true,"data":{}}`, req.ID, req.Type)))
-			}
-		}
-	}()
-
-	cleanup := func() {
-		_ = pw.Close()
-		_ = pr.Close()
-		<-done
-		cli.Close()
-	}
-	return cli, cleanup
-}
-
-func TestTopLevelOperationsScopeEnsureFreshProcess(t *testing.T) {
-	resetDigestCache()
-	resetRuntimeResourcesCache()
-
-	agentDir, _, _ := setupMultiFileResourceTree(t, 6, 512)
-	cli, cleanup := newPipeBackedTestClient(t, agentDir)
-	defer cleanup()
-
-	ctx := context.Background()
-
-	// 1. GetStatus runs ensureFreshProcess once even though it sends get_state.
-	cli.freshCheckCount.Store(0)
-	st := cli.GetStatus(ctx)
-	if !st.Available || !st.Running {
-		t.Fatalf("expected running status, got %+v", st)
-	}
-	if got := cli.freshCheckCount.Load(); got != 1 {
-		t.Fatalf("GetStatus ran ensureFreshProcess %d times, want 1", got)
-	}
-
-	// 2. ListModels runs ensureFreshProcess once even though it sends get_available_models + get_state.
-	cli.freshCheckCount.Store(0)
-	models, _, err := cli.ListModels(ctx)
-	if err != nil || len(models) == 0 {
-		t.Fatalf("ListModels failed: models=%+v err=%v", models, err)
-	}
-	if got := cli.freshCheckCount.Load(); got != 1 {
-		t.Fatalf("ListModels ran ensureFreshProcess %d times, want 1", got)
-	}
-
-	// 3. RunTurn runs ensureFreshProcess once even though it sends new_session + set_model + prompt.
-	cli.freshCheckCount.Store(0)
-	res, err := cli.RunTurn(ctx, TurnRequest{
-		Model:       "qa/m1",
-		UserMessage: "hello",
-	})
-	if err != nil || res.FinalText != "ok" {
-		t.Fatalf("RunTurn failed: res=%+v err=%v", res, err)
-	}
-	if got := cli.freshCheckCount.Load(); got != 1 {
-		t.Fatalf("RunTurn ran ensureFreshProcess %d times, want 1", got)
-	}
-}
-
 func BenchmarkRuntimeFingerprintCached(b *testing.B) {
 	resetDigestCache()
 	resetRuntimeResourcesCache()
@@ -490,102 +384,4 @@ func BenchmarkRuntimeFingerprintUncached(b *testing.B) {
 	b.StopTimer()
 	b.ReportMetric(float64(sharedDigestCache.diskReads.Load()), "reads/last-op")
 	b.ReportMetric(float64(sharedDigestCache.bytesRead.Load()), "disk-bytes/last-op")
-}
-
-func BenchmarkResourceApprovalRevokedCached(b *testing.B) {
-	resetDigestCache()
-	resetRuntimeResourcesCache()
-	agentDir, _, _ := setupMultiFileResourceTree(b, 20, 8192)
-	res, err := loadRuntimeResources(agentDir)
-	if err != nil {
-		b.Fatal(err)
-	}
-	approval := &ResourceApproval{agentDir: agentDir, resources: res, digests: make(map[string]string)}
-	for _, p := range res.Extensions {
-		approval.digests[p] = approvalPathDigest(p)
-	}
-	for _, p := range res.Skills {
-		approval.digests[p] = approvalPathDigest(p)
-	}
-	for _, p := range res.PromptTemplates {
-		approval.digests[p] = approvalPathDigest(p)
-	}
-	if res.MCPConfig != "" {
-		approval.digests[res.MCPConfig] = approvalPathDigest(res.MCPConfig)
-	}
-
-	startReads := sharedDigestCache.diskReads.Load()
-	startBytes := sharedDigestCache.bytesRead.Load()
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if err := approval.Revoked(); err != nil {
-			b.Fatal(err)
-		}
-	}
-	b.StopTimer()
-	b.ReportMetric(float64(sharedDigestCache.diskReads.Load()-startReads)/float64(b.N), "reads/op")
-	b.ReportMetric(float64(sharedDigestCache.bytesRead.Load()-startBytes)/float64(b.N), "disk-bytes/op")
-}
-
-func BenchmarkResourceApprovalRevokedUncached(b *testing.B) {
-	agentDir, _, _ := setupMultiFileResourceTree(b, 20, 8192)
-	res, err := loadRuntimeResources(agentDir)
-	if err != nil {
-		b.Fatal(err)
-	}
-	approval := &ResourceApproval{agentDir: agentDir, resources: res, digests: make(map[string]string)}
-	for _, p := range res.Extensions {
-		approval.digests[p] = approvalPathDigest(p)
-	}
-	for _, p := range res.Skills {
-		approval.digests[p] = approvalPathDigest(p)
-	}
-	for _, p := range res.PromptTemplates {
-		approval.digests[p] = approvalPathDigest(p)
-	}
-	if res.MCPConfig != "" {
-		approval.digests[res.MCPConfig] = approvalPathDigest(res.MCPConfig)
-	}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		resetDigestCache()
-		resetRuntimeResourcesCache()
-		if err := approval.Revoked(); err != nil {
-			b.Fatal(err)
-		}
-	}
-	b.StopTimer()
-	b.ReportMetric(float64(sharedDigestCache.diskReads.Load()), "reads/last-op")
-	b.ReportMetric(float64(sharedDigestCache.bytesRead.Load()), "disk-bytes/last-op")
-}
-
-func BenchmarkRunTurnSubCommands(b *testing.B) {
-	resetDigestCache()
-	resetRuntimeResourcesCache()
-	agentDir, _, _ := setupMultiFileResourceTree(b, 20, 8192)
-	cli, cleanup := newPipeBackedTestClient(b, agentDir)
-	defer cleanup()
-
-	ctx := context.Background()
-	// Warm up one turn.
-	if _, err := cli.RunTurn(ctx, TurnRequest{Model: "qa/m1", UserMessage: "warmup"}); err != nil {
-		b.Fatal(err)
-	}
-	cli.freshCheckCount.Store(0)
-	startReads := sharedDigestCache.diskReads.Load()
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if _, err := cli.RunTurn(ctx, TurnRequest{Model: "qa/m1", UserMessage: "hello"}); err != nil {
-			b.Fatal(err)
-		}
-	}
-	b.StopTimer()
-	b.ReportMetric(float64(cli.freshCheckCount.Load())/float64(b.N), "fresh-checks/op")
-	b.ReportMetric(float64(sharedDigestCache.diskReads.Load()-startReads)/float64(b.N), "reads/op")
 }

@@ -68,7 +68,7 @@ func TestMagicContextRollupDeferredUntilCacheTTLIdle(t *testing.T) {
 	}
 	// Fresh activity must not trigger a rollup during the TTL window.
 	_, _ = st.AppendTurn(ctx, sess.ID, "user", "刚说完的新问题", "")
-	eng := NewEngine(st)
+	eng := newLoopbackTestEngine(st)
 	if err := eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {}); err != nil {
 		t.Fatalf("RunTurn fresh: %v", err)
 	}

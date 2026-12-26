@@ -76,16 +76,22 @@ func retainBudgetTail(before, after []chatMsg) bool {
 // Only shrink the exact host-created tail. Provider scripts can re-order,
 // duplicate or change arbitrary text: never guess the source from a substring.
 type optionalTail struct {
-	required, full, post, noFlash string
-	prefixes                      []string
-	encoded                       bool
+	required, full, post, noFlash, noOptHooks string
+	prefixes                                  []string
+	encoded                                   bool
 }
 
-// Local probes discard flashbacks first, then the lowest-ranked memories.
-// After a provider rejection there is only one paid attempt, so use the
-// smallest safe tail directly. No parse of untrusted memory text is needed.
+// Local probes discard optional declarative hooks first, then flashbacks, then
+// the lowest-ranked memories. After a provider rejection there is only one paid
+// attempt, so use the smallest safe tail directly. No parse of untrusted memory
+// text is needed.
 func (t *optionalTail) next(local bool) (string, string) {
 	if local {
+		if t.noOptHooks != "" {
+			v := t.noOptHooks
+			t.noOptHooks = ""
+			return v, "本地预算不足，先移除可选声明式钩子上下文"
+		}
 		if t.noFlash != "" {
 			v := t.noFlash
 			t.noFlash = ""

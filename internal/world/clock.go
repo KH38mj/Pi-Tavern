@@ -45,10 +45,22 @@ var (
 // It returns the new minute and an independent pending-job copy due in (now, new],
 // ordered by DueAt then StableOrder. Any rejection returns the old minute and nil.
 func DueBetween(now, delta int64, jobs []Job) (int64, []Job, error) {
+	return DueBetweenWithLimits(now, delta, jobs, MaxAdvanceMinutes, MaxSettlements)
+}
+
+// DueBetweenWithLimits is like DueBetween but enforces caller-provided caps
+// bounded by the host constants MaxAdvanceMinutes and MaxSettlements.
+func DueBetweenWithLimits(now, delta int64, jobs []Job, maxDelta int64, maxSettlements int) (int64, []Job, error) {
+	if maxDelta <= 0 || maxDelta > MaxAdvanceMinutes {
+		maxDelta = MaxAdvanceMinutes
+	}
+	if maxSettlements <= 0 || maxSettlements > MaxSettlements {
+		maxSettlements = MaxSettlements
+	}
 	if now < 0 {
 		return now, nil, errNegativeNow
 	}
-	if delta <= 0 || delta > MaxAdvanceMinutes {
+	if delta <= 0 || delta > maxDelta {
 		return now, nil, errInvalidDelta
 	}
 	if now > math.MaxInt64-delta {
@@ -83,7 +95,7 @@ func DueBetween(now, delta int64, jobs []Job) (int64, []Job, error) {
 			}
 			if job.DueAt <= newMinute {
 				due = append(due, job)
-				if len(due) > MaxSettlements {
+				if len(due) > maxSettlements {
 					return now, nil, errSettlementLimit
 				}
 			}

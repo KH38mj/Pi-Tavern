@@ -290,6 +290,7 @@ func CheckWorldInfo(in ScanInput) Result {
 			recurseBuffer = strings.Join(nextRecurseEntries, "\n")
 			nextRecurseEntries = nil
 		}
+		haystackCache := make(map[haystackKey]*cachedHaystack)
 		maxDelayLevel := 0
 		var candidates []ActivatedEntry
 
@@ -364,8 +365,16 @@ func CheckWorldInfo(in ScanInput) Result {
 				if scanDepth == 0 && loop == 0 {
 					continue
 				}
-				haystack := buildHaystack(revMessages, scanDepth, e, in, recurseBuffer)
-				matched = evaluateEntryKeys(haystack, e, in)
+				hk := haystackKey{
+					limit: min(scanDepth, len(revMessages)),
+					flags: haystackMatchFlags(e, in),
+				}
+				hs := haystackCache[hk]
+				if hs == nil {
+					hs = &cachedHaystack{raw: buildHaystack(revMessages, scanDepth, e, in, recurseBuffer)}
+					haystackCache[hk] = hs
+				}
+				matched = evaluateEntryKeys(hs, e, in)
 			}
 
 			if !matched {
@@ -632,6 +641,48 @@ func containsGroup(groupField, target string) bool {
 	return false
 }
 
+type haystackKey struct {
+	limit int
+	flags uint8
+}
+
+type cachedHaystack struct {
+	raw      string
+	lower    string
+	hasLower bool
+}
+
+func (h *cachedHaystack) lowered() string {
+	if !h.hasLower {
+		h.lower = strings.ToLower(h.raw)
+		h.hasLower = true
+	}
+	return h.lower
+}
+
+func haystackMatchFlags(e card.LoreEntrySummary, in ScanInput) uint8 {
+	var flags uint8
+	if e.MatchPersonaDescription && in.PersonaDescription != "" {
+		flags |= 1 << 0
+	}
+	if e.MatchCharacterDescription && in.CharacterDescription != "" {
+		flags |= 1 << 1
+	}
+	if e.MatchCharacterPersonality && in.CharacterPersonality != "" {
+		flags |= 1 << 2
+	}
+	if e.MatchCharacterDepthPrompt && in.CharacterDepthPrompt != "" {
+		flags |= 1 << 3
+	}
+	if e.MatchScenario && in.Scenario != "" {
+		flags |= 1 << 4
+	}
+	if e.MatchCreatorNotes && in.CreatorNotes != "" {
+		flags |= 1 << 5
+	}
+	return flags
+}
+
 func buildHaystack(revMessages []string, depth int, e card.LoreEntrySummary, in ScanInput, recurseBuf string) string {
 	var parts []string
 	limit := min(depth, len(revMessages))
@@ -662,7 +713,7 @@ func buildHaystack(revMessages []string, depth int, e card.LoreEntrySummary, in 
 	return "\n" + strings.Join(parts, "\n") + "\n"
 }
 
-func evaluateEntryKeys(haystack string, e card.LoreEntrySummary, in ScanInput) bool {
+func evaluateEntryKeys(hs *cachedHaystack, e card.LoreEntrySummary, in ScanInput) bool {
 	if len(e.Keys) == 0 {
 		return false
 	}
@@ -678,7 +729,7 @@ func evaluateEntryKeys(haystack string, e card.LoreEntrySummary, in ScanInput) b
 	primaryHit := false
 	for _, k := range e.Keys {
 		subKey := macros.SubstituteParams(strings.TrimSpace(k), in.MacroEnv)
-		if subKey != "" && MatchSingleKey(haystack, subKey, caseSens, wholeWords) {
+		if subKey != "" && matchSingleKeyCached(hs, subKey, caseSens, wholeWords) {
 			primaryHit = true
 			break
 		}
@@ -699,7 +750,7 @@ func evaluateEntryKeys(haystack string, e card.LoreEntrySummary, in ScanInput) b
 			continue
 		}
 		validSec++
-		if MatchSingleKey(haystack, subSK, caseSens, wholeWords) {
+		if matchSingleKeyCached(hs, subSK, caseSens, wholeWords) {
 			matchedSec++
 		}
 	}

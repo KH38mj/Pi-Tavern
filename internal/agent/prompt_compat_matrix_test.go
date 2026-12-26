@@ -189,7 +189,7 @@ func TestPromptMatrixDirectRequestStagesAndOrder(t *testing.T) {
 	defer upstream.Close()
 	cafeMatrixSaveSettings(t, st, "direct", upstream.URL+"/v1")
 
-	eng := NewEngine(st)
+	eng := newLoopbackTestEngine(st)
 	var events []StreamEvent
 	if err := eng.RunTurn(ctx, sess.ID, "", false, func(ev StreamEvent) { events = append(events, ev) }); err != nil {
 		t.Fatalf("direct RunTurn: %v", err)
@@ -349,7 +349,7 @@ func TestPromptMatrixPiRpcRequestBoundary(t *testing.T) {
 
 	fake := pirpc.NewFakeRuntime()
 	fake.QueueTurn(pirpc.TurnResult{FinalText: "pi matrix reply"}, nil, "pi matrix reply")
-	eng := NewEngine(st)
+	eng := newLoopbackTestEngine(st)
 	eng.SetRuntime(fake)
 
 	var events []StreamEvent

@@ -23,7 +23,7 @@ export function setupCrimson(shell, ui) {
   }
 
   function open(previous) {
-    if (!active() || dialog.open || !$('cardLibraryModal').hidden || !$('settingsModal').hidden) return;
+    if (!active() || dialog.open || $('cardLibraryModal').open || $('settingsModal').open) return;
     resume.hidden = !sessionId;
     cut.classList.remove('play');
     resume.dataset.hint = $('storySessionName').textContent;

@@ -9,8 +9,10 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -36,11 +38,36 @@ func resolveDefaultDataDir() string {
 	return filepath.Join(exeDir, "data")
 }
 
+// resolveAllowLoopbackUpstream keeps explicit local LLM endpoints (Ollama/LM Studio on
+// 127.0.0.1/::1) usable out of the box in desktop mode and loopback-bound --web dev mode.
+// Non-loopback (LAN) binds stay blocked by default and require the explicit operator flag.
+func resolveAllowLoopbackUpstream(webAddr string, explicit bool) bool {
+	trimmed := strings.TrimSpace(webAddr)
+	if trimmed == "" || isLoopbackListenAddr(trimmed) {
+		return true
+	}
+	return explicit
+}
+
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.Unmap().IsLoopback()
+}
+
 func main() {
 	var (
-		dataDir   = flag.String("data-dir", resolveDefaultDataDir(), "Isolated directory for SQLite DB, cards, sessions, and memories")
-		webAddr   = flag.String("web", "", "Run in headless HTTP/LAN server mode (e.g. 127.0.0.1:4329 or 0.0.0.0:4329) instead of opening desktop window")
-		benchScan = flag.String("bench-scan", "", "Benchmark concurrent card scan + SQLite index on a directory and exit")
+		dataDir               = flag.String("data-dir", resolveDefaultDataDir(), "Isolated directory for SQLite DB, cards, sessions, and memories")
+		webAddr               = flag.String("web", "", "Run in headless HTTP/LAN server mode (e.g. 127.0.0.1:4329 or 0.0.0.0:4329) instead of opening desktop window")
+		webTokenFile          = flag.String("web-token-file", "", "Path to a file containing the operator auth token for --web mode (alternative to PI_TAVERN_WEB_TOKEN)")
+		allowLoopbackUpstream = flag.Bool("allow-loopback-upstream", false, "Allow outbound LLM requests to loopback addresses (127.0.0.1/::1) on non-loopback --web binds; desktop and loopback --web binds allow loopback by default")
+		benchScan             = flag.String("bench-scan", "", "Benchmark concurrent card scan + SQLite index on a directory and exit")
 	)
 	flag.Parse()
 
@@ -80,10 +107,24 @@ func main() {
 		os.Exit(0)
 	}
 
+	allowLoopback := resolveAllowLoopbackUpstream(*webAddr, *allowLoopbackUpstream)
+
 	// Headless / LAN Web Server Mode (automatically falls back to browser file/folder picker & drag-drop)
 	if *webAddr != "" {
+		webToken, err := resolveWebAuthToken(*webAddr, *webTokenFile, os.LookupEnv, os.Stderr)
+		if err != nil {
+			log.Fatalf("web auth configuration: %v", err)
+		}
+		// Never leave the operator token in the process environment where child processes could inherit it.
+		_ = os.Unsetenv(envWebAuthToken)
+
+		if *allowLoopbackUpstream && !isLoopbackListenAddr(*webAddr) {
+			log.Printf("NOTICE: --allow-loopback-upstream explicitly enabled on non-loopback bind %q", *webAddr)
+		}
 		handler := webui.NewHandlerWithOptions(st, webui.Options{
-			DataDir: *dataDir,
+			DataDir:               *dataDir,
+			WebAuthToken:          webToken,
+			AllowLoopbackUpstream: allowLoopback,
 		})
 		log.Printf("Pi-Tavern listening on http://%s (isolated data: %s)", *webAddr, *dataDir)
 		if err := http.ListenAndServe(*webAddr, handler); err != nil {
@@ -105,8 +146,9 @@ func main() {
 	var mainWin atomic.Pointer[mygo.Window]
 
 	handler := webui.NewHandlerWithOptions(st, webui.Options{
-		DataDir:  *dataDir,
-		Operator: operator,
+		DataDir:               *dataDir,
+		Operator:              operator,
+		AllowLoopbackUpstream: allowLoopback,
 		PickDirectory: func() (string, error) {
 			paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
 				Parent:      mainWin.Load(),

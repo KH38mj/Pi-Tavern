@@ -56,10 +56,7 @@ type fileDigestCache struct {
 	bytesRead atomic.Int64
 }
 
-var (
-	sharedDigestCache    = newFileDigestCache()
-	bundledManifestReads atomic.Int64
-)
+var sharedDigestCache = newFileDigestCache()
 
 func newFileDigestCache() *fileDigestCache {
 	return &fileDigestCache{
@@ -77,7 +74,6 @@ func (c *fileDigestCache) reset() {
 
 func resetDigestCache() {
 	sharedDigestCache.reset()
-	bundledManifestReads.Store(0)
 }
 
 func cachedFileDigest(path string) (string, error) {

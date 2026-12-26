@@ -129,6 +129,11 @@ func (f *FakeRuntime) CaptureResourceApproval() (*ResourceApproval, error) {
 	return nil, nil
 }
 
+// CaptureResourceApprovalForScope returns no approved resources for the fake runtime.
+func (f *FakeRuntime) CaptureResourceApprovalForScope(_ ResourceScope) (*ResourceApproval, error) {
+	return nil, nil
+}
+
 func (f *FakeRuntime) Abort(ctx context.Context) error {
 	f.mu.Lock()
 	f.AbortCalls++

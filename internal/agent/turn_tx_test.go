@@ -23,7 +23,7 @@ func TestAgentToolsStagePerTurnAndRevokeBlocksLateCalls(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	defer st.Close()
-	e := NewEngine(st)
+	e := newLoopbackTestEngine(st)
 	sess, err := st.CreateSession(ctx, "s_agent_tx", "card_agent_tx", "Agent 事务", "", `{"affinity":10}`)
 	if err != nil {
 		t.Fatalf("CreateSession: %v", err)
@@ -187,7 +187,7 @@ func TestEngineFormalEntryFailureCancellationAndConflict(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("SaveSettings: %v", err)
 	}
-	eng := NewEngine(st)
+	eng := newLoopbackTestEngine(st)
 	newSession := func(id string) *store.Session {
 		s, err := st.CreateSession(ctx, id, summaries[0].ID, "正式局", "你好", `{"credits":100}`)
 		if err != nil {
@@ -311,7 +311,7 @@ func TestAgentMemoryForgetStagesAndRollsBackOrCommits(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AddMemoryWithMeta: %v", err)
 	}
-	e := NewEngine(st)
+	e := newLoopbackTestEngine(st)
 	call := func(txCtx context.Context, id, args string) (string, TraceRecord, string) {
 		return e.executeTool(txCtx, sess.ID, "card_forget_tx", &card.ParsedCard{}, nil, 0, `{}`, "hello", "Player", toolCall{
 			ID: id, Type: "function", Function: toolFunction{Name: "memory_store", Arguments: args},
