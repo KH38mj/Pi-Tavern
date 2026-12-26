@@ -35,6 +35,9 @@ func (f *extensionUIFakeRuntime) SelectModel(context.Context, string) (string, e
 func (f *extensionUIFakeRuntime) CaptureResourceApproval() (*pirpc.ResourceApproval, error) {
 	return nil, nil
 }
+func (f *extensionUIFakeRuntime) CaptureResourceApprovalForScope(_ pirpc.ResourceScope) (*pirpc.ResourceApproval, error) {
+	return nil, nil
+}
 func (f *extensionUIFakeRuntime) Close()                      {}
 func (f *extensionUIFakeRuntime) Abort(context.Context) error { return nil }
 func (f *extensionUIFakeRuntime) RunTurn(ctx context.Context, req pirpc.TurnRequest) (pirpc.TurnResult, error) {
@@ -77,7 +80,7 @@ func TestChatStreamExtensionUIDialogResponseAndStaleRejection(t *testing.T) {
 		t.Fatal(err)
 	}
 	fake := &extensionUIFakeRuntime{}
-	h := NewHandlerWithOptions(st, Options{PiRuntime: fake})
+	h := NewHandlerWithOptions(st, Options{PiRuntime: fake, AllowLoopbackUpstream: true})
 	srv := httptest.NewServer(h)
 	defer srv.Close()
 

@@ -66,7 +66,7 @@ func TestLongTermMemoriesAutoRecalledInDynamicTail(t *testing.T) {
 	_, _ = st.AddMemoryWithSource(ctx, summaries[0].ID, "promise", "星港怀表的秘密约定只有船长知道", sess.ID, 9)
 
 	var events []StreamEvent
-	if err := NewEngine(st).RunTurn(ctx, sess.ID, "", false, func(ev StreamEvent) { events = append(events, ev) }); err != nil {
+	if err := newLoopbackTestEngine(st).RunTurn(ctx, sess.ID, "", false, func(ev StreamEvent) { events = append(events, ev) }); err != nil {
 		t.Fatalf("RunTurn: %v", err)
 	}
 	mu.Lock()

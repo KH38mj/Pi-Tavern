@@ -70,7 +70,7 @@ func TestPresetToolCallFormatterConsumesReplyToolIntoText(t *testing.T) {
 	}
 	sess, _ := st.CreateSession(ctx, "s_fmt", store.ScratchCardID, "格式化测试", "", `{}`)
 	_, _ = st.AppendTurn(ctx, sess.ID, "user", "继续", "")
-	eng := NewEngine(st)
+	eng := newLoopbackTestEngine(st)
 	if err := eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {}); err != nil {
 		t.Fatalf("RunTurn: %v", err)
 	}

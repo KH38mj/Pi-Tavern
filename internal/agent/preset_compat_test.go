@@ -195,7 +195,7 @@ func TestPresetSlot100001DualRegexDeterministicRandomAndPostHistory(t *testing.T
 	if err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
-	eng := NewEngine(st)
+	eng := newLoopbackTestEngine(st)
 
 	// Turn 1
 	if _, err := st.AppendTurn(ctx, sess.ID, "user", "推开木门走进酒馆", ""); err != nil {

@@ -133,7 +133,7 @@ func TestPersonasExternalWorldbooksMultimodalImagesAndJSONLRoundTrip(t *testing.
 		t.Fatalf("AppendTurn with image: %v", err)
 	}
 
-	eng := NewEngine(st)
+	eng := newLoopbackTestEngine(st)
 	if err := eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {}); err != nil {
 		t.Fatalf("RunTurn: %v", err)
 	}

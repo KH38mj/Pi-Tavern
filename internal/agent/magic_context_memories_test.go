@@ -62,7 +62,7 @@ func TestChapterRollupPersistsDistilledLongTermMemories(t *testing.T) {
 		_, _ = st.AppendTurn(ctx, sess.ID, "user", "推进钟楼剧情", "")
 		_, _ = st.AppendTurn(ctx, sess.ID, "assistant", "钟楼里传来回声。", "")
 	}
-	ch, err := NewEngine(st).RollupSessionChapter(ctx, sess.ID, true)
+	ch, err := newLoopbackTestEngine(st).RollupSessionChapter(ctx, sess.ID, true)
 	if err != nil || ch == nil {
 		t.Fatalf("RollupSessionChapter: %v", err)
 	}
