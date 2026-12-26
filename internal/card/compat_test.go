@@ -9,6 +9,7 @@ import (
 	"hash/crc32"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -20,13 +21,25 @@ func buildCompatTestCharx(t *testing.T, files map[string][]byte) string {
 	if err != nil {
 		t.Fatalf("create charx: %v", err)
 	}
+	// Make the asset-limit fixture independent of map iteration: the card
+	// manifest is inside the inspection budget, followed by sorted assets.
+	names := make([]string, 0, len(files))
+	for name := range files {
+		if name != "card.json" {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	if _, ok := files["card.json"]; ok {
+		names = append([]string{"card.json"}, names...)
+	}
 	zw := zip.NewWriter(f)
-	for name, content := range files {
+	for _, name := range names {
 		w, err := zw.Create(name)
 		if err != nil {
 			t.Fatalf("zip create %s: %v", name, err)
 		}
-		if _, err := w.Write(content); err != nil {
+		if _, err := w.Write(files[name]); err != nil {
 			t.Fatalf("zip write %s: %v", name, err)
 		}
 	}
@@ -264,8 +277,8 @@ func TestCharxEntryLimitProtection(t *testing.T) {
 			skipped++
 		}
 	}
-	if skipped == 0 {
-		t.Fatalf("expected entries over MaxCharxEntries to be marked skipped_limit")
+	if skipped != maxCharxSkippedRecords || len(pc.Compatibility.CharxAssets)-skipped != MaxCharxEntries-1 {
+		t.Fatalf("assets within limit=%d, reported overflow=%d; want %d and %d", len(pc.Compatibility.CharxAssets)-skipped, skipped, MaxCharxEntries-1, maxCharxSkippedRecords)
 	}
 }
 
