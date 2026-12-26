@@ -32,7 +32,6 @@ var (
 	ejsProgram    *goja.Program
 	bootProgram   *goja.Program
 	compileErr    error
-	vmPool        sync.Pool
 )
 
 const bootHelperJS = `
@@ -69,17 +68,6 @@ const bootHelperJS = `
 		if (res === undefined || res === null) return '';
 		return typeof res === 'string' ? res : JSON.stringify(res);
 	};
-
-	const baselineKeys = new Set(Object.getOwnPropertyNames(global));
-	baselineKeys.add('__resetVMState');
-	global.__resetVMState = function() {
-		global.localStorage.clear();
-		for (const k of Object.getOwnPropertyNames(global)) {
-			if (!baselineKeys.has(k)) {
-				try { delete global[k]; } catch {}
-			}
-		}
-	};
 })(this);
 `
 
@@ -102,11 +90,6 @@ func acquireVM() (*goja.Runtime, error) {
 	if err := ensureCompiled(); err != nil {
 		return nil, err
 	}
-	if pooled := vmPool.Get(); pooled != nil {
-		vm := pooled.(*goja.Runtime)
-		vm.ClearInterrupt()
-		return vm, nil
-	}
 	vm := goja.New()
 	if _, err := vm.RunProgram(lodashProgram); err != nil {
 		return nil, fmt.Errorf("init lodash: %w", err)
@@ -125,8 +108,6 @@ func releaseVM(vm *goja.Runtime) {
 		return
 	}
 	vm.ClearInterrupt()
-	_, _ = vm.RunString(`if (typeof __resetVMState === 'function') __resetVMState();`)
-	vmPool.Put(vm)
 }
 
 // InjectedPrompt mirrors ST-Prompt-Template injectPrompt(...) calls made inside EJS entries.
