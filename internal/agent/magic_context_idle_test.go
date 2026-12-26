@@ -19,7 +19,7 @@ import (
 	"github.com/pi-tavern/pi-tavern/internal/store"
 )
 
-func seedFormalTestCard(t *testing.T, st *store.Store) string {
+func seedFormalTestCard(t testing.TB, st *store.Store) string {
 	t.Helper()
 	dir := t.TempDir()
 	cardBytes, _ := json.Marshal(map[string]any{
@@ -44,6 +44,42 @@ func seedFormalTestCard(t *testing.T, st *store.Store) string {
 	return summaries[0].ID
 }
 
+func saveSettingsWithContextWindow(t testing.TB, st *store.Store, cfg store.AppSettings, window int) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := st.SaveSettings(ctx, cfg); err != nil {
+		t.Fatalf("SaveSettings scope: %v", err)
+	}
+	cfg.ContextWindow = window
+	if _, err := st.SaveSettings(ctx, cfg); err != nil {
+		t.Fatalf("SaveSettings window: %v", err)
+	}
+}
+
+func seedAuthorizedIdleRollupGrant(t testing.TB, st *store.Store, eng *Engine, sessionID, grantID string, calls, totalInput int) store.CatchupGrant {
+	t.Helper()
+	ctx := context.Background()
+	_, _, scope := eng.CatchupScope(ctx, sessionID)
+	if scope == "" {
+		t.Fatalf("expected non-empty CatchupScope for session %s", sessionID)
+	}
+	grant := store.CatchupGrant{
+		ID:          grantID,
+		SessionID:   sessionID,
+		Scope:       scope,
+		Epoch:       1,
+		ExpiresAt:   time.Now().Add(10 * time.Minute).UnixMilli(),
+		Calls:       calls,
+		TotalInput:  totalInput,
+		BatchInput:  8192,
+		BatchOutput: 512,
+	}
+	if err := st.PutCatchupGrant(ctx, grant); err != nil {
+		t.Fatalf("PutCatchupGrant %s: %v", grantID, err)
+	}
+	return grant
+}
+
 func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -59,7 +95,6 @@ func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() boo
 func TestMagicContextRollupDeferredUntilCacheTTLIdle(t *testing.T) {
 	var mu sync.Mutex
 	var requests []string
-	var rollupCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		body := string(raw)
@@ -68,7 +103,6 @@ func TestMagicContextRollupDeferredUntilCacheTTLIdle(t *testing.T) {
 		mu.Unlock()
 		w.Header().Set("Content-Type", "text/event-stream")
 		if strings.Contains(body, "剧情归档编辑") {
-			rollupCalls.Add(1)
 			payload, _ := json.Marshal(map[string]any{
 				"choices": []map[string]any{{"delta": map[string]any{
 					"content": "<chapter_card><title>旧梦归档</title><summary>前四楼的约定与出发。</summary><state>清晨，港口。</state><hooks>归还怀表。</hooks></chapter_card>",
@@ -96,7 +130,6 @@ func TestMagicContextRollupDeferredUntilCacheTTLIdle(t *testing.T) {
 	cfg.APIKey = "sk-test"
 	cfg.DefaultModel = "test-model"
 	cfg.MagicContextEnabled = true
-	cfg.IdleRollupEnabled = true
 	cfg.HotWindowTurns = 4
 	cfg.RollupChunkTurns = 4
 	cfg.CacheTTLSeconds = 1
@@ -114,6 +147,103 @@ func TestMagicContextRollupDeferredUntilCacheTTLIdle(t *testing.T) {
 	_, _ = st.AppendTurn(ctx, sess.ID, "user", "刚说完的新问题", "")
 	eng := newLoopbackTestEngine(st)
 	defer eng.Close()
+	if err := eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {}); err != nil {
+		t.Fatalf("RunTurn fresh: %v", err)
+	}
+	chapters, _ := st.ListSessionChapters(ctx, sess.ID)
+	if len(chapters) != 0 {
+		t.Fatalf("rollup must be deferred while cache TTL has not elapsed, got %+v", chapters)
+	}
+
+	// Waiting longer than CacheTTLSeconds makes the next turn roll up old floors first.
+	time.Sleep(1100 * time.Millisecond)
+	_, _ = st.AppendTurn(ctx, sess.ID, "user", "很久以后的新问题", "")
+	var events []StreamEvent
+	if err := eng.RunTurn(ctx, sess.ID, "", false, func(ev StreamEvent) { events = append(events, ev) }); err != nil {
+		t.Fatalf("RunTurn idle: %v", err)
+	}
+	chapters, _ = st.ListSessionChapters(ctx, sess.ID)
+	if len(chapters) != 1 || chapters[0].Title != "旧梦归档" || chapters[0].EndFloor != 4 {
+		t.Fatalf("expected deferred rollup of first four floors, got %+v", chapters)
+	}
+	foundEvent := false
+	for _, ev := range events {
+		if ev.Type == "chapter_rollup" && ev.Chapter != nil && ev.Chapter.Title == "旧梦归档" {
+			foundEvent = true
+		}
+	}
+	if !foundEvent {
+		t.Fatalf("expected chapter_rollup event on idle sweep, got %+v", events)
+	}
+	mu.Lock()
+	last := requests[len(requests)-1]
+	mu.Unlock()
+	if !strings.Contains(last, "archived_story_chapters") || !strings.Contains(last, "旧梦归档") {
+		t.Fatalf("idle rollup should appear in prefix of subsequent turn, got %s", last)
+	}
+}
+
+func TestMagicContextIdleRollupEnabledRunsInBackground(t *testing.T) {
+	var mu sync.Mutex
+	var requests []string
+	var rollupCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		body := string(raw)
+		mu.Lock()
+		requests = append(requests, body)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		if strings.Contains(body, "剧情归档编辑") {
+			rollupCalls.Add(1)
+			payload, _ := json.Marshal(map[string]any{
+				"choices": []map[string]any{{"delta": map[string]any{
+					"content": "<chapter_card><title>旧梦归档</title><summary>前四楼的约定与出发。</summary><state>清晨，港口。</state><hooks>归还怀表。</hooks></chapter_card>",
+				}}},
+			})
+			_, _ = w.Write([]byte("data: " + string(payload) + "\n\ndata: [DONE]\n\n"))
+			return
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"delta": map[string]any{"content": "新一天的回应。"}}},
+		})
+		_, _ = w.Write([]byte("data: " + string(payload) + "\n\ndata: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "idle_bg.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	cfg, _ := st.GetSettings(ctx, true)
+	cfg.ProviderType = "openai"
+	cfg.BaseURL = srv.URL
+	cfg.APIKey = "sk-test"
+	cfg.DefaultModel = "test-model"
+	cfg.MagicContextEnabled = true
+	cfg.IdleRollupEnabled = true
+	cfg.HotWindowTurns = 4
+	cfg.RollupChunkTurns = 4
+	cfg.CacheTTLSeconds = 1
+	saveSettingsWithContextWindow(t, st, cfg, 16384)
+
+	cardID := seedFormalTestCard(t, st)
+	sess, err := st.CreateSession(ctx, "sess_idle_bg", cardID, "后台空闲归档", "", `{}`)
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	for i := 0; i < 5; i++ {
+		_, _ = st.AppendTurn(ctx, sess.ID, "user", "旧问题", "")
+		_, _ = st.AppendTurn(ctx, sess.ID, "assistant", "旧回答", "")
+	}
+	// Fresh activity must not trigger a rollup during the TTL window.
+	_, _ = st.AppendTurn(ctx, sess.ID, "user", "刚说完的新问题", "")
+	eng := newLoopbackTestEngine(st)
+	defer eng.Close()
+	seedAuthorizedIdleRollupGrant(t, st, eng, sess.ID, "grant_idle_bg", 2, 20000)
+
 	if err := eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {}); err != nil {
 		t.Fatalf("RunTurn fresh: %v", err)
 	}
@@ -221,9 +351,10 @@ func TestMagicContextIdleRollupCancelledOnInteractiveResume(t *testing.T) {
 	cfg.HotWindowTurns = 4
 	cfg.RollupChunkTurns = 4
 	cfg.CacheTTLSeconds = 1
-	_, _ = st.SaveSettings(ctx, cfg)
+	saveSettingsWithContextWindow(t, st, cfg, 16384)
 
-	sess, err := st.CreateSession(ctx, "sess_cancel", store.ScratchCardID, "取消归档", "", `{}`)
+	cardID := seedFormalTestCard(t, st)
+	sess, err := st.CreateSession(ctx, "sess_cancel", cardID, "取消归档", "", `{}`)
 	if err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
@@ -234,6 +365,7 @@ func TestMagicContextIdleRollupCancelledOnInteractiveResume(t *testing.T) {
 	_, _ = st.AppendTurn(ctx, sess.ID, "user", "首轮问题", "")
 	eng := newLoopbackTestEngine(st)
 	defer eng.Close()
+	seedAuthorizedIdleRollupGrant(t, st, eng, sess.ID, "grant_cancel", 2, 20000)
 	if err := eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {}); err != nil {
 		t.Fatalf("RunTurn initial: %v", err)
 	}
@@ -297,6 +429,7 @@ func (f *blockingPiRuntime) CaptureResourceApprovalForScope(pirpc.ResourceScope)
 }
 func (f *blockingPiRuntime) Abort(context.Context) error { return nil }
 func (f *blockingPiRuntime) Close()                      {}
+func (f *blockingPiRuntime) SupportsSingleBatch() bool   { return true }
 
 func (f *blockingPiRuntime) RunTurn(ctx context.Context, req pirpc.TurnRequest) (pirpc.TurnResult, error) {
 	isRollup := strings.Contains(req.SystemPrompt, "剧情归档编辑")
@@ -311,6 +444,11 @@ func (f *blockingPiRuntime) RunTurn(ctx context.Context, req pirpc.TurnRequest) 
 	defer f.runMu.Unlock()
 
 	if isRollup {
+		if req.Callbacks.ReserveBatch != nil {
+			if err := req.Callbacks.ReserveBatch(); err != nil {
+				return pirpc.TurnResult{}, err
+			}
+		}
 		f.rollupActive.Store(true)
 		defer f.rollupActive.Store(false)
 		select {
@@ -345,13 +483,14 @@ func TestMagicContextIdleRollupPiRPCCancelsOtherSessionBeforeRunTurn(t *testing.
 	cfg.HotWindowTurns = 4
 	cfg.RollupChunkTurns = 4
 	cfg.CacheTTLSeconds = 1
-	_, _ = st.SaveSettings(ctx, cfg)
+	saveSettingsWithContextWindow(t, st, cfg, 16384)
 
-	sessA, err := st.CreateSession(ctx, "sess_a", store.ScratchCardID, "会话A", "", `{}`)
+	cardID := seedFormalTestCard(t, st)
+	sessA, err := st.CreateSession(ctx, "sess_a", cardID, "会话A", "", `{}`)
 	if err != nil {
 		t.Fatalf("CreateSession A: %v", err)
 	}
-	sessB, err := st.CreateSession(ctx, "sess_b", store.ScratchCardID, "会话B", "", `{}`)
+	sessB, err := st.CreateSession(ctx, "sess_b", cardID, "会话B", "", `{}`)
 	if err != nil {
 		t.Fatalf("CreateSession B: %v", err)
 	}
@@ -368,6 +507,7 @@ func TestMagicContextIdleRollupPiRPCCancelsOtherSessionBeforeRunTurn(t *testing.
 	eng := newLoopbackTestEngine(st)
 	eng.SetRuntime(fake)
 	defer eng.Close()
+	seedAuthorizedIdleRollupGrant(t, st, eng, sessA.ID, "grant_pirpc_a", 2, 20000)
 
 	if err := eng.RunTurn(ctx, sessA.ID, "", false, func(StreamEvent) {}); err != nil {
 		t.Fatalf("RunTurn A: %v", err)
@@ -456,9 +596,10 @@ func TestMagicContextIdleRollupConflictIsBenignSkip(t *testing.T) {
 	cfg.HotWindowTurns = 4
 	cfg.RollupChunkTurns = 4
 	cfg.CacheTTLSeconds = 1
-	_, _ = st.SaveSettings(ctx, cfg)
+	saveSettingsWithContextWindow(t, st, cfg, 16384)
 
-	sess, err := st.CreateSession(ctx, "sess_conflict", store.ScratchCardID, "冲突测试", "", `{}`)
+	cardID := seedFormalTestCard(t, st)
+	sess, err := st.CreateSession(ctx, "sess_conflict", cardID, "冲突测试", "", `{}`)
 	if err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
@@ -474,6 +615,7 @@ func TestMagicContextIdleRollupConflictIsBenignSkip(t *testing.T) {
 
 	eng := newLoopbackTestEngine(st)
 	defer eng.Close()
+	seedAuthorizedIdleRollupGrant(t, st, eng, sess.ID, "grant_conflict", 2, 20000)
 	if err := eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {}); err != nil {
 		t.Fatalf("RunTurn: %v", err)
 	}
@@ -756,6 +898,398 @@ func TestMagicContextIdleRollupEnforcesQuotaAndRecordsUsageLedger(t *testing.T) 
 	}
 }
 
+func TestMagicContextIdleRollupRequiresValidGrant(t *testing.T) {
+	newEnv := func(t *testing.T, name string) (*store.Store, *Engine, string, string, *atomic.Int32, func()) {
+		t.Helper()
+		var bgRollupRequests atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			body := string(raw)
+			w.Header().Set("Content-Type", "text/event-stream")
+			if strings.Contains(body, "剧情归档编辑") {
+				bgRollupRequests.Add(1)
+				payload, _ := json.Marshal(map[string]any{
+					"choices": []map[string]any{{"delta": map[string]any{
+						"content": "<chapter_card><title>非法归档</title><summary>不应在无有效授权时生成。</summary><state>港口</state><hooks>无</hooks></chapter_card>",
+					}}},
+				})
+				_, _ = w.Write([]byte("data: " + string(payload) + "\n\ndata: [DONE]\n\n"))
+				return
+			}
+			payload, _ := json.Marshal(map[string]any{
+				"choices": []map[string]any{{"delta": map[string]any{"content": "交互回复。"}}},
+			})
+			_, _ = w.Write([]byte("data: " + string(payload) + "\n\ndata: [DONE]\n\n"))
+		}))
+		st, err := store.Open(filepath.Join(t.TempDir(), name+".db"))
+		if err != nil {
+			srv.Close()
+			t.Fatalf("store.Open: %v", err)
+		}
+		ctx := context.Background()
+		cfg, _ := st.GetSettings(ctx, true)
+		cfg.ProviderType = "openai"
+		cfg.BaseURL = srv.URL
+		cfg.APIKey = "sk-test"
+		cfg.DefaultModel = "test-model"
+		cfg.MagicContextEnabled = true
+		cfg.IdleRollupEnabled = true
+		cfg.HotWindowTurns = 4
+		cfg.RollupChunkTurns = 4
+		cfg.CacheTTLSeconds = 1
+		saveSettingsWithContextWindow(t, st, cfg, 16384)
+
+		cardID := seedFormalTestCard(t, st)
+		sess, err := st.CreateSession(ctx, "sess_"+name, cardID, "授权校验-"+name, "", `{}`)
+		if err != nil {
+			st.Close()
+			srv.Close()
+			t.Fatalf("CreateSession: %v", err)
+		}
+		for i := 0; i < 6; i++ {
+			_, _ = st.AppendTurn(ctx, sess.ID, "user", "旧问题", "")
+			_, _ = st.AppendTurn(ctx, sess.ID, "assistant", "旧回答", "")
+		}
+		eng := newLoopbackTestEngine(st)
+		cleanup := func() {
+			eng.Close()
+			st.Close()
+			srv.Close()
+		}
+		return st, eng, cardID, sess.ID, &bgRollupRequests, cleanup
+	}
+
+	assertZeroBackground := func(t *testing.T, st *store.Store, sid string, bgReqs *atomic.Int32, wantRollupUsage int) {
+		t.Helper()
+		ctx := context.Background()
+		if got := bgReqs.Load(); got != 0 {
+			t.Fatalf("expected 0 background upstream requests, got %d", got)
+		}
+		chs, err := st.ListSessionChapters(ctx, sid)
+		if err != nil {
+			t.Fatalf("ListSessionChapters: %v", err)
+		}
+		if len(chs) != 0 {
+			t.Fatalf("expected 0 chapters, got %d (%+v)", len(chs), chs)
+		}
+		attempts, err := st.ListUsage(ctx, sid, 50)
+		if err != nil {
+			t.Fatalf("ListUsage: %v", err)
+		}
+		rollupUsage := 0
+		for _, a := range attempts {
+			if a.Purpose == "rollup" {
+				rollupUsage++
+			}
+		}
+		if rollupUsage != wantRollupUsage {
+			t.Fatalf("expected %d rollup usage_attempts, got %d (%+v)", wantRollupUsage, rollupUsage, attempts)
+		}
+		t.Logf("observed background_requests=%d chapters=%d new_rollup_usage=%d", bgReqs.Load(), len(chs), rollupUsage-wantRollupUsage)
+	}
+
+	t.Run("no_grant", func(t *testing.T) {
+		st, eng, _, sid, bgReqs, cleanup := newEnv(t, "no_grant")
+		defer cleanup()
+		ctx := context.Background()
+		_, _ = st.AppendTurn(ctx, sid, "user", "无授权触发空闲", "")
+		if err := eng.RunTurn(ctx, sid, "", false, func(StreamEvent) {}); err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		time.Sleep(1300 * time.Millisecond)
+		assertZeroBackground(t, st, sid, bgReqs, 0)
+	})
+
+	t.Run("revoked_grant", func(t *testing.T) {
+		st, eng, _, sid, bgReqs, cleanup := newEnv(t, "revoked_grant")
+		defer cleanup()
+		ctx := context.Background()
+		grant := seedAuthorizedIdleRollupGrant(t, st, eng, sid, "grant_revoked", 2, 20000)
+		if err := st.RevokeCatchupGrant(ctx, sid, grant.ID); err != nil {
+			t.Fatalf("RevokeCatchupGrant: %v", err)
+		}
+		_, _ = st.AppendTurn(ctx, sid, "user", "已撤权触发空闲", "")
+		if err := eng.RunTurn(ctx, sid, "", false, func(StreamEvent) {}); err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		time.Sleep(1300 * time.Millisecond)
+		assertZeroBackground(t, st, sid, bgReqs, 0)
+	})
+
+	t.Run("expired_grant", func(t *testing.T) {
+		st, eng, _, sid, bgReqs, cleanup := newEnv(t, "expired_grant")
+		defer cleanup()
+		ctx := context.Background()
+		_, _, scope := eng.CatchupScope(ctx, sid)
+		expired := store.CatchupGrant{
+			ID:          "grant_expired",
+			SessionID:   sid,
+			Scope:       scope,
+			Epoch:       1,
+			ExpiresAt:   time.Now().Add(150 * time.Millisecond).UnixMilli(),
+			Calls:       2,
+			TotalInput:  20000,
+			BatchInput:  8192,
+			BatchOutput: 512,
+		}
+		if err := st.PutCatchupGrant(ctx, expired); err != nil {
+			t.Fatalf("PutCatchupGrant: %v", err)
+		}
+		_, _ = st.AppendTurn(ctx, sid, "user", "过期授权触发空闲", "")
+		if err := eng.RunTurn(ctx, sid, "", false, func(StreamEvent) {}); err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		time.Sleep(1300 * time.Millisecond)
+		assertZeroBackground(t, st, sid, bgReqs, 0)
+	})
+
+	t.Run("scope_mismatch_model", func(t *testing.T) {
+		st, eng, _, sid, bgReqs, cleanup := newEnv(t, "scope_model")
+		defer cleanup()
+		ctx := context.Background()
+		// Insert an active (non-revoked) grant whose scope does not match the
+		// session's current model/budget scope, plus verify switching models.
+		mismatched := store.CatchupGrant{
+			ID:          "grant_other_model_scope",
+			SessionID:   sid,
+			Scope:       "mismatched-model-scope-fingerprint",
+			Epoch:       1,
+			ExpiresAt:   time.Now().Add(10 * time.Minute).UnixMilli(),
+			Calls:       2,
+			TotalInput:  20000,
+			BatchInput:  8192,
+			BatchOutput: 512,
+		}
+		if err := st.PutCatchupGrant(ctx, mismatched); err != nil {
+			t.Fatalf("PutCatchupGrant mismatched: %v", err)
+		}
+		_, _ = st.AppendTurn(ctx, sid, "user", "范围不匹配触发空闲", "")
+		if err := eng.RunTurn(ctx, sid, "", false, func(StreamEvent) {}); err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		time.Sleep(1300 * time.Millisecond)
+		assertZeroBackground(t, st, sid, bgReqs, 0)
+		remCalls, remInput, err := st.CatchupBalance(ctx, mismatched)
+		if err != nil || remCalls != 2 || remInput != 20000 {
+			t.Fatalf("scope mismatch must not consume grant quota: remCalls=%d remInput=%d err=%v", remCalls, remInput, err)
+		}
+	})
+
+	t.Run("scope_mismatch_session", func(t *testing.T) {
+		st, eng, cardID, sid, bgReqs, cleanup := newEnv(t, "scope_sess")
+		defer cleanup()
+		ctx := context.Background()
+		other, err := st.CreateSession(ctx, "sess_other_owner", cardID, "其他会话", "", `{}`)
+		if err != nil {
+			t.Fatalf("CreateSession other: %v", err)
+		}
+		otherGrant := seedAuthorizedIdleRollupGrant(t, st, eng, other.ID, "grant_other_sess", 2, 20000)
+		_, _ = st.AppendTurn(ctx, sid, "user", "无本会话授权触发空闲", "")
+		if err := eng.RunTurn(ctx, sid, "", false, func(StreamEvent) {}); err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		time.Sleep(1300 * time.Millisecond)
+		assertZeroBackground(t, st, sid, bgReqs, 0)
+		remCalls, remInput, err := st.CatchupBalance(ctx, otherGrant)
+		if err != nil || remCalls != 2 || remInput != 20000 {
+			t.Fatalf("other session grant must remain untouched: remCalls=%d remInput=%d err=%v", remCalls, remInput, err)
+		}
+	})
+
+	t.Run("quota_exhausted_calls", func(t *testing.T) {
+		st, eng, _, sid, bgReqs, cleanup := newEnv(t, "exhausted_calls")
+		defer cleanup()
+		ctx := context.Background()
+		_, proto, scope := eng.CatchupScope(ctx, sid)
+		grant := seedAuthorizedIdleRollupGrant(t, st, eng, sid, "grant_calls_1", 1, 20000)
+		// Pre-consume the sole call and settle its usage attempt as success.
+		charge := store.CatchupCharge{
+			GrantID:     grant.ID,
+			SessionID:   sid,
+			Scope:       scope,
+			OperationID: "op_pre",
+			BatchNo:     1,
+			Protocol:    proto,
+			RunID:       "idle_pre",
+			Epoch:       grant.Epoch,
+			Tier:        1,
+			Input:       100,
+			Output:      grant.BatchOutput,
+		}
+		if err := st.ReserveCatchup(ctx, charge); err != nil {
+			t.Fatalf("ReserveCatchup: %v", err)
+		}
+		if err := st.RecordUsage(ctx, sid, store.UsageAttempt{
+			RunID:    charge.RunID,
+			Attempt:  1,
+			Purpose:  "rollup",
+			Protocol: proto,
+			Status:   "success",
+		}); err != nil {
+			t.Fatalf("RecordUsage: %v", err)
+		}
+		_, _ = st.AppendTurn(ctx, sid, "user", "调用次数耗尽触发空闲", "")
+		if err := eng.RunTurn(ctx, sid, "", false, func(StreamEvent) {}); err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		time.Sleep(1300 * time.Millisecond)
+		assertZeroBackground(t, st, sid, bgReqs, 1)
+		remCalls, remInput, err := st.CatchupBalance(ctx, grant)
+		if err != nil || remCalls != 0 || remInput != 19900 {
+			t.Fatalf("exhausted grant must not be charged again: remCalls=%d remInput=%d err=%v", remCalls, remInput, err)
+		}
+	})
+
+	t.Run("quota_exhausted_input", func(t *testing.T) {
+		st, eng, _, sid, bgReqs, cleanup := newEnv(t, "exhausted_input")
+		defer cleanup()
+		ctx := context.Background()
+		_, _, scope := eng.CatchupScope(ctx, sid)
+		grant := store.CatchupGrant{
+			ID:          "grant_tiny_input",
+			SessionID:   sid,
+			Scope:       scope,
+			Epoch:       1,
+			ExpiresAt:   time.Now().Add(10 * time.Minute).UnixMilli(),
+			Calls:       2,
+			TotalInput:  10,
+			BatchInput:  10,
+			BatchOutput: 512,
+		}
+		if err := st.PutCatchupGrant(ctx, grant); err != nil {
+			t.Fatalf("PutCatchupGrant: %v", err)
+		}
+		_, _ = st.AppendTurn(ctx, sid, "user", "输入额度不足触发空闲", "")
+		if err := eng.RunTurn(ctx, sid, "", false, func(StreamEvent) {}); err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		time.Sleep(1300 * time.Millisecond)
+		assertZeroBackground(t, st, sid, bgReqs, 0)
+		remCalls, remInput, err := st.CatchupBalance(ctx, grant)
+		if err != nil || remCalls != 2 || remInput != 10 {
+			t.Fatalf("insufficient input grant must not be charged: remCalls=%d remInput=%d err=%v", remCalls, remInput, err)
+		}
+	})
+
+	t.Run("revoked_while_queued", func(t *testing.T) {
+		sessAStarted := make(chan struct{}, 1)
+		releaseA := make(chan struct{})
+		var sessAReqs atomic.Int32
+		var sessBReqs atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			body := string(raw)
+			w.Header().Set("Content-Type", "text/event-stream")
+			if strings.Contains(body, "剧情归档编辑") {
+				if strings.Contains(body, "会话A专属标记") {
+					sessAReqs.Add(1)
+					select {
+					case sessAStarted <- struct{}{}:
+					default:
+					}
+					select {
+					case <-releaseA:
+					case <-r.Context().Done():
+						return
+					}
+				} else {
+					sessBReqs.Add(1)
+				}
+				payload, _ := json.Marshal(map[string]any{
+					"choices": []map[string]any{{"delta": map[string]any{
+						"content": "<chapter_card><title>排队归档</title><summary>排队测试摘要。</summary><state>港口</state><hooks>无</hooks></chapter_card>",
+					}}},
+				})
+				_, _ = w.Write([]byte("data: " + string(payload) + "\n\ndata: [DONE]\n\n"))
+				return
+			}
+			payload, _ := json.Marshal(map[string]any{
+				"choices": []map[string]any{{"delta": map[string]any{"content": "普通回复。"}}},
+			})
+			_, _ = w.Write([]byte("data: " + string(payload) + "\n\ndata: [DONE]\n\n"))
+		}))
+		defer srv.Close()
+
+		st, err := store.Open(filepath.Join(t.TempDir(), "queued_revoke.db"))
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		defer st.Close()
+		ctx := context.Background()
+		cfg, _ := st.GetSettings(ctx, true)
+		cfg.ProviderType = "openai"
+		cfg.BaseURL = srv.URL
+		cfg.APIKey = "sk-test"
+		cfg.DefaultModel = "test-model"
+		cfg.MagicContextEnabled = true
+		cfg.IdleRollupEnabled = true
+		cfg.HotWindowTurns = 4
+		cfg.RollupChunkTurns = 4
+		cfg.CacheTTLSeconds = 1
+		saveSettingsWithContextWindow(t, st, cfg, 16384)
+
+		cardID := seedFormalTestCard(t, st)
+		sessA, err := st.CreateSession(ctx, "sess_queue_a", cardID, "排队A", "", `{}`)
+		if err != nil {
+			t.Fatalf("CreateSession A: %v", err)
+		}
+		sessB, err := st.CreateSession(ctx, "sess_queue_b", cardID, "排队B", "", `{}`)
+		if err != nil {
+			t.Fatalf("CreateSession B: %v", err)
+		}
+		for i := 0; i < 6; i++ {
+			_, _ = st.AppendTurn(ctx, sessA.ID, "user", "会话A专属标记-问题", "")
+			_, _ = st.AppendTurn(ctx, sessA.ID, "assistant", "会话A专属标记-回答", "")
+			_, _ = st.AppendTurn(ctx, sessB.ID, "user", "会话B专属标记-问题", "")
+			_, _ = st.AppendTurn(ctx, sessB.ID, "assistant", "会话B专属标记-回答", "")
+		}
+
+		eng := newLoopbackTestEngine(st)
+		eng.setIdleRollupConcurrency(1)
+		defer eng.Close()
+		seedAuthorizedIdleRollupGrant(t, st, eng, sessA.ID, "grant_queue_a", 1, 20000)
+		grantB := seedAuthorizedIdleRollupGrant(t, st, eng, sessB.ID, "grant_queue_b", 1, 20000)
+
+		// Wait past CacheTTLSeconds so both sessions are eligible immediately.
+		time.Sleep(1050 * time.Millisecond)
+		eng.scheduleIdleRollup(sessA.ID, 5*time.Millisecond)
+		select {
+		case <-sessAStarted:
+		case <-time.After(4 * time.Second):
+			t.Fatal("timed out waiting for session A to occupy the single background slot")
+		}
+
+		// Queue session B while session A holds the single concurrency slot, then
+		// wait until session B is registered inFlight (blocked on directBgSem).
+		eng.scheduleIdleRollup(sessB.ID, 5*time.Millisecond)
+		waitUntil(t, 2*time.Second, "session B queued in background worker", func() bool {
+			eng.idleRollup.mu.Lock()
+			defer eng.idleRollup.mu.Unlock()
+			_, queued := eng.idleRollup.inFlight[sessB.ID]
+			return queued
+		})
+
+		// Revoke session B's grant while it is queued on directBgSem, then release A.
+		if err := st.RevokeCatchupGrant(ctx, sessB.ID, grantB.ID); err != nil {
+			t.Fatalf("RevokeCatchupGrant B: %v", err)
+		}
+		close(releaseA)
+
+		waitUntil(t, 4*time.Second, "session A commit and session B exit", func() bool {
+			chsA, _ := st.ListSessionChapters(ctx, sessA.ID)
+			eng.idleRollup.mu.Lock()
+			_, bRunning := eng.idleRollup.inFlight[sessB.ID]
+			eng.idleRollup.mu.Unlock()
+			return len(chsA) == 1 && !bRunning
+		})
+
+		if sessAReqs.Load() != 1 {
+			t.Fatalf("expected 1 background request for session A, got %d", sessAReqs.Load())
+		}
+		assertZeroBackground(t, st, sessB.ID, &sessBReqs, 0)
+	})
+}
+
 func TestMagicContextIdleRollupGlobalDirectConcurrencyCap(t *testing.T) {
 	const (
 		maxConcurrency = 2
@@ -816,25 +1350,25 @@ func TestMagicContextIdleRollupGlobalDirectConcurrencyCap(t *testing.T) {
 	cfg.HotWindowTurns = 4
 	cfg.RollupChunkTurns = 4
 	cfg.CacheTTLSeconds = 1
-	if _, err := st.SaveSettings(ctx, cfg); err != nil {
-		t.Fatalf("SaveSettings: %v", err)
-	}
+	saveSettingsWithContextWindow(t, st, cfg, 16384)
 
 	eng := newLoopbackTestEngine(st)
 	eng.setIdleRollupConcurrency(maxConcurrency)
 	defer eng.Close()
 
+	cardID := seedFormalTestCard(t, st)
 	sessionIDs := make([]string, numSessions)
 	for i := 0; i < numSessions; i++ {
 		sid := "sess_conc_" + string(rune('a'+i))
 		sessionIDs[i] = sid
-		if _, err := st.CreateSession(ctx, sid, store.ScratchCardID, "并发会话", "", `{}`); err != nil {
+		if _, err := st.CreateSession(ctx, sid, cardID, "并发会话", "", `{}`); err != nil {
 			t.Fatalf("CreateSession %s: %v", sid, err)
 		}
 		for j := 0; j < 5; j++ {
 			_, _ = st.AppendTurn(ctx, sid, "user", "旧问题", "")
 			_, _ = st.AppendTurn(ctx, sid, "assistant", "旧回答", "")
 		}
+		seedAuthorizedIdleRollupGrant(t, st, eng, sid, "grant_"+sid, 1, 20000)
 	}
 
 	// Wait past CacheTTLSeconds so all sessions are simultaneously eligible,
@@ -910,9 +1444,10 @@ func BenchmarkMagicContextIdleResumeTTFT(b *testing.B) {
 		cfg.HotWindowTurns = 4
 		cfg.RollupChunkTurns = 4
 		cfg.CacheTTLSeconds = 1
-		_, _ = st.SaveSettings(ctx, cfg)
+		saveSettingsWithContextWindow(b, st, cfg, 16384)
 
-		sess, err := st.CreateSession(ctx, "sess_bench", store.ScratchCardID, "基准测试", "", `{}`)
+		cardID := seedFormalTestCard(b, st)
+		sess, err := st.CreateSession(ctx, "sess_bench", cardID, "基准测试", "", `{}`)
 		if err != nil {
 			st.Close()
 			b.Fatalf("CreateSession: %v", err)
@@ -923,6 +1458,7 @@ func BenchmarkMagicContextIdleResumeTTFT(b *testing.B) {
 		}
 		_, _ = st.AppendTurn(ctx, sess.ID, "user", "刚说完的新问题", "")
 		eng := newLoopbackTestEngine(st)
+		seedAuthorizedIdleRollupGrant(b, st, eng, sess.ID, "grant_bench", 2, 20000)
 		if err := eng.RunTurnWithThinking(ctx, sess.ID, "", false, nil, func(StreamEvent) {}); err != nil {
 			eng.Close()
 			st.Close()

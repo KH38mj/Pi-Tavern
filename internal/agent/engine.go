@@ -473,6 +473,22 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			return store.ErrCatchupDenied
 		}
 	}
+	// When background idle rollup is OFF (default), preserve main's deferred
+	// synchronous rollup on the next interactive turn after CacheTTLSeconds.
+	if recovery == nil && !regenerate && strictView == nil && cfg.MagicContextEnabled && !cfg.IdleRollupEnabled && cfg.CacheTTLSeconds > 0 {
+		if lastAssistant := lastAssistantTurnTime(turns); lastAssistant > 0 && time.Now().UnixMilli()-lastAssistant >= int64(cfg.CacheTTLSeconds)*1000 {
+			limitTurns := len(turns)
+			if limitTurns > 0 && turns[limitTurns-1].Role == "user" {
+				limitTurns--
+			}
+			if rolled, rErr := e.rollupSessionChapterLimited(ctx, sessionID, false, limitTurns, false); rErr == nil && rolled != nil {
+				emit(StreamEvent{Type: "chapter_rollup", Chapter: rolled})
+				if refreshed, lErr := e.store.ListTurns(ctx, sessionID); lErr == nil {
+					turns = refreshed
+				}
+			}
+		}
+	}
 	promptTurns := turns
 	regenTurnID := int64(0)
 	if regenerate && len(promptTurns) > 1 && promptTurns[len(promptTurns)-1].Role == "assistant" {

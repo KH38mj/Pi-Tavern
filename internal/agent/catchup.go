@@ -40,7 +40,8 @@ func (e *Engine) CatchupScope(ctx context.Context, sid string) (store.AppSetting
 	}
 	proto := "chat"
 	if e.UsePiRPC(cfg) {
-		if !e.PiClient().SupportsSingleBatch() {
+		sb, ok := e.piClient.(interface{ SupportsSingleBatch() bool })
+		if !ok || !sb.SupportsSingleBatch() {
 			return cfg, "", ""
 		}
 		proto = "pi"

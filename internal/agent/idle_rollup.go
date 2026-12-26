@@ -186,20 +186,11 @@ func (s *idleRollupScheduler) runBackground(e *Engine, sessionID string, runID u
 		return
 	}
 
-	// Pre-trigger quota check: if the session has an active rollup/catchup grant
-	// for its current scope, never trigger or occupy a worker slot when quota is
-	// exhausted, expired, or pending.
-	if _, _, scope := e.CatchupScope(bgCtx, sessionID); scope != "" {
-		grant, hasGrant, gErr := e.store.ActiveCatchupGrant(bgCtx, sessionID, scope)
-		if gErr != nil {
-			return
-		}
-		if hasGrant {
-			remCalls, remInput, bErr := e.store.CatchupBalance(bgCtx, grant)
-			if bErr != nil || remCalls <= 0 || remInput <= 0 {
-				return
-			}
-		}
+	// Pre-trigger fail-closed authorization check: background idle rollup must
+	// never occupy a worker slot or dispatch unless the session has a valid,
+	// active grant for its current model/budget scope with remaining quota.
+	if _, _, _, _, _, gErr := e.checkBackgroundRollupGrant(bgCtx, sessionID); gErr != nil {
+		return
 	}
 
 	usePi := e.UsePiRPC(cfg)
@@ -247,10 +238,14 @@ func (s *idleRollupScheduler) runBackground(e *Engine, sessionID string, runID u
 		}
 	}
 
-	// Re-check opt-in setting after waiting for a concurrency slot in case the
-	// user toggled background idle rollup OFF while queued.
+	// Re-check opt-in setting and authorization after waiting for a concurrency
+	// slot in case the user toggled background idle rollup OFF or revoked /
+	// expired / changed scope of the grant while queued.
 	cfg, err = e.store.GetSettings(bgCtx, true)
 	if err != nil || !cfg.MagicContextEnabled || !cfg.IdleRollupEnabled || cfg.CacheTTLSeconds <= 0 {
+		return
+	}
+	if _, _, _, _, _, gErr := e.checkBackgroundRollupGrant(bgCtx, sessionID); gErr != nil {
 		return
 	}
 
@@ -288,7 +283,7 @@ func (s *idleRollupScheduler) runBackground(e *Engine, sessionID string, runID u
 		return
 	}
 
-	_, err = e.rollupSessionChapterLimited(bgCtx, sessionID, false, limitTurns)
+	_, err = e.rollupSessionChapterLimited(bgCtx, sessionID, false, limitTurns, true)
 	if err == nil || errors.Is(err, store.ErrChapterRollupConflict) || errors.Is(err, store.ErrCatchupDenied) || errors.Is(err, contextbudget.ErrLocal) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return
 	}
