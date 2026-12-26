@@ -232,11 +232,9 @@ func approvalPathDigest(path string) string {
 		return "missing"
 	}
 	if !info.IsDir() {
-		raw, err := os.ReadFile(path)
-		if err != nil {
+		if err := streamFileToHash(h, path); err != nil {
 			return "unreadable"
 		}
-		h.Write(raw)
 		return hex.EncodeToString(h.Sum(nil))
 	}
 	var files []string
@@ -254,11 +252,8 @@ func approvalPathDigest(path string) string {
 		rel, _ := filepath.Rel(path, f)
 		h.Write([]byte(rel))
 		h.Write([]byte{0})
-		raw, err := os.ReadFile(f)
-		if err != nil {
+		if err := streamFileToHash(h, f); err != nil {
 			h.Write([]byte("unreadable"))
-		} else {
-			h.Write(raw)
 		}
 		h.Write([]byte{0})
 	}

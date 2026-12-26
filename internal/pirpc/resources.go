@@ -2,7 +2,7 @@ package pirpc
 
 import (
 	"bufio"
-	"encoding/json"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -61,27 +61,41 @@ func loadRuntimeResources(agentDir string) (RuntimeResources, error) {
 	return res, err
 }
 
+// loadRuntimeResourcesForScope always reads runtime-resources.json (and
+// mcp.json when referenced) directly from disk and verifies content via SHA-256
+// so runtime identity and authorization checks never rely on writer-controlled
+// file metadata.
 func loadRuntimeResourcesForScope(agentDir string, scope ResourceScope, now time.Time) (RuntimeResources, time.Time, error) {
-	var manifest RuntimeResources
-	var earliestExpiry time.Time
 	if strings.TrimSpace(agentDir) == "" {
-		return manifest, earliestExpiry, nil
-	}
-	raw, err := os.ReadFile(filepath.Join(agentDir, runtimeResourcesFile))
-	if errors.Is(err, os.ErrNotExist) {
-		return manifest, earliestExpiry, nil
-	}
-	if err != nil {
-		return RuntimeResources{}, earliestExpiry, fmt.Errorf("runtime resources manifest unreadable: %w", err)
-	}
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&manifest); err != nil {
-		return RuntimeResources{}, earliestExpiry, fmt.Errorf("runtime resources manifest invalid: %w", err)
+		return RuntimeResources{}, time.Time{}, nil
 	}
 	root, err := filepath.Abs(agentDir)
 	if err != nil {
-		return RuntimeResources{}, earliestExpiry, err
+		return RuntimeResources{}, time.Time{}, err
+	}
+	raw, manifestSHA, err := readAndHashFile(filepath.Join(root, runtimeResourcesFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return RuntimeResources{}, time.Time{}, nil
+	}
+	if err != nil {
+		return RuntimeResources{}, time.Time{}, fmt.Errorf("runtime resources manifest unreadable: %w", err)
+	}
+	return resolveRuntimeResourcesFromBytes(root, raw, manifestSHA, nil, [sha256.Size]byte{}, false, scope, now)
+}
+
+func resolveRuntimeResourcesFromBytes(
+	root string,
+	rawManifest []byte,
+	manifestSHA [sha256.Size]byte,
+	preReadMCP []byte,
+	preReadMCPSHA [sha256.Size]byte,
+	hasPreReadMCP bool,
+	scope ResourceScope,
+	now time.Time,
+) (RuntimeResources, time.Time, error) {
+	manifest, err := decodeRuntimeResourcesManifest(rawManifest, manifestSHA)
+	if err != nil {
+		return RuntimeResources{}, time.Time{}, err
 	}
 
 	resolve := func(label, rel string, wantDirAllowed bool) (string, error) {
@@ -91,32 +105,34 @@ func loadRuntimeResourcesForScope(agentDir string, scope ResourceScope, now time
 		}
 		return abs, nil
 	}
+	expectedMCP := filepath.Join(root, "mcp.json")
 	validateMCP := func(rel string) (string, error) {
 		q, err := resolve("mcp config", rel, false)
 		if err != nil {
 			return "", err
 		}
-		rawMCP, err := os.ReadFile(q)
-		if err != nil {
-			return "", fmt.Errorf("mcp config unreadable: %w", err)
+		var rawMCP []byte
+		var mcpSHA [sha256.Size]byte
+		if hasPreReadMCP && filepath.Clean(q) == expectedMCP {
+			rawMCP = preReadMCP
+			mcpSHA = preReadMCPSHA
+		} else {
+			rawMCP, mcpSHA, err = readAndHashFile(q)
+			if err != nil {
+				return "", fmt.Errorf("mcp config unreadable: %w", err)
+			}
 		}
-		if len(rawMCP) > 1<<20 {
-			return "", errors.New("mcp config exceeds 1 MiB")
+		if err := validateMCPConfigBytes(rawMCP, mcpSHA); err != nil {
+			return "", err
 		}
-		var doc map[string]any
-		if err := json.Unmarshal(rawMCP, &doc); err != nil {
-			return "", fmt.Errorf("mcp config invalid JSON: %w", err)
-		}
-		if _, ok := doc["mcpServers"].(map[string]any); !ok {
-			return "", errors.New("mcp config must contain an mcpServers object")
-		}
-		if filepath.Clean(q) != filepath.Join(root, "mcp.json") {
+		if filepath.Clean(q) != expectedMCP {
 			return "", errors.New("mcpConfig must be mcp.json in the agent dir")
 		}
 		return q, nil
 	}
 
 	var effective RuntimeResources
+	var earliestExpiry time.Time
 	seenExt := make(map[string]bool)
 	seenSkill := make(map[string]bool)
 	seenPrompt := make(map[string]bool)
