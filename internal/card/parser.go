@@ -44,25 +44,26 @@ const (
 
 // CardSummary holds fast-indexed metadata and capability flags for shelf display & routing.
 type CardSummary struct {
-	ID              string   `json:"id"`
-	FilePath        string   `json:"filePath"`
-	FileSize        int64    `json:"fileSize"`
-	ModTimeUnixNano int64    `json:"modTimeUnixNano"`
-	Kind            FileKind `json:"kind"`
-	Spec            string   `json:"spec"`
-	Name            string   `json:"name"`
-	Creator         string   `json:"creator,omitempty"`
-	Version         string   `json:"version,omitempty"`
-	Tags            []string `json:"tags,omitempty"`
-	ExternalWorld   string   `json:"externalWorld,omitempty"`
-	GreetingCount   int      `json:"greetingCount"`
-	LoreEntryCount  int      `json:"loreEntryCount"`
-	RegexCount      int      `json:"regexCount"`
-	HasWorldbook    bool     `json:"hasWorldbook"`
-	HasEJS          bool     `json:"hasEjs"`
-	HasMVU          bool     `json:"hasMvu"`
-	HasRegexHTML    bool     `json:"hasRegexHtml"`
-	HasTavernHelper bool     `json:"hasTavernHelper"`
+	ID              string                   `json:"id"`
+	FilePath        string                   `json:"filePath"`
+	FileSize        int64                    `json:"fileSize"`
+	ModTimeUnixNano int64                    `json:"modTimeUnixNano"`
+	Kind            FileKind                 `json:"kind"`
+	Spec            string                   `json:"spec"`
+	Name            string                   `json:"name"`
+	Creator         string                   `json:"creator,omitempty"`
+	Version         string                   `json:"version,omitempty"`
+	Tags            []string                 `json:"tags,omitempty"`
+	ExternalWorld   string                   `json:"externalWorld,omitempty"`
+	GreetingCount   int                      `json:"greetingCount"`
+	LoreEntryCount  int                      `json:"loreEntryCount"`
+	RegexCount      int                      `json:"regexCount"`
+	HasWorldbook    bool                     `json:"hasWorldbook"`
+	HasEJS          bool                     `json:"hasEjs"`
+	HasMVU          bool                     `json:"hasMvu"`
+	HasRegexHTML    bool                     `json:"hasRegexHtml"`
+	HasTavernHelper bool                     `json:"hasTavernHelper"`
+	Compatibility   *CardCompatibilityReport `json:"compatibility,omitempty"`
 }
 
 // RegexRule represents a card-embedded SillyTavern regex_script item (1:1 with extensions/regex/engine.js).
@@ -153,24 +154,25 @@ type LoreEntrySummary struct {
 
 // ParsedCard contains both fast summary metadata and full normalized CCv1/V2/V3 payload.
 type ParsedCard struct {
-	Summary          CardSummary        `json:"summary"`
-	Description      string             `json:"description"`
-	Personality      string             `json:"personality"`
-	Scenario         string             `json:"scenario"`
-	CreatorNotes     string             `json:"creatorNotes,omitempty"`
-	FirstMessage     string             `json:"firstMessage"`
-	AltGreetings     []string           `json:"altGreetings,omitempty"`
-	MesExample       string             `json:"mesExample,omitempty"`
-	SystemPrompt     string             `json:"systemPrompt,omitempty"`
-	PostHistoryInstr string             `json:"postHistoryInstructions,omitempty"`
-	DepthPrompt      *DepthPrompt       `json:"depthPrompt,omitempty"`
-	RegexScripts     []RegexRule        `json:"regexScripts,omitempty"`
-	LoreEntries      []LoreEntrySummary `json:"loreEntries,omitempty"`
-	TavernScripts    []TavernScript     `json:"tavernScripts,omitempty"`
-	TavernScriptVars map[string]any     `json:"tavernScriptVars,omitempty"`
-	ExtraWorlds      []string           `json:"extraWorlds,omitempty"`
-	CharxEntries     []CharxEntry       `json:"charxEntries,omitempty"`
-	RawJSON          json.RawMessage    `json:"rawJson,omitempty"`
+	Summary          CardSummary              `json:"summary"`
+	Description      string                   `json:"description"`
+	Personality      string                   `json:"personality"`
+	Scenario         string                   `json:"scenario"`
+	CreatorNotes     string                   `json:"creatorNotes,omitempty"`
+	FirstMessage     string                   `json:"firstMessage"`
+	AltGreetings     []string                 `json:"altGreetings,omitempty"`
+	MesExample       string                   `json:"mesExample,omitempty"`
+	SystemPrompt     string                   `json:"systemPrompt,omitempty"`
+	PostHistoryInstr string                   `json:"postHistoryInstructions,omitempty"`
+	DepthPrompt      *DepthPrompt             `json:"depthPrompt,omitempty"`
+	RegexScripts     []RegexRule              `json:"regexScripts,omitempty"`
+	LoreEntries      []LoreEntrySummary       `json:"loreEntries,omitempty"`
+	TavernScripts    []TavernScript           `json:"tavernScripts,omitempty"`
+	TavernScriptVars map[string]any           `json:"tavernScriptVars,omitempty"`
+	ExtraWorlds      []string                 `json:"extraWorlds,omitempty"`
+	CharxEntries     []CharxEntry             `json:"charxEntries,omitempty"`
+	Compatibility    *CardCompatibilityReport `json:"compatibility,omitempty"`
+	RawJSON          json.RawMessage          `json:"rawJson,omitempty"`
 }
 
 // ParseFile parses a .png (tEXt/zTXt/iTXt chara/ccv3), .json, or .charx file.
@@ -181,7 +183,7 @@ func ParseFile(path string) (*ParsedCard, error) {
 	}
 	ext := strings.ToLower(filepath.Ext(path))
 	var rawJSON []byte
-	var charxEntries []CharxEntry
+	var charx *charxInspection
 
 	switch ext {
 	case ".png":
@@ -203,22 +205,16 @@ func ParseFile(path string) (*ParsedCard, error) {
 			return nil, err
 		}
 	case ".charx":
-		rawJSON, charxEntries, err = extractCharxJSONAndEntries(path)
+		charx, err = inspectCharxArchive(path, false)
 		if err != nil {
 			return nil, err
 		}
+		rawJSON = charx.CardJSON
 	default:
 		return nil, fmt.Errorf("unsupported file extension: %s", ext)
 	}
 
-	pc, err := ParseCardBytes(rawJSON, path, info.Size(), info.ModTime().UnixNano())
-	if err != nil {
-		return nil, err
-	}
-	if len(charxEntries) > 0 {
-		pc.CharxEntries = charxEntries
-	}
-	return pc, nil
+	return parseCardBytesWithCharx(rawJSON, path, info.Size(), info.ModTime().UnixNano(), charx)
 }
 
 // ExtractPNGCardJSON reads only PNG metadata chunks (skipping IDAT pixel decompression!)
@@ -389,6 +385,10 @@ func decodePNGTextChunk(chunkType string, data []byte) (string, []byte, error) {
 
 // ParseCardBytes normalizes V1 legacy, CCv2, CCv3, standalone worldbooks, and presets.
 func ParseCardBytes(rawJSON []byte, filePath string, fileSize int64, mtimeNs int64) (*ParsedCard, error) {
+	return parseCardBytesWithCharx(rawJSON, filePath, fileSize, mtimeNs, nil)
+}
+
+func parseCardBytesWithCharx(rawJSON []byte, filePath string, fileSize int64, mtimeNs int64, charx *charxInspection) (*ParsedCard, error) {
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(rawJSON, &top); err != nil {
 		return nil, err
@@ -508,8 +508,8 @@ func ParseCardBytes(rawJSON []byte, filePath string, fileSize int64, mtimeNs int
 	}
 
 	// Inspect extensions (regex_scripts, external world, depth_prompt, both new & legacy TavernHelper keys)
+	var extMap map[string]json.RawMessage
 	if rawExt, ok := dataMap["extensions"]; ok && len(rawExt) > 2 {
-		var extMap map[string]json.RawMessage
 		if json.Unmarshal(rawExt, &extMap) == nil {
 			_ = json.Unmarshal(extMap["world"], &sum.ExternalWorld)
 			_ = json.Unmarshal(extMap["extra_worlds"], &pc.ExtraWorlds)
@@ -596,6 +596,11 @@ func ParseCardBytes(rawJSON []byte, filePath string, fileSize int64, mtimeNs int
 			}
 		}
 	}
+	if charx != nil {
+		pc.CharxEntries = charx.Entries
+	}
+	pc.Compatibility = buildCardCompatibilityReport(&pc, filePath, extMap, charx)
+	pc.Summary.Compatibility = pc.Compatibility
 	pc.RawJSON = rawJSON
 	return &pc, nil
 }
