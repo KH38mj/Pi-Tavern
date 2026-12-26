@@ -1,6 +1,4 @@
 #sceneIntro { display: none; }
-/* The renderer retains the actual quotation marks from the manuscript. */
-:is([data-theme="crimson"], [data-theme="sky"]) #messageList q { quotes: none; }
 #centerPane:has(#messageList:empty) :is(#scenePrev,#sceneNext,#scenePosition,#sceneLast) { display: none; }
 
 #sceneNav {
