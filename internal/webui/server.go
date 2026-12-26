@@ -28,6 +28,7 @@ import (
 	"github.com/pi-tavern/pi-tavern/internal/pirpc"
 	"github.com/pi-tavern/pi-tavern/internal/store"
 	"github.com/pi-tavern/pi-tavern/internal/thinking"
+	"github.com/pi-tavern/pi-tavern/internal/world"
 )
 
 //go:embed static/*
@@ -321,6 +322,15 @@ func sanitizeProbeError(err error, secrets ...string) string {
 // NewHandler preserves backward compatibility for tests/callers with default options.
 func NewHandler(st *store.Store) http.Handler {
 	return NewHandlerWithOptions(st, Options{DataDir: "./data"})
+}
+
+func projectSessionVarsForView(ctx context.Context, st *store.Store, sess *store.Session) *store.Session {
+	if sess == nil {
+		return nil
+	}
+	view := *sess
+	view.VarsJSON = st.ProjectSessionVars(ctx, sess.ID, sess.VarsJSON)
+	return &view
 }
 
 // NewHandlerWithOptions wires embedded static UI + JSON API endpoints + native OS dialogs & drag-drop import.
@@ -1443,8 +1453,14 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 				if parsed, err := card.ParseFile(cardPath); err == nil {
 					if initMap, ok := lorevm.BuildInitialSessionVars(parsed); ok {
 						if b, err := json.Marshal(initMap); err == nil {
-							sess.VarsJSON = string(b)
-							_ = st.UpdateSessionVars(r.Context(), sess.ID, sess.VarsJSON)
+							if spec, specErr := st.SessionWorldSpec(r.Context(), sess.ID); specErr == nil {
+								initJSON := string(b)
+								if spec != nil {
+									initJSON = world.StripOwnedPathsJSON(spec, initJSON)
+								}
+								sess.VarsJSON = initJSON
+								_ = st.UpdateSessionVars(r.Context(), sess.ID, sess.VarsJSON)
+							}
 						}
 					}
 				}
@@ -1460,7 +1476,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		cfg, _ := st.GetSettings(r.Context(), false)
 		effName, effDesc, effAvatar, effPersona := st.ResolveEffectivePersona(r.Context(), sess, cfg)
 		writeJSON(w, http.StatusOK, map[string]any{
-			"session":            sess,
+			"session":            projectSessionVarsForView(r.Context(), st, sess),
 			"turns":              turns,
 			"chapters":           chapters,
 			"externalWorldbooks": activeWBs,
@@ -1627,6 +1643,10 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			beforeJSON = cur.VarsJSON
 		}
 		if err := st.UpdateSessionVars(r.Context(), req.SessionID, req.VarsJSON); err != nil {
+			if errors.Is(err, world.ErrWorldOwnedPath) {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
+				return
+			}
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
@@ -1942,7 +1962,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			writeStateMutationError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"turn": turn, "session": sess})
+		writeJSON(w, http.StatusOK, map[string]any{"turn": turn, "session": projectSessionVarsForView(r.Context(), st, sess)})
 	})
 
 	mux.HandleFunc("POST /api/sessions/fork", func(w http.ResponseWriter, r *http.Request) {
@@ -1960,7 +1980,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			return
 		}
 		turns, _ := st.ListTurns(r.Context(), forked.ID)
-		writeJSON(w, http.StatusOK, map[string]any{"session": forked, "turns": turns})
+		writeJSON(w, http.StatusOK, map[string]any{"session": projectSessionVarsForView(r.Context(), st, forked), "turns": turns})
 	})
 
 	// SillyTavern Preset (.json) management

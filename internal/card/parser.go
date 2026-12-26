@@ -12,6 +12,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/pi-tavern/pi-tavern/internal/world"
 )
 
 var pngMagic = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
@@ -64,6 +66,7 @@ type CardSummary struct {
 	HasRegexHTML    bool                     `json:"hasRegexHtml"`
 	HasTavernHelper bool                     `json:"hasTavernHelper"`
 	Compatibility   *CardCompatibilityReport `json:"compatibility,omitempty"`
+	WorldSpec       *world.Spec              `json:"worldSpec,omitempty"`
 }
 
 // RegexRule represents a card-embedded SillyTavern regex_script item (1:1 with extensions/regex/engine.js).
@@ -110,46 +113,47 @@ type DepthPrompt struct {
 
 // LoreEntrySummary represents a normalized worldbook entry with full SillyTavern world-info.js fields.
 type LoreEntrySummary struct {
-	UID                       any      `json:"uid,omitempty"`
-	World                     string   `json:"world,omitempty"`
-	Comment                   string   `json:"comment"`
-	Keys                      []string `json:"keys,omitempty"`
-	SecondaryKeys             []string `json:"secondaryKeys,omitempty"`
-	Selective                 bool     `json:"selective,omitempty"`
-	SelectiveLogic            int      `json:"selectiveLogic,omitempty"`
-	Constant                  bool     `json:"constant"`
-	Enabled                   bool     `json:"enabled"`
-	Order                     int      `json:"order,omitempty"`
-	Position                  int      `json:"position,omitempty"`
-	Depth                     int      `json:"depth,omitempty"`
-	Role                      int      `json:"role,omitempty"`
-	Probability               int      `json:"probability,omitempty"`
-	UseProbability            bool     `json:"useProbability,omitempty"`
-	ExcludeRecursion          bool     `json:"excludeRecursion,omitempty"`
-	PreventRecursion          bool     `json:"preventRecursion,omitempty"`
-	DelayUntilRecursion       int      `json:"delayUntilRecursion,omitempty"`
-	ScanDepth                 *int     `json:"scanDepth,omitempty"`
-	CaseSensitive             *bool    `json:"caseSensitive,omitempty"`
-	MatchWholeWords           *bool    `json:"matchWholeWords,omitempty"`
-	Sticky                    int      `json:"sticky,omitempty"`
-	Cooldown                  int      `json:"cooldown,omitempty"`
-	Delay                     int      `json:"delay,omitempty"`
-	Group                     string   `json:"group,omitempty"`
-	GroupOverride             bool     `json:"groupOverride,omitempty"`
-	GroupWeight               int      `json:"groupWeight,omitempty"`
-	UseGroupScoring           *bool    `json:"useGroupScoring,omitempty"`
-	IgnoreBudget              bool     `json:"ignoreBudget,omitempty"`
-	OutletName                string   `json:"outletName,omitempty"`
-	Triggers                  []string `json:"triggers,omitempty"`
-	MatchPersonaDescription   bool     `json:"matchPersonaDescription,omitempty"`
-	MatchCharacterDescription bool     `json:"matchCharacterDescription,omitempty"`
-	MatchCharacterPersonality bool     `json:"matchCharacterPersonality,omitempty"`
-	MatchCharacterDepthPrompt bool     `json:"matchCharacterDepthPrompt,omitempty"`
-	MatchScenario             bool     `json:"matchScenario,omitempty"`
-	MatchCreatorNotes         bool     `json:"matchCreatorNotes,omitempty"`
-	CharLength                int      `json:"charLength"`
-	Preview                   string   `json:"preview,omitempty"`
-	Content                   string   `json:"content,omitempty"`
+	UID                       any             `json:"uid,omitempty"`
+	World                     string          `json:"world,omitempty"`
+	Comment                   string          `json:"comment"`
+	Keys                      []string        `json:"keys,omitempty"`
+	SecondaryKeys             []string        `json:"secondaryKeys,omitempty"`
+	Selective                 bool            `json:"selective,omitempty"`
+	SelectiveLogic            int             `json:"selectiveLogic,omitempty"`
+	Constant                  bool            `json:"constant"`
+	Enabled                   bool            `json:"enabled"`
+	Order                     int             `json:"order,omitempty"`
+	Position                  int             `json:"position,omitempty"`
+	Depth                     int             `json:"depth,omitempty"`
+	Role                      int             `json:"role,omitempty"`
+	Probability               int             `json:"probability,omitempty"`
+	UseProbability            bool            `json:"useProbability,omitempty"`
+	ExcludeRecursion          bool            `json:"excludeRecursion,omitempty"`
+	PreventRecursion          bool            `json:"preventRecursion,omitempty"`
+	DelayUntilRecursion       int             `json:"delayUntilRecursion,omitempty"`
+	ScanDepth                 *int            `json:"scanDepth,omitempty"`
+	CaseSensitive             *bool           `json:"caseSensitive,omitempty"`
+	MatchWholeWords           *bool           `json:"matchWholeWords,omitempty"`
+	Sticky                    int             `json:"sticky,omitempty"`
+	Cooldown                  int             `json:"cooldown,omitempty"`
+	Delay                     int             `json:"delay,omitempty"`
+	Group                     string          `json:"group,omitempty"`
+	GroupOverride             bool            `json:"groupOverride,omitempty"`
+	GroupWeight               int             `json:"groupWeight,omitempty"`
+	UseGroupScoring           *bool           `json:"useGroupScoring,omitempty"`
+	IgnoreBudget              bool            `json:"ignoreBudget,omitempty"`
+	OutletName                string          `json:"outletName,omitempty"`
+	Triggers                  []string        `json:"triggers,omitempty"`
+	MatchPersonaDescription   bool            `json:"matchPersonaDescription,omitempty"`
+	MatchCharacterDescription bool            `json:"matchCharacterDescription,omitempty"`
+	MatchCharacterPersonality bool            `json:"matchCharacterPersonality,omitempty"`
+	MatchCharacterDepthPrompt bool            `json:"matchCharacterDepthPrompt,omitempty"`
+	MatchScenario             bool            `json:"matchScenario,omitempty"`
+	MatchCreatorNotes         bool            `json:"matchCreatorNotes,omitempty"`
+	CharLength                int             `json:"charLength"`
+	Preview                   string          `json:"preview,omitempty"`
+	Content                   string          `json:"content,omitempty"`
+	Audience                  *world.Audience `json:"audience,omitempty"`
 }
 
 // ParsedCard contains both fast summary metadata and full normalized CCv1/V2/V3 payload.
@@ -173,6 +177,7 @@ type ParsedCard struct {
 	CharxEntries     []CharxEntry             `json:"charxEntries,omitempty"`
 	Compatibility    *CardCompatibilityReport `json:"compatibility,omitempty"`
 	RawJSON          json.RawMessage          `json:"rawJson,omitempty"`
+	WorldSpec        *world.Spec              `json:"worldSpec,omitempty"`
 }
 
 // ParseFile parses a .png (tEXt/zTXt/iTXt chara/ccv3), .json, or .charx file.
@@ -564,6 +569,14 @@ func parseCardBytesWithCharx(rawJSON []byte, filePath string, fileSize int64, mt
 					pc.TavernScriptVars = v
 				}
 			}
+			if rawWorld, ok := extMap["pi_tavern_world"]; ok && len(bytes.TrimSpace(rawWorld)) > 0 {
+				spec, err := world.ParseSpecJSON(rawWorld)
+				if err != nil {
+					return nil, fmt.Errorf("invalid extensions.pi_tavern_world: %w", err)
+				}
+				pc.WorldSpec = spec
+				sum.WorldSpec = spec
+			}
 		}
 	}
 
@@ -852,79 +865,81 @@ func inspectWorldbook(rawBook json.RawMessage, sum *CardSummary, fallbackWorld s
 			break
 		}
 		var item struct {
-			UID                       any      `json:"uid"`
-			ID                        any      `json:"id"`
-			Comment                   string   `json:"comment"`
-			Name                      string   `json:"name"`
-			Keys                      []string `json:"keys"`
-			Key                       []string `json:"key"`
-			SecondaryKeys             []string `json:"secondary_keys"`
-			KeySecondary              []string `json:"keysecondary"`
-			Selective                 *bool    `json:"selective"`
-			SelectiveLogic            *int     `json:"selectiveLogic"`
-			Constant                  bool     `json:"constant"`
-			Enabled                   *bool    `json:"enabled"`
-			Disable                   bool     `json:"disable"`
-			Order                     *int     `json:"order"`
-			InsertionOrder            *int     `json:"insertion_order"`
-			Position                  any      `json:"position"`
-			Depth                     *int     `json:"depth"`
-			Role                      *int     `json:"role"`
-			Probability               *int     `json:"probability"`
-			UseProbability            *bool    `json:"useProbability"`
-			ExcludeRecursion          *bool    `json:"excludeRecursion"`
-			PreventRecursion          *bool    `json:"preventRecursion"`
-			DelayUntilRecursion       any      `json:"delayUntilRecursion"`
-			ScanDepth                 *int     `json:"scanDepth"`
-			CaseSensitive             *bool    `json:"caseSensitive"`
-			CaseSensitiveSnake        *bool    `json:"case_sensitive"`
-			MatchWholeWords           *bool    `json:"matchWholeWords"`
-			Sticky                    *int     `json:"sticky"`
-			Cooldown                  *int     `json:"cooldown"`
-			Delay                     *int     `json:"delay"`
-			Group                     string   `json:"group"`
-			GroupOverride             *bool    `json:"groupOverride"`
-			GroupWeight               *int     `json:"groupWeight"`
-			UseGroupScoring           *bool    `json:"useGroupScoring"`
-			IgnoreBudget              *bool    `json:"ignoreBudget"`
-			OutletName                string   `json:"outletName"`
-			Triggers                  []string `json:"triggers"`
-			MatchPersonaDescription   bool     `json:"matchPersonaDescription"`
-			MatchCharacterDescription bool     `json:"matchCharacterDescription"`
-			MatchCharacterPersonality bool     `json:"matchCharacterPersonality"`
-			MatchCharacterDepthPrompt bool     `json:"matchCharacterDepthPrompt"`
-			MatchScenario             bool     `json:"matchScenario"`
-			MatchCreatorNotes         bool     `json:"matchCreatorNotes"`
-			Content                   string   `json:"content"`
+			UID                       any             `json:"uid"`
+			ID                        any             `json:"id"`
+			Comment                   string          `json:"comment"`
+			Name                      string          `json:"name"`
+			Keys                      []string        `json:"keys"`
+			Key                       []string        `json:"key"`
+			SecondaryKeys             []string        `json:"secondary_keys"`
+			KeySecondary              []string        `json:"keysecondary"`
+			Selective                 *bool           `json:"selective"`
+			SelectiveLogic            *int            `json:"selectiveLogic"`
+			Constant                  bool            `json:"constant"`
+			Enabled                   *bool           `json:"enabled"`
+			Disable                   bool            `json:"disable"`
+			Order                     *int            `json:"order"`
+			InsertionOrder            *int            `json:"insertion_order"`
+			Position                  any             `json:"position"`
+			Depth                     *int            `json:"depth"`
+			Role                      *int            `json:"role"`
+			Probability               *int            `json:"probability"`
+			UseProbability            *bool           `json:"useProbability"`
+			ExcludeRecursion          *bool           `json:"excludeRecursion"`
+			PreventRecursion          *bool           `json:"preventRecursion"`
+			DelayUntilRecursion       any             `json:"delayUntilRecursion"`
+			ScanDepth                 *int            `json:"scanDepth"`
+			CaseSensitive             *bool           `json:"caseSensitive"`
+			CaseSensitiveSnake        *bool           `json:"case_sensitive"`
+			MatchWholeWords           *bool           `json:"matchWholeWords"`
+			Sticky                    *int            `json:"sticky"`
+			Cooldown                  *int            `json:"cooldown"`
+			Delay                     *int            `json:"delay"`
+			Group                     string          `json:"group"`
+			GroupOverride             *bool           `json:"groupOverride"`
+			GroupWeight               *int            `json:"groupWeight"`
+			UseGroupScoring           *bool           `json:"useGroupScoring"`
+			IgnoreBudget              *bool           `json:"ignoreBudget"`
+			OutletName                string          `json:"outletName"`
+			Triggers                  []string        `json:"triggers"`
+			MatchPersonaDescription   bool            `json:"matchPersonaDescription"`
+			MatchCharacterDescription bool            `json:"matchCharacterDescription"`
+			MatchCharacterPersonality bool            `json:"matchCharacterPersonality"`
+			MatchCharacterDepthPrompt bool            `json:"matchCharacterDepthPrompt"`
+			MatchScenario             bool            `json:"matchScenario"`
+			MatchCreatorNotes         bool            `json:"matchCreatorNotes"`
+			Content                   string          `json:"content"`
+			Audience                  *world.Audience `json:"audience"`
 			Extensions                struct {
-				Position                  any      `json:"position"`
-				Depth                     *int     `json:"depth"`
-				Role                      *int     `json:"role"`
-				SelectiveLogic            *int     `json:"selectiveLogic"`
-				Probability               *int     `json:"probability"`
-				UseProbability            *bool    `json:"useProbability"`
-				ExcludeRecursion          *bool    `json:"exclude_recursion"`
-				PreventRecursion          *bool    `json:"prevent_recursion"`
-				DelayUntilRecursion       any      `json:"delay_until_recursion"`
-				ScanDepth                 *int     `json:"scan_depth"`
-				CaseSensitive             *bool    `json:"case_sensitive"`
-				MatchWholeWords           *bool    `json:"match_whole_words"`
-				Sticky                    *int     `json:"sticky"`
-				Cooldown                  *int     `json:"cooldown"`
-				Delay                     *int     `json:"delay"`
-				Group                     string   `json:"group"`
-				GroupOverride             *bool    `json:"group_override"`
-				GroupWeight               *int     `json:"group_weight"`
-				UseGroupScoring           *bool    `json:"use_group_scoring"`
-				IgnoreBudget              *bool    `json:"ignore_budget"`
-				OutletName                string   `json:"outlet_name"`
-				Triggers                  []string `json:"triggers"`
-				MatchPersonaDescription   bool     `json:"match_persona_description"`
-				MatchCharacterDescription bool     `json:"match_character_description"`
-				MatchCharacterPersonality bool     `json:"match_character_personality"`
-				MatchCharacterDepthPrompt bool     `json:"match_character_depth_prompt"`
-				MatchScenario             bool     `json:"match_scenario"`
-				MatchCreatorNotes         bool     `json:"match_creator_notes"`
+				Position                  any             `json:"position"`
+				Depth                     *int            `json:"depth"`
+				Role                      *int            `json:"role"`
+				SelectiveLogic            *int            `json:"selectiveLogic"`
+				Probability               *int            `json:"probability"`
+				UseProbability            *bool           `json:"useProbability"`
+				ExcludeRecursion          *bool           `json:"exclude_recursion"`
+				PreventRecursion          *bool           `json:"prevent_recursion"`
+				DelayUntilRecursion       any             `json:"delay_until_recursion"`
+				ScanDepth                 *int            `json:"scan_depth"`
+				CaseSensitive             *bool           `json:"case_sensitive"`
+				MatchWholeWords           *bool           `json:"match_whole_words"`
+				Sticky                    *int            `json:"sticky"`
+				Cooldown                  *int            `json:"cooldown"`
+				Delay                     *int            `json:"delay"`
+				Group                     string          `json:"group"`
+				GroupOverride             *bool           `json:"group_override"`
+				GroupWeight               *int            `json:"group_weight"`
+				UseGroupScoring           *bool           `json:"use_group_scoring"`
+				IgnoreBudget              *bool           `json:"ignore_budget"`
+				OutletName                string          `json:"outlet_name"`
+				Triggers                  []string        `json:"triggers"`
+				MatchPersonaDescription   bool            `json:"match_persona_description"`
+				MatchCharacterDescription bool            `json:"match_character_description"`
+				MatchCharacterPersonality bool            `json:"match_character_personality"`
+				MatchCharacterDepthPrompt bool            `json:"match_character_depth_prompt"`
+				MatchScenario             bool            `json:"match_scenario"`
+				MatchCreatorNotes         bool            `json:"match_creator_notes"`
+				PiTavernAudience          *world.Audience `json:"pi_tavern_audience"`
 			} `json:"extensions"`
 		}
 		if json.Unmarshal(raw, &item) != nil {
@@ -1086,6 +1101,16 @@ func inspectWorldbook(rawBook json.RawMessage, sum *CardSummary, fallbackWorld s
 		if len(runes) > 180 {
 			preview = string(runes[:180]) + "…"
 		}
+		var aud *world.Audience
+		if item.Audience != nil && item.Audience.Valid() {
+			cp := *item.Audience
+			cp.Readers = append([]string(nil), item.Audience.Readers...)
+			aud = &cp
+		} else if item.Extensions.PiTavernAudience != nil && item.Extensions.PiTavernAudience.Valid() {
+			cp := *item.Extensions.PiTavernAudience
+			cp.Readers = append([]string(nil), item.Extensions.PiTavernAudience.Readers...)
+			aud = &cp
+		}
 		out = append(out, LoreEntrySummary{
 			UID:                       uid,
 			World:                     worldName,
@@ -1127,6 +1152,7 @@ func inspectWorldbook(rawBook json.RawMessage, sum *CardSummary, fallbackWorld s
 			CharLength:                len(runes),
 			Preview:                   preview,
 			Content:                   strings.Trim(item.Content, "\r\n"),
+			Audience:                  aud,
 		})
 	}
 	return out

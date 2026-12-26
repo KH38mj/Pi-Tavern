@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/pi-tavern/pi-tavern/internal/world"
 )
 
 const (
@@ -31,6 +33,7 @@ type ephemeralEntry struct {
 	world       worldRAM
 	messages    ramPages
 	session     Session
+	worldSpec   *world.Spec
 	wiStateJSON string
 	turns       []Turn
 	chapters    []SessionChapter
@@ -91,7 +94,10 @@ func (s *Store) CreateEphemeralSession(ctx context.Context, id, cardID, cardName
 }
 
 // CreateEphemeralSessionWithSwipes creates an ephemeral session whose opening turn carries all greetings as swipes.
-func (s *Store) CreateEphemeralSessionWithSwipes(_ context.Context, id, cardID, cardName, title string, swipes []string, swipeIndex int, initialVarsJSON, scratchPrompt string) (*Session, error) {
+func (s *Store) CreateEphemeralSessionWithSwipes(ctx context.Context, id, cardID, cardName, title string, swipes []string, swipeIndex int, initialVarsJSON, scratchPrompt string) (*Session, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	openingText, stateJSON := buildGreetingTurnState(swipes, swipeIndex, time.Now().UnixMilli())
 	id = strings.TrimSpace(id)
 	if id == "" {
@@ -120,6 +126,10 @@ func (s *Store) CreateEphemeralSessionWithSwipes(_ context.Context, id, cardID, 
 		}
 	}
 	now := time.Now().UnixMilli()
+	spec, err := captureCardWorldSpec(ctx, s.db, cardID)
+	if err != nil {
+		return nil, err
+	}
 
 	s.ephMu.Lock()
 	defer s.ephMu.Unlock()
@@ -137,6 +147,7 @@ func (s *Store) CreateEphemeralSessionWithSwipes(_ context.Context, id, cardID, 
 			CreatedAt:     now,
 			UpdatedAt:     now,
 		},
+		worldSpec:   spec,
 		wiStateJSON: "{}",
 		turns:       make([]Turn, 0, 4),
 	}
@@ -207,6 +218,11 @@ func (s *Store) updateEphemeralVars(sessionID, varsJSON string) error {
 	entry, ok := s.ephSessions[sessionID]
 	if !ok {
 		return sql.ErrNoRows
+	}
+	if entry.worldSpec != nil {
+		if err := world.CheckVarsMutation(entry.worldSpec, entry.session.VarsJSON, varsJSON); err != nil {
+			return err
+		}
 	}
 	entry.session.VarsJSON = varsJSON
 	entry.session.UpdatedAt = time.Now().UnixMilli()
@@ -707,7 +723,7 @@ func (s *Store) forkEphemeralSession(newID, srcSessionID string, upToTurnID int6
 			}
 		}
 	}
-	srcLedger, err := src.worldLedger(upToTurnID)
+	srcLedger, err := src.worldLedger(upToTurnID, world.ProfileFromSpec(src.worldSpec))
 	if err != nil {
 		return nil, err
 	}
@@ -727,6 +743,7 @@ func (s *Store) forkEphemeralSession(newID, srcSessionID string, upToTurnID int6
 			CreatedAt:         now,
 			UpdatedAt:         now,
 		},
+		worldSpec:   src.worldSpec,
 		wiStateJSON: forkWI,
 		turns:       make([]Turn, 0, len(src.turns)),
 	}
@@ -1045,7 +1062,7 @@ func (s *Store) PromoteSession(ctx context.Context, tmpSessionID, permID, custom
 	if !ok {
 		return nil, nil, sql.ErrNoRows
 	}
-	srcLedger, err := entry.worldLedger(0)
+	srcLedger, err := entry.worldLedger(0, world.ProfileFromSpec(entry.worldSpec))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1091,10 +1108,14 @@ func (s *Store) PromoteSession(ctx context.Context, tmpSessionID, permID, custom
 	if len(snapSession.WorldbookIDs) == 0 {
 		wbJSON = "[]"
 	}
+	specJSON, err := encodeWorldSpecSnapshot(entry.worldSpec)
+	if err != nil {
+		return nil, nil, err
+	}
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO sessions (id, card_id, title, vars_json, wi_state_json, scratch_prompt, lore_overrides_json, persona_id, worldbook_ids_json, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, permID, snapSession.CardID, title, snapSession.VarsJSON, snapWI, snapSession.ScratchPrompt, loreOverrides, snapSession.PersonaID, wbJSON, snapSession.CreatedAt, now)
+		INSERT INTO sessions (id, card_id, title, vars_json, wi_state_json, scratch_prompt, lore_overrides_json, persona_id, worldbook_ids_json, world_spec_json, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, permID, snapSession.CardID, title, snapSession.VarsJSON, snapWI, snapSession.ScratchPrompt, loreOverrides, snapSession.PersonaID, wbJSON, specJSON, snapSession.CreatedAt, now)
 	if err != nil {
 		return nil, nil, err
 	}

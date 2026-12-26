@@ -27,6 +27,7 @@ import (
 	"github.com/pi-tavern/pi-tavern/internal/pirpc"
 	"github.com/pi-tavern/pi-tavern/internal/store"
 	"github.com/pi-tavern/pi-tavern/internal/thinking"
+	"github.com/pi-tavern/pi-tavern/internal/world"
 	"github.com/pi-tavern/pi-tavern/internal/worldinfo"
 )
 
@@ -341,6 +342,10 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	if err != nil {
 		return fmt.Errorf("加载会话失败: %w", err)
 	}
+	worldSpec, err := e.store.SessionWorldSpec(ctx, sessionID)
+	if err != nil {
+		return fmt.Errorf("加载会话世界声明失败: %w", err)
+	}
 	var strictView *strictTurnView
 	if view := turnViewFromContext(ctx); view.Strict {
 		strictView, err = prepareStrictTurnView(ctx, e.store, sessionID, view)
@@ -520,10 +525,15 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		}
 	}
 
+	readVarsJSON := preVarsJSON
+	if strictView == nil && worldSpec != nil {
+		readVarsJSON = e.store.ProjectSessionVars(ctx, sessionID, preVarsJSON)
+	}
 	var varsMap map[string]any
-	if err := json.Unmarshal([]byte(preVarsJSON), &varsMap); err != nil || varsMap == nil {
+	if err := json.Unmarshal([]byte(readVarsJSON), &varsMap); err != nil || varsMap == nil {
 		varsMap = make(map[string]any)
 	}
+	projectedVarsBefore := world.CloneVarsMap(varsMap)
 	var wiTimed worldinfo.TimedState
 	_ = json.Unmarshal([]byte(preWIStateJSON), &wiTimed)
 
@@ -777,7 +787,13 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		}
 	}
 	if evalCtx.VarsChanged || macroEnv.VarsChanged {
-		if nb, err := json.Marshal(varsMap); err == nil {
+		if worldSpec != nil {
+			nextJSON := world.PersistableVarsAfterChange(worldSpec, currVarsJSON, projectedVarsBefore, varsMap)
+			if nextJSON != currVarsJSON {
+				currVarsJSON = nextJSON
+				varsDirty = true
+			}
+		} else if nb, err := json.Marshal(varsMap); err == nil {
 			currVarsJSON = string(nb)
 			varsDirty = true
 		}
@@ -1236,7 +1252,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	}
 
 	// Auto-settle legacy MVU <UpdateVariable> blocks if emitted by card instructions
-	if strings.Contains(strings.ToLower(finalText), "<updatevariable") {
+	if strictView == nil && strings.Contains(strings.ToLower(finalText), "<updatevariable") {
 		var currMap map[string]any
 		_ = json.Unmarshal([]byte(currVarsJSON), &currMap)
 		cleanedText, nextMap, changed := lorevm.ApplyUpdateVariables(finalText, currMap)
@@ -1245,6 +1261,18 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		}
 		if changed {
 			if nextBytes, err := json.Marshal(nextMap); err == nil {
+				if worldSpec != nil {
+					if ownErr := world.CheckVarsMutation(worldSpec, currVarsJSON, string(nextBytes)); ownErr != nil {
+						tr := TraceRecord{
+							ToolName: "mvu_settle",
+							Title:    "MVU 脚本变量结算被拒绝（世界状态归属保护）",
+							Detail:   ownErr.Error(),
+						}
+						traces = append(traces, tr)
+						emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+						goto skipMVUSettle
+					}
+				}
 				currVarsJSON = string(nextBytes)
 				varsDirty = true
 				pretty, _ := json.MarshalIndent(nextMap, "", "  ")
@@ -1258,6 +1286,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			}
 		}
 	}
+skipMVUSettle:
 
 	var tracesRaw json.RawMessage
 	if len(traces) > 0 {
@@ -1997,8 +2026,12 @@ func (e *Engine) executeToolInner(ctx context.Context, sessionID, cardID string,
 				Detail:   "未检索到匹配词条",
 			}, ""
 		}
+		loreVarsJSON := currVarsJSON
+		if spec, specErr := e.store.SessionWorldSpec(ctx, sessionID); specErr == nil && spec != nil {
+			loreVarsJSON = e.store.ProjectSessionVars(ctx, sessionID, currVarsJSON)
+		}
 		var varsMap map[string]any
-		_ = json.Unmarshal([]byte(currVarsJSON), &varsMap)
+		_ = json.Unmarshal([]byte(loreVarsJSON), &varsMap)
 		evalCtx := &lorevm.EvalContext{
 			Vars:            varsMap,
 			Entries:         pc.LoreEntries,
@@ -2045,6 +2078,25 @@ func (e *Engine) executeToolInner(ctx context.Context, sessionID, cardID string,
 			Patch map[string]any `json:"patch"`
 		}
 		_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
+		spec, specErr := e.store.SessionWorldSpec(ctx, sessionID)
+		if specErr != nil {
+			out := "工具调用被拒绝: 会话世界声明读取失败"
+			return out, TraceRecord{
+				ToolName: "update_vars",
+				Title:    "更新状态变量被拒绝（会话世界声明缺损）",
+				Detail:   specErr.Error(),
+			}, ""
+		}
+		if spec != nil {
+			if err := world.CheckPatchOwnership(spec, args.Patch); err != nil {
+				out := "工具调用被拒绝: " + err.Error()
+				return out, TraceRecord{
+					ToolName: "update_vars",
+					Title:    "更新状态变量被拒绝（世界状态归属保护）",
+					Detail:   err.Error(),
+				}, ""
+			}
+		}
 		var base map[string]any
 		if err := json.Unmarshal([]byte(currVarsJSON), &base); err != nil || base == nil {
 			base = make(map[string]any)
