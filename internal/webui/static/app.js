@@ -13,6 +13,7 @@ import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
 import { makeBridge } from './sandbox-bridge.js';
 import { auditType, slashGeneration, isTrustedBridgePolicy, bridgeLlmCapability, bridgeIngressAllowed } from './bridge-policy.js';
 import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from './message-virtual-list.js';
+import { createTurnStateCache, createSliceGuard, planHistorySync, turnUsesLastMessageId } from './history-sync.js';
 import {
   budgetSummary, buildMemoryActionPayload, formatCost, formatCount, formatRunId,
   isMemoryHidden, isMemoryLocked, matchReasonLabel, memoryHistory, memoryRevision, normalizeAttempt,
@@ -62,6 +63,11 @@ import {
     };
     const frameIsCurrent = frame => frame?.isConnected && frameContexts.get(frame)?.sessionId === active?.id && frameContexts.get(frame)?.generation === generation;
     let renderedTurns = new Map();
+    let indexedTurns = [];
+    const turnStateCache = createTurnStateCache();
+    const cardSliceGuard = createSliceGuard();
+    let loadedCardDetail = null;
+    const panelDirty = { memory: false, usage: false, diff: false };
     let artifact = null, frameTurn = null, animation = 0, modalOpener = null;
     let scanBusy = false, varsBusy = false, toastTimer = 0, swipeSeq = 0;
     let scriptButtonsMap = new Map();
@@ -349,6 +355,7 @@ import {
       spacer.style.position = 'relative';
       spacer.style.height = `${filtered.length * ROW_H}px`;
       viewport.scrollTop = 0;
+      cardSliceGuard.invalidate();
       schedule();
     }
     function schedule() {
@@ -360,6 +367,7 @@ import {
       const top = viewport.scrollTop;
       const start = Math.max(0, Math.floor(top / ROW_H) - 6);
       const end = Math.min(filtered.length, Math.ceil((top + viewport.clientHeight) / ROW_H) + 6);
+      if (!cardSliceGuard.shouldRender(start, end)) return;
       const frag = document.createDocumentFragment();
       for (let i = start; i < end; i++) {
         const c = filtered[i];
@@ -385,6 +393,7 @@ import {
       spacer.replaceChildren(frag);
     }
     async function refreshCards() {
+      loadedCardDetail = null;
       cards = (await api('cards')).cards || [];
       applyFilter();
       tree();
@@ -831,6 +840,33 @@ import {
     let rightTabs = null;
     let canvasTabs = null;
     let inspectorSubtabs = null;
+    function activeRightTab() {
+      return document.querySelector('.tab-btn.is-active[data-tab]')?.dataset.tab || 'canvas';
+    }
+    function markPanelsDirty({ memory = true, usage = true, diff = true } = {}) {
+      if (memory) panelDirty.memory = true;
+      if (usage) panelDirty.usage = true;
+      if (diff) panelDirty.diff = true;
+    }
+    function refreshVisibleDirtyPanels() {
+      if (!active || shell.classList.contains('right-collapsed')) return;
+      const curTab = activeRightTab();
+      if (curTab === 'memory') {
+        if (panelDirty.memory) {
+          panelDirty.memory = false;
+          loadLongTermMemories();
+        }
+        if (panelDirty.usage) {
+          panelDirty.usage = false;
+          loadUsage();
+        }
+      } else if (curTab === 'diff') {
+        if (panelDirty.diff) {
+          panelDirty.diff = false;
+          loadVarsLedger();
+        }
+      }
+    }
     function tab(name) {
       shell.classList.remove('right-collapsed');
       $('btnToggleRight').setAttribute('aria-expanded', 'true');
@@ -845,8 +881,7 @@ import {
         panel.classList.toggle('active', selected);
       }
       rightTabs?.sync();
-      if (name === 'memory') ui.run('memory.refresh');
-      if (name === 'diff') loadVarsLedger();
+      refreshVisibleDirtyPanels();
     }
     function compile(list) {
       const out = [];
@@ -1213,14 +1248,26 @@ import {
       const previousKey = artifact?.key;
       const previousKeys = new Set(canvasItemByKey.keys());
       renderedTurns = new Map();
+      indexedTurns = [];
       canvasItems = [];
       canvasItemByKey.clear();
       const n = turns.length;
       turns.forEach((turn, i) => {
         if (turn.__pending) return;
-        const key = String(turn.id ?? `d${n - 1 - i}`);
-        const parsed = extract(turn.content, turn.role, n - 1 - i);
+        const depth = n - 1 - i;
+        const key = String(turn.id ?? `d${depth}`);
+        const parsed = extract(turn.content, turn.role, depth);
         renderedTurns.set(turn, parsed);
+        indexedTurns[i] = {
+          id: turn.id,
+          role: turn.role,
+          content: turn.content,
+          stateJson: turn.stateJson,
+          key,
+          depth,
+          hasLastMsgIdMacro: turnUsesLastMessageId(turn, rules),
+          parsed
+        };
         for (const block of parsed.blocks) {
           if (block.kind !== 'canvas') continue;
           const item = { key: `${key}:${block.idx}`, row: null, html: block.html, title: block.title, turnIndex: i };
@@ -1231,6 +1278,89 @@ import {
       const newest = canvasItems.at(-1);
       artifact = (preferNewest && newest && !previousKeys.has(newest.key) ? newest : canvasItemByKey.get(previousKey)) || newest || null;
       activeCanvasIdx = Math.max(0, canvasItems.indexOf(artifact));
+    }
+    function syncHistoryIncremental({ preferNewest = false } = {}) {
+      const plan = planHistorySync({ prevIndexed: indexedTurns, turns, rules, markdownRuleApplies });
+      if (plan.fullReset) return null;
+
+      const previousKey = artifact?.key;
+      const previousKeys = new Set(canvasItemByKey.keys());
+      const prevLen = indexedTurns.length;
+      const n = turns.length;
+      const extractSet = new Set(plan.extractIndices);
+      const nextRendered = new Map();
+      const nextIndexed = new Array(n);
+
+      for (let i = 0; i < n; i++) {
+        const turn = turns[i];
+        const depth = n - 1 - i;
+        const key = String(turn.id ?? `d${depth}`);
+        if (i < prevLen && !extractSet.has(i)) {
+          const prev = indexedTurns[i];
+          nextRendered.set(turn, prev.parsed);
+          nextIndexed[i] = {
+            id: turn.id,
+            role: turn.role,
+            content: turn.content,
+            stateJson: turn.stateJson,
+            key,
+            depth,
+            hasLastMsgIdMacro: prev.hasLastMsgIdMacro,
+            parsed: prev.parsed
+          };
+        } else {
+          const parsed = extract(turn.content, turn.role, depth);
+          nextRendered.set(turn, parsed);
+          nextIndexed[i] = {
+            id: turn.id,
+            role: turn.role,
+            content: turn.content,
+            stateJson: turn.stateJson,
+            key,
+            depth,
+            hasLastMsgIdMacro: turnUsesLastMessageId(turn, rules),
+            parsed
+          };
+        }
+      }
+
+      renderedTurns = nextRendered;
+      indexedTurns = nextIndexed;
+
+      if (plan.prefixReExtracted) {
+        const prevRowByKey = new Map();
+        for (const [k, item] of canvasItemByKey) {
+          if (item.row) prevRowByKey.set(k, item.row);
+        }
+        canvasItems = [];
+        canvasItemByKey.clear();
+        for (let i = 0; i < n; i++) {
+          const entry = indexedTurns[i];
+          for (const block of entry.parsed.blocks) {
+            if (block.kind !== 'canvas') continue;
+            const itemKey = `${entry.key}:${block.idx}`;
+            const item = { key: itemKey, row: prevRowByKey.get(itemKey) || null, html: block.html, title: block.title, turnIndex: i };
+            canvasItems.push(item);
+            canvasItemByKey.set(itemKey, item);
+          }
+        }
+      } else {
+        for (let i = prevLen; i < n; i++) {
+          const entry = indexedTurns[i];
+          for (const block of entry.parsed.blocks) {
+            if (block.kind !== 'canvas') continue;
+            const itemKey = `${entry.key}:${block.idx}`;
+            const item = { key: itemKey, row: null, html: block.html, title: block.title, turnIndex: i };
+            canvasItems.push(item);
+            canvasItemByKey.set(itemKey, item);
+          }
+        }
+      }
+
+      const newest = canvasItems.at(-1);
+      artifact = (preferNewest && newest && !previousKeys.has(newest.key) ? newest : canvasItemByKey.get(previousKey)) || newest || null;
+      activeCanvasIdx = Math.max(0, canvasItems.indexOf(artifact));
+      return plan;
     }
     function renderBlockInProse(row, block, isRecentTurn, turnKey = 't', turnIndex = -1) {
       if (block.kind === 'canvas') {
@@ -1395,16 +1525,11 @@ import {
       }
       metaRow.append(node('span', '', floorNum > 0 ? `${speakerLabel} · #${floorNum}` : speakerLabel));
       row.append(metaRow);
-      let st = null;
-      if (t.stateJson) {
-        try {
-          st = JSON.parse(t.stateJson);
-          if (!user) {
-            for (const tr of st?.traces || []) {
-              row.append(makeTraceNode(tr.title || tr.toolName, tr.detail || ''));
-            }
-          }
-        } catch { /* Ignore non-trace stateJson */ }
+      const st = turnStateCache.get(t);
+      if (st && !user) {
+        for (const tr of st.traces || []) {
+          row.append(makeTraceNode(tr.title || tr.toolName, tr.detail || ''));
+        }
       }
       const turnImages = Array.isArray(t.images) && t.images.length ? t.images : (Array.isArray(st?.images) ? st.images : []);
       if (turnImages.length) {
@@ -1517,6 +1642,20 @@ import {
     const resetMessageWindow = options => {
       indexHistory({ preferNewest: options?.preferNewest });
       messageVirtual.reset(options);
+      uiHost.reset();
+      publish('history.changed');
+    };
+    const syncMessageWindow = options => {
+      const plan = syncHistoryIncremental({ preferNewest: options?.preferNewest });
+      if (!plan) {
+        resetMessageWindow({ stickToBottom: options?.stickToBottom ?? true, keepMeasurements: true, preferNewest: options?.preferNewest });
+        return;
+      }
+      messageVirtual.syncTail({
+        dirtyIndices: plan.dirtyIndices,
+        minChangedIndex: plan.minChangedIndex,
+        stickToBottom: options?.stickToBottom
+      });
       uiHost.reset();
       publish('history.changed');
     };
@@ -2045,6 +2184,9 @@ import {
       cancelSendForNavigation();
       activeGeneration = -1;
       active = detail = artifact = null;
+      loadedCardDetail = null;
+      indexedTurns = [];
+      panelDirty.memory = panelDirty.usage = panelDirty.diff = false;
       worldPanel.reset();
       worldKnowledgePanel.reset();
       worldbookEntries = [];
@@ -2183,6 +2325,7 @@ import {
     }
 
     async function loadLongTermMemories() {
+      panelDirty.memory = false;
       const session = active;
       if (!session) {
         longTermMemories = [];
@@ -2417,6 +2560,7 @@ import {
     }
 
     async function loadUsage() {
+      panelDirty.usage = false;
       const session = active;
       if (!session) {
         usageAttempts = [];
@@ -2645,6 +2789,7 @@ import {
     }
 
     async function loadVarsLedger() {
+      panelDirty.diff = false;
       const session = active;
       if (!session) { varsLedger = []; renderVarsLedger(); return; }
       const seq = ++ledgerRefreshSeq;
@@ -2858,10 +3003,34 @@ import {
       worldKnowledgePanel.reset();
       if (!opts.keepScriptHost || id !== active?.id) messageAccess.drop();
       cancelSendForNavigation();
-      const data = loaded || await api(`sessions/detail${query(id)}`);
-      if (token !== generation) return;
-      const result = await api(`cards/detail${query(data.session.cardId)}`);
-      if (token !== generation) return;
+      const knownCardId = loaded?.session?.cardId || sessions.find(s => s.id === id)?.cardId || (active?.id === id ? active.cardId : '');
+      const canReuseCard = !!(knownCardId && loadedCardDetail?.cardId === knownCardId && detail === loadedCardDetail.result?.card);
+      let data;
+      let result;
+      if (loaded) {
+        data = loaded;
+        result = canReuseCard ? loadedCardDetail.result : await api(`cards/detail${query(data.session.cardId)}`);
+        if (token !== generation) return;
+      } else if (knownCardId && !canReuseCard) {
+        [data, result] = await Promise.all([
+          api(`sessions/detail${query(id)}`),
+          api(`cards/detail${query(knownCardId)}`)
+        ]);
+        if (token !== generation) return;
+        if (data.session.cardId !== knownCardId) {
+          result = (loadedCardDetail?.cardId === data.session.cardId && detail === loadedCardDetail.result?.card)
+            ? loadedCardDetail.result
+            : await api(`cards/detail${query(data.session.cardId)}`);
+          if (token !== generation) return;
+        }
+      } else {
+        data = await api(`sessions/detail${query(id)}`);
+        if (token !== generation) return;
+        const matchesLoaded = loadedCardDetail?.cardId === data.session.cardId && detail === loadedCardDetail.result?.card;
+        result = matchesLoaded ? loadedCardDetail.result : await api(`cards/detail${query(data.session.cardId)}`);
+        if (token !== generation) return;
+      }
+      loadedCardDetail = { cardId: data.session.cardId, result };
       cancelSendForNavigation();
       active = data.session;
       upsert(active);
@@ -2895,10 +3064,8 @@ import {
       greetings = result.greetings || [detail.firstMessage, ...(detail.altGreetings || [])].filter(Boolean);
       let turnGreeting = null;
       if (turns[0]?.role === 'assistant' && turns[0].stateJson) {
-        try {
-          const st = JSON.parse(turns[0].stateJson);
-          if (Number.isFinite(Number(st.swipeIndex)) && Number(st.swipeIndex) >= 0) turnGreeting = Number(st.swipeIndex);
-        } catch { /* ignore */ }
+        const st = turnStateCache.get(turns[0]);
+        if (st && Number.isFinite(Number(st.swipeIndex)) && Number(st.swipeIndex) >= 0) turnGreeting = Number(st.swipeIndex);
       }
       const foundGreeting = greetings.indexOf(turns.find(t => t.role === 'assistant')?.content);
       greeting = index ?? turnGreeting ?? greetingIndices.get(id) ?? active.greetingIndex ?? foundGreeting;
@@ -2946,11 +3113,14 @@ import {
       syncWorld();
       publish('session.changed');
       if (mobileSidebarQuery.matches && !uiHost.isClassic()) syncSidebarForViewport();
-      loadLongTermMemories();
-      loadUsage();
-      loadVarsLedger();
       if (artifact) canvas(true);
-      else { canvas(); shell.classList.add('right-collapsed'); }
+      else {
+        canvas();
+        shell.classList.add('right-collapsed');
+        $('btnToggleRight')?.setAttribute('aria-expanded', 'false');
+      }
+      markPanelsDirty();
+      refreshVisibleDirtyPanels();
       bottom();
       $('cacheStatusBadge').textContent = active.ephemeral ? '临时无痕 · 已就绪' : '已就绪';
       // Navigation stops the old reader, not the send's unresolved receipt.
@@ -2966,7 +3136,8 @@ import {
         pendingReceipts.delete(id);
         reportStatus(receiptStatus(row));
         chrome();
-        loadUsage();
+        markPanelsDirty({ memory: false, usage: true, diff: false });
+        refreshVisibleDirtyPanels();
       });
     }
     async function create(cardId, index = 0, ephemeral = false) {
@@ -3606,7 +3777,9 @@ import {
       try { currVars = objectJSON(active.varsJson); } catch {}
       resetMessageWindow({stickToBottom:messageVirtual.stickToBottom});
       syncWorld();
-      diff(); syncCanvasVars(); loadVarsLedger(); loadLongTermMemories();
+      diff(); syncCanvasVars();
+      markPanelsDirty();
+      refreshVisibleDirtyPanels();
     }
     // GET-only. A slow response or an outage is never evidence of rollback.
     async function readInterruptedRun(sessionId, runId, current) {
@@ -3708,8 +3881,7 @@ import {
         // Append inert text only; mount HTML panels from the saved turn, once.
         proseNode.append(document.createTextNode(pendingText));
         pendingText = '';
-        messageVirtual.updateExtent();
-        if (messageVirtual.stickToBottom) bottom();
+        messageVirtual.scheduleExtentUpdate({ stickToBottom: true });
       };
       const scheduleStreamFlush = () => {
         if (rafPending || flushTimer) return;
@@ -3814,8 +3986,7 @@ import {
             } else if (ev.type === 'tool_trace' || ev.type === 'context_budget') {
               ensureAssistantRow();
               traceSlot.append(makeTraceNode(ev.toolTitle || ev.toolName, ev.toolDetail || ''));
-              messageVirtual.updateExtent();
-              if (messageVirtual.stickToBottom) $('messageViewport').scrollTop = $('messageViewport').scrollHeight;
+              messageVirtual.scheduleExtentUpdate({ stickToBottom: true });
             } else if (ev.type === 'vars_updated' && ev.varsJson) {
               active.varsJson = ev.varsJson;
               prevVars = currVars;
@@ -3826,7 +3997,8 @@ import {
               if (existC !== -1) sessionChapters[existC] = ev.chapter;
               else sessionChapters.push(ev.chapter);
               renderMemoryPanel();
-              loadUsage();
+              markPanelsDirty({ memory: false, usage: true, diff: false });
+              refreshVisibleDirtyPanels();
               showToast(`📖 已自动冰封归档第 ${ev.chapter.chapterIndex} 章：「${ev.chapter.title}」`);
             } else if (ev.type === 'reset') {
               if (flushTimer) clearTimeout(flushTimer);
@@ -3836,8 +4008,7 @@ import {
               pendingText = '';
               if (streamedRaw && !proseNode) ensureAssistantRow();
               if (proseNode) proseNode.textContent = streamedRaw;
-              messageVirtual.updateExtent();
-              if (messageVirtual.stickToBottom) bottom();
+              messageVirtual.scheduleExtentUpdate({ stickToBottom: true });
             } else if (ev.type === 'delta' && ev.delta) {
               ensureAssistantRow();
               streamedRaw += ev.delta;
@@ -3852,6 +4023,8 @@ import {
             } else if (ev.type === 'done' && !ev.turn) {
               // Pi synchronous commands have no assistant row.
               completed = true;
+              markPanelsDirty({ memory: false, usage: true, diff: false });
+              refreshVisibleDirtyPanels();
               reportStatus('命令已完成');
             } else if (ev.type === 'done' && ev.turn) {
               if (flushTimer) clearTimeout(flushTimer);
@@ -3870,12 +4043,17 @@ import {
               const existIdx = turns.findIndex(x => x.id === ev.turn.id);
               if (existIdx !== -1) turns[existIdx] = ev.turn;
               else turns.push(ev.turn);
-              // Fetch latest turns so newly created user turn IDs are synced cleanly
-              const refreshed = await api(`sessions/detail?id=${encodeURIComponent(id)}`).catch(() => null);
-              if (!current()) return;
-              if (refreshed?.turns) turns = refreshed.turns;
-              if (Array.isArray(refreshed?.chapters)) sessionChapters = refreshed.chapters;
-              resetMessageWindow({ stickToBottom: messageVirtual.stickToBottom, keepMeasurements: true, preferNewest: true });
+              // Only reconcile via full sessions/detail if an unsynced optimistic user turn remains.
+              if (optimisticTurn || turns.some(t => t.__pending)) {
+                const refreshed = await api(`sessions/detail?id=${encodeURIComponent(id)}`).catch(() => null);
+                if (!current()) return;
+                if (refreshed?.turns) {
+                  turns = refreshed.turns;
+                  optimisticTurn = null;
+                }
+                if (Array.isArray(refreshed?.chapters)) sessionChapters = refreshed.chapters;
+              }
+              syncMessageWindow({ stickToBottom: messageVirtual.stickToBottom, preferNewest: true });
               if (!artifact || wasInline || artifact.key !== prevArtifact?.key || artifact.html !== prevArtifact?.html) canvas(!!artifact);
               else { renderCanvasTabs(); syncCanvasVars(); }
               const host = $('scriptHostFrame');
@@ -3886,11 +4064,10 @@ import {
               active.updatedAt = ev.turn.createdAt || Date.now();
               upsert(active);
               renderMemoryPanel();
-              loadLongTermMemories();
-              loadUsage();
-              loadVarsLedger();
+              markPanelsDirty();
+              refreshVisibleDirtyPanels();
               tree();
-              if (messageVirtual.stickToBottom) $('messageViewport').scrollTop = $('messageViewport').scrollHeight;
+              if (messageVirtual.stickToBottom) messageVirtual.scheduleExtentUpdate({ stickToBottom: true });
               if ($('cacheStatusBadge').textContent.startsWith('思考')) $('cacheStatusBadge').textContent = '已完成';
             } else if (ev.type === 'error') {
               terminalError = true;
@@ -3942,11 +4119,13 @@ import {
             const visible = refreshed?.turns?.some(t => t.id === interrupted.turnId && t.role === 'assistant');
             reportStatus(visible ? receiptStatus(interrupted) : '已提交，当前楼层待核对');
             publish('chat.committed');
-            loadVarsLedger();
-            loadLongTermMemories();
+            markPanelsDirty();
+            refreshVisibleDirtyPanels();
           } else {
             if (interrupted?.status === 'revoked') reportStatus(receiptStatus(interrupted));
             publish('chat.aborted');
+            markPanelsDirty({ memory: false, usage: true, diff: false });
+            refreshVisibleDirtyPanels();
           }
           if (refreshed?.session) {
             active = refreshed.session;
@@ -3969,7 +4148,6 @@ import {
         syncWorld();
         messageAccess.render();
         chrome();
-        loadUsage();
       }
     }
     let autoTriggerTimer = 0, policyRevision = 0;
@@ -4141,6 +4319,7 @@ import {
         if (d.msgs.length > 100 || tooLarge(d.msgs, 2000000, 'chat.create')) return;
         run(async () => {
           let addedUser = false;
+          let addedCount = 0;
           for (const m of d.msgs) {
             const role = m?.role === 'assistant' || m?.role === 'system' ? m.role : 'user';
             const content = String(m?.message ?? m?.mes ?? m?.content ?? '').trim();
@@ -4150,13 +4329,16 @@ import {
             if (!stillCurrent()) return;
             if (res?.turn) {
               turns.push(res.turn);
-              resetMessageWindow({ stickToBottom: true, preferNewest: true });
-              renderCanvasTabs();
-              bottom();
+              addedCount++;
               if (role === 'user') addedUser = true;
             }
           }
           if (!stillCurrent()) return;
+          if (addedCount > 0) {
+            syncMessageWindow({ stickToBottom: true, preferNewest: true });
+            renderCanvasTabs();
+            bottom();
+          }
           syncCanvasVars();
           ack(true);
           if (addedUser) {
@@ -4598,7 +4780,9 @@ import {
     });
     on('btnToggleRight', 'click', () => {
       shell.classList.toggle('right-collapsed');
-      $('btnToggleRight').setAttribute('aria-expanded', String(!shell.classList.contains('right-collapsed')));
+      const expanded = !shell.classList.contains('right-collapsed');
+      $('btnToggleRight').setAttribute('aria-expanded', String(expanded));
+      if (expanded) refreshVisibleDirtyPanels();
     });
     on('btnCloseRight', 'click', () => {
       shell.classList.add('right-collapsed');
@@ -4706,8 +4890,11 @@ import {
     run(async () => {
       const initialGeneration = generation;
       try {
-        await loadSettings(true).catch(() => {});
-        const [library, history] = await Promise.all([api('cards'), api('sessions')]);
+        const [, library, history] = await Promise.all([
+          loadSettings(true).catch(() => {}),
+          api('cards'),
+          api('sessions')
+        ]);
         cards = library.cards || [];
         sessions = history.sessions || [];
         applyFilter();
