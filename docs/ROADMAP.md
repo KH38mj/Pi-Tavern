@@ -17,7 +17,7 @@
 - [x] **W7** 单店限时信示范：取回与投递两支独立，离场角色不获取私信正文。`03df9a6`：[双路径](../scripts/test-w7-letter-e2e.py)直连与随包 `pi_rpc` 各 3 轮、每轮 22/22、轨迹一致；A 支 0 投递，B 支 2880 投递 1 次，重开额外请求 0，信使/未知视角请求体 0 命中信文哨兵。
 - [ ] **W8** 双路径、双端、旧库、重卡、长稳与费用验收。`03df9a6` 隔离合成通过：[集成](../scripts/test-w8-integration.py) 251/251（Edge+WebView2 四套布局、本地 vendor 离线、旧库迁移与转正失败回滚、601 楼流式 507 采点 p50=4.2 ms/p95=4.3 ms）及 devtools、桥策略、活动/追赶/上下文/重试/用量/历史/断流与面板回归。**未验**：`scripts/desktop_soak.py --duration 7200` 两小时真机桌面长稳、物理高刷呈现（rAF 采点不能替代）、真实第三方重卡与真实付费模型回复质量、上游真实缓存命中与账单复核（须另行授权）；真实资源和费用单独授权，缺项不签收。
 
-**待评审提案（不改变 W8 顺序）**：[主 AI 按需查资料：自主召回对照实验](AGENTIC_RECALL.md)（独立评审见[自主召回提案评审](qa/AGENTIC_RECALL_REVIEW.md)）。先比较现行机制、主动查阅与轻量提醒，再决定是否立项。
+**待评审提案（不改变 W8 顺序）**：[主 AI 按需查资料：自主召回对照实验](AGENTIC_RECALL.md)（独立评审见[自主召回提案评审](AGENTIC_RECALL_REVIEW.md)）。先比较现行机制、主动查阅与轻量提醒，再决定是否立项。
 
 ## 已有项目路线与接手规则
 
@@ -77,6 +77,9 @@
 
 以下事项仅整理现状观察与待讨论方向，**未确认优先级、未立项、不构成已决路线**，也不改变 W8 验收标准与公开发行暂缓状态，须由维护者决定是否排期与取舍：
 
+- **W9 自主召回实验前置技术观察（详见[自主召回提案评审](AGENTIC_RECALL_REVIEW.md)）**：
+  - **现状**：`buildStableSystemPromptWithWorkspace` 会把最多 10 条 `deferredTitles` 拼入 `<agent_tools_guide>`，存在提前透露线索的风险；`POST /api/chat/stream` 尚未接入 `agent.TurnView.AllowRetrieval`；直连 HTTP 硬编码 `for step := 0; step < 4; step++` 循环上限，而随包 Pi RPC 侧暂无宿主步数硬上限。
+  - **待讨论方案**：优先用隔离夹具与仅测试可见控制点完成机制验证，不预设修改生产 HTTP API 或放宽权限；是否引入中性 `<agent_tools_guide>` 开关、双路径统一最大步数上限 $S_{\max}$ 或实验阶段控制点，待维护者审阅[独立评审文档](AGENTIC_RECALL_REVIEW.md)后决定。
 - **公测准备与发布自动化（对应 REL-1 / REL-2 / REL-3 细化建议）**：
   - 版权与许可核查线索：按 `c6b2f9c` 净室重写核对 `docs/THIRD_PARTY.md`（`internal/macros/rule_pipeline.go`、`internal/worldinfo/keyword.go`）、核查 `internal/worldinfo/worldinfo.go` 中 `1:1 with WI_TIMED_EFFECTS` 来源、锁定 `zod-yaml.min.js` 版本并补齐 `internal/webui/static/vendor/` 其余随包 JS 库的独立许可文件。
   - 示范包缺口：`examples/` 目前仅含纯文本 `examples/cards/fog-harbor.json` 与 `examples/palettes/harbor.ptui`，是否补充原创交互面板示范卡、W5–W7 世界状态示范卡及独立世界书待讨论。
