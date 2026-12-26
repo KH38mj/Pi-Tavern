@@ -20,7 +20,9 @@ export function parsePresentInput(raw) {
 }
 
 export function createStrictViewController({ operatorAvailable = false } = {}) {
-  const canOperate = Boolean(operatorAvailable);
+  const checkOperator = typeof operatorAvailable === 'function'
+    ? () => Boolean(operatorAvailable())
+    : () => Boolean(operatorAvailable);
   const bySession = new Map();
   let boundSessionId = '';
   let strictLatch = false;
@@ -28,6 +30,7 @@ export function createStrictViewController({ operatorAvailable = false } = {}) {
   const ensureEntry = (sessionId, { inheritStrict = true } = {}) => {
     const id = String(sessionId || '').trim();
     if (!id) return null;
+    const canOperate = checkOperator();
     let entry = bySession.get(id);
     if (!entry) {
       entry = {
@@ -55,6 +58,7 @@ export function createStrictViewController({ operatorAvailable = false } = {}) {
   };
 
   const snapshotOf = entry => {
+    const canOperate = checkOperator();
     if (!entry || !canOperate) {
       return {
         sessionId: boundSessionId,
@@ -83,7 +87,7 @@ export function createStrictViewController({ operatorAvailable = false } = {}) {
 
   return {
     get operatorAvailable() {
-      return canOperate;
+      return checkOperator();
     },
 
     getBoundSessionId() {
@@ -103,7 +107,7 @@ export function createStrictViewController({ operatorAvailable = false } = {}) {
       }
       boundSessionId = id;
       const entry = ensureEntry(id, { inheritStrict: true });
-      if (canOperate && strictLatch && !entry.enabled) {
+      if (checkOperator() && strictLatch && !entry.enabled) {
         // Never silently downgrade out of strict mode when switching sessions;
         // keep strict enabled with an unconfirmed public-only view.
         entry.enabled = true;
@@ -137,7 +141,7 @@ export function createStrictViewController({ operatorAvailable = false } = {}) {
     },
 
     setEnabled(enabled, expectedSessionId = boundSessionId) {
-      if (!canOperate) return snapshotOf(null);
+      if (!checkOperator()) return snapshotOf(null);
       const id = String(expectedSessionId || '').trim();
       if (!id || id !== boundSessionId) return null;
       const entry = ensureEntry(id, { inheritStrict: false });
@@ -159,7 +163,7 @@ export function createStrictViewController({ operatorAvailable = false } = {}) {
     },
 
     togglePublicParticipant(name, checked, expectedSessionId = boundSessionId) {
-      if (!canOperate) return snapshotOf(null);
+      if (!checkOperator()) return snapshotOf(null);
       const id = String(expectedSessionId || '').trim();
       if (!id || id !== boundSessionId) return null;
       const entry = ensureEntry(id, { inheritStrict: false });
@@ -175,7 +179,7 @@ export function createStrictViewController({ operatorAvailable = false } = {}) {
     },
 
     setCustomInput(raw, expectedSessionId = boundSessionId) {
-      if (!canOperate) return snapshotOf(null);
+      if (!checkOperator()) return snapshotOf(null);
       const id = String(expectedSessionId || '').trim();
       if (!id || id !== boundSessionId) return null;
       const entry = ensureEntry(id, { inheritStrict: false });
@@ -186,7 +190,7 @@ export function createStrictViewController({ operatorAvailable = false } = {}) {
     },
 
     clearPresent(expectedSessionId = boundSessionId) {
-      if (!canOperate) return snapshotOf(null);
+      if (!checkOperator()) return snapshotOf(null);
       const id = String(expectedSessionId || '').trim();
       if (!id || id !== boundSessionId) return null;
       const entry = ensureEntry(id, { inheritStrict: false });
@@ -198,7 +202,7 @@ export function createStrictViewController({ operatorAvailable = false } = {}) {
     },
 
     collectPresent(expectedSessionId) {
-      if (!canOperate) return [];
+      if (!checkOperator()) return [];
       const id = String(expectedSessionId || '').trim();
       if (!id || id !== boundSessionId) return null;
       const entry = bySession.get(id);
@@ -207,15 +211,22 @@ export function createStrictViewController({ operatorAvailable = false } = {}) {
     },
 
     // Resolves the strictView payload fields for a specific session send or
-    // regenerate attempt. Fails closed if the bound session does not match.
+    // regenerate attempt. Re-verifies operator availability at request time
+    // and fails closed if the bound session does not match or privileges were revoked.
     resolveTurnView(expectedSessionId) {
       const id = String(expectedSessionId || '').trim();
       if (!id) return { ok: false, reason: 'missing_session', strictView: false, present: [] };
-      if (!canOperate) return { ok: true, strictView: false, present: [] };
+      const entry = bySession.get(id);
+      const canOperate = checkOperator();
+      if (!canOperate) {
+        if (entry?.enabled || strictLatch) {
+          return { ok: false, reason: 'operator_unavailable', strictView: false, present: [] };
+        }
+        return { ok: true, strictView: false, present: [] };
+      }
       if (id !== boundSessionId) {
         return { ok: false, reason: 'session_mismatch', strictView: false, present: [] };
       }
-      const entry = bySession.get(id);
       if (!entry || !entry.enabled) {
         return { ok: true, strictView: false, present: [] };
       }

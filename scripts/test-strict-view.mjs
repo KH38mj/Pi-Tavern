@@ -159,4 +159,32 @@ assert.deepEqual(parsePresentInput('   '), []);
   });
 }
 
+// 7. Runtime operator revocation re-verifies at request time and fails closed (never downgrades or reuses revoked privileges).
+{
+  let opActive = true;
+  const ctrl = createStrictViewController({ operatorAvailable: () => opActive });
+  ctrl.bindSession('sess-revoke');
+  ctrl.setEnabled(true, 'sess-revoke');
+  ctrl.setCustomInput('player, clerk', 'sess-revoke');
+  assert.deepEqual(ctrl.resolveTurnView('sess-revoke'), {
+    ok: true,
+    strictView: true,
+    present: ['player', 'clerk'],
+    confirmed: true
+  });
+
+  // Revoke operator privileges at runtime.
+  opActive = false;
+  assert.equal(ctrl.operatorAvailable, false);
+  assert.deepEqual(ctrl.collectPresent('sess-revoke'), []);
+  assert.equal(ctrl.getState('sess-revoke').operatorAvailable, false);
+  assert.equal(ctrl.getState('sess-revoke').enabled, false);
+  assert.deepEqual(ctrl.resolveTurnView('sess-revoke'), {
+    ok: false,
+    reason: 'operator_unavailable',
+    strictView: false,
+    present: []
+  });
+}
+
 console.log('test-strict-view.mjs: PASS');

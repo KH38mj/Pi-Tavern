@@ -1267,13 +1267,15 @@ import {
     }
     async function forkFromTurn(turnId) {
       if (!active) return;
-      const res = await api('sessions/fork', { sessionId: active.id, upToTurnId: turnId });
+      const sourceId = active.id, token = generation;
+      const res = await api('sessions/fork', { sessionId: sourceId, upToTurnId: turnId });
       if (!res?.session) return;
       if (!res.session.ephemeral) {
         upsert(res.session);
         collapsed.delete(res.session.cardId);
         tree();
       }
+      if (token !== generation || active?.id !== sourceId) return;
       await select(res.session.id, res);
     }
     async function deleteTurnItem(turnId) {
@@ -1500,8 +1502,10 @@ import {
     }
     let scriptSourceVersion = '';
     const archiveChannel = window.__ptClaimCatchup?.();
-    const operatorAvailable = typeof archiveChannel?.stream === 'function';
-    const strictView = createStrictViewController({ operatorAvailable });
+    function isOperatorAvailable() {
+      return typeof archiveChannel?.stream === 'function';
+    }
+    const strictView = createStrictViewController({ operatorAvailable: isOperatorAvailable });
     function collectStrictPresent(expectedSessionId = active?.id) {
       return strictView.collectPresent(expectedSessionId);
     }
@@ -1557,8 +1561,9 @@ import {
         : 0;
       const windowUnknown = contextWindow === 0;
       const st = strictView.getState(active?.id || '');
+      const canOperate = isOperatorAvailable();
       const hasBoundSession = Boolean(st?.bound && active?.id && st.sessionId === active.id);
-      const strictActive = Boolean(operatorAvailable && hasBoundSession && st.enabled);
+      const strictActive = Boolean(canOperate && hasBoundSession && st.enabled);
       const presentCount = strictActive ? st.present.length : 0;
       const unconfirmedStrict = strictActive && !st.confirmed;
       const winLabel = windowUnknown ? '窗口未知' : `窗口 ${formatWindowShort(contextWindow)}`;
@@ -1566,7 +1571,7 @@ import {
         ? (presentCount ? `严格视角: 开 (${presentCount})` : '严格视角: 仅公开')
         : '严格视角: 关';
       if (label) {
-        label.textContent = `${isOn ? 'Magic Context' : 'Magic Context: 关'} · ${winLabel}${operatorAvailable ? ` · ${strictLabel}` : ''}`;
+        label.textContent = `${isOn ? 'Magic Context' : 'Magic Context: 关'} · ${winLabel}${canOperate ? ` · ${strictLabel}` : ''}`;
       }
       if (pill) {
         pill.classList.toggle('is-warn', windowUnknown);
@@ -1583,11 +1588,11 @@ import {
         windowStateEl.classList.toggle('is-warn', windowUnknown);
       }
       if (strictToggle) {
-        strictToggle.disabled = !operatorAvailable || !hasBoundSession;
+        strictToggle.disabled = !canOperate || !hasBoundSession;
         strictToggle.checked = strictActive;
       }
       if (strictHint) {
-        if (!operatorAvailable) {
+        if (!canOperate) {
           strictHint.textContent = '桌面端专属：浏览器（--web）模式不支持严格视角，请在桌面应用中使用。';
         } else if (!hasBoundSession) {
           strictHint.textContent = '请先打开一个会话再配置严格视角。';
@@ -3351,20 +3356,23 @@ import {
     }
     async function promoteActiveSession() {
       if (!active?.ephemeral) return;
-      const data = await api('sessions/promote', { sessionId: active.id });
+      const oldId = active.id, token = generation;
+      const data = await api('sessions/promote', { sessionId: oldId });
       if (!data?.session) return;
       upsert(data.session);
       collapsed.delete(data.session.cardId);
+      if (token !== generation || active?.id !== oldId) return;
       await select(data.session.id, data, greeting);
       showToast(`已转正保存为正式会话：「${data.session.title}」`);
     }
     async function resetActiveEphemeral() {
       if (!active?.ephemeral) return;
-      const oldId = active.id;
+      const oldId = active.id, token = generation;
       const data = await api('sessions/reset', { sessionId: oldId, greetingIndex: greeting });
       if (!data?.session) return;
       strictView.resetSession(oldId);
       strictView.resetSession(data.session.id);
+      if (token !== generation || active?.id !== oldId) return;
       await select(data.session.id, data, greeting);
       showToast('已清空当前临时对话');
     }
@@ -4087,9 +4095,14 @@ import {
       };
 
       try {
+        const canOperateNow = isOperatorAvailable();
         const turnView = strictView.resolveTurnView(id);
-        if (!turnView.ok || !current()) {
-          throw new Error('当前会话视角已变更，本次未发送，请核对后再试');
+        if (!turnView.ok || !current() || (turnView.strictView && !canOperateNow)) {
+          throw new Error(
+            turnView.reason === 'operator_unavailable' || (turnView.strictView && !canOperateNow)
+              ? '桌面操作员权限已失效，严格视角本次未发送'
+              : '当前会话视角已变更，本次未发送，请核对后再试'
+          );
         }
         const body = {
             sessionId: id,
@@ -4099,13 +4112,13 @@ import {
             regenerate,
             images: attachedImages.map(im => ({ dataUrl: im.dataUrl, mimeType: im.mimeType, name: im.name }))
         };
-        const useStrictView = operatorAvailable && turnView.strictView;
+        const useStrictView = canOperateNow && turnView.strictView;
         if (useStrictView) {
           body.strictView = true;
           body.present = [...turnView.present];
         }
         const scope = trustedSubmit && fromComposer && model === settings?.defaultModel && catchup.scope();
-        const useOperatorStream = operatorAvailable && (scope || useStrictView);
+        const useOperatorStream = canOperateNow && (scope || useStrictView);
         const res = useOperatorStream
           ? await archiveChannel.stream(scope ? { ...body, catchupScope: scope } : body, controller.signal)
           : await fetch('/api/chat/stream', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body), signal:controller.signal});
@@ -5017,7 +5030,7 @@ import {
     on('mobileDrawerScrim', 'click', () => closeAllMobileOverlays());
 
     on('strictViewToggle', 'change', e => {
-      if (!operatorAvailable || !active?.id || strictView.getBoundSessionId() !== active.id) {
+      if (!isOperatorAvailable() || !active?.id || strictView.getBoundSessionId() !== active.id) {
         e.target.checked = false;
         renderComposerContextStatus();
         return;
@@ -5032,7 +5045,7 @@ import {
       renderComposerContextStatus();
     });
     on('strictPresentCustomInput', 'input', e => {
-      if (!operatorAvailable || !active?.id || strictView.getBoundSessionId() !== active.id) {
+      if (!isOperatorAvailable() || !active?.id || strictView.getBoundSessionId() !== active.id) {
         e.target.value = '';
         renderComposerContextStatus();
         return;
@@ -5041,7 +5054,7 @@ import {
       renderComposerContextStatus();
     });
     on('btnStrictPresentClear', 'click', () => {
-      if (!operatorAvailable || !active?.id || strictView.getBoundSessionId() !== active.id) return;
+      if (!isOperatorAvailable() || !active?.id || strictView.getBoundSessionId() !== active.id) return;
       strictView.clearPresent(active.id);
       renderComposerContextStatus();
     });
