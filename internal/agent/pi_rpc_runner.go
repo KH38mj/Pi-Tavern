@@ -486,16 +486,14 @@ func (e *Engine) runTurnViaPiRPC(
 					if err := strictView.verify(ctx, e.store, sess.ID); err != nil {
 						return err
 					}
-					if name == toolWorkspaceList || name == toolWorkspaceRead || name == toolWorkspaceSearch || !toolcontract.IsStrictViewEligible(name) {
-						return fmt.Errorf("严格视角仅允许只读检索工具，已拒绝 %s", name)
-					}
-					if name == toolcontract.ToolMemoryStore {
-						action, _ := args["action"].(string)
-						if !strings.EqualFold(strings.TrimSpace(action), "search") {
-							return fmt.Errorf("严格视角仅允许 memory_store 的只读 search 操作")
+					if err := checkTurnApproval(ctx); err != nil {
+						if tx := store.TurnTransactionFromContext(ctx); tx != nil {
+							_ = e.store.RevokeTurnTransaction(context.Background(), tx.RunID, "runtime resource approval revoked: "+err.Error())
 						}
+						return err
 					}
-					return nil
+					rawArgs, _ := json.Marshal(args)
+					return toolcontract.ValidateStrictViewToolCall(name, rawArgs, strictView.allowedTools)
 				}
 				// Host calls already have a transactional gate. skill_read is
 				// Go-brokered read-only but must still pass live grant verification.
@@ -615,24 +613,29 @@ func (e *Engine) runTurnViaPiRPC(
 	if strictView != nil {
 		piReq.StrictView = true
 		piReq.ViewID = strictView.viewID
-		piReq.StrictAllowedTools = toolcontract.StrictViewToolNames()
+		piReq.StrictAllowedTools = append([]string(nil), strictView.allowedTools...)
 		piReq.HasCardLore = false
 		piReq.HasMVU = false
 		piReq.HasRecall = false
 		piReq.HasPresetTools = false
-		piReq.Handlers = pirpc.ToolHandlers{
-			OnCardLore: func(query string) (string, error) { return handleCardLore("", query) },
-			OnCardLoreCall: handleCardLore,
-			OnMemoryStore: func(action, query, category, content string, id int64) (string, error) {
-				return handleMemoryStore("", action, query, category, content, id, 0, 0)
-			},
-			OnMemoryStoreCall: handleMemoryStore,
-			OnRecallHistory: func(startFloor, endFloor int, query string) (string, error) {
-				return handleRecallHistory("", startFloor, endFloor, query)
-			},
-			OnRecallHistoryCall: handleRecallHistory,
+		if len(strictView.allowedTools) == 0 {
+			piReq.Handlers = pirpc.ToolHandlers{}
+			piReq.ResourceApproval = nil
+		} else {
+			piReq.Handlers = pirpc.ToolHandlers{
+				OnCardLore:     func(query string) (string, error) { return handleCardLore("", query) },
+				OnCardLoreCall: handleCardLore,
+				OnMemoryStore: func(action, query, category, content string, id int64) (string, error) {
+					return handleMemoryStore("", action, query, category, content, id, 0, 0)
+				},
+				OnMemoryStoreCall: handleMemoryStore,
+				OnRecallHistory: func(startFloor, endFloor int, query string) (string, error) {
+					return handleRecallHistory("", startFloor, endFloor, query)
+				},
+				OnRecallHistoryCall: handleRecallHistory,
+			}
+			piReq.ResourceApproval = turnResourceApprovalFromContext(ctx)
 		}
-		piReq.ResourceApproval = nil
 	}
 	res, err := e.piClient.RunTurn(ctx, piReq)
 

@@ -505,18 +505,56 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 			const out: any[] = [turnUser];
 			const allowedSet = strictAllowedSet(ctx);
 			if (allowedSet.size > 0) {
+				const allowedCallIds = new Set<string>();
 				for (let i = userIdx + 1; i < msgs.length; i++) {
 					const m = msgs[i];
 					if (!m || typeof m !== "object") continue;
 					if (m.role === "assistant") {
-						const hasToolCallBlock = Array.isArray(m.content) && m.content.some((b: any) => b && (b.type === "toolCall" || b.type === "tool_use"));
-						const hasToolCalls = Array.isArray(m.tool_calls) && m.tool_calls.length > 0;
-						if (hasToolCallBlock || hasToolCalls) {
-							out.push(m);
+						let kept = false;
+						const nextMsg: any = { ...m };
+						if (Array.isArray(m.content)) {
+							const filteredBlocks = m.content.filter((b: any) => {
+								if (!b || typeof b !== "object") return false;
+								if (b.type === "toolCall" || b.type === "tool_use") {
+									const bName = typeof b.name === "string" ? b.name : "";
+									if (bName && allowedSet.has(bName)) {
+										if (typeof b.id === "string" && b.id) allowedCallIds.add(b.id);
+										return true;
+									}
+									return false;
+								}
+								return true;
+							});
+							if (filteredBlocks.some((b: any) => b && (b.type === "toolCall" || b.type === "tool_use"))) {
+								nextMsg.content = filteredBlocks;
+								kept = true;
+							}
+						}
+						if (Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+							const filteredCalls = m.tool_calls.filter((tc: any) => {
+								const fnName = typeof tc?.function?.name === "string" ? tc.function.name : (typeof tc?.name === "string" ? tc.name : "");
+								if (fnName && allowedSet.has(fnName)) {
+									if (typeof tc?.id === "string" && tc.id) allowedCallIds.add(tc.id);
+									return true;
+								}
+								return false;
+							});
+							if (filteredCalls.length > 0) {
+								nextMsg.tool_calls = filteredCalls;
+								kept = true;
+							} else {
+								delete nextMsg.tool_calls;
+							}
+						}
+						if (kept) {
+							out.push(nextMsg);
 						}
 					} else if (m.role === "toolResult" || m.role === "tool") {
 						const tName = typeof m.toolName === "string" ? m.toolName : (typeof m.name === "string" ? m.name : "");
-						if (!tName || allowedSet.has(tName)) {
+						const callId = typeof m.toolCallId === "string" ? m.toolCallId : (typeof m.tool_call_id === "string" ? m.tool_call_id : "");
+						if (tName && allowedSet.has(tName)) {
+							out.push(m);
+						} else if (!tName && callId && allowedCallIds.has(callId)) {
 							out.push(m);
 						}
 					}

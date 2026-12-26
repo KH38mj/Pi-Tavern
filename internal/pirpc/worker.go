@@ -749,31 +749,16 @@ func (r rpcBridgeRef) handleToolApproval(w http.ResponseWriter, req *http.Reques
 	allowed := true
 	reason := ""
 	if strictView {
-		if activeViewID == "" || (strings.TrimSpace(body.ViewID) != "" && strings.TrimSpace(body.ViewID) != activeViewID) {
+		if !active || activeViewID == "" || strings.TrimSpace(body.ViewID) != activeViewID {
 			allowed = false
 			reason = "严格视角标识无效或已过期"
-		} else if len(strictAllowed) == 0 {
+		} else if err := toolcontract.ValidateStrictViewToolCall(body.ToolName, body.Input, strictAllowed); err != nil {
 			allowed = false
-			reason = "严格视角模式禁用所有工具"
-		} else {
-			inAllowlist := false
-			for _, name := range strictAllowed {
-				if name == body.ToolName {
-					inAllowlist = true
-					break
-				}
-			}
-			if !inAllowlist || !toolcontract.IsStrictViewEligible(body.ToolName) {
+			reason = err.Error()
+		} else if approval != nil {
+			if err := approval.Revoked(); err != nil {
 				allowed = false
-				reason = "严格视角仅允许白名单只读检索工具"
-			} else if body.ToolName == toolcontract.ToolMemoryStore {
-				var memInput struct {
-					Action string `json:"action"`
-				}
-				if decodeErr != nil || json.Unmarshal(body.Input, &memInput) != nil || !strings.EqualFold(strings.TrimSpace(memInput.Action), "search") {
-					allowed = false
-					reason = "严格视角仅允许 memory_store 的只读 search 操作"
-				}
+				reason = err.Error()
 			}
 		}
 	} else if singleBatch {
@@ -812,8 +797,16 @@ func (r rpcBridgeRef) handleToolCardLore(w http.ResponseWriter, req *http.Reques
 	}
 	_ = json.NewDecoder(req.Body).Decode(&body)
 	r.turnMu.RLock()
+	strictView := r.activeTurn.StrictView
+	strictAllowed := append([]string(nil), r.activeTurn.StrictAllowedTools...)
 	fn, fnCall := r.activeTools.OnCardLore, r.activeTools.OnCardLoreCall
 	r.turnMu.RUnlock()
+	if strictView {
+		if err := toolcontract.ValidateStrictViewToolCall(toolcontract.ToolCardLore, nil, strictAllowed); err != nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: " + err.Error(), "isError": true})
+			return
+		}
+	}
 	if fn == nil && fnCall == nil {
 		_ = json.NewEncoder(w).Encode(map[string]any{"result": "(当前会话未绑定角色卡世界书)"})
 		return
@@ -896,8 +889,16 @@ func (r rpcBridgeRef) handleToolRecallHistory(w http.ResponseWriter, req *http.R
 	}
 	_ = json.NewDecoder(req.Body).Decode(&body)
 	r.turnMu.RLock()
+	strictView := r.activeTurn.StrictView
+	strictAllowed := append([]string(nil), r.activeTurn.StrictAllowedTools...)
 	fn, fnCall := r.activeTools.OnRecallHistory, r.activeTools.OnRecallHistoryCall
 	r.turnMu.RUnlock()
+	if strictView {
+		if err := toolcontract.ValidateStrictViewToolCall(toolcontract.ToolRecallHistory, nil, strictAllowed); err != nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: " + err.Error(), "isError": true})
+			return
+		}
+	}
 	if fn == nil && fnCall == nil {
 		_ = json.NewEncoder(w).Encode(map[string]any{"result": "(无已归档章节楼层)"})
 		return
@@ -930,11 +931,15 @@ func (r rpcBridgeRef) handleToolMemoryStore(w http.ResponseWriter, req *http.Req
 	_ = json.NewDecoder(req.Body).Decode(&body)
 	r.turnMu.RLock()
 	strictView := r.activeTurn.StrictView
+	strictAllowed := append([]string(nil), r.activeTurn.StrictAllowedTools...)
 	fn, fnCall := r.activeTools.OnMemoryStore, r.activeTools.OnMemoryStoreCall
 	r.turnMu.RUnlock()
-	if strictView && !strings.EqualFold(strings.TrimSpace(body.Action), "search") {
-		_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: 严格视角仅允许 memory_store 的只读 search 操作", "isError": true})
-		return
+	if strictView {
+		rawAction, _ := json.Marshal(map[string]string{"action": body.Action})
+		if err := toolcontract.ValidateStrictViewToolCall(toolcontract.ToolMemoryStore, rawAction, strictAllowed); err != nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: " + err.Error(), "isError": true})
+			return
+		}
 	}
 	if fn == nil && fnCall == nil {
 		_ = json.NewEncoder(w).Encode(map[string]any{"result": "长期记忆工具未绑定"})

@@ -12,11 +12,31 @@ func TestStrictViewContractRestrictsToReadOnlyRetrieval(t *testing.T) {
 	if !slices.Equal(names, want) {
 		t.Fatalf("StrictViewToolNames() = %v, want %v", names, want)
 	}
-	if IsStrictViewEligible(ToolUpdateVars) || IsStrictViewEligible(ToolPresetTool) || IsStrictViewEligible("bash") || IsStrictViewEligible("skill_read") {
-		t.Fatalf("mutating or external tools must not be strict-view eligible")
+	if IsStrictViewEligible(ToolUpdateVars) || IsStrictViewEligible(ToolPresetTool) ||
+		IsStrictViewEligible(ToolWorkspaceList) || IsStrictViewEligible(ToolWorkspaceRead) || IsStrictViewEligible(ToolWorkspaceSearch) ||
+		IsStrictViewEligible("bash") || IsStrictViewEligible("skill_read") {
+		t.Fatalf("mutating, workspace, or external tools must not be strict-view eligible")
 	}
-	if !IsStrictViewEligible(ToolCardLore) || !IsStrictViewEligible(ToolMemoryStore) || !IsStrictViewEligible(ToolRecallHistory) || !IsStrictViewEligible(ToolWorkspaceRead) {
+	if !IsStrictViewEligible(ToolCardLore) || !IsStrictViewEligible(ToolMemoryStore) || !IsStrictViewEligible(ToolRecallHistory) {
 		t.Fatalf("read-only retrieval tools must be strict-view eligible")
+	}
+	if got := FilterStrictViewAllowedTools([]string{ToolCardLore, ToolWorkspaceRead, ToolUpdateVars, ToolMemoryStore, ToolCardLore}); !slices.Equal(got, []string{ToolCardLore, ToolMemoryStore}) {
+		t.Fatalf("FilterStrictViewAllowedTools = %v", got)
+	}
+	if err := ValidateStrictViewToolCall(ToolCardLore, []byte(`{"query":"规则"}`), nil); err == nil {
+		t.Fatalf("empty allowlist must fail closed")
+	}
+	if err := ValidateStrictViewToolCall(ToolWorkspaceRead, []byte(`{"path":"a.md"}`), want); err == nil {
+		t.Fatalf("workspace_read must fail closed")
+	}
+	if err := ValidateStrictViewToolCall(ToolMemoryStore, []byte(`{"action":"save","content":"x"}`), want); err == nil {
+		t.Fatalf("memory_store save must fail closed")
+	}
+	if err := ValidateStrictViewToolCall(ToolMemoryStore, []byte(`{"action":"search","query":"规则"}`), want); err != nil {
+		t.Fatalf("memory_store search should pass: %v", err)
+	}
+	if err := ValidateStrictViewToolCall(ToolCardLore, []byte(`{"query":"规则"}`), want); err != nil {
+		t.Fatalf("card_lore should pass: %v", err)
 	}
 
 	defs := StrictViewOpenAIToolDefs()

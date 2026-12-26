@@ -16,7 +16,6 @@ import (
 	"github.com/pi-tavern/pi-tavern/internal/card"
 	"github.com/pi-tavern/pi-tavern/internal/pirpc"
 	"github.com/pi-tavern/pi-tavern/internal/store"
-	"github.com/pi-tavern/pi-tavern/internal/toolcontract"
 	"github.com/pi-tavern/pi-tavern/internal/world"
 )
 
@@ -361,16 +360,10 @@ func wvDecodeBody(t *testing.T, raw string) wvDecoded {
 	return out
 }
 
-func assertStrictAllowlistedTools(t *testing.T, decoded wvDecoded) {
+func assertStrictNoTools(t *testing.T, decoded wvDecoded) {
 	t.Helper()
-	want := toolcontract.StrictViewToolNames()
-	if decoded.tools != len(want) || len(decoded.toolNames) != len(want) {
-		t.Fatalf("strict request tools = %v (count %d), want %v", decoded.toolNames, decoded.tools, want)
-	}
-	for i, name := range want {
-		if decoded.toolNames[i] != name {
-			t.Fatalf("strict request tool[%d] = %q, want %q (all=%v)", i, decoded.toolNames[i], name, decoded.toolNames)
-		}
+	if decoded.tools != 0 || len(decoded.toolNames) != 0 {
+		t.Fatalf("default strict request must not declare tools, got %v (count %d)", decoded.toolNames, decoded.tools)
 	}
 }
 
@@ -437,7 +430,7 @@ func TestWorldViewStrictAllowedViews(t *testing.T) {
 					t.Fatalf("present %v missing public state %q: %s", present, want, decoded.text)
 				}
 			}
-			assertStrictAllowlistedTools(t, decoded)
+			assertStrictNoTools(t, decoded)
 			wvAssertTracesClean(t, events, env, sid)
 		})
 	}
@@ -494,7 +487,7 @@ func TestWorldViewStrictHiddenViews(t *testing.T) {
 					t.Fatalf("present %v missing public state %q: %s", tc.present, want, decoded.text)
 				}
 			}
-			assertStrictAllowlistedTools(t, decoded)
+			assertStrictNoTools(t, decoded)
 			wvAssertTracesClean(t, events, env, sid)
 		})
 	}
@@ -754,7 +747,7 @@ func TestWorldViewStrictIsolationZeroLeak(t *testing.T) {
 			if userMsgs != 1 {
 				t.Fatalf("strict request must carry exactly one user message, got %d: %+v", userMsgs, decoded.roles)
 			}
-			assertStrictAllowlistedTools(t, decoded)
+			assertStrictNoTools(t, decoded)
 			for _, ev := range events {
 				blob := ev.Type + ev.Delta + ev.ToolName + ev.ToolTitle + ev.ToolDetail
 				for _, sentinel := range allSentinels {

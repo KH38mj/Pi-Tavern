@@ -27,7 +27,6 @@ import (
 	"github.com/pi-tavern/pi-tavern/internal/pirpc"
 	"github.com/pi-tavern/pi-tavern/internal/store"
 	"github.com/pi-tavern/pi-tavern/internal/thinking"
-	"github.com/pi-tavern/pi-tavern/internal/toolcontract"
 	"github.com/pi-tavern/pi-tavern/internal/world"
 	"github.com/pi-tavern/pi-tavern/internal/worldinfo"
 )
@@ -625,7 +624,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	var sysPrompt string
 	if strictView != nil {
 		// Strict turns derive every model-facing surface from the frozen view.
-		sysPrompt = strictViewSystemPrompt
+		sysPrompt = strictView.systemPrompt()
 	} else if isScratch {
 		sysPrompt = buildScratchSystemPrompt(parsedCard, sess.ScratchPrompt, cfg, wiRes, macroEnv, evalCtx)
 	} else {
@@ -664,7 +663,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	extraToolRuntime := presetToolRuntimeMap(presetToolRuntimes)
 	allowedTools := turnTxAllowedTools(presetToolRuntimes)
 	if strictView != nil {
-		allowedTools = toolcontract.StrictViewToolNames()
+		allowedTools = append([]string(nil), strictView.allowedTools...)
 		useTools = len(allowedTools) > 0
 		extraToolDefs = nil
 		extraToolRuntime = nil
@@ -1263,6 +1262,9 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 
 			if callErr != nil {
 				return callErr
+			}
+			if strictView != nil && len(strictView.allowedTools) == 0 && len(calls) > 0 {
+				return errors.New("严格视角模式禁止工具调用")
 			}
 
 			if promptTok > 0 {
@@ -2062,8 +2064,11 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 
 func (e *Engine) executeToolInner(ctx context.Context, sessionID, cardID string, pc *card.ParsedCard, allTurns []store.Turn, coldCutIdx int, currVarsJSON, lastUserMsg, userName string, tc toolCall, extraTools ...map[string]*presetToolRuntime) (string, TraceRecord, string) {
 	name := tc.Function.Name
-	strictView := strictTurnViewFromContext(ctx)
-	if strictView == nil && len(extraTools) > 0 && extraTools[0] != nil {
+	if strictTurnViewFromContext(ctx) != nil {
+		reason := "严格视角禁止进入通用工具路径"
+		return "工具调用被拒绝: " + reason, TraceRecord{ToolName: name, Title: "工具调用被拒绝 · " + name, Detail: reason}, ""
+	}
+	if len(extraTools) > 0 && extraTools[0] != nil {
 		if rt, ok := extraTools[0][name]; ok {
 			out, err := rt.invoke(ctx, tc.Function.Arguments)
 			if err != nil {
@@ -2080,10 +2085,6 @@ func (e *Engine) executeToolInner(ctx context.Context, sessionID, cardID string,
 			Query      string `json:"query"`
 		}
 		_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
-		if strictView != nil {
-			res, tr := executeStrictRecallHistoryTool(strictView, args.StartFloor, args.EndFloor, args.Query)
-			return res, tr, ""
-		}
 		res, tr := executeRecallHistoryTool(allTurns, coldCutIdx, args.StartFloor, args.EndFloor, args.Query)
 		return res, tr, ""
 
@@ -2111,12 +2112,6 @@ func (e *Engine) executeToolInner(ctx context.Context, sessionID, cardID string,
 		for _, entry := range pc.LoreEntries {
 			if !entry.Enabled {
 				continue
-			}
-			if strictView != nil {
-				// Fail closed on missing provenance: untagged lore entries stay hidden in strict view.
-				if entry.Audience == nil || !entry.Audience.VisibleTo(strictView.present) {
-					continue
-				}
 			}
 			sc := 0
 			titleLow := strings.ToLower(entry.Comment)
@@ -2152,37 +2147,22 @@ func (e *Engine) executeToolInner(ctx context.Context, sessionID, cardID string,
 				Detail:   "未检索到匹配词条",
 			}, ""
 		}
-		var evalCtx *lorevm.EvalContext
-		if strictView != nil {
-			visibleEntries := make([]card.LoreEntrySummary, 0, len(hits))
-			for _, h := range hits {
-				visibleEntries = append(visibleEntries, h.e)
-			}
-			evalCtx = &lorevm.EvalContext{
-				Vars:            map[string]any{},
-				Entries:         visibleEntries,
-				LastUserMessage: lastUserMsg,
-				UserName:        userName,
-				CharName:        pc.Summary.Name,
-			}
-		} else {
-			loreVarsJSON := currVarsJSON
-			if spec, specErr := e.store.SessionWorldSpec(ctx, sessionID); specErr == nil && spec != nil {
-				loreVarsJSON = e.store.ProjectSessionVars(ctx, sessionID, currVarsJSON)
-			}
-			var varsMap map[string]any
-			_ = json.Unmarshal([]byte(loreVarsJSON), &varsMap)
-			evalCtx = &lorevm.EvalContext{
-				Vars:            varsMap,
-				Entries:         pc.LoreEntries,
-				LastUserMessage: lastUserMsg,
-				UserName:        userName,
-				CharName:        pc.Summary.Name,
-			}
-			if view, ok := ctx.Value(frozenLoreKey{}).(frozenLoreView); ok {
-				evalCtx.Messages = view.messages
-				evalCtx.MessagePage = view.pages.read
-			}
+		loreVarsJSON := currVarsJSON
+		if spec, specErr := e.store.SessionWorldSpec(ctx, sessionID); specErr == nil && spec != nil {
+			loreVarsJSON = e.store.ProjectSessionVars(ctx, sessionID, currVarsJSON)
+		}
+		var varsMap map[string]any
+		_ = json.Unmarshal([]byte(loreVarsJSON), &varsMap)
+		evalCtx := &lorevm.EvalContext{
+			Vars:            varsMap,
+			Entries:         pc.LoreEntries,
+			LastUserMessage: lastUserMsg,
+			UserName:        userName,
+			CharName:        pc.Summary.Name,
+		}
+		if view, ok := ctx.Value(frozenLoreKey{}).(frozenLoreView); ok {
+			evalCtx.Messages = view.messages
+			evalCtx.MessagePage = view.pages.read
 		}
 		var sb strings.Builder
 		var names []string
@@ -2215,10 +2195,6 @@ func (e *Engine) executeToolInner(ctx context.Context, sessionID, cardID string,
 		}, ""
 
 	case "update_vars":
-		if strictView != nil {
-			reason := "严格视角禁止写入会话变量 update_vars"
-			return "工具调用被拒绝: " + reason, TraceRecord{ToolName: name, Title: "工具调用被拒绝 · " + name, Detail: reason}, ""
-		}
 		var args struct {
 			Patch map[string]any `json:"patch"`
 		}
@@ -2277,44 +2253,6 @@ func (e *Engine) executeToolInner(ctx context.Context, sessionID, cardID string,
 			ID         int64   `json:"id"`
 		}
 		_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
-		if strictView != nil {
-			if !strings.EqualFold(strings.TrimSpace(args.Action), "search") {
-				reason := "严格视角仅允许 memory_store 的只读 search 操作"
-				return "工具调用被拒绝: " + reason, TraceRecord{ToolName: "memory_store", Title: "工具调用被拒绝 · memory_store", Detail: reason}, ""
-			}
-			rawItems, searchErr := e.store.SearchMemoriesVisible(ctx, cardID, sessionID, args.Query, 32)
-			if searchErr != nil {
-				return "检索长期记忆失败: " + searchErr.Error(), TraceRecord{ToolName: "memory_store", Title: "检索长期记忆失败", Detail: searchErr.Error()}, ""
-			}
-			items := make([]store.MemoryItem, 0, 8)
-			for _, m := range rawItems {
-				// Fail closed on missing provenance: untagged memories stay hidden in strict view.
-				if m.Audience == nil || !m.Audience.VisibleTo(strictView.present) {
-					continue
-				}
-				items = append(items, m)
-				if len(items) >= 8 {
-					break
-				}
-			}
-			if len(items) == 0 {
-				return "暂无匹配的长期记忆。", TraceRecord{
-					ToolName: "memory_store",
-					Title:    "检索长期记忆（0 条）",
-					Detail:   args.Query,
-				}, ""
-			}
-			var sb strings.Builder
-			for _, m := range items {
-				fmt.Fprintf(&sb, "- [#%d %s] %s\n", m.ID, m.Category, m.Content)
-			}
-			res := strings.TrimSpace(sb.String())
-			return res, TraceRecord{
-				ToolName: "memory_store",
-				Title:    fmt.Sprintf("检索长期记忆（命中 %d 条）", len(items)),
-				Detail:   res,
-			}, ""
-		}
 		if strings.EqualFold(args.Action, "save") && strings.TrimSpace(args.Content) != "" {
 			if store.IsEphemeralSession(sessionID) || cardID == store.ScratchCardID {
 				return "当前为临时无痕会话，已跳过写入正式长期记忆库。", TraceRecord{

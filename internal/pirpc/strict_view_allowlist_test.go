@@ -35,8 +35,8 @@ func TestStrictViewBuildActiveTurnAllowlistFiltersHandlers(t *testing.T) {
 	if !tc.StrictView || tc.ViewID != "view-allow-1" {
 		t.Fatalf("strict turn metadata lost: %+v", tc)
 	}
-	if approval != nil {
-		t.Fatal("strict view must keep ResourceApproval nil")
+	if approval == nil {
+		t.Fatal("opt-in strict retrieval must preserve ResourceApproval for revocation checks")
 	}
 	if len(tc.StrictAllowedTools) != 3 {
 		t.Fatalf("expected 3 eligible tools, got %v", tc.StrictAllowedTools)
@@ -46,6 +46,13 @@ func TestStrictViewBuildActiveTurnAllowlistFiltersHandlers(t *testing.T) {
 	}
 	if tools.OnUpdateVars != nil || tools.OnUpdateVarsCall != nil || tools.OnPresetTool != nil || tools.OnPresetToolCall != nil {
 		t.Fatal("mutating/preset handlers must be stripped in strict view")
+	}
+	// Default strict view (no StrictAllowedTools) must keep tools and approval disabled.
+	defaultReq := req
+	defaultReq.StrictAllowedTools = nil
+	defaultTC, defaultApproval, defaultTools := buildActiveTurn(defaultReq, true, nil, 2)
+	if len(defaultTC.StrictAllowedTools) != 0 || defaultApproval != nil || defaultTools.OnCardLore != nil {
+		t.Fatalf("default strict view must keep tools disabled: tc=%+v approval=%v tools=%+v", defaultTC, defaultApproval, defaultTools)
 	}
 }
 
@@ -109,6 +116,12 @@ func TestStrictViewApprovalAndVerifyRoutes(t *testing.T) {
 	if out := post("/tool/approval", `{"toolName":"card_lore","toolCallId":"c5","viewId":"stale-view","input":{"query":"规则"}}`); out["allowed"] == true {
 		t.Fatalf("expected stale viewId rejected, got %+v", out)
 	}
+	if out := post("/tool/approval", `{"toolName":"card_lore","toolCallId":"c5b","viewId":"","input":{"query":"规则"}}`); out["allowed"] == true {
+		t.Fatalf("expected empty viewId rejected, got %+v", out)
+	}
+	if out := post("/tool/approval", `{"toolName":"workspace_read","toolCallId":"c5c","viewId":"view-99","input":{"path":"a.md"}}`); out["allowed"] == true {
+		t.Fatalf("expected workspace_read rejected, got %+v", out)
+	}
 	// /strict-verify passes when anchor matches, fails on stale viewId or anchor change.
 	if out := post("/strict-verify", `{"viewId":"view-99"}`); out["allow"] != true {
 		t.Fatalf("expected strict-verify allow=true, got %+v", out)
@@ -122,6 +135,20 @@ func TestStrictViewApprovalAndVerifyRoutes(t *testing.T) {
 	}
 	if out := post("/tool/approval", `{"toolName":"card_lore","toolCallId":"c6","viewId":"view-99","input":{"query":"规则"}}`); out["allowed"] == true {
 		t.Fatalf("expected tool approval reject when anchor changed, got %+v", out)
+	}
+	// When StrictAllowedTools is empty (default strict view), direct tool routes also fail closed.
+	anchorErr = nil
+	c.turnMu.Lock()
+	c.activeTurn.StrictAllowedTools = nil
+	c.turnMu.Unlock()
+	if out := post("/tool/card_lore", `{"callId":"c7","query":"规则"}`); out["isError"] != true {
+		t.Fatalf("expected direct /tool/card_lore to fail closed when strict tools disabled, got %+v", out)
+	}
+	if out := post("/tool/recall_history", `{"callId":"c8","query":""}`); out["isError"] != true {
+		t.Fatalf("expected direct /tool/recall_history to fail closed when strict tools disabled, got %+v", out)
+	}
+	if out := post("/tool/memory_store", `{"callId":"c9","action":"search","query":"规则"}`); out["isError"] != true {
+		t.Fatalf("expected direct /tool/memory_store to fail closed when strict tools disabled, got %+v", out)
 	}
 }
 
@@ -254,20 +281,26 @@ state.verifyAllow = false;
 }
 state.verifyAllow = true;
 
-// 5. context hook keeps turnUser + in-turn assistant tool calls + allowlisted toolResult, while excluding pre-turn history.
+// 5. context hook keeps turnUser + in-turn assistant tool calls + allowlisted toolResult, while excluding pre-turn history and nameless/disallowed toolResults.
 const ctxRes = await on("context")({
   messages: [
     { role: "system", content: "pre-turn-system" },
     { role: "user", content: "current turn prompt" },
-    { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "card_lore", arguments: { query: "规则" } }] },
+    { role: "assistant", content: [
+      { type: "toolCall", id: "c1", name: "card_lore", arguments: { query: "规则" } },
+      { type: "toolCall", id: "c2", name: "update_vars", arguments: { patch: {} } },
+    ] },
     { role: "toolResult", toolCallId: "c1", toolName: "card_lore", content: [{ type: "text", text: "PUBLIC LORE" }] },
     { role: "toolResult", toolCallId: "c2", toolName: "update_vars", content: [{ type: "text", text: "SHOULD_DROP" }] },
+    { role: "toolResult", toolCallId: "c3", content: [{ type: "text", text: "NAMELESS_SHOULD_DROP" }] },
     { role: "user", content: "injected extra user" },
   ],
 });
 assert.equal(ctxRes.messages.length, 3);
 assert.equal(ctxRes.messages[0].content, "current turn prompt\n\nWORLD_VIEW_BLOCK");
 assert.equal(ctxRes.messages[1].role, "assistant");
+assert.equal(ctxRes.messages[1].content.length, 1);
+assert.equal(ctxRes.messages[1].content[0].name, "card_lore");
 assert.equal(ctxRes.messages[2].role, "toolResult");
 assert.equal(ctxRes.messages[2].toolName, "card_lore");
 

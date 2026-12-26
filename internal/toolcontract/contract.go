@@ -5,6 +5,8 @@ package toolcontract
 
 import (
 	"encoding/json"
+	"fmt"
+	"strings"
 )
 
 const (
@@ -198,14 +200,62 @@ func IsHostToolName(name string) bool {
 }
 
 // IsStrictViewEligible reports whether a tool is on the host's read-only
-// strict-view retrieval allowlist.
+// strict-view retrieval allowlist. Derived directly from CanonicalSpecs so
+// tool declarations and runtime checks cannot drift.
 func IsStrictViewEligible(name string) bool {
-	switch name {
-	case ToolCardLore, ToolMemoryStore, ToolRecallHistory, ToolWorkspaceRead:
-		return true
-	default:
-		return false
+	for _, spec := range HostSpecs() {
+		if spec.Name == name {
+			return spec.StrictViewEligible
+		}
 	}
+	return false
+}
+
+// FilterStrictViewAllowedTools deduplicates and filters requested tool names
+// down to those eligible under the canonical strict-view retrieval contract.
+func FilterStrictViewAllowedTools(requested []string) []string {
+	if len(requested) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(requested))
+	out := make([]string, 0, len(requested))
+	for _, name := range requested {
+		if IsStrictViewEligible(name) && !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// ValidateStrictViewToolCall enforces the canonical strict-view runtime check
+// against the turn's declared allowlist and read-only parameter constraints.
+func ValidateStrictViewToolCall(name string, rawArgs []byte, allowed []string) error {
+	if len(allowed) == 0 {
+		return fmt.Errorf("严格视角模式禁用所有工具")
+	}
+	inAllowlist := false
+	for _, candidate := range allowed {
+		if candidate == name {
+			inAllowlist = true
+			break
+		}
+	}
+	if !inAllowlist || !IsStrictViewEligible(name) {
+		return fmt.Errorf("严格视角仅允许白名单只读检索工具，已拒绝 %s", name)
+	}
+	if name == ToolMemoryStore {
+		var memArgs struct {
+			Action string `json:"action"`
+		}
+		if len(rawArgs) == 0 || json.Unmarshal(rawArgs, &memArgs) != nil || !strings.EqualFold(strings.TrimSpace(memArgs.Action), "search") {
+			return fmt.Errorf("严格视角仅允许 memory_store 的只读 search 操作")
+		}
+	}
+	return nil
 }
 
 // StrictViewSpecs returns the canonical read-only retrieval tool specs exposed

@@ -1517,30 +1517,31 @@ func buildActiveTurn(req TurnRequest, isolated bool, providerParams *ProviderPar
 		tc.HasPresetTools = false
 		tc.StrictView = true
 		tc.ViewID = req.ViewID
-		approval = nil
-		allowedSet := make(map[string]bool, len(req.StrictAllowedTools))
-		var allowed []string
-		for _, name := range req.StrictAllowedTools {
-			if toolcontract.IsStrictViewEligible(name) && !allowedSet[name] {
-				allowedSet[name] = true
-				allowed = append(allowed, name)
-			}
-		}
+		allowed := toolcontract.FilterStrictViewAllowedTools(req.StrictAllowedTools)
 		tc.StrictAllowedTools = allowed
-		filtered := ToolHandlers{}
-		if allowedSet[toolcontract.ToolCardLore] {
-			filtered.OnCardLore = req.Handlers.OnCardLore
-			filtered.OnCardLoreCall = req.Handlers.OnCardLoreCall
+		if len(allowed) == 0 {
+			approval = nil
+			tools = ToolHandlers{}
+		} else {
+			allowedSet := make(map[string]bool, len(allowed))
+			for _, name := range allowed {
+				allowedSet[name] = true
+			}
+			filtered := ToolHandlers{}
+			if allowedSet[toolcontract.ToolCardLore] {
+				filtered.OnCardLore = req.Handlers.OnCardLore
+				filtered.OnCardLoreCall = req.Handlers.OnCardLoreCall
+			}
+			if allowedSet[toolcontract.ToolRecallHistory] {
+				filtered.OnRecallHistory = req.Handlers.OnRecallHistory
+				filtered.OnRecallHistoryCall = req.Handlers.OnRecallHistoryCall
+			}
+			if allowedSet[toolcontract.ToolMemoryStore] {
+				filtered.OnMemoryStore = req.Handlers.OnMemoryStore
+				filtered.OnMemoryStoreCall = req.Handlers.OnMemoryStoreCall
+			}
+			tools = filtered
 		}
-		if allowedSet[toolcontract.ToolRecallHistory] {
-			filtered.OnRecallHistory = req.Handlers.OnRecallHistory
-			filtered.OnRecallHistoryCall = req.Handlers.OnRecallHistoryCall
-		}
-		if allowedSet[toolcontract.ToolMemoryStore] {
-			filtered.OnMemoryStore = req.Handlers.OnMemoryStore
-			filtered.OnMemoryStoreCall = req.Handlers.OnMemoryStoreCall
-		}
-		tools = filtered
 	}
 	return tc, approval, tools
 }
