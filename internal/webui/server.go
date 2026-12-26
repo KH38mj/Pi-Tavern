@@ -1512,7 +1512,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			"totalTurns":  len(turns),
 			"coldCutIdx":  coldCut,
 			"hotTurns":    len(turns) - coldCut,
-			"magicConfig": map[string]any{"enabled": cfg.MagicContextEnabled, "hotWindowTurns": cfg.HotWindowTurns, "rollupChunkTurns": cfg.RollupChunkTurns},
+			"magicConfig": map[string]any{"enabled": cfg.MagicContextEnabled, "idleRollupEnabled": cfg.IdleRollupEnabled, "hotWindowTurns": cfg.HotWindowTurns, "rollupChunkTurns": cfg.RollupChunkTurns},
 		})
 	})
 

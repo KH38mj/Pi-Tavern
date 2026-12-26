@@ -57,15 +57,15 @@ func TestSettingsBudgetPersistsAndPreservesExistingSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fresh.ContextWindow != 0 || fresh.ContextRetry != false {
-		t.Fatalf("defaults must be unknown window and no retry: %+v", fresh)
+	if fresh.ContextWindow != 0 || fresh.ContextRetry != false || fresh.IdleRollupEnabled != false {
+		t.Fatalf("defaults must be unknown window, no retry, and idle rollup off: %+v", fresh)
 	}
 	rawFresh, err := json.Marshal(fresh)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(rawFresh), `"contextWindow":0`) || !strings.Contains(string(rawFresh), `"contextRetry":false`) {
-		t.Fatalf("settings JSON must expose context fields explicitly: %s", rawFresh)
+	if !strings.Contains(string(rawFresh), `"contextWindow":0`) || !strings.Contains(string(rawFresh), `"contextRetry":false`) || !strings.Contains(string(rawFresh), `"idleRollupEnabled":false`) {
+		t.Fatalf("settings JSON must expose context and idleRollupEnabled fields explicitly: %s", rawFresh)
 	}
 
 	cfg := scopedBudgetSettings()

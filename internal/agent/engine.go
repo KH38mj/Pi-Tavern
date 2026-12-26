@@ -1432,7 +1432,7 @@ skipMVUSettle:
 		return err
 	}
 	txActive = false
-	if !regenerate && strictView == nil && cfg.MagicContextEnabled && cfg.CacheTTLSeconds > 0 {
+	if !regenerate && strictView == nil && cfg.MagicContextEnabled && cfg.IdleRollupEnabled && cfg.CacheTTLSeconds > 0 {
 		e.scheduleIdleRollup(sessionID, time.Duration(cfg.CacheTTLSeconds)*time.Second)
 	}
 	if commitVars != "" {
@@ -1926,7 +1926,7 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 	if req.Temperature != nil && *req.Temperature >= 0 {
 		cfg.Temperature = *req.Temperature
 	}
-	if req.SessionID != "" && !store.IsEphemeralSession(req.SessionID) {
+	if account(ctx) == nil && req.SessionID != "" && !store.IsEphemeralSession(req.SessionID) {
 		if sess, se := e.store.GetSession(ctx, req.SessionID); se == nil && sess.CardID != store.ScratchCardID {
 			purpose := "raw"
 			if ctx.Value(rollupKey{}) != nil {
@@ -1938,6 +1938,12 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 	}
 	model := resolveRequestedModel(cfg, req.Model, usePi)
 	scopeBudget(&cfg, model, usePi)
+	charge, hasCharge := ctx.Value(archiveChargeKey{}).(store.CatchupCharge)
+	if hasCharge {
+		outCap := charge.Output
+		cfg.Sampling = &card.PresetSampling{MaxTokens: &outCap}
+		cfg.EnableZhuyinCodec = false
+	}
 
 	var msgs []chatMsg
 	if strings.TrimSpace(req.SystemPrompt) != "" {
@@ -2008,7 +2014,7 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 		if userText == "" {
 			userText = "请按指令直接输出结果。"
 		}
-		res, pErr := e.piClient.RunTurn(ctx, pirpc.TurnRequest{
+		piReq := pirpc.TurnRequest{
 			OnEstimate: account(ctx).setEstimate, Callbacks: pirpc.StreamCallbacks{OnMeter: account(ctx).piEvent},
 			ContextWindow:   cfg.ContextWindow,
 			Model:           model,
@@ -2016,7 +2022,14 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 			UserMessage:     userText,
 			SystemPrompt:    sysText,
 			HistoryMessages: hist,
-		})
+		}
+		if hasCharge {
+			outCap := charge.Output
+			piReq.SingleBatchInput = charge.Input
+			piReq.ProviderParams = &pirpc.ProviderParams{MaxTokens: &outCap}
+			piReq.Callbacks.ReserveBatch = func() error { return e.reserveArchive(ctx) }
+		}
+		res, pErr := e.piClient.RunTurn(ctx, piReq)
 		account(ctx).piFinish(ctx, pErr)
 		if pErr != nil {
 			return "", pErr

@@ -6,8 +6,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pi-tavern/pi-tavern/internal/contextbudget"
 	"github.com/pi-tavern/pi-tavern/internal/store"
 )
+
+const defaultMaxConcurrentIdleRollups = 2
 
 type idleTimerEntry struct {
 	timer *time.Timer
@@ -35,10 +38,18 @@ type idleRollupScheduler struct {
 	activeSessions map[string]int
 	activePiTurns  int
 	piBgSem        chan struct{}
+	directBgSem    chan struct{}
 	wg             sync.WaitGroup
 }
 
 func newIdleRollupScheduler() *idleRollupScheduler {
+	return newIdleRollupSchedulerWithLimit(defaultMaxConcurrentIdleRollups)
+}
+
+func newIdleRollupSchedulerWithLimit(maxDirect int) *idleRollupScheduler {
+	if maxDirect <= 0 {
+		maxDirect = defaultMaxConcurrentIdleRollups
+	}
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &idleRollupScheduler{
 		baseCtx:        baseCtx,
@@ -47,6 +58,7 @@ func newIdleRollupScheduler() *idleRollupScheduler {
 		inFlight:       make(map[string]*idleRollupRun),
 		activeSessions: make(map[string]int),
 		piBgSem:        make(chan struct{}, 1),
+		directBgSem:    make(chan struct{}, maxDirect),
 	}
 }
 
@@ -170,8 +182,24 @@ func (s *idleRollupScheduler) runBackground(e *Engine, sessionID string, runID u
 	}
 
 	cfg, err := e.store.GetSettings(bgCtx, true)
-	if err != nil || !cfg.MagicContextEnabled || cfg.CacheTTLSeconds <= 0 {
+	if err != nil || !cfg.MagicContextEnabled || !cfg.IdleRollupEnabled || cfg.CacheTTLSeconds <= 0 {
 		return
+	}
+
+	// Pre-trigger quota check: if the session has an active rollup/catchup grant
+	// for its current scope, never trigger or occupy a worker slot when quota is
+	// exhausted, expired, or pending.
+	if _, _, scope := e.CatchupScope(bgCtx, sessionID); scope != "" {
+		grant, hasGrant, gErr := e.store.ActiveCatchupGrant(bgCtx, sessionID, scope)
+		if gErr != nil {
+			return
+		}
+		if hasGrant {
+			remCalls, remInput, bErr := e.store.CatchupBalance(bgCtx, grant)
+			if bErr != nil || remCalls <= 0 || remInput <= 0 {
+				return
+			}
+		}
 	}
 
 	usePi := e.UsePiRPC(cfg)
@@ -196,6 +224,34 @@ func (s *idleRollupScheduler) runBackground(e *Engine, sessionID string, runID u
 		if busy || bgCtx.Err() != nil {
 			return
 		}
+	} else {
+		// In direct-LLM mode, bound global cross-session background rollup
+		// concurrency so simultaneous idle expirations cannot burst model calls.
+		s.mu.Lock()
+		busy := s.closed || s.activeSessions[sessionID] > 0
+		s.mu.Unlock()
+		if busy {
+			return
+		}
+		select {
+		case <-bgCtx.Done():
+			return
+		case s.directBgSem <- struct{}{}:
+			defer func() { <-s.directBgSem }()
+		}
+		s.mu.Lock()
+		busy = s.closed || s.activeSessions[sessionID] > 0
+		s.mu.Unlock()
+		if busy || bgCtx.Err() != nil {
+			return
+		}
+	}
+
+	// Re-check opt-in setting after waiting for a concurrency slot in case the
+	// user toggled background idle rollup OFF while queued.
+	cfg, err = e.store.GetSettings(bgCtx, true)
+	if err != nil || !cfg.MagicContextEnabled || !cfg.IdleRollupEnabled || cfg.CacheTTLSeconds <= 0 {
+		return
 	}
 
 	turns, err := e.store.ListTurns(bgCtx, sessionID)
@@ -233,7 +289,7 @@ func (s *idleRollupScheduler) runBackground(e *Engine, sessionID string, runID u
 	}
 
 	_, err = e.rollupSessionChapterLimited(bgCtx, sessionID, false, limitTurns)
-	if err == nil || errors.Is(err, store.ErrChapterRollupConflict) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if err == nil || errors.Is(err, store.ErrChapterRollupConflict) || errors.Is(err, store.ErrCatchupDenied) || errors.Is(err, contextbudget.ErrLocal) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return
 	}
 }
@@ -289,6 +345,16 @@ func (e *Engine) scheduleIdleRollup(sessionID string, delay time.Duration) {
 		return
 	}
 	e.idleRollup.schedule(e, sessionID, delay)
+}
+
+func (e *Engine) setIdleRollupConcurrency(limit int) {
+	if e == nil {
+		return
+	}
+	if e.idleRollup != nil {
+		e.idleRollup.close()
+	}
+	e.idleRollup = newIdleRollupSchedulerWithLimit(limit)
 }
 
 // Close stops all pending background idle rollup timers, cancels any in-flight

@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
+	"github.com/pi-tavern/pi-tavern/internal/contextbudget"
 	"github.com/pi-tavern/pi-tavern/internal/macros"
 	"github.com/pi-tavern/pi-tavern/internal/store"
 )
@@ -409,7 +412,54 @@ func (e *Engine) rollupSessionChapterLimited(ctx context.Context, sessionID stri
 	if sumModel == "" {
 		sumModel = cfg.DefaultModel
 	}
-	rawOut, err := e.GenerateRaw(context.WithValue(ctx, rollupKey{}, true), GenerateRawRequest{
+	genCtx := context.WithValue(ctx, rollupKey{}, true)
+	if !forceManual {
+		// Reuse existing rollup/catchup quota checks and atomic reservation when
+		// the session has a non-revoked grant for its current scope.
+		if _, proto, scope := e.CatchupScope(ctx, sessionID); scope != "" {
+			grant, hasGrant, gErr := e.store.ActiveCatchupGrant(ctx, sessionID, scope)
+			if gErr != nil {
+				return nil, gErr
+			}
+			if hasGrant {
+				remCalls, remInput, bErr := e.store.CatchupBalance(ctx, grant)
+				if bErr != nil {
+					return nil, bErr
+				}
+				if remCalls <= 0 || remInput <= 0 {
+					return nil, store.ErrCatchupDenied
+				}
+				sysJSON, _ := json.Marshal(sys)
+				userJSON, _ := json.Marshal(userPrompt)
+				estInput := contextbudget.TokensForBytes(len(sysJSON) + len(userJSON) + 512)
+				if estInput <= 0 || estInput > grant.BatchInput || estInput > remInput {
+					return nil, store.ErrCatchupDenied
+				}
+				var nonce [12]byte
+				if _, err := rand.Read(nonce[:]); err != nil {
+					return nil, err
+				}
+				op := hex.EncodeToString(nonce[:])
+				charge := store.CatchupCharge{
+					GrantID:     grant.ID,
+					SessionID:   sessionID,
+					Scope:       scope,
+					OperationID: op,
+					BatchNo:     1,
+					Protocol:    proto,
+					RunID:       "idle_" + op,
+					Epoch:       grant.Epoch,
+					Tier:        1,
+					Input:       estInput,
+					Output:      grant.BatchOutput,
+				}
+				genCtx = withAccounting(genCtx, e.store, sessionID, charge.RunID, "rollup")
+				genCtx = context.WithValue(genCtx, estimateKey{}, account(genCtx).setEstimate)
+				genCtx = context.WithValue(genCtx, archiveChargeKey{}, charge)
+			}
+		}
+	}
+	rawOut, err := e.GenerateRaw(genCtx, GenerateRawRequest{
 		SessionID:    sessionID,
 		Model:        sumModel,
 		SystemPrompt: sys,

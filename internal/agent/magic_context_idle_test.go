@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -13,9 +14,35 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pi-tavern/pi-tavern/internal/card"
 	"github.com/pi-tavern/pi-tavern/internal/pirpc"
 	"github.com/pi-tavern/pi-tavern/internal/store"
 )
+
+func seedFormalTestCard(t *testing.T, st *store.Store) string {
+	t.Helper()
+	dir := t.TempDir()
+	cardBytes, _ := json.Marshal(map[string]any{
+		"spec":         "chara_card_v3",
+		"spec_version": "3.0",
+		"data": map[string]any{
+			"name":        "测试角色",
+			"description": "测试角色设定。",
+			"first_mes":   "你好。",
+		},
+	})
+	if err := os.WriteFile(filepath.Join(dir, "card.json"), cardBytes, 0644); err != nil {
+		t.Fatalf("WriteFile card: %v", err)
+	}
+	summaries, _, err := card.ScanDirectory(context.Background(), dir, 2)
+	if err != nil || len(summaries) != 1 {
+		t.Fatalf("ScanDirectory: err=%v len=%d", err, len(summaries))
+	}
+	if err := st.UpsertCardSummaries(context.Background(), summaries); err != nil {
+		t.Fatalf("UpsertCardSummaries: %v", err)
+	}
+	return summaries[0].ID
+}
 
 func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
 	t.Helper()
@@ -69,6 +96,7 @@ func TestMagicContextRollupDeferredUntilCacheTTLIdle(t *testing.T) {
 	cfg.APIKey = "sk-test"
 	cfg.DefaultModel = "test-model"
 	cfg.MagicContextEnabled = true
+	cfg.IdleRollupEnabled = true
 	cfg.HotWindowTurns = 4
 	cfg.RollupChunkTurns = 4
 	cfg.CacheTTLSeconds = 1
@@ -189,6 +217,7 @@ func TestMagicContextIdleRollupCancelledOnInteractiveResume(t *testing.T) {
 	cfg.APIKey = "sk-test"
 	cfg.DefaultModel = "test-model"
 	cfg.MagicContextEnabled = true
+	cfg.IdleRollupEnabled = true
 	cfg.HotWindowTurns = 4
 	cfg.RollupChunkTurns = 4
 	cfg.CacheTTLSeconds = 1
@@ -312,6 +341,7 @@ func TestMagicContextIdleRollupPiRPCCancelsOtherSessionBeforeRunTurn(t *testing.
 	cfg.RuntimeMode = "pi_rpc"
 	cfg.DefaultModel = "pi-test-model"
 	cfg.MagicContextEnabled = true
+	cfg.IdleRollupEnabled = true
 	cfg.HotWindowTurns = 4
 	cfg.RollupChunkTurns = 4
 	cfg.CacheTTLSeconds = 1
@@ -422,6 +452,7 @@ func TestMagicContextIdleRollupConflictIsBenignSkip(t *testing.T) {
 	cfg.APIKey = "sk-test"
 	cfg.DefaultModel = "test-model"
 	cfg.MagicContextEnabled = true
+	cfg.IdleRollupEnabled = true
 	cfg.HotWindowTurns = 4
 	cfg.RollupChunkTurns = 4
 	cfg.CacheTTLSeconds = 1
@@ -478,6 +509,361 @@ func TestMagicContextIdleRollupConflictIsBenignSkip(t *testing.T) {
 	}
 }
 
+func TestMagicContextIdleRollupDefaultOff(t *testing.T) {
+	var rollupCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		body := string(raw)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if strings.Contains(body, "剧情归档编辑") {
+			rollupCalls.Add(1)
+			payload, _ := json.Marshal(map[string]any{
+				"choices": []map[string]any{{"delta": map[string]any{
+					"content": "<chapter_card><title>手动归档</title><summary>手动触发的章节摘要。</summary><state>港口</state><hooks>无</hooks></chapter_card>",
+				}}},
+			})
+			_, _ = w.Write([]byte("data: " + string(payload) + "\n\ndata: [DONE]\n\n"))
+			return
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"delta": map[string]any{"content": "普通回复。"}}},
+		})
+		_, _ = w.Write([]byte("data: " + string(payload) + "\n\ndata: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "default_off.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	cfg, err := st.GetSettings(ctx, true)
+	if err != nil {
+		t.Fatalf("GetSettings: %v", err)
+	}
+	if cfg.IdleRollupEnabled {
+		t.Fatalf("expected IdleRollupEnabled default to be false, got true")
+	}
+	cfg.ProviderType = "openai"
+	cfg.BaseURL = srv.URL
+	cfg.APIKey = "sk-test"
+	cfg.DefaultModel = "test-model"
+	cfg.MagicContextEnabled = true
+	cfg.HotWindowTurns = 4
+	cfg.RollupChunkTurns = 4
+	cfg.CacheTTLSeconds = 1
+	// Leave cfg.IdleRollupEnabled at its default false.
+	if _, err := st.SaveSettings(ctx, cfg); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+
+	cardID := seedFormalTestCard(t, st)
+	sess, err := st.CreateSession(ctx, "sess_default_off", cardID, "默认关闭测试", "", `{}`)
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	for i := 0; i < 6; i++ {
+		_, _ = st.AppendTurn(ctx, sess.ID, "user", "旧问题", "")
+		_, _ = st.AppendTurn(ctx, sess.ID, "assistant", "旧回答", "")
+	}
+	_, _ = st.AppendTurn(ctx, sess.ID, "user", "新问题", "")
+
+	eng := newLoopbackTestEngine(st)
+	defer eng.Close()
+	if err := eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {}); err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+
+	// Wait well past CacheTTLSeconds; with IdleRollupEnabled=false, no background
+	// rollup should be scheduled or executed.
+	time.Sleep(1400 * time.Millisecond)
+	if rollupCalls.Load() != 0 {
+		t.Fatalf("expected 0 background rollup calls when IdleRollupEnabled=false, got %d", rollupCalls.Load())
+	}
+	chapters, _ := st.ListSessionChapters(ctx, sess.ID)
+	if len(chapters) != 0 {
+		t.Fatalf("expected 0 chapters when IdleRollupEnabled=false, got %+v", chapters)
+	}
+
+	// Even if a timer were manually armed, runBackground must re-check IdleRollupEnabled
+	// and never issue a model request while OFF.
+	eng.scheduleIdleRollup(sess.ID, 20*time.Millisecond)
+	time.Sleep(150 * time.Millisecond)
+	if rollupCalls.Load() != 0 {
+		t.Fatalf("expected 0 rollup calls even after armed timer expires with IdleRollupEnabled=false, got %d", rollupCalls.Load())
+	}
+
+	// Manual rollup must remain unchanged and succeed while IdleRollupEnabled=false.
+	ch, err := eng.RollupSessionChapter(ctx, sess.ID, true)
+	if err != nil || ch == nil {
+		t.Fatalf("manual RollupSessionChapter should still work when IdleRollupEnabled=false: ch=%+v err=%v", ch, err)
+	}
+	if rollupCalls.Load() != 1 {
+		t.Fatalf("expected 1 manual rollup call, got %d", rollupCalls.Load())
+	}
+}
+
+func TestMagicContextIdleRollupEnforcesQuotaAndRecordsUsageLedger(t *testing.T) {
+	var rollupCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		body := string(raw)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if strings.Contains(body, "剧情归档编辑") {
+			rollupCalls.Add(1)
+			chunk, _ := json.Marshal(map[string]any{
+				"choices": []map[string]any{{"delta": map[string]any{
+					"content": "<chapter_card><title>配额归档</title><summary>按配额归档并记账的剧情。</summary><state>夜色港口</state><hooks>怀表</hooks></chapter_card>",
+				}}},
+			})
+			usageFrame, _ := json.Marshal(map[string]any{
+				"choices": []map[string]any{},
+				"usage": map[string]any{
+					"prompt_tokens":     120,
+					"completion_tokens": 45,
+					"cost_usd":          0.0012,
+				},
+			})
+			_, _ = w.Write([]byte("data: " + string(chunk) + "\n\ndata: " + string(usageFrame) + "\n\ndata: [DONE]\n\n"))
+			return
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"delta": map[string]any{"content": "交互回复。"}}},
+		})
+		_, _ = w.Write([]byte("data: " + string(payload) + "\n\ndata: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "quota_ledger.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	cfg, _ := st.GetSettings(ctx, true)
+	cfg.ProviderType = "openai"
+	cfg.BaseURL = srv.URL
+	cfg.APIKey = "sk-test"
+	cfg.DefaultModel = "test-model"
+	cfg.MagicContextEnabled = true
+	cfg.IdleRollupEnabled = true
+	cfg.HotWindowTurns = 4
+	cfg.RollupChunkTurns = 4
+	cfg.CacheTTLSeconds = 1
+	// Seed budget scope first, then set ContextWindow within the same scope.
+	if _, err := st.SaveSettings(ctx, cfg); err != nil {
+		t.Fatalf("SaveSettings scope: %v", err)
+	}
+	cfg.ContextWindow = 16384
+	if _, err := st.SaveSettings(ctx, cfg); err != nil {
+		t.Fatalf("SaveSettings window: %v", err)
+	}
+
+	// Non-scratch formal session so both usage ledger and catchup quota apply.
+	cardID := seedFormalTestCard(t, st)
+	sess, err := st.CreateSession(ctx, "sess_quota", cardID, "配额与账本测试", "", `{}`)
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	for i := 0; i < 8; i++ {
+		_, _ = st.AppendTurn(ctx, sess.ID, "user", "历史对话问题", "")
+		_, _ = st.AppendTurn(ctx, sess.ID, "assistant", "历史对话回答", "")
+	}
+
+	eng := newLoopbackTestEngine(st)
+	defer eng.Close()
+
+	_, _, scope := eng.CatchupScope(ctx, sess.ID)
+	if scope == "" {
+		t.Fatal("expected non-empty CatchupScope for formal session with ContextWindow")
+	}
+	grant := store.CatchupGrant{
+		ID:          "grant_idle_1",
+		SessionID:   sess.ID,
+		Scope:       scope,
+		Epoch:       1,
+		ExpiresAt:   time.Now().Add(10 * time.Minute).UnixMilli(),
+		Calls:       1,
+		TotalInput:  20000,
+		BatchInput:  8192,
+		BatchOutput: 512,
+	}
+	if err := st.PutCatchupGrant(ctx, grant); err != nil {
+		t.Fatalf("PutCatchupGrant: %v", err)
+	}
+
+	_, _ = st.AppendTurn(ctx, sess.ID, "user", "触发第一轮空闲归档", "")
+	if err := eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {}); err != nil {
+		t.Fatalf("RunTurn 1: %v", err)
+	}
+
+	waitUntil(t, 4*time.Second, "first background idle rollup under quota", func() bool {
+		chs, _ := st.ListSessionChapters(ctx, sess.ID)
+		return len(chs) == 1
+	})
+
+	// Verify usage ledger recorded the background rollup attempt with tokens and cost.
+	attempts, err := st.ListUsage(ctx, sess.ID, 20)
+	if err != nil {
+		t.Fatalf("ListUsage: %v", err)
+	}
+	var rollupAttempt *store.UsageAttempt
+	for i := range attempts {
+		if attempts[i].Purpose == "rollup" {
+			rollupAttempt = &attempts[i]
+			break
+		}
+	}
+	if rollupAttempt == nil {
+		t.Fatalf("expected rollup usage ledger entry, got %+v", attempts)
+	}
+	if rollupAttempt.Status != "success" {
+		t.Fatalf("expected rollup usage status=success, got %+v", *rollupAttempt)
+	}
+	if rollupAttempt.Input == nil || *rollupAttempt.Input != 120 || rollupAttempt.Output == nil || *rollupAttempt.Output != 45 {
+		t.Fatalf("expected rollup usage tokens input=120 output=45, got %+v", *rollupAttempt)
+	}
+	if rollupAttempt.CostUSD == nil || *rollupAttempt.CostUSD != 0.0012 {
+		t.Fatalf("expected rollup usage costUsd=0.0012, got %+v", *rollupAttempt)
+	}
+	if !strings.HasPrefix(rollupAttempt.RunID, "idle_") {
+		t.Fatalf("expected rollup usage runId to start with idle_, got %q", rollupAttempt.RunID)
+	}
+
+	// Verify the grant quota was consumed (0 calls remaining).
+	remCalls, _, err := st.CatchupBalance(ctx, grant)
+	if err != nil {
+		t.Fatalf("CatchupBalance: %v", err)
+	}
+	if remCalls != 0 {
+		t.Fatalf("expected 0 remaining calls in grant after 1 idle rollup, got %d", remCalls)
+	}
+
+	// Run a second turn; there are still enough unarchived turns for a 2nd chapter,
+	// but the grant quota is exhausted so background idle rollup must NOT fire.
+	_, _ = st.AppendTurn(ctx, sess.ID, "user", "配额用尽后的新消息", "")
+	if err := eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {}); err != nil {
+		t.Fatalf("RunTurn 2: %v", err)
+	}
+	time.Sleep(1400 * time.Millisecond)
+	if rollupCalls.Load() != 1 {
+		t.Fatalf("exhausted rollup quota must block subsequent background rollups, got %d rollup calls", rollupCalls.Load())
+	}
+	chapters, _ := st.ListSessionChapters(ctx, sess.ID)
+	if len(chapters) != 1 {
+		t.Fatalf("expected still 1 chapter after quota exhausted, got %+v", chapters)
+	}
+}
+
+func TestMagicContextIdleRollupGlobalDirectConcurrencyCap(t *testing.T) {
+	const (
+		maxConcurrency = 2
+		numSessions    = 6
+	)
+	var inFlight atomic.Int32
+	var maxObserved atomic.Int32
+	var totalRollups atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		body := string(raw)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if strings.Contains(body, "剧情归档编辑") {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxObserved.Load()
+				if cur <= prev || maxObserved.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			select {
+			case <-time.After(150 * time.Millisecond):
+			case <-r.Context().Done():
+				inFlight.Add(-1)
+				return
+			}
+			inFlight.Add(-1)
+			totalRollups.Add(1)
+			payload, _ := json.Marshal(map[string]any{
+				"choices": []map[string]any{{"delta": map[string]any{
+					"content": "<chapter_card><title>并发受限归档</title><summary>全局并发上限下的归档。</summary><state>港口</state><hooks>无</hooks></chapter_card>",
+				}}},
+			})
+			_, _ = w.Write([]byte("data: " + string(payload) + "\n\ndata: [DONE]\n\n"))
+			return
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"delta": map[string]any{"content": "普通回复。"}}},
+		})
+		_, _ = w.Write([]byte("data: " + string(payload) + "\n\ndata: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "concurrency_cap.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	cfg, _ := st.GetSettings(ctx, true)
+	cfg.ProviderType = "openai"
+	cfg.BaseURL = srv.URL
+	cfg.APIKey = "sk-test"
+	cfg.DefaultModel = "test-model"
+	cfg.MagicContextEnabled = true
+	cfg.IdleRollupEnabled = true
+	cfg.HotWindowTurns = 4
+	cfg.RollupChunkTurns = 4
+	cfg.CacheTTLSeconds = 1
+	if _, err := st.SaveSettings(ctx, cfg); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+
+	eng := newLoopbackTestEngine(st)
+	eng.setIdleRollupConcurrency(maxConcurrency)
+	defer eng.Close()
+
+	sessionIDs := make([]string, numSessions)
+	for i := 0; i < numSessions; i++ {
+		sid := "sess_conc_" + string(rune('a'+i))
+		sessionIDs[i] = sid
+		if _, err := st.CreateSession(ctx, sid, store.ScratchCardID, "并发会话", "", `{}`); err != nil {
+			t.Fatalf("CreateSession %s: %v", sid, err)
+		}
+		for j := 0; j < 5; j++ {
+			_, _ = st.AppendTurn(ctx, sid, "user", "旧问题", "")
+			_, _ = st.AppendTurn(ctx, sid, "assistant", "旧回答", "")
+		}
+	}
+
+	// Wait past CacheTTLSeconds so all sessions are simultaneously eligible,
+	// then arm all idle timers to fire at once.
+	time.Sleep(1050 * time.Millisecond)
+	for _, sid := range sessionIDs {
+		eng.scheduleIdleRollup(sid, 10*time.Millisecond)
+	}
+
+	waitUntil(t, 6*time.Second, "all 6 sessions to finish bounded idle rollup", func() bool {
+		return totalRollups.Load() == numSessions
+	})
+	for _, sid := range sessionIDs {
+		chs, err := st.ListSessionChapters(ctx, sid)
+		if err != nil {
+			t.Fatalf("ListSessionChapters %s: %v", sid, err)
+		}
+		if len(chs) != 1 {
+			t.Fatalf("expected 1 chapter for %s, got %d", sid, len(chs))
+		}
+	}
+	if peak := maxObserved.Load(); peak > maxConcurrency {
+		t.Fatalf("direct-LLM idle rollup exceeded global concurrency cap %d: peak=%d", maxConcurrency, peak)
+	}
+	if peak := maxObserved.Load(); peak < maxConcurrency {
+		t.Fatalf("expected concurrency to reach cap %d across %d simultaneous sessions, got peak=%d", maxConcurrency, numSessions, peak)
+	}
+}
+
 func BenchmarkMagicContextIdleResumeTTFT(b *testing.B) {
 	const summaryDelay = 300 * time.Millisecond
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -520,6 +906,7 @@ func BenchmarkMagicContextIdleResumeTTFT(b *testing.B) {
 		cfg.APIKey = "sk-test"
 		cfg.DefaultModel = "test-model"
 		cfg.MagicContextEnabled = true
+		cfg.IdleRollupEnabled = true
 		cfg.HotWindowTurns = 4
 		cfg.RollupChunkTurns = 4
 		cfg.CacheTTLSeconds = 1
