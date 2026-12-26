@@ -105,12 +105,20 @@ export function createStrictViewController({ operatorAvailable = false } = {}) {
         boundSessionId = '';
         return snapshotOf(null);
       }
+      const canOperate = checkOperator();
       boundSessionId = id;
       const entry = ensureEntry(id, { inheritStrict: true });
-      if (checkOperator() && strictLatch && !entry.enabled) {
+      if (canOperate && strictLatch && !entry.enabled) {
         // Never silently downgrade out of strict mode when switching sessions;
         // keep strict enabled with an unconfirmed public-only view.
         entry.enabled = true;
+        entry.selectedPublic = [];
+        entry.customRaw = '';
+        entry.present = [];
+        entry.confirmed = false;
+      }
+      if (canOperate) {
+        strictLatch = Boolean(entry.enabled);
       }
       return snapshotOf(entry);
     },
@@ -118,9 +126,17 @@ export function createStrictViewController({ operatorAvailable = false } = {}) {
     resetSession(sessionId) {
       const id = String(sessionId || '').trim();
       if (!id) return snapshotOf(null);
+      const canOperate = checkOperator();
+      const prev = bySession.get(id);
+      if (canOperate && boundSessionId === id && prev) {
+        strictLatch = Boolean(prev.enabled);
+      }
       bySession.delete(id);
       if (boundSessionId === id) {
         const entry = ensureEntry(id, { inheritStrict: true });
+        if (canOperate) {
+          strictLatch = Boolean(entry.enabled);
+        }
         return snapshotOf(entry);
       }
       return snapshotOf(bySession.get(boundSessionId) || null);

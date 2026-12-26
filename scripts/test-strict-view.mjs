@@ -187,4 +187,78 @@ assert.deepEqual(parsePresentInput('   '), []);
   });
 }
 
+// 8. Three-session A(strict ON) -> B(strict OFF) -> A -> C must NOT downgrade C to non-strict.
+{
+  const ctrl = createStrictViewController({ operatorAvailable: true });
+
+  // 1) A enables strict mode with explicit participant clerk.
+  ctrl.bindSession('sess-A');
+  ctrl.setEnabled(true, 'sess-A');
+  ctrl.setCustomInput('clerk', 'sess-A');
+  assert.deepEqual(ctrl.resolveTurnView('sess-A'), {
+    ok: true,
+    strictView: true,
+    present: ['clerk'],
+    confirmed: true
+  });
+
+  // 2) First visit to B stays strict (public-only, unconfirmed).
+  const stB1 = ctrl.bindSession('sess-B');
+  assert.equal(stB1.enabled, true);
+  assert.equal(stB1.confirmed, false);
+  assert.deepEqual(stB1.present, []);
+
+  // 3) User explicitly turns strict OFF in B (after granting a role earlier to also test cleanup).
+  ctrl.setCustomInput('player, clerk', 'sess-B');
+  const stBOff = ctrl.setEnabled(false, 'sess-B');
+  assert.equal(stBOff.enabled, false);
+  assert.deepEqual(ctrl.resolveTurnView('sess-B'), {
+    ok: true,
+    strictView: false,
+    present: []
+  });
+
+  // 4) Switch back to A: restores A's strict ON state AND syncs active strictLatch.
+  const stARestored = ctrl.bindSession('sess-A');
+  assert.equal(stARestored.enabled, true);
+  assert.deepEqual(stARestored.present, ['clerk']);
+  assert.deepEqual(ctrl.resolveTurnView('sess-A'), {
+    ok: true,
+    strictView: true,
+    present: ['clerk'],
+    confirmed: true
+  });
+
+  // 5) First switch from A to unvisited C (simulating unbind() during async select() first):
+  // MUST stay in strict mode (public-only, unconfirmed) and NEVER inherit B's toggle-off.
+  ctrl.unbind();
+  const stC = ctrl.bindSession('sess-C');
+  assert.equal(stC.sessionId, 'sess-C');
+  assert.equal(stC.enabled, true, 'switching from active strict A to unvisited C must stay in strict mode');
+  assert.equal(stC.confirmed, false, 'unvisited C must be unconfirmed');
+  assert.deepEqual(stC.present, [], 'unvisited C must default to public-only []');
+  assert.equal(stC.customRaw, '', 'unvisited C custom input must be empty');
+  assert.deepEqual(ctrl.resolveTurnView('sess-C'), {
+    ok: true,
+    strictView: true,
+    present: [],
+    confirmed: false
+  });
+
+  // 6) Switching from active strict C back to previously-OFF B must re-enter strict mode
+  // as unconfirmed public-only (never silently downgrading or reusing B's old roles).
+  ctrl.unbind();
+  const stBRevisit = ctrl.bindSession('sess-B');
+  assert.equal(stBRevisit.enabled, true, 'switching from strict C to previously-OFF B must not downgrade');
+  assert.equal(stBRevisit.confirmed, false, 're-enabled B must be unconfirmed');
+  assert.deepEqual(stBRevisit.present, [], 're-enabled B must clear prior roles');
+  assert.equal(stBRevisit.customRaw, '');
+  assert.deepEqual(ctrl.resolveTurnView('sess-B'), {
+    ok: true,
+    strictView: true,
+    present: [],
+    confirmed: false
+  });
+}
+
 console.log('test-strict-view.mjs: PASS');
