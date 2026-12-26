@@ -5,6 +5,7 @@ Windows: python -m pip install websocket-client
 Uses installed Edge (or --browser). All model responses are local fixtures.
 """
 import argparse
+import base64
 import http.server
 import json
 import os
@@ -17,6 +18,7 @@ import threading
 import time
 import urllib.request
 import urllib.error
+import zipfile
 
 import websocket
 
@@ -953,10 +955,30 @@ def check_imports(browser, api, root):
     browser.until('personaFormAvatarPreview.querySelector("img")?.naturalWidth === 4', 'avatar preview')
     print('PASS file and folder card pickers, worldbook, JSONL, composer image and avatar')
 
+    charx = root / 'Lantern.charx'
+    icon = 'assets/icon/images/main.png'
+    card = {'spec': 'chara_card_v3', 'spec_version': '3.0', 'data': {
+        'name': 'Lantern CHARX Portrait', 'description': 'Portrait fixture', 'first_mes': 'Lantern greeting',
+        'assets': [{'type': 'icon', 'uri': 'embeded://' + icon, 'name': 'main'}],
+    }}
+    pixel = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a6XcAAAAASUVORK5CYII=')
+    with zipfile.ZipFile(charx, 'w') as archive:
+        archive.writestr('card.json', json.dumps(card))
+        archive.writestr(icon, pixel)
+    pick('fallbackFileInput', charx)
+    browser.until('messageList.innerText.includes("Lantern greeting")', 'CHARX picker imported the card')
+    browser.until('storyCharacterPortrait.querySelector("img")?.naturalWidth === 1', 'CHARX story portrait')
+    browser.js('btnOpenLibrary.click(); libSearchInput.value = "Lantern CHARX Portrait"; libSearchInput.dispatchEvent(new Event("input"))')
+    browser.until('libVirtualViewport.querySelector(".lib-row")?.textContent.includes("Lantern CHARX Portrait")'
+                  ' && libVirtualViewport.querySelector(".lib-avatar img")?.naturalWidth === 1', 'CHARX library portrait')
+    browser.js('modalCloseBtn.click()')
+    print('PASS imported CHARX portrait renders on the story and card shelf')
+
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--binary', required=True, type=Path)
+    parser.add_argument('--web-auth', action='store_true', help='exercise the browser login with a fixture token on loopback')
     parser.add_argument('--browser', type=Path, default=Path(os.environ.get('ProgramFiles(x86)', 'C:/Program Files (x86)')) / 'Microsoft/Edge/Application/msedge.exe')
     args = parser.parse_args()
     upstream = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Upstream)

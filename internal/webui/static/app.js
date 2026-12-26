@@ -262,6 +262,8 @@ import {
       return res.json();
     }
     const query = id => `?id=${encodeURIComponent(id)}`;
+    const hasCardAvatar = card => /\.png$/i.test(card?.filePath || '') ||
+      (/\.charx$/i.test(card?.filePath || '') && card?.compatibility?.hasEmbeddedAvatar !== false);
     const lower = value => String(value ?? '').toLocaleLowerCase();
     const matches = (values, term) => values.some(v => lower(v).includes(term));
     const recent = () => [...sessions].sort((a, b) =>
@@ -374,7 +376,7 @@ import {
         const row = node('div', 'lib-row');
         row.style.cssText = `position:absolute;inset-inline:0;top:${i * ROW_H}px;height:${ROW_H}px;box-sizing:border-box`;
         const avatar = node('span', 'lib-avatar', [...c.name][0]);
-        if (/\.png$/i.test(c.filePath)) {
+        if (hasCardAvatar(c)) {
           const img = node('img', 'lib-avatar');
           img.alt = '';
           img.onload = () => avatar.replaceChildren(img);
@@ -2120,7 +2122,7 @@ import {
         const fallback = document.createElement('span');
         fallback.textContent = [...character][0] || 'P';
         portrait.append(fallback);
-        if (card && /\.png$/i.test(card.filePath || '')) {
+        if (hasCardAvatar(card)) {
           const img = document.createElement('img');
           img.alt = '';
           img.onload = () => { if (portrait.dataset.cardId === marker) portrait.replaceChildren(img); };
