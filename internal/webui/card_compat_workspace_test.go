@@ -345,14 +345,16 @@ func TestCardWorkspaceExportRejectsMemorySnapshotsAndHidesHistoricalMemories(t *
 		t.Fatalf("memories/snapshot.md must not be created when includeMemories=true is rejected")
 	}
 
-	// 2. Historical already-exported memories/snapshot.{md,json} on disk must not appear in GET /api/cards/workspace.
+	// 2. Historical already-exported memories/snapshot.{md,json} (or same-named user files) on disk must not appear in GET /api/cards/workspace.
 	if err := os.MkdirAll(filepath.Join(wsRoot, "memories"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(wsRoot, "memories", "snapshot.md"), []byte("# Snapshot\n- "+markerA+"\n"), 0o644); err != nil {
+	origSnapshotMD := []byte("# Snapshot\n- " + markerA + "\n")
+	origSnapshotJSON := []byte(`[{"content":"` + markerA + `"}]`)
+	if err := os.WriteFile(filepath.Join(wsRoot, "memories", "snapshot.md"), origSnapshotMD, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(wsRoot, "memories", "snapshot.json"), []byte(`[{"content":"`+markerA+`"}]`), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(wsRoot, "memories", "snapshot.json"), origSnapshotJSON, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	wsResp, err := http.Get(ts.URL + "/api/cards/workspace?id=" + cardID)
@@ -376,17 +378,46 @@ func TestCardWorkspaceExportRejectsMemorySnapshotsAndHidesHistoricalMemories(t *
 		}
 	}
 
-	// 3. Valid export cleans up historical memories/snapshot.* and preserves original card + SQLite ledger.
-	okExpResp, err := http.Post(ts.URL+"/api/cards/workspace/export", "application/json", strings.NewReader(`{"cardId":"`+cardID+`"}`))
-	if err != nil {
-		t.Fatalf("export workspace: %v", err)
-	}
-	_ = okExpResp.Body.Close()
-	if okExpResp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 for static export, got %d", okExpResp.StatusCode)
-	}
-	if _, err := os.Stat(filepath.Join(wsRoot, "memories", "snapshot.md")); !os.IsNotExist(err) {
-		t.Fatalf("expected re-export to remove historical memories/snapshot.md")
+	// 3. Valid static export (including repeated exports) is strictly non-destructive:
+	// it preserves existing memories/snapshot.{md,json} byte-for-byte on disk while keeping them
+	// invisible to GET /api/cards/workspace, and preserves original card + SQLite ledger.
+	for attempt := 1; attempt <= 2; attempt++ {
+		okExpResp, err := http.Post(ts.URL+"/api/cards/workspace/export", "application/json", strings.NewReader(`{"cardId":"`+cardID+`"}`))
+		if err != nil {
+			t.Fatalf("attempt %d export workspace: %v", attempt, err)
+		}
+		_ = okExpResp.Body.Close()
+		if okExpResp.StatusCode != http.StatusOK {
+			t.Fatalf("attempt %d expected 200 for static export, got %d", attempt, okExpResp.StatusCode)
+		}
+		gotMD, err := os.ReadFile(filepath.Join(wsRoot, "memories", "snapshot.md"))
+		if err != nil || !bytes.Equal(gotMD, origSnapshotMD) {
+			t.Fatalf("attempt %d expected static export to preserve memories/snapshot.md byte-for-byte, err=%v got=%q", attempt, err, gotMD)
+		}
+		gotJSON, err := os.ReadFile(filepath.Join(wsRoot, "memories", "snapshot.json"))
+		if err != nil || !bytes.Equal(gotJSON, origSnapshotJSON) {
+			t.Fatalf("attempt %d expected static export to preserve memories/snapshot.json byte-for-byte, err=%v got=%q", attempt, err, gotJSON)
+		}
+		wsAfterResp, err := http.Get(ts.URL + "/api/cards/workspace?id=" + cardID)
+		if err != nil {
+			t.Fatalf("attempt %d get workspace after export: %v", attempt, err)
+		}
+		var wsAfter struct {
+			Available bool `json:"available"`
+			Files     []struct {
+				Path string `json:"path"`
+			} `json:"files"`
+		}
+		_ = json.NewDecoder(wsAfterResp.Body).Decode(&wsAfter)
+		_ = wsAfterResp.Body.Close()
+		if !wsAfter.Available {
+			t.Fatalf("attempt %d expected workspace available=true after static export", attempt)
+		}
+		for _, f := range wsAfter.Files {
+			if strings.HasPrefix(f.Path, "memories") {
+				t.Fatalf("attempt %d GET /api/cards/workspace leaked memories entry after export: %+v", attempt, f)
+			}
+		}
 	}
 
 	// Original card file immutable & SQLite memory ledger untouched.

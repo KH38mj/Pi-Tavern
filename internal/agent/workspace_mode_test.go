@@ -398,16 +398,33 @@ func TestSameCardCrossSessionNoMemoryLeakAcrossToolsHooksDirectAndPiRPC(t *testi
 		t.Fatalf("expected session B SearchMemoriesVisible=0, got err=%v items=%+v", err, visB)
 	}
 
-	// Plant a historical already-exported memory snapshot on disk (without re-exporting)
-	// AND a hooks.json attempting to inject memories/snapshot.md on SessionStart.
+	// Plant a historical already-exported memory snapshot (or same-named user files) on disk
+	// AND verify that a repeated static export preserves them byte-for-byte while keeping them
+	// completely invisible across list, read, search, Hooks, Direct HTTP, and Pi RPC.
 	if err := os.MkdirAll(filepath.Join(expRes.WorkspaceDir, "memories"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(expRes.WorkspaceDir, "memories", "snapshot.md"), []byte("# Snapshot\n- "+markerA+"\n"), 0o644); err != nil {
+	plantedSnapshotMD := []byte("# Snapshot\n- " + markerA + "\n")
+	plantedSnapshotJSON := []byte(`[{"content":"` + markerA + `"}]`)
+	if err := os.WriteFile(filepath.Join(expRes.WorkspaceDir, "memories", "snapshot.md"), plantedSnapshotMD, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(expRes.WorkspaceDir, "memories", "snapshot.json"), []byte(`[{"content":"`+markerA+`"}]`), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(expRes.WorkspaceDir, "memories", "snapshot.json"), plantedSnapshotJSON, 0o644); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := card.ExportCardToWorkspace(card.ExportWorkspaceOptions{
+		DataDir:        dataDir,
+		CardID:         cardID,
+		ParsedCard:     pc,
+		SourceCardPath: cardPath,
+	}); err != nil {
+		t.Fatalf("repeated ExportCardToWorkspace: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(expRes.WorkspaceDir, "memories", "snapshot.md")); err != nil || string(got) != string(plantedSnapshotMD) {
+		t.Fatalf("repeated ExportCardToWorkspace must preserve memories/snapshot.md byte-for-byte, err=%v got=%q", err, got)
+	}
+	if got, err := os.ReadFile(filepath.Join(expRes.WorkspaceDir, "memories", "snapshot.json")); err != nil || string(got) != string(plantedSnapshotJSON) {
+		t.Fatalf("repeated ExportCardToWorkspace must preserve memories/snapshot.json byte-for-byte, err=%v got=%q", err, got)
 	}
 	// A hooks.json attempting to inject memories/snapshot.md must be rejected at parse time.
 	maliciousHooksJSON := `{

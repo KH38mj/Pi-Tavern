@@ -53,7 +53,9 @@ func slugifyLoreFilename(comment string, idx int) string {
 // ExportCardToWorkspace performs a one-way, non-destructive lossless export of a card's
 // WorldInfo entries and optional sidecar declarative bundle into
 // <dataDir>/cards/<cardId>/workspace/. Session-scoped memories are never written into
-// the card-shared workspace, and any legacy exported memory snapshots are cleaned up.
+// the card-shared workspace, and any existing files under memories/ (whether user notes
+// or historical snapshots) are left untouched on disk while remaining unconditionally
+// denied to all model-facing read/list/search/hook surfaces by host policy.
 // It never modifies the original card file or violates D03.
 func ExportCardToWorkspace(opts ExportWorkspaceOptions) (*ExportWorkspaceResult, error) {
 	if opts.ParsedCard == nil {
@@ -162,13 +164,6 @@ func ExportCardToWorkspace(opts ExportWorkspaceOptions) (*ExportWorkspaceResult,
 		indexLines = append(indexLines, "")
 		indexLines = append(indexLines, "- [sidecar/world_rules.json](sidecar/world_rules.json) (read-only copy)")
 	}
-
-	// 3. Clean up any legacy memory snapshot files from earlier exports so historical
-	// session-scoped snapshots cannot linger inside the card-shared workspace.
-	legacyMemDir := filepath.Join(root, "memories")
-	_ = os.Remove(filepath.Join(legacyMemDir, "snapshot.md"))
-	_ = os.Remove(filepath.Join(legacyMemDir, "snapshot.json"))
-	_ = os.Remove(legacyMemDir) // succeeds only if empty
 
 	if err := writeRel("index.md", []byte(strings.Join(indexLines, "\n")+"\n")); err != nil {
 		return nil, err
