@@ -52,7 +52,11 @@ func (s *Store) BoundMessageView(ctx context.Context, sid string, tid int64) (Me
 		return zero, 0, nil, err
 	}
 	page := x.pages[x.state.SwipeIndex]
-	if spec := loadSessionWorldSpecTx(ctx, tx, sid); spec != nil && len(spec.Bindings) > 0 {
+	spec, err := loadSessionWorldSpecTx(ctx, tx, sid)
+	if err != nil {
+		return zero, 0, nil, err
+	}
+	if spec != nil && len(spec.Bindings) > 0 {
 		if l, wErr := readWorldLedger(ctx, tx, sid, 0); wErr == nil {
 			if wv, vErr := l.view(); vErr == nil {
 				page.Value = projectMessageRawValue(spec, wv.Projection, page.Value)
@@ -165,7 +169,7 @@ func (s *Store) boundEphemeralMessageView(sid string, tid int64) (MessagePage, i
 		}
 	}
 	page := pages[slot]
-	if spec := loadCardWorldSpec(context.Background(), s.db, e.session.CardID); spec != nil && len(spec.Bindings) > 0 {
+	if spec := e.worldSpec; spec != nil && len(spec.Bindings) > 0 {
 		if l, wErr := e.worldLedger(0, world.ProfileFromSpec(spec)); wErr == nil {
 			if wv, vErr := l.view(); vErr == nil {
 				page.Value = projectMessageRawValue(spec, wv.Projection, page.Value)

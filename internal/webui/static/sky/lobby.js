@@ -27,7 +27,7 @@ export function setupSky(shell, scenes, status, ui) {
     if (on) focus.focus({ preventScroll: true });
   }
   function open(previous) {
-    if (!isActive() || lobby.open || !$('cardLibraryModal').hidden || !$('settingsModal').hidden) return;
+    if (!isActive() || lobby.open || $('cardLibraryModal').open || $('settingsModal').open) return;
     const { player, active, cards, saves } = status();
     $('skyUser').textContent = player;
     $('skyCards').textContent = cards;

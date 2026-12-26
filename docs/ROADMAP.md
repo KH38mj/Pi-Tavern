@@ -73,6 +73,6 @@
 
 ## 暂缓与分工
 
-部署平台和隔离边界未定，逐卡工作空间、工作 Agent 和相关斜杠命令暂缓。C 系 SDK 迁移须满足 D05。暂不接 Pi Roam，不做 DevTools MCP 封装、主题商店、在线安装、自动更新或多平台发行。
+**Phase 1 只读逐卡文档工作空间已与 OS 沙箱解耦**：Go 宿主通过统一契约（`workspace_list` / `workspace_read` / `workspace_search`）提供受限只读访问，覆盖逐卡目录（`data/cards/<cardId>/workspace/`）、`.charx` 附带文本资料与已批准 Skill 引用资料，无需放开 Pi 内置文件系统或 Shell 工具。可写工作空间、工作 Agent 及相关斜杠命令仍待部署平台与 OS 隔离边界确定后推进。C 系 SDK 迁移须满足 D05。暂不接 Pi Roam，不做 DevTools MCP 封装、主题商店、在线安装、自动更新或多平台发行。
 
 建议分工：主审负责契约、安全和独立复验；获准委派后可由 DeepSeek 做实现、迁移和回归；重复验证交给脚本。维护者决定体验取舍、预算、重大架构变化和发布。实现者自测不替代独立验收。

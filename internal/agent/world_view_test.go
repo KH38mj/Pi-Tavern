@@ -129,7 +129,7 @@ func newWVEnvWithCard(t *testing.T, cardDoc map[string]any, presetDoc map[string
 	if _, err := st.SaveSettings(context.Background(), settings); err != nil {
 		t.Fatalf("save settings: %v", err)
 	}
-	return &wvEnv{st: st, eng: NewEngine(st), cardID: summaries[0].ID, capture: capture}
+	return &wvEnv{st: st, eng: newLoopbackTestEngine(st), cardID: summaries[0].ID, capture: capture}
 }
 
 const wvLeakPresetName = "合成严格视角泄漏预设"

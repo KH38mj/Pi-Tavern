@@ -47,6 +47,10 @@ func (s *Store) CommitTurnTransaction(ctx context.Context, tx *TurnTransaction, 
 	if err != nil {
 		return nil, err
 	}
+	spec, err := loadSessionWorldSpecTx(ctx, sqlTx, tx.SessionID)
+	if err != nil {
+		return nil, err
+	}
 	if curRevision != tx.BaseRevision || curRevision != baseRevision {
 		now := time.Now().UnixMilli()
 		if err := rejectStoryCommitTx(ctx, sqlTx, tx, now); err != nil {
@@ -183,11 +187,9 @@ func (s *Store) CommitTurnTransaction(ctx context.Context, tx *TurnTransaction, 
 	if finalVars == "" {
 		finalVars = curVars
 	}
-	if finalVars != curVars {
-		if spec := loadCardWorldSpec(ctx, sqlTx, cardID); spec != nil {
-			if err := world.CheckVarsMutation(spec, curVars, finalVars); err != nil {
-				return nil, err
-			}
+	if finalVars != curVars && spec != nil {
+		if err := world.CheckVarsMutation(spec, curVars, finalVars); err != nil {
+			return nil, err
 		}
 	}
 	finalWI := payload.WIStateJSON
@@ -378,13 +380,13 @@ func writeMemoryTx(ctx context.Context, tx *sql.Tx, cardID, category, content, s
 }
 
 func (s *Store) commitEphemeralTurnTransaction(ctx context.Context, tx *TurnTransaction, payload TurnCommitPayload) (*Turn, error) {
-	spec := s.SessionWorldSpec(ctx, tx.SessionID)
 	s.ephMu.Lock()
 	defer s.ephMu.Unlock()
 	entry, ok := s.ephSessions[tx.SessionID]
 	if !ok {
 		return nil, sql.ErrNoRows
 	}
+	spec := entry.worldSpec
 	st, ok := entry.turnTxs[tx.RunID]
 	if !ok || st.tx.Status != "staging" {
 		return nil, ErrTurnRevoked

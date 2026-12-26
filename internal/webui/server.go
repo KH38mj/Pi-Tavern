@@ -12,6 +12,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -78,12 +79,16 @@ var ErrDialogUnavailable = errors.New("native dialog unavailable in headless mod
 
 // Options configures optional desktop native pickers and managed storage directory.
 type Options struct {
-	Operator      *DesktopOperator
-	DataDir       string
-	PickDirectory func() (string, error)
-	PickFiles     func() ([]string, error)
+	Operator              *DesktopOperator
+	DataDir               string
+	AllowLoopbackUpstream bool
+	PickDirectory         func() (string, error)
+	PickFiles             func() ([]string, error)
 	// PiRuntime optionally injects a Pi Runtime adapter (tests / SDK backend).
 	PiRuntime pirpc.Runtime
+	// WebAuthToken enables bearer-token and signed HttpOnly cookie authentication
+	// on all /api/* routes (except GET /api/health and POST /api/auth/login).
+	WebAuthToken string
 }
 
 type piModelsManagedState struct {
@@ -276,14 +281,67 @@ func cardStableID(absPath string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
+func sanitizeProbeError(err error, secrets ...string) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, agent.ErrOutboundBlocked) {
+		return agent.ErrOutboundBlocked.Error()
+	}
+	if errors.Is(err, agent.ErrOutboundRedirectBlocked) {
+		return agent.ErrOutboundRedirectBlocked.Error()
+	}
+	msg := err.Error()
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		if ue.Err != nil {
+			msg = "上游请求失败: " + ue.Err.Error()
+		} else {
+			msg = "上游请求失败"
+		}
+	}
+	for _, s := range secrets {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		msg = strings.ReplaceAll(msg, s, "[REDACTED]")
+		if esc := url.QueryEscape(s); esc != "" && esc != s {
+			msg = strings.ReplaceAll(msg, esc, "[REDACTED]")
+		}
+	}
+	if idx := strings.Index(msg, "?key="); idx >= 0 {
+		msg = msg[:idx]
+	}
+	if len(msg) > 256 {
+		msg = msg[:256]
+	}
+	return msg
+}
+
 // NewHandler preserves backward compatibility for tests/callers with default options.
 func NewHandler(st *store.Store) http.Handler {
 	return NewHandlerWithOptions(st, Options{DataDir: "./data"})
 }
 
+func projectSessionVarsForView(ctx context.Context, st *store.Store, sess *store.Session) *store.Session {
+	if sess == nil {
+		return nil
+	}
+	view := *sess
+	view.VarsJSON = st.ProjectSessionVars(ctx, sess.ID, sess.VarsJSON)
+	return &view
+}
+
 // NewHandlerWithOptions wires embedded static UI + JSON API endpoints + native OS dialogs & drag-drop import.
 func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 	eng := agent.NewEngine(st)
+	if opts.DataDir != "" {
+		eng.SetDataDir(opts.DataDir)
+	}
+	if opts.AllowLoopbackUpstream {
+		eng.SetAllowLoopbackUpstream(true)
+	}
 	if opts.PiRuntime != nil {
 		eng.SetRuntime(opts.PiRuntime)
 	}
@@ -308,17 +366,24 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		}
 	}
 
+	managedCardsCanonical := ""
+	if managedCardsDir != "" {
+		if resolved, err := canonicalDirPath(managedCardsDir); err == nil {
+			managedCardsCanonical = resolved
+		}
+	}
+
 	// Auto-sync managed cards dir + previously added watched_dirs in background on boot
 	go func() {
 		ctx := context.Background()
 		if managedCardsDir != "" {
-			if summaries, _, err := card.ScanDirectory(ctx, managedCardsDir, 0); err == nil && len(summaries) > 0 {
+			if summaries, _, err := card.ScanCardLibrary(ctx, managedCardsDir, 0, managedCardsCanonical); err == nil && len(summaries) > 0 {
 				_ = st.UpsertCardSummaries(ctx, summaries)
 			}
 		}
 		if dirs, err := st.ListWatchedDirs(ctx); err == nil {
 			for _, d := range dirs {
-				if summaries, _, err := card.ScanDirectory(ctx, d.DirPath, 0); err == nil {
+				if summaries, _, err := card.ScanCardLibrary(ctx, d.DirPath, 0, managedCardsCanonical); err == nil {
 					_ = st.UpsertCardSummaries(ctx, summaries)
 					_ = st.UpsertWatchedDir(ctx, d.DirPath, len(summaries))
 				}
@@ -326,17 +391,97 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		}
 	}()
 
-	scanAndRemember := func(ctx context.Context, dir string) (*card.ScanStats, int, error) {
-		clean := filepath.Clean(strings.TrimSpace(dir))
-		summaries, stats, err := card.ScanDirectory(ctx, clean, 0)
+	nativeDesktop := opts.PickDirectory != nil
+	resolveApprovedScanDir := func(ctx context.Context, rawDir, rawID string) (string, bool) {
+		id := strings.TrimSpace(rawID)
+		dir := strings.TrimSpace(rawDir)
+		dirs, _ := st.ListWatchedDirs(ctx)
+		if id != "" {
+			for _, d := range dirs {
+				if dirOpaqueID(d.DirPath) == id {
+					resolved, err := canonicalDirPath(d.DirPath)
+					if err != nil {
+						return "", false
+					}
+					return resolved, true
+				}
+			}
+			return "", false
+		}
+		if dir == "" {
+			return "", false
+		}
+		// Allow opaque directory IDs passed via the dir field as well.
+		for _, d := range dirs {
+			if dirOpaqueID(d.DirPath) == dir {
+				resolved, err := canonicalDirPath(d.DirPath)
+				if err != nil {
+					return "", false
+				}
+				return resolved, true
+			}
+		}
+		resolved, err := canonicalDirPath(dir)
 		if err != nil {
-			return nil, 0, err
+			return "", false
+		}
+		if managedCardsCanonical != "" && sameCanonicalPath(resolved, managedCardsCanonical) {
+			return resolved, true
+		}
+		for _, d := range dirs {
+			if wResolved, wErr := canonicalDirPath(d.DirPath); wErr == nil && sameCanonicalPath(resolved, wResolved) {
+				return resolved, true
+			}
+		}
+		if nativeDesktop {
+			for _, cand := range discoverCommonCardDirs() {
+				if cResolved, cErr := canonicalDirPath(cand); cErr == nil && sameCanonicalPath(resolved, cResolved) {
+					return resolved, true
+				}
+			}
+		}
+		return "", false
+	}
+
+	isPathInApprovedDirs := func(ctx context.Context, filePath string) (string, bool) {
+		resolved, err := canonicalFilePath(filePath)
+		if err != nil {
+			return "", false
+		}
+		if managedCardsCanonical != "" && pathWithinDir(resolved, managedCardsCanonical) {
+			return resolved, true
+		}
+		if dirs, err := st.ListWatchedDirs(ctx); err == nil {
+			for _, d := range dirs {
+				if wResolved, wErr := canonicalDirPath(d.DirPath); wErr == nil && pathWithinDir(resolved, wResolved) {
+					return resolved, true
+				}
+			}
+		}
+		return "", false
+	}
+
+	scanAndRemember := func(ctx context.Context, dir string) (*card.ScanStats, int, []scanCardReport, error) {
+		clean := filepath.Clean(strings.TrimSpace(dir))
+		summaries, stats, err := card.ScanCardLibrary(ctx, clean, 0, managedCardsCanonical)
+		if err != nil {
+			return nil, 0, nil, err
 		}
 		if err := st.UpsertCardSummaries(ctx, summaries); err != nil {
-			return nil, 0, err
+			return nil, 0, nil, err
 		}
-		_ = st.UpsertWatchedDir(ctx, clean, len(summaries))
-		return &stats, len(summaries), nil
+		if managedCardsCanonical == "" || !sameCanonicalPath(clean, managedCardsCanonical) {
+			_ = st.UpsertWatchedDir(ctx, clean, len(summaries))
+		}
+		reports := make([]scanCardReport, 0, len(summaries))
+		for _, s := range summaries {
+			reports = append(reports, scanCardReport{
+				ID:            s.ID,
+				Name:          s.Name,
+				Compatibility: s.Compatibility,
+			})
+		}
+		return &stats, len(summaries), reports, nil
 	}
 
 	importLocalFiles := func(ctx context.Context, paths []string) ([]card.CardSummary, error) {
@@ -368,6 +513,10 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 	}
 
 	mux := http.NewServeMux()
+	auth := newWebAuth(opts.WebAuthToken)
+	mux.HandleFunc("POST /api/auth/login", auth.handleLogin)
+	mux.HandleFunc("POST /api/auth/logout", auth.handleLogout)
+
 	var worlds worldChannel
 	mux.HandleFunc("POST /api/sessions/world", func(w http.ResponseWriter, r *http.Request) { worlds.serve(w, r, st, opts.Operator) })
 	var worldKnowledge worldKnowledgeChannel
@@ -389,6 +538,9 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
+		for i := range cards {
+			cards[i] = redactCardSummary(cards[i])
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"cards": cards})
 	})
 
@@ -398,31 +550,71 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
+		type watchedDirResp struct {
+			ID        string `json:"id"`
+			DirPath   string `json:"dirPath"`
+			CardCount int    `json:"cardCount"`
+			UpdatedAt int64  `json:"updatedAt"`
+		}
+		dirViews := make([]watchedDirResp, 0, len(dirs))
 		known := make(map[string]bool, len(dirs))
 		for _, d := range dirs {
 			known[strings.ToLower(filepath.Clean(d.DirPath))] = true
+			displayPath := d.DirPath
+			if !nativeDesktop {
+				displayPath = redactDirLabel(d.DirPath)
+			}
+			dirViews = append(dirViews, watchedDirResp{
+				ID:        dirOpaqueID(d.DirPath),
+				DirPath:   displayPath,
+				CardCount: d.CardCount,
+				UpdatedAt: d.UpdatedAt,
+			})
 		}
 		detected := make([]string, 0, 4)
-		for _, cand := range discoverCommonCardDirs() {
-			if !known[strings.ToLower(filepath.Clean(cand))] {
-				detected = append(detected, cand)
+		managedResp := ""
+		if nativeDesktop {
+			managedResp = managedCardsDir
+			for _, cand := range discoverCommonCardDirs() {
+				if !known[strings.ToLower(filepath.Clean(cand))] {
+					detected = append(detected, cand)
+				}
 			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"dirs":         dirs,
+			"dirs":         dirViews,
 			"detected":     detected,
-			"managedDir":   managedCardsDir,
-			"nativeDialog": opts.PickDirectory != nil,
+			"managedDir":   managedResp,
+			"nativeDialog": nativeDesktop,
 		})
 	})
 
 	mux.HandleFunc("DELETE /api/cards/dirs", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimSpace(r.URL.Query().Get("id"))
 		dir := strings.TrimSpace(r.URL.Query().Get("dir"))
-		if dir == "" {
+		if id == "" && dir == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing dir"})
 			return
 		}
-		if err := st.RemoveWatchedDir(r.Context(), dir); err != nil {
+		target := ""
+		if dirs, err := st.ListWatchedDirs(r.Context()); err == nil {
+			for _, d := range dirs {
+				dID := dirOpaqueID(d.DirPath)
+				if (id != "" && dID == id) || (dir != "" && (dID == dir || filepath.Clean(d.DirPath) == filepath.Clean(dir))) {
+					target = d.DirPath
+					break
+				}
+			}
+		}
+		if target == "" {
+			if dir != "" && nativeDesktop {
+				target = dir
+			} else {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": "watched directory not found"})
+				return
+			}
+		}
+		if err := st.RemoveWatchedDir(r.Context(), target); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
@@ -448,12 +640,12 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			writeJSON(w, http.StatusOK, map[string]any{"canceled": true})
 			return
 		}
-		stats, indexed, err := scanAndRemember(r.Context(), chosen)
+		stats, indexed, reports, err := scanAndRemember(r.Context(), chosen)
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "card scan failed"})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"dir": chosen, "stats": stats, "indexed": indexed})
+		writeJSON(w, http.StatusOK, map[string]any{"dir": chosen, "stats": stats, "indexed": indexed, "reports": reports})
 	})
 
 	// Native OS Multi-File Picker -> zero manual path typing!
@@ -477,10 +669,14 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		}
 		imported, err := importLocalFiles(r.Context(), chosen)
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "card import failed"})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"imported": imported, "count": len(imported)})
+		respImported := make([]card.CardSummary, len(imported))
+		for i, sum := range imported {
+			respImported[i] = redactCardSummary(sum)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"imported": respImported, "count": len(respImported)})
 	})
 
 	// Drag-and-Drop & Browser File/Folder Upload -> saves straight into isolated data/cards/
@@ -490,25 +686,41 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			return
 		}
 		if err := r.ParseMultipartForm(64 << 20); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid multipart form data"})
 			return
 		}
 		files := r.MultipartForm.File["files"]
 		imported := make([]card.CardSummary, 0, len(files))
+		rejected := make([]uploadRejection, 0)
 		for _, fh := range files {
 			base := filepath.Base(fh.Filename)
 			ext := strings.ToLower(filepath.Ext(base))
 			if ext != ".png" && ext != ".json" && ext != ".charx" {
+				rejected = append(rejected, uploadRejection{
+					Filename: base,
+					Code:     "unsupported_extension",
+					Reason:   "仅支持 .png、.json、.charx 角色卡文件",
+				})
 				continue
 			}
 			src, err := fh.Open()
 			if err != nil {
+				rejected = append(rejected, uploadRejection{
+					Filename: base,
+					Code:     "open_failed",
+					Reason:   "无法读取上传文件内容",
+				})
 				continue
 			}
 			dstPath := uniqueDestPath(managedCardsDir, base)
 			dst, err := os.Create(dstPath)
 			if err != nil {
 				_ = src.Close()
+				rejected = append(rejected, uploadRejection{
+					Filename: base,
+					Code:     "write_failed",
+					Reason:   "无法保存上传文件到托管目录",
+				})
 				continue
 			}
 			_, copyErr := io.Copy(dst, src)
@@ -516,38 +728,62 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			_ = src.Close()
 			if copyErr != nil {
 				_ = os.Remove(dstPath)
+				rejected = append(rejected, uploadRejection{
+					Filename: base,
+					Code:     "copy_failed",
+					Reason:   "上传文件写入不完整",
+				})
 				continue
 			}
-			if sum, ok := parseSingleSummary(dstPath); ok {
+			if sum, rejCode, rejReason, ok := parseSingleSummaryWithReason(dstPath); ok {
 				imported = append(imported, sum)
 			} else {
 				_ = os.Remove(dstPath)
+				rejected = append(rejected, uploadRejection{
+					Filename: base,
+					Code:     rejCode,
+					Reason:   rejReason,
+				})
 			}
 		}
 		if len(imported) > 0 {
 			if err := st.UpsertCardSummaries(r.Context(), imported); err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "card index write failed"})
 				return
 			}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"imported": imported, "count": len(imported)})
+		respImported := make([]card.CardSummary, len(imported))
+		for i, sum := range imported {
+			respImported[i] = redactCardSummary(sum)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"imported": respImported,
+			"count":    len(respImported),
+			"rejected": rejected,
+		})
 	})
 
-	// Scan a mounted or auto-detected directory (used by 1-click SillyTavern discovery & refresh buttons)
+	// Scan an approved mounted or auto-detected directory (used by 1-click SillyTavern discovery & refresh buttons)
 	mux.HandleFunc("POST /api/cards/scan", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Dir string `json:"dir"`
+			ID  string `json:"id"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Dir) == "" {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || (strings.TrimSpace(req.Dir) == "" && strings.TrimSpace(req.ID) == "") {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing dir"})
 			return
 		}
-		stats, indexed, err := scanAndRemember(r.Context(), req.Dir)
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		approvedDir, ok := resolveApprovedScanDir(r.Context(), req.Dir, req.ID)
+		if !ok {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "directory is not in approved card directories"})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"stats": stats, "indexed": indexed})
+		stats, indexed, reports, err := scanAndRemember(r.Context(), approvedDir)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "card scan failed"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"stats": stats, "indexed": indexed, "reports": reports})
 	})
 
 	mux.HandleFunc("GET /api/cards/avatar", func(w http.ResponseWriter, r *http.Request) {
@@ -557,12 +793,31 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			return
 		}
 		filePath, err := st.GetCardPath(r.Context(), id)
-		if err != nil || strings.ToLower(filepath.Ext(filePath)) != ".png" {
+		if err != nil {
 			http.NotFound(w, r)
 			return
 		}
-		w.Header().Set("Cache-Control", "public, max-age=86400")
-		http.ServeFile(w, r, filePath)
+		resolvedPath, ok := isPathInApprovedDirs(r.Context(), filePath)
+		if !ok {
+			http.Error(w, "card path outside approved directories", http.StatusForbidden)
+			return
+		}
+		switch strings.ToLower(filepath.Ext(resolvedPath)) {
+		case ".png":
+			w.Header().Set("Cache-Control", "public, max-age=86400")
+			http.ServeFile(w, r, resolvedPath)
+		case ".charx":
+			avatarBytes, ct, _, aErr := card.ExtractCharxAvatar(resolvedPath)
+			if aErr != nil || len(avatarBytes) == 0 || ct == "" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", ct)
+			w.Header().Set("Cache-Control", "public, max-age=86400")
+			_, _ = w.Write(avatarBytes)
+		default:
+			http.NotFound(w, r)
+		}
 	})
 
 	mux.HandleFunc("GET /api/cards/detail", func(w http.ResponseWriter, r *http.Request) {
@@ -593,9 +848,10 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		}
 		parsed, err := card.ParseFile(filePath)
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "card parse failed"})
 			return
 		}
+		parsed.Summary = redactCardSummary(parsed.Summary)
 		parsed.Summary.ID = id
 		parsed.RawJSON = nil
 
@@ -615,12 +871,17 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		for i := range parsed.LoreEntries {
 			parsed.LoreEntries[i].Content = ""
 		}
+		hasAvatar := strings.ToLower(filepath.Ext(filePath)) == ".png"
+		if !hasAvatar && parsed.Compatibility != nil && parsed.Compatibility.HasEmbeddedAvatar {
+			hasAvatar = true
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"card":                parsed,
 			"scriptSourceVersion": scriptSourceVersion(id, parsed.TavernScripts),
 			"greetings":           greetings,
 			"worldbookEntries":    worldbookEntries,
-			"hasAvatar":           strings.ToLower(filepath.Ext(filePath)) == ".png",
+			"hasAvatar":           hasAvatar,
+			"compatibility":       parsed.Compatibility,
 		})
 	})
 
@@ -815,7 +1076,11 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		// falls back to cached Pi lists or mutates saved settings.
 		models, err := eng.FetchModels(r.Context(), probe)
 		if err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			status := http.StatusBadGateway
+			if errors.Is(err, agent.ErrInvalidOutboundURL) || errors.Is(err, agent.ErrOutboundBlocked) {
+				status = http.StatusBadRequest
+			}
+			writeJSON(w, status, map[string]any{"error": sanitizeProbeError(err, probe.APIKey, stored.APIKey)})
 			return
 		}
 		if models == nil {
@@ -1188,8 +1453,14 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 				if parsed, err := card.ParseFile(cardPath); err == nil {
 					if initMap, ok := lorevm.BuildInitialSessionVars(parsed); ok {
 						if b, err := json.Marshal(initMap); err == nil {
-							sess.VarsJSON = string(b)
-							_ = st.UpdateSessionVars(r.Context(), sess.ID, sess.VarsJSON)
+							if spec, specErr := st.SessionWorldSpec(r.Context(), sess.ID); specErr == nil {
+								initJSON := string(b)
+								if spec != nil {
+									initJSON = world.StripOwnedPathsJSON(spec, initJSON)
+								}
+								sess.VarsJSON = initJSON
+								_ = st.UpdateSessionVars(r.Context(), sess.ID, sess.VarsJSON)
+							}
 						}
 					}
 				}
@@ -1204,10 +1475,8 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		extEntries, activeWBs := st.ResolveActiveWorldbookEntries(r.Context(), sess)
 		cfg, _ := st.GetSettings(r.Context(), false)
 		effName, effDesc, effAvatar, effPersona := st.ResolveEffectivePersona(r.Context(), sess, cfg)
-		viewSess := *sess
-		viewSess.VarsJSON = st.ProjectSessionVars(r.Context(), sess.ID, sess.VarsJSON)
 		writeJSON(w, http.StatusOK, map[string]any{
-			"session":            &viewSess,
+			"session":            projectSessionVarsForView(r.Context(), st, sess),
 			"turns":              turns,
 			"chapters":           chapters,
 			"externalWorldbooks": activeWBs,
@@ -1693,7 +1962,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			writeStateMutationError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"turn": turn, "session": sess})
+		writeJSON(w, http.StatusOK, map[string]any{"turn": turn, "session": projectSessionVarsForView(r.Context(), st, sess)})
 	})
 
 	mux.HandleFunc("POST /api/sessions/fork", func(w http.ResponseWriter, r *http.Request) {
@@ -1711,7 +1980,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			return
 		}
 		turns, _ := st.ListTurns(r.Context(), forked.ID)
-		writeJSON(w, http.StatusOK, map[string]any{"session": forked, "turns": turns})
+		writeJSON(w, http.StatusOK, map[string]any{"session": projectSessionVarsForView(r.Context(), st, forked), "turns": turns})
 	})
 
 	// SillyTavern Preset (.json) management
@@ -2200,7 +2469,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		}
 		staticServer.ServeHTTP(w, r)
 	}))
-	return protectBrowserAPI(mux)
+	return protectBrowserAPI(auth.middleware(mux))
 }
 
 // Opaque-origin card frames only use the explicit postMessage bridge. Reject
@@ -2227,24 +2496,8 @@ func protectBrowserAPI(next http.Handler) http.Handler {
 }
 
 func parseSingleSummary(filePath string) (card.CardSummary, bool) {
-	info, err := os.Stat(filePath)
-	if err != nil || info.IsDir() {
-		return card.CardSummary{}, false
-	}
-	parsed, err := card.ParseFile(filePath)
-	if err != nil || parsed.Summary.Kind != card.KindCharacterCard {
-		return card.CardSummary{}, false
-	}
-	abs, err := filepath.Abs(filePath)
-	if err != nil {
-		abs = filePath
-	}
-	sum := parsed.Summary
-	sum.ID = cardStableID(abs)
-	sum.FilePath = abs
-	sum.FileSize = info.Size()
-	sum.ModTimeUnixNano = info.ModTime().UnixNano()
-	return sum, true
+	sum, _, _, ok := parseSingleSummaryWithReason(filePath)
+	return sum, ok
 }
 
 func uniqueDestPath(dir, fileName string) string {
@@ -2309,6 +2562,96 @@ func discoverCommonCardDirs() []string {
 		}
 	}
 	return found
+}
+
+func dirOpaqueID(dirPath string) string {
+	sum := sha256.Sum256([]byte(filepath.Clean(dirPath)))
+	return hex.EncodeToString(sum[:8])
+}
+
+func redactCardSummary(sum card.CardSummary) card.CardSummary {
+	if sum.FilePath != "" {
+		base := filepath.Base(sum.FilePath)
+		if base == "." || base == string(filepath.Separator) {
+			sum.FilePath = ""
+		} else {
+			sum.FilePath = base
+		}
+	}
+	return sum
+}
+
+func redactDirLabel(dirPath string) string {
+	base := filepath.Base(filepath.Clean(dirPath))
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		return "watched-dir"
+	}
+	return base
+}
+
+func canonicalDirPath(p string) (string, error) {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return "", errors.New("empty path")
+	}
+	abs, err := filepath.Abs(trimmed)
+	if err != nil {
+		return "", err
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", errors.New("path is not a directory")
+	}
+	return filepath.Clean(resolved), nil
+}
+
+func canonicalFilePath(p string) (string, error) {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return "", errors.New("empty path")
+	}
+	abs, err := filepath.Abs(trimmed)
+	if err != nil {
+		return "", err
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return "", err
+	}
+	if info.IsDir() {
+		return "", errors.New("path is a directory")
+	}
+	return filepath.Clean(resolved), nil
+}
+
+func sameCanonicalPath(a, b string) bool {
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
+}
+
+func pathWithinDir(target, root string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

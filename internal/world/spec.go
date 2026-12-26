@@ -13,14 +13,14 @@ import (
 )
 
 const (
-	SpecVersion           = 1
-	DefaultDeliveryDelay  = 48 * 60
-	DefaultMaxItemDelta   = 1000000
-	maxSpecBytes          = 64 * 1024
-	maxBindings           = 128
-	maxOwnedPaths         = 128
-	maxPathDepth          = 16
-	maxRuleEntries        = 16
+	SpecVersion          = 1
+	DefaultDeliveryDelay = 48 * 60
+	DefaultMaxItemDelta  = 1000000
+	maxSpecBytes         = 64 * 1024
+	maxBindings          = 128
+	maxOwnedPaths        = 128
+	maxPathDepth         = 16
+	maxRuleEntries       = 16
 )
 
 var (
@@ -32,19 +32,19 @@ var (
 // a character card's extensions.pi_tavern_world field. It contains pure data
 // only and never executes code or grants host capabilities.
 type Spec struct {
-	Version    int                  `json:"version"`
-	Rules      map[string]RuleSpec  `json:"rules,omitempty"`
-	Bindings   []StatDataBinding    `json:"bindings,omitempty"`
-	OwnedPaths []string             `json:"ownedPaths,omitempty"`
+	Version    int                 `json:"version"`
+	Rules      map[string]RuleSpec `json:"rules,omitempty"`
+	Bindings   []StatDataBinding   `json:"bindings,omitempty"`
+	OwnedPaths []string            `json:"ownedPaths,omitempty"`
 }
 
 // RuleSpec holds validated numeric parameters for one built-in v1 host rule.
 type RuleSpec struct {
-	DeliveryDelay     *int64 `json:"deliveryDelay,omitempty"`
-	MaxDelta          *int64 `json:"maxDelta,omitempty"`
-	MaxSettlements    *int   `json:"maxSettlements,omitempty"`
-	MaxDelay          *int64 `json:"maxDelay,omitempty"`
-	MaxAbsDelta       *int64 `json:"maxAbsDelta,omitempty"`
+	DeliveryDelay  *int64 `json:"deliveryDelay,omitempty"`
+	MaxDelta       *int64 `json:"maxDelta,omitempty"`
+	MaxSettlements *int   `json:"maxSettlements,omitempty"`
+	MaxDelay       *int64 `json:"maxDelay,omitempty"`
+	MaxAbsDelta    *int64 `json:"maxAbsDelta,omitempty"`
 }
 
 // StatDataBinding maps a deterministic world projection field onto a read-only
@@ -569,4 +569,136 @@ func ProjectStatData(spec *Spec, proj Projection, baseVarsJSON string) string {
 		return baseVarsJSON
 	}
 	return string(raw)
+}
+
+// CloneVarsMap returns a deep copy of a decoded variables map.
+func CloneVarsMap(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	return cloneAny(m).(map[string]any)
+}
+
+func deleteNestedPath(root map[string]any, segs []string) {
+	if len(segs) == 0 {
+		return
+	}
+	parents := make([]map[string]any, 0, len(segs)-1)
+	cur := root
+	for i := 0; i < len(segs)-1; i++ {
+		next, ok := cur[segs[i]].(map[string]any)
+		if !ok {
+			return
+		}
+		parents = append(parents, cur)
+		cur = next
+	}
+	delete(cur, segs[len(segs)-1])
+	for i := len(parents) - 1; i >= 0; i-- {
+		child, ok := parents[i][segs[i]].(map[string]any)
+		if ok && len(child) == 0 {
+			delete(parents[i], segs[i])
+			continue
+		}
+		break
+	}
+}
+
+func pathTouchesOwned(path []string, owned [][]string) bool {
+	for _, target := range owned {
+		if pathsOverlap(path, target) {
+			return true
+		}
+	}
+	return false
+}
+
+// PersistableVarsAfterChange applies only the variable changes made by prompt
+// or script evaluation (before -> after) onto persistedJSON, skipping every
+// path that touches a world-owned stat_data path. Read-time projected world
+// fields present in both before and after are never persisted.
+func PersistableVarsAfterChange(spec *Spec, persistedJSON string, before, after map[string]any) string {
+	var persisted map[string]any
+	if strings.TrimSpace(persistedJSON) != "" {
+		_ = json.Unmarshal([]byte(persistedJSON), &persisted)
+	}
+	if persisted == nil {
+		persisted = make(map[string]any)
+	}
+	owned := spec.ownedSegments()
+	changed := false
+	mergeNonOwnedVarsDiff(persisted, before, after, nil, owned, &changed)
+	if !changed {
+		if strings.TrimSpace(persistedJSON) == "" {
+			return "{}"
+		}
+		return persistedJSON
+	}
+	raw, err := json.Marshal(persisted)
+	if err != nil {
+		if strings.TrimSpace(persistedJSON) == "" {
+			return "{}"
+		}
+		return persistedJSON
+	}
+	return string(raw)
+}
+
+func mergeNonOwnedVarsDiff(result, before, after map[string]any, prefix []string, owned [][]string, changed *bool) {
+	for k, av := range after {
+		path := append(append([]string(nil), prefix...), k)
+		bv, existed := before[k]
+		if !existed {
+			if pathTouchesOwned(path, owned) {
+				continue
+			}
+			setNestedPath(result, path, cloneAny(av))
+			*changed = true
+			continue
+		}
+		bm, bok := bv.(map[string]any)
+		am, aok := av.(map[string]any)
+		if bok && aok {
+			mergeNonOwnedVarsDiff(result, bm, am, path, owned, changed)
+			continue
+		}
+		if !jsonValuesEqual(bv, av) {
+			if pathTouchesOwned(path, owned) {
+				continue
+			}
+			setNestedPath(result, path, cloneAny(av))
+			*changed = true
+		}
+	}
+	for k := range before {
+		if _, ok := after[k]; ok {
+			continue
+		}
+		path := append(append([]string(nil), prefix...), k)
+		if pathTouchesOwned(path, owned) {
+			continue
+		}
+		deleteNestedPath(result, path)
+		*changed = true
+	}
+}
+
+// StripOwnedPathsJSON removes every world-owned stat_data path from a full
+// variables object before it is persisted for the first time.
+func StripOwnedPathsJSON(spec *Spec, rawVarsJSON string) string {
+	if spec == nil || len(spec.EffectiveOwnedPaths()) == 0 || strings.TrimSpace(rawVarsJSON) == "" {
+		return rawVarsJSON
+	}
+	var obj map[string]any
+	if json.Unmarshal([]byte(rawVarsJSON), &obj) != nil || obj == nil {
+		return rawVarsJSON
+	}
+	for _, segs := range spec.ownedSegments() {
+		deleteNestedPath(obj, segs)
+	}
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return rawVarsJSON
+	}
+	return string(out)
 }

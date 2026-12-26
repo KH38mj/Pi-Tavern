@@ -14,6 +14,7 @@ import (
 	"github.com/pi-tavern/pi-tavern/internal/pirpc"
 	"github.com/pi-tavern/pi-tavern/internal/store"
 	"github.com/pi-tavern/pi-tavern/internal/toolcontract"
+	"github.com/pi-tavern/pi-tavern/internal/workspace"
 )
 
 func toPiImages(atts []store.MediaAttachment) []pirpc.ImageContent {
@@ -165,7 +166,7 @@ func (e *Engine) runTurnViaPiRPC(
 	}
 	var outProc *presetOutputProcessor
 	if strictView == nil && strings.TrimSpace(outputScript) != "" {
-		if proc, pErr := newPresetOutputProcessor(outputScript); pErr != nil {
+		if proc, pErr := newPresetOutputProcessor(ctx, outputScript); pErr != nil {
 			tr := TraceRecord{ToolName: "preset_output_script", Title: "预输出脚本编译失败 · 已回退原文", Detail: pErr.Error()}
 			stateMu.Lock()
 			*traces = append(*traces, tr)
@@ -325,6 +326,81 @@ func (e *Engine) runTurnViaPiRPC(
 		}
 		return out, nil
 	}
+	handleWorkspaceList := func(callID string, req workspace.ListRequest) (string, error) {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		rawArgs, _ := json.Marshal(req)
+		stateMu.Lock()
+		varsSnap := *currVarsJSON
+		stateMu.Unlock()
+		out, tr, _ := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, varsSnap, lastUserMsg, cfg.UserName, toolCall{
+			ID:       callIDOr(callID, "pi_ws_list"),
+			Type:     "function",
+			Function: toolFunction{Name: toolWorkspaceList, Arguments: string(rawArgs)},
+		})
+		stateMu.Lock()
+		*traces = append(*traces, tr)
+		stateMu.Unlock()
+		emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+		if strings.HasPrefix(out, "工具调用被拒绝") || strings.HasPrefix(out, "工作区工具失败") {
+			return "", fmt.Errorf("%s", out)
+		}
+		if cfg.EnableZhuyinCodec {
+			out = gateway.EncodeNaturalText(out)
+		}
+		return out, nil
+	}
+	handleWorkspaceRead := func(callID string, req workspace.ReadRequest) (string, error) {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		rawArgs, _ := json.Marshal(req)
+		stateMu.Lock()
+		varsSnap := *currVarsJSON
+		stateMu.Unlock()
+		out, tr, _ := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, varsSnap, lastUserMsg, cfg.UserName, toolCall{
+			ID:       callIDOr(callID, "pi_ws_read"),
+			Type:     "function",
+			Function: toolFunction{Name: toolWorkspaceRead, Arguments: string(rawArgs)},
+		})
+		stateMu.Lock()
+		*traces = append(*traces, tr)
+		stateMu.Unlock()
+		emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+		if strings.HasPrefix(out, "工具调用被拒绝") || strings.HasPrefix(out, "工作区工具失败") {
+			return "", fmt.Errorf("%s", out)
+		}
+		if cfg.EnableZhuyinCodec {
+			out = gateway.EncodeNaturalText(out)
+		}
+		return out, nil
+	}
+	handleWorkspaceSearch := func(callID string, req workspace.SearchRequest) (string, error) {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		rawArgs, _ := json.Marshal(req)
+		stateMu.Lock()
+		varsSnap := *currVarsJSON
+		stateMu.Unlock()
+		out, tr, _ := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, varsSnap, lastUserMsg, cfg.UserName, toolCall{
+			ID:       callIDOr(callID, "pi_ws_search"),
+			Type:     "function",
+			Function: toolFunction{Name: toolWorkspaceSearch, Arguments: string(rawArgs)},
+		})
+		stateMu.Lock()
+		*traces = append(*traces, tr)
+		stateMu.Unlock()
+		emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+		if strings.HasPrefix(out, "工具调用被拒绝") || strings.HasPrefix(out, "工作区工具失败") {
+			return "", fmt.Errorf("%s", out)
+		}
+		if cfg.EnableZhuyinCodec {
+			out = gateway.EncodeNaturalText(out)
+		}
+		return out, nil
+	}
 	handlers := pirpc.ToolHandlers{
 		OnCardLore:       func(query string) (string, error) { return handleCardLore("", query) },
 		OnCardLoreCall:   handleCardLore,
@@ -339,7 +415,14 @@ func (e *Engine) runTurnViaPiRPC(
 		OnRecallHistory: func(startFloor, endFloor int, query string) (string, error) {
 			return handleRecallHistory("", startFloor, endFloor, query)
 		},
-		OnRecallHistoryCall: handleRecallHistory,
+		OnRecallHistoryCall:   handleRecallHistory,
+		OnWorkspaceListCall:   handleWorkspaceList,
+		OnWorkspaceReadCall:   handleWorkspaceRead,
+		OnWorkspaceSearchCall: handleWorkspaceSearch,
+	}
+	cardVersion := ""
+	if parsedCard != nil {
+		cardVersion = parsedCard.Summary.Version
 	}
 	piReq := pirpc.TurnRequest{
 		ContextWindow: cfg.ContextWindow, OnEstimate: func(est contextbudget.Estimate) {
@@ -358,6 +441,9 @@ func (e *Engine) runTurnViaPiRPC(
 		HasMVU:           !isScratch,
 		HasRecall:        coldCutIdx > 0,
 		HasPresetTools:   len(presetToolRuntimes) > 0,
+		CardID:           sess.CardID,
+		CardVersion:      cardVersion,
+		SessionID:        sess.ID,
 		ProviderParams:   piProviderParamsFromConfig(cfg),
 		ResourceApproval: turnResourceApprovalFromContext(ctx),
 		Handlers:         handlers,
@@ -373,7 +459,7 @@ func (e *Engine) runTurnViaPiRPC(
 					chunk = decoder.Push(rawDelta)
 				}
 				if outProc != nil && chunk != "" {
-					chunk = outProc.Feed(chunk, false)
+					chunk = outProc.Feed(ctx, chunk, false)
 				}
 				if chunk != "" {
 					finalBuilder.WriteString(chunk)
@@ -400,7 +486,7 @@ func (e *Engine) runTurnViaPiRPC(
 					if err := strictView.verify(ctx, e.store, sess.ID); err != nil {
 						return err
 					}
-					if !toolcontract.IsStrictViewEligible(name) {
+					if name == toolWorkspaceList || name == toolWorkspaceRead || name == toolWorkspaceSearch || !toolcontract.IsStrictViewEligible(name) {
 						return fmt.Errorf("严格视角仅允许只读检索工具，已拒绝 %s", name)
 					}
 					if name == toolcontract.ToolMemoryStore {
@@ -411,9 +497,15 @@ func (e *Engine) runTurnViaPiRPC(
 					}
 					return nil
 				}
-				// Host calls already have a transactional gate. Built-in skill_read
-				// only reads approved local resources. Other Pi tools may act externally.
-				if isHostToolName(name) || name == "preset_tool" || name == "skill_read" {
+				// Host calls already have a transactional gate. skill_read is
+				// Go-brokered read-only but must still pass live grant verification.
+				if name == "skill_read" {
+					if err := checkTurnApproval(ctx); err != nil {
+						return err
+					}
+					return nil
+				}
+				if isHostToolName(name) || name == "preset_tool" {
 					return nil
 				}
 				tx := store.TurnTransactionFromContext(ctx)
@@ -559,7 +651,7 @@ func (e *Engine) runTurnViaPiRPC(
 	if decoder != nil {
 		if tail := decoder.Flush(); tail != "" {
 			if outProc != nil {
-				tail = outProc.Feed(tail, false)
+				tail = outProc.Feed(ctx, tail, false)
 			}
 			if tail != "" {
 				finalBuilder.WriteString(tail)
@@ -568,7 +660,7 @@ func (e *Engine) runTurnViaPiRPC(
 		}
 	}
 	if outProc != nil {
-		if tail := outProc.Feed("", true); tail != "" {
+		if tail := outProc.Feed(ctx, "", true); tail != "" {
 			finalBuilder.WriteString(tail)
 			emit(StreamEvent{Type: "delta", Delta: tail})
 		}
@@ -584,7 +676,7 @@ func (e *Engine) runTurnViaPiRPC(
 			txt = d2.Push(txt) + d2.Flush()
 		}
 		if outProc != nil {
-			txt = outProc.Feed(txt, true)
+			txt = outProc.Feed(ctx, txt, true)
 		}
 		if txt != "" {
 			finalBuilder.WriteString(txt)

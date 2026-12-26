@@ -114,7 +114,11 @@ func (l *worldLedger) addTurn(id int64, raw string, pages []MessagePage) error {
 	return nil
 }
 func readWorldLedger(ctx context.Context, tx *sql.Tx, sid string, through int64) (*worldLedger, error) {
-	l := &worldLedger{sid: sid, profile: world.ProfileFromSpec(loadSessionWorldSpecTx(ctx, tx, sid))}
+	spec, err := loadSessionWorldSpecTx(ctx, tx, sid)
+	if err != nil {
+		return nil, err
+	}
+	l := &worldLedger{sid: sid, profile: world.ProfileFromSpec(spec)}
 	if err := tx.QueryRowContext(ctx, `SELECT state_revision FROM sessions WHERE id=?`, sid).Scan(&l.revision); err != nil {
 		return nil, err
 	}
@@ -232,10 +236,13 @@ func (s *Store) snapshotWorld(ctx context.Context, sid string) (*worldLedger, er
 		return nil, err
 	}
 	if IsEphemeralSession(sid) {
-		prof := s.SessionRuleProfile(ctx, sid)
 		s.ephMu.RLock()
 		defer s.ephMu.RUnlock()
-		return s.ephSessions[sid].worldLedger(0, prof)
+		e := s.ephSessions[sid]
+		if e == nil {
+			return nil, sql.ErrNoRows
+		}
+		return e.worldLedger(0, world.ProfileFromSpec(e.worldSpec))
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -352,11 +359,13 @@ func (s *Store) applyWorld(ctx context.Context, w WorldWrite, out *WorldView) (W
 		return zero, err
 	}
 	if IsEphemeralSession(sid) {
-		prof := s.SessionRuleProfile(ctx, sid)
 		s.ephMu.Lock()
 		defer s.ephMu.Unlock()
 		e := s.ephSessions[sid]
-		l, err := e.worldLedger(0, prof)
+		if e == nil {
+			return zero, sql.ErrNoRows
+		}
+		l, err := e.worldLedger(0, world.ProfileFromSpec(e.worldSpec))
 		if err != nil {
 			return zero, err
 		}

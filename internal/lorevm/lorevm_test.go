@@ -1,6 +1,7 @@
 package lorevm
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -149,5 +150,185 @@ func TestLoreVMRegressionIsolationCommentsAndNoopStrip(t *testing.T) {
 	}
 	if strings.Contains(strings.ToLower(clean), "updatevariable") || clean != "正文保留。" {
 		t.Fatalf("expected stripped UpdateVariable tag regardless of changed, got %q", clean)
+	}
+}
+
+func TestLoreVMLazyChatHistoryAndMutationConsistency(t *testing.T) {
+	msgs := []ChatMessageItem{
+		{Role: "system", Name: "System", Content: "System boot sequence"},
+		{Role: "user", Name: "Chiba", Content: "Hello Elena, check Sector 7"},
+		{Role: "assistant", Name: "Elena", Content: "Sector 7 shields are nominal"},
+		{Role: "user", Name: "Chiba", Content: "Deploy probe Alpha"},
+	}
+	ec := &EvalContext{
+		Vars:     map[string]any{},
+		Messages: msgs,
+	}
+
+	// 1. Direct getChatMessage (fast host path before getChatMessages materializes chatMsgs).
+	outDirect := ec.Eval(`<%= getChatMessage(0) %>|<%= getChatMessage(-1) %>|<%= getChatMessage(0, 'user') %>|<%= getChatMessage(-1, 'user') %>|<%= getChatMessage(-1, 'assistant') %>|<%= getChatMessage(99) %>|<%= getChatMessage(0, 'unknown') %>`)
+	wantDirect := "System boot sequence|Deploy probe Alpha|Hello Elena, check Sector 7|Deploy probe Alpha|Sector 7 shields are nominal||"
+	if outDirect != wantDirect {
+		t.Fatalf("unexpected direct getChatMessage output: got %q want %q", outDirect, wantDirect)
+	}
+
+	// 2. getChatMessages (full & indexed) and matchChatMessages (string & RegExp).
+	outListAndMatch := ec.Eval(`<%= getChatMessages().length %>|<%= getChatMessages(1)[0].mes %>|<%= getChatMessages(-1)[0].mes %>|<%= getChatMessages(99).length %>|<%= matchChatMessages('sector 7') %>|<%= matchChatMessages(/Probe Alpha/) %>|<%= matchChatMessages(/probe alpha/i) %>|<%= matchChatMessages('[invalid') %>`)
+	wantListAndMatch := "4|Hello Elena, check Sector 7|Deploy probe Alpha|0|true|false|true|false"
+	if outListAndMatch != wantListAndMatch {
+		t.Fatalf("unexpected getChatMessages/matchChatMessages output: got %q want %q", outListAndMatch, wantListAndMatch)
+	}
+
+	// 3. In-call mutation consistency: mutating getChatMessages() is visible to getChatMessage() in the same Eval,
+	//    but does NOT leak into subsequent Eval calls.
+	outMutated := ec.Eval(`<%_ const arr = getChatMessages(); arr[1].mes = 'Mutated message'; arr.push({ role: 'user', mes: 'Pushed user msg' }); _%><%= getChatMessage(1) %>|<%= getChatMessage(-1, 'user') %>`)
+	if outMutated != "Mutated message|Pushed user msg" {
+		t.Fatalf("expected in-call mutation consistency, got %q", outMutated)
+	}
+	outIsolated := ec.Eval(`<%= getChatMessage(1) %>|<%= getChatMessage(-1, 'user') %>|<%= getChatMessages().length %>`)
+	if outIsolated != "Hello Elena, check Sector 7|Deploy probe Alpha|4" {
+		t.Fatalf("in-call chatMsgs mutation leaked across Eval calls: got %q", outIsolated)
+	}
+}
+
+func TestLoreVMTemplateCacheReuseErrorsAndIsolation(t *testing.T) {
+	tpl := `Name=<%= getvar('name') %>|Count=<%= getvar('count') %>`
+	for i := 1; i <= 5; i++ {
+		ec := &EvalContext{
+			Vars: map[string]any{
+				"name":  fmt.Sprintf("Hero%d", i),
+				"count": i * 10,
+			},
+		}
+		got := ec.Eval(tpl)
+		want := fmt.Sprintf("Name=Hero%d|Count=%d", i, i*10)
+		if got != want {
+			t.Fatalf("iteration %d: got %q want %q", i, got, want)
+		}
+	}
+
+	// Compile error falls back cleanly without breaking subsequent evaluations.
+	ecErr := &EvalContext{Vars: map[string]any{"name": "Recovered"}}
+	if got := ecErr.Eval("before<% if ( %>after"); got != "beforeafter" {
+		t.Fatalf("expected stripFallbackEJSBlocks on compile error, got %q", got)
+	}
+
+	// Runtime error falls back cleanly and does not poison template execution when fixed.
+	runtimeTpl := `ok:<% if (getvar('boom')) { throw new Error('boom'); } %><%= getvar('name') %>`
+	ecBoom := &EvalContext{Vars: map[string]any{"boom": true, "name": "A"}}
+	if got := ecBoom.Eval(runtimeTpl); got != "ok:" {
+		t.Fatalf("expected fallback output on runtime error, got %q", got)
+	}
+	ecGood := &EvalContext{Vars: map[string]any{"boom": false, "name": "B"}}
+	if got := ecGood.Eval(runtimeTpl); got != "ok:B" {
+		t.Fatalf("expected template to succeed after earlier runtime error, got %q", got)
+	}
+
+	// Internal template cache must not be exposed on globalThis.
+	ecCheck := &EvalContext{Vars: map[string]any{}}
+	if got := ecCheck.Eval(`<%= typeof globalThis.ejsTemplateCache %>`); got != "undefined" {
+		t.Fatalf("expected ejsTemplateCache to stay closure-private, got %q", got)
+	}
+}
+
+func BenchmarkLoreVMEJSEval200Turns(b *testing.B) {
+	msgs := make([]ChatMessageItem, 200)
+	filler := strings.Repeat("Starlight shimmered across the orbital ring as the crew reviewed telemetry. ", 4)
+	for i := 0; i < 200; i++ {
+		role := "user"
+		name := "Player"
+		if i%2 == 1 {
+			role = "assistant"
+			name = "Elena"
+		}
+		msgs[i] = ChatMessageItem{
+			Role:    role,
+			Name:    name,
+			Content: fmt.Sprintf("Turn %03d: %s", i, filler),
+		}
+	}
+	vars := map[string]any{
+		"stat_data": map[string]any{
+			"hero": map[string]any{
+				"name":    "Chiba",
+				"credits": 1250,
+				"ammo":    42,
+			},
+		},
+	}
+	ec := &EvalContext{
+		Vars:            vars,
+		GlobalVars:      map[string]any{"difficulty": "normal"},
+		Define:          map[string]any{},
+		Messages:        msgs,
+		LastUserMessage: msgs[198].Content,
+		LastCharMessage: msgs[199].Content,
+		UserName:        "Player",
+		CharName:        "Elena",
+		ChatID:          "bench-chat",
+	}
+	tpl := `<%_ const sd = getMessageVar('stat_data'); _%>Hero: <%= sd.hero.name %> | Credits: <%= sd.hero.credits %> | Ammo: <%= getvar('stat_data.hero.ammo', { defaults: 0 }) %>`
+
+	// Warm up one-shot program compilation outside timing.
+	if out := ec.Eval(tpl); !strings.Contains(out, "Chiba") {
+		b.Fatalf("unexpected warmup output: %q", out)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out := ec.Eval(tpl)
+		if !strings.Contains(out, "Credits: 1250") {
+			b.Fatalf("unexpected benchmark output: %q", out)
+		}
+	}
+}
+
+func TestLoreVMFreshRuntimeIsolationAcrossPrototypeAndBaselineMutations(t *testing.T) {
+	// 1. Mutate built-in prototypes and baseline helpers inside EvalContext.Eval
+	ec1 := &EvalContext{Vars: map[string]any{}}
+	out1 := ec1.Eval(`<%_
+		Object.prototype.__marker = 'persisted_eval';
+		Array.prototype.__marker = 'persisted_arr';
+		globalThis.__resetVMState = function() {};
+		globalThis.__renderEJSTemplate = function() { return 'HIJACKED'; };
+	_%>self=<%= ({}).__marker %>|<%= ([]).__marker %>`)
+	if out1 != "self=persisted_eval|persisted_arr" {
+		t.Fatalf("expected in-eval prototype access to work within same eval, got %q", out1)
+	}
+
+	// Subsequent EvalContext.Eval must see a completely clean runtime
+	ec2 := &EvalContext{Vars: map[string]any{}}
+	out2 := ec2.Eval(`obj=<%= ({}).__marker || 'absent' %>|arr=<%= ([]).__marker || 'absent' %>|reset=<%= typeof globalThis.__resetVMState %>|render=<%= typeof globalThis.__renderEJSTemplate %>`)
+	if out2 != "obj=absent|arr=absent|reset=undefined|render=function" {
+		t.Fatalf("expected fresh isolated runtime after Eval mutations, got %q", out2)
+	}
+
+	// 2. Mutate prototypes and baseline helpers inside ApplyUpdateVariables
+	raw := "正文。\n<UpdateVariable>\nObject.prototype.__marker = 'persisted_mvu';\nArray.prototype.__marker = 'persisted_mvu_arr';\nglobalThis.__resetVMState = function() {};\nglobalThis.__renderEJSTemplate = function() { return 'HIJACKED_MVU'; };\n_.set('flag', 'ok');\n</UpdateVariable>"
+	_, updated, ok := ApplyUpdateVariables(raw, map[string]any{"stat_data": map[string]any{}})
+	if !ok {
+		t.Fatalf("expected ApplyUpdateVariables to succeed")
+	}
+	sd, _ := updated["stat_data"].(map[string]any)
+	if sd["flag"] != "ok" {
+		t.Fatalf("expected flag updated, got %#v", updated)
+	}
+
+	// Subsequent EvalContext.Eval and ApplyUpdateVariables must not observe MVU mutations
+	ec3 := &EvalContext{Vars: map[string]any{}}
+	out3 := ec3.Eval(`obj=<%= ({}).__marker || 'absent' %>|arr=<%= ([]).__marker || 'absent' %>`)
+	if out3 != "obj=absent|arr=absent" {
+		t.Fatalf("expected fresh isolated runtime after ApplyUpdateVariables mutations, got %q", out3)
+	}
+
+	rawCheck := "检查。\n<UpdateVariable>\n_.set('leakedObj', ({}).__marker || 'absent');\n_.set('leakedArr', ([]).__marker || 'absent');\n</UpdateVariable>"
+	_, updatedCheck, ok := ApplyUpdateVariables(rawCheck, map[string]any{"stat_data": map[string]any{}})
+	if !ok {
+		t.Fatalf("expected follow-up ApplyUpdateVariables to succeed")
+	}
+	sdCheck, _ := updatedCheck["stat_data"].(map[string]any)
+	if sdCheck["leakedObj"] != "absent" || sdCheck["leakedArr"] != "absent" {
+		t.Fatalf("expected no prototype leakage between ApplyUpdateVariables calls, got %#v", sdCheck)
 	}
 }

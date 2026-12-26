@@ -175,3 +175,80 @@ func TestOwnershipGuardsAndReadTimeProjection(t *testing.T) {
 		t.Fatalf("expected letter_1 pending, got %v", w["jobs"])
 	}
 }
+
+func TestPersistableVarsChangeSkipsWorldOwnedPaths(t *testing.T) {
+	spec, err := ParseSpecJSON([]byte(`{
+		"version": 1,
+		"bindings": [
+			{"path": "stat_data.world.minute", "source": "clock.minute"},
+			{"path": "stat_data.world.items.coins", "source": "item", "subject": "coins"}
+		]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	persisted := `{"stat_data":{"hp":80,"world":{"mood":"calm"}}}`
+	before := map[string]any{
+		"stat_data": map[string]any{
+			"hp":      float64(80),
+			"world":   map[string]any{"mood": "calm", "minute": float64(0), "items": map[string]any{"coins": float64(0)}},
+			"tracked": float64(1),
+		},
+	}
+	after := map[string]any{
+		"stat_data": map[string]any{
+			"hp":      float64(95),
+			"world":   map[string]any{"mood": "happy", "minute": float64(720), "items": map[string]any{"coins": float64(99)}},
+			"tracked": float64(1),
+		},
+	}
+	got := PersistableVarsAfterChange(spec, persisted, before, after)
+	var out map[string]any
+	if err := json.Unmarshal([]byte(got), &out); err != nil {
+		t.Fatal(err)
+	}
+	sd := out["stat_data"].(map[string]any)
+	if sd["hp"].(float64) != 95 {
+		t.Fatalf("expected non-owned hp change applied, got %s", got)
+	}
+	w := sd["world"].(map[string]any)
+	if w["mood"] != "happy" {
+		t.Fatalf("expected non-owned nested mood change applied, got %s", got)
+	}
+	if _, ok := w["minute"]; ok {
+		t.Fatalf("world-owned projected minute leaked into persisted vars: %s", got)
+	}
+	if items, ok := w["items"].(map[string]any); ok {
+		if _, ok := items["coins"]; ok {
+			t.Fatalf("world-owned projected coins leaked into persisted vars: %s", got)
+		}
+	}
+	// Only touching a world-owned path must leave persisted JSON unchanged.
+	beforeOnlyOwned := map[string]any{"stat_data": map[string]any{"hp": float64(80), "world": map[string]any{"minute": float64(0)}}}
+	afterOnlyOwned := map[string]any{"stat_data": map[string]any{"hp": float64(80), "world": map[string]any{"minute": float64(500)}}}
+	if gotSame := PersistableVarsAfterChange(spec, persisted, beforeOnlyOwned, afterOnlyOwned); gotSame != persisted {
+		t.Fatalf("world-owned-only change must not alter persisted vars: %s", gotSame)
+	}
+	if err := CheckVarsMutation(spec, persisted, got); err != nil {
+		t.Fatalf("result must pass ownership guard: %v", err)
+	}
+
+	stripped := StripOwnedPathsJSON(spec, `{"stat_data":{"hp":80,"world":{"minute":5,"items":{"coins":9},"mood":"calm"}}}`)
+	var strippedMap map[string]any
+	if err := json.Unmarshal([]byte(stripped), &strippedMap); err != nil {
+		t.Fatal(err)
+	}
+	ssd := strippedMap["stat_data"].(map[string]any)
+	if ssd["hp"].(float64) != 80 {
+		t.Fatalf("strip removed non-world field: %s", stripped)
+	}
+	if _, ok := ssd["world"].(map[string]any)["minute"]; ok {
+		t.Fatalf("strip left owned minute: %s", stripped)
+	}
+	if ssd["world"].(map[string]any)["mood"] != "calm" {
+		t.Fatalf("strip removed non-owned sibling: %s", stripped)
+	}
+	if err := CheckVarsMutation(spec, `{}`, stripped); err != nil {
+		t.Fatalf("stripped init vars must pass ownership guard: %v", err)
+	}
+}
