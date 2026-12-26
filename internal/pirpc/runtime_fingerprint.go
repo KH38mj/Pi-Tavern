@@ -3,6 +3,8 @@ package pirpc
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -20,6 +22,10 @@ func runtimeFingerprint(agentDir string, src PiSource, extPath string) string {
 // runtimeFingerprintForScope includes the active card ID, card version, and
 // resolved grant set so switching cards, updating a card version, or expiring a
 // grant forces a clean Pi RPC process restart before the next turn starts.
+//
+// All config files, manifests, and referenced resources are always verified by
+// reading their actual bytes from disk; file metadata (size, mode, mtime) is
+// never trusted to skip content verification.
 func runtimeFingerprintForScope(agentDir string, src PiSource, extPath string, scope ResourceScope, now time.Time) string {
 	h := sha256.New()
 	write := func(tag, value string) {
@@ -38,25 +44,62 @@ func runtimeFingerprintForScope(agentDir string, src PiSource, extPath string, s
 	if strings.TrimSpace(agentDir) == "" {
 		return hex.EncodeToString(h.Sum(nil))
 	}
-	// Known config files are hashed byte-for-byte even if temporarily invalid,
-	// so both additions and removals invalidate an old instance.
-	for _, name := range []string{runtimeResourcesFile, "mcp.json", "models.json", "provider-profiles.json"} {
-		digest, err := cachedFileDigest(filepath.Join(agentDir, name))
+
+	// Known config files are always read and hashed byte-for-byte even if
+	// temporarily invalid, so additions, removals, and equal-length same-mtime
+	// rewrites all invalidate an old worker instance immediately.
+	manifestPath := filepath.Join(agentDir, runtimeResourcesFile)
+	rawManifest, manifestSHA, manifestErr := readAndHashFile(manifestPath)
+	if manifestErr == nil {
+		write("file:"+runtimeResourcesFile, hex.EncodeToString(manifestSHA[:]))
+	} else {
+		write("file-missing:"+runtimeResourcesFile, "")
+	}
+
+	mcpFilePath := filepath.Join(agentDir, "mcp.json")
+	rawMCP, mcpSHA, mcpErr := readAndHashFile(mcpFilePath)
+	var mcpDigest string
+	if mcpErr == nil {
+		mcpDigest = hex.EncodeToString(mcpSHA[:])
+		write("file:mcp.json", mcpDigest)
+	} else {
+		write("file-missing:mcp.json", "")
+	}
+
+	fileHash := sha256.New()
+	for _, name := range []string{"models.json", "provider-profiles.json"} {
+		digest, err := hashFileContentWith(fileHash, filepath.Join(agentDir, name))
 		if err == nil {
 			write("file:"+name, digest)
 		} else {
 			write("file-missing:"+name, "")
 		}
 	}
-	res, _, err := loadRuntimeResourcesForScopeCached(agentDir, scope, now)
-	if err != nil {
-		write("resources.error", err.Error())
+
+	root, rootErr := filepath.Abs(agentDir)
+	if rootErr != nil {
+		write("resources.error", rootErr.Error())
 		return hex.EncodeToString(h.Sum(nil))
 	}
+
+	var res RuntimeResources
+	if manifestErr == nil {
+		var err error
+		res, _, err = resolveRuntimeResourcesFromBytes(root, rawManifest, manifestSHA, rawMCP, mcpSHA, mcpErr == nil, scope, now)
+		if err != nil {
+			write("resources.error", err.Error())
+			return hex.EncodeToString(h.Sum(nil))
+		}
+	} else if !errors.Is(manifestErr, os.ErrNotExist) {
+		write("resources.error", fmt.Errorf("runtime resources manifest unreadable: %w", manifestErr).Error())
+		return hex.EncodeToString(h.Sum(nil))
+	}
+
 	write("extensions", strings.Join(res.Extensions, "\n"))
 	write("skills", strings.Join(res.Skills, "\n"))
 	write("prompts", strings.Join(res.PromptTemplates, "\n"))
 	write("mcp", res.MCPConfig)
+	expectedMCP := filepath.Join(root, "mcp.json")
 	hashPath := func(label, path string) {
 		info, statErr := os.Stat(path)
 		if statErr != nil {
@@ -64,7 +107,11 @@ func runtimeFingerprintForScope(agentDir string, src PiSource, extPath string, s
 			return
 		}
 		if !info.IsDir() {
-			if digest, err := cachedFileDigestWithInfo(path, info); err == nil {
+			if label == "mcp-file" && mcpErr == nil && filepath.Clean(path) == expectedMCP {
+				write(label, path+"\x00"+mcpDigest)
+				return
+			}
+			if digest, err := hashFileContentWith(fileHash, path); err == nil {
 				write(label, path+"\x00"+digest)
 			}
 			return
@@ -81,7 +128,7 @@ func runtimeFingerprintForScope(agentDir string, src PiSource, extPath string, s
 		})
 		sort.Strings(files)
 		for _, f := range files {
-			digest, _ := cachedFileDigest(f)
+			digest, _ := hashFileContentWith(fileHash, f)
 			write(label+":"+f, digest)
 		}
 	}

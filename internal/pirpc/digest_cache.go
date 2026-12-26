@@ -1,140 +1,168 @@
 package pirpc
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"hash"
 	"io"
-	"io/fs"
 	"os"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
-	"time"
 )
 
-// coarseClockTick guards against same-tick filesystem writes where a file is
-// rewritten with the same byte size and mode within the OS timestamp quantum.
-// Files modified within this window bypass the metadata cache and are hashed
-// directly from disk.
-const coarseClockTick = 20 * time.Millisecond
+const (
+	digestStreamBufSize   = 32 * 1024
+	maxContentCacheEntryN = 256
+)
 
-const maxDigestCacheEntries = 4096
-
-type fileMeta struct {
-	size        int64
-	modTimeUnix int64
-	mode        fs.FileMode
+var digestBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, digestStreamBufSize)
+		return &buf
+	},
 }
 
-func fileMetaFromInfo(info fs.FileInfo) fileMeta {
-	return fileMeta{
-		size:        info.Size(),
-		modTimeUnix: info.ModTime().UnixNano(),
-		mode:        info.Mode(),
-	}
-}
-
-func isModTimeCacheable(modTime, now time.Time) bool {
-	return modTime.Before(now.Add(-coarseClockTick))
-}
-
-func isMetadataCacheable(modTime, cachedAt, now time.Time) bool {
-	return !cachedAt.IsZero() && modTime.Before(cachedAt) && isModTimeCacheable(modTime, now)
-}
-
-type cachedFileDigestEntry struct {
-	meta     fileMeta
-	cachedAt time.Time
-	digest   string
-}
-
-type fileDigestCache struct {
-	mu        sync.RWMutex
-	entries   map[string]cachedFileDigestEntry
-	diskReads atomic.Int64
-	bytesRead atomic.Int64
-}
-
-var sharedDigestCache = newFileDigestCache()
-
-func newFileDigestCache() *fileDigestCache {
-	return &fileDigestCache{
-		entries: make(map[string]cachedFileDigestEntry),
-	}
-}
-
-func (c *fileDigestCache) reset() {
-	c.mu.Lock()
-	c.entries = make(map[string]cachedFileDigestEntry)
-	c.mu.Unlock()
-	c.diskReads.Store(0)
-	c.bytesRead.Store(0)
-}
-
-func resetDigestCache() {
-	sharedDigestCache.reset()
-}
-
-func cachedFileDigest(path string) (string, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return "", err
-	}
-	return cachedFileDigestWithInfo(path, info)
-}
-
-func cachedFileDigestWithInfo(path string, info fs.FileInfo) (string, error) {
-	if info == nil {
-		return "", errors.New("missing file info")
-	}
-	if info.IsDir() {
-		return "", errors.New("path is a directory")
-	}
-	cleanPath := filepath.Clean(path)
-	meta := fileMetaFromInfo(info)
-	now := time.Now()
-	if info.Mode().IsRegular() {
-		sharedDigestCache.mu.RLock()
-		entry, ok := sharedDigestCache.entries[cleanPath]
-		sharedDigestCache.mu.RUnlock()
-		if ok && entry.meta == meta && isMetadataCacheable(info.ModTime(), entry.cachedAt, now) {
-			return entry.digest, nil
-		}
-	}
-
-	digest, n, err := hashFileForCache(cleanPath)
-	if err != nil {
-		return "", err
-	}
-	sharedDigestCache.diskReads.Add(1)
-	sharedDigestCache.bytesRead.Add(n)
-
-	if info.Mode().IsRegular() && isModTimeCacheable(info.ModTime(), now) {
-		sharedDigestCache.mu.Lock()
-		if len(sharedDigestCache.entries) >= maxDigestCacheEntries {
-			sharedDigestCache.entries = make(map[string]cachedFileDigestEntry)
-		}
-		sharedDigestCache.entries[cleanPath] = cachedFileDigestEntry{
-			meta:     meta,
-			cachedAt: now,
-			digest:   digest,
-		}
-		sharedDigestCache.mu.Unlock()
-	}
-	return digest, nil
-}
-
-func hashFileForCache(path string) (string, int64, error) {
+// streamFileToHash reads every byte of path from disk and writes it directly
+// into h using a pooled buffer, avoiding per-file heap allocations while
+// always verifying actual file content.
+//
+// We use an explicit Read loop rather than io.CopyBuffer because *os.File
+// implements io.WriterTo, which causes io.CopyBuffer to bypass the caller's
+// pooled buffer and allocate a fresh 32 KiB slice per file.
+func streamFileToHash(h hash.Hash, path string) error {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", 0, err
+		return err
 	}
 	defer f.Close()
-	h := sha256.New()
-	n, err := io.Copy(h, f)
-	if err != nil {
-		return "", n, err
+
+	bufPtr := digestBufPool.Get().(*[]byte)
+	buf := *bufPtr
+	for {
+		n, readErr := f.Read(buf)
+		if n > 0 {
+			_, _ = h.Write(buf[:n])
+		}
+		if readErr == io.EOF {
+			digestBufPool.Put(bufPtr)
+			return nil
+		}
+		if readErr != nil {
+			digestBufPool.Put(bufPtr)
+			return readErr
+		}
 	}
-	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+// hashFileContentWith computes the SHA-256 hex digest of path by reading its
+// actual bytes from disk, reusing the provided sha256 hasher and pooled buffer.
+// Writer-controlled metadata (size, mode, mtime) is never trusted to skip
+// reading content.
+func hashFileContentWith(h hash.Hash, path string) (string, error) {
+	h.Reset()
+	if err := streamFileToHash(h, path); err != nil {
+		return "", err
+	}
+	var sum [sha256.Size]byte
+	return hex.EncodeToString(h.Sum(sum[:0])), nil
+}
+
+// hashFileContent computes the SHA-256 hex digest of path by reading its
+// actual bytes from disk.
+func hashFileContent(path string) (string, error) {
+	return hashFileContentWith(sha256.New(), path)
+}
+
+// readAndHashFile reads a file's actual bytes from disk and returns both the
+// raw payload and its SHA-256 digest so callers can fingerprint and parse from
+// a single read.
+func readAndHashFile(path string) ([]byte, [sha256.Size]byte, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, [sha256.Size]byte{}, err
+	}
+	return raw, sha256.Sum256(raw), nil
+}
+
+// Content-addressed parse caches keyed strictly by the SHA-256 of the actual
+// bytes just read from disk. Because keys are cryptographic hashes of file
+// content (never file metadata), any byte change immediately misses the cache.
+var (
+	manifestDecodeCacheMu      sync.RWMutex
+	manifestDecodeCache        = make(map[[sha256.Size]byte]RuntimeResources)
+	runtimeResourcesParseCount atomic.Int64
+
+	mcpValidCacheMu sync.RWMutex
+	mcpValidCache   = make(map[[sha256.Size]byte]struct{})
+	mcpParseCount   atomic.Int64
+)
+
+func resetContentCaches() {
+	manifestDecodeCacheMu.Lock()
+	manifestDecodeCache = make(map[[sha256.Size]byte]RuntimeResources)
+	manifestDecodeCacheMu.Unlock()
+	runtimeResourcesParseCount.Store(0)
+
+	mcpValidCacheMu.Lock()
+	mcpValidCache = make(map[[sha256.Size]byte]struct{})
+	mcpValidCacheMu.Unlock()
+	mcpParseCount.Store(0)
+}
+
+func decodeRuntimeResourcesManifest(raw []byte, sum [sha256.Size]byte) (RuntimeResources, error) {
+	manifestDecodeCacheMu.RLock()
+	cached, ok := manifestDecodeCache[sum]
+	manifestDecodeCacheMu.RUnlock()
+	if ok {
+		return cached, nil
+	}
+
+	runtimeResourcesParseCount.Add(1)
+	var manifest RuntimeResources
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&manifest); err != nil {
+		return RuntimeResources{}, fmt.Errorf("runtime resources manifest invalid: %w", err)
+	}
+
+	manifestDecodeCacheMu.Lock()
+	if len(manifestDecodeCache) >= maxContentCacheEntryN {
+		manifestDecodeCache = make(map[[sha256.Size]byte]RuntimeResources)
+	}
+	manifestDecodeCache[sum] = manifest
+	manifestDecodeCacheMu.Unlock()
+	return manifest, nil
+}
+
+func validateMCPConfigBytes(raw []byte, sum [sha256.Size]byte) error {
+	if len(raw) > 1<<20 {
+		return errors.New("mcp config exceeds 1 MiB")
+	}
+	mcpValidCacheMu.RLock()
+	_, ok := mcpValidCache[sum]
+	mcpValidCacheMu.RUnlock()
+	if ok {
+		return nil
+	}
+
+	mcpParseCount.Add(1)
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return fmt.Errorf("mcp config invalid JSON: %w", err)
+	}
+	if _, ok := doc["mcpServers"].(map[string]any); !ok {
+		return errors.New("mcp config must contain an mcpServers object")
+	}
+
+	mcpValidCacheMu.Lock()
+	if len(mcpValidCache) >= maxContentCacheEntryN {
+		mcpValidCache = make(map[[sha256.Size]byte]struct{})
+	}
+	mcpValidCache[sum] = struct{}{}
+	mcpValidCacheMu.Unlock()
+	return nil
 }
