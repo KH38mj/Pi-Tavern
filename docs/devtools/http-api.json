@@ -656,7 +656,7 @@
       "method": "POST",
       "path": "/api/cards/workspace/export",
       "group": "健康与卡片",
-      "summary": "单向无损导出角色卡世界书、sidecar 规则与可选只读记忆快照到只读工作区",
+      "summary": "单向无损导出角色卡世界书与 sidecar 规则到只读工作区（禁止导出会话记忆快照）",
       "mutating": true,
       "params": [
         {
@@ -671,14 +671,7 @@
           "in": "body",
           "type": "boolean",
           "required": false,
-          "description": "是否附带单向只读可见记忆快照（仅备份阅读，绝不回灌）"
-        },
-        {
-          "name": "sessionId",
-          "in": "body",
-          "type": "string",
-          "required": false,
-          "description": "includeMemories=true 时用于过滤可见记忆的会话 ID"
+          "description": "已禁用；传入 true 将返回 400，防止跨存档记忆泄漏到卡级共享工作区"
         }
       ],
       "success": {
@@ -695,7 +688,7 @@
         {
           "status": 400,
           "error": "missing cardId",
-          "when": "缺少 cardId"
+          "when": "缺少 cardId，或传入 includeMemories=true"
         },
         {
           "status": 404,

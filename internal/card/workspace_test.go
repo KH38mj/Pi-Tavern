@@ -60,6 +60,34 @@ func TestWorkspaceExportLosslessAndReadOnlyContainment(t *testing.T) {
 		t.Fatalf("workspace should not exist before export")
 	}
 
+	// Historical memories/snapshot.md alone must not make a workspace valid or readable.
+	wsRoot, err := WorkspaceDir(dataDir, cardID)
+	if err != nil {
+		t.Fatalf("WorkspaceDir: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(wsRoot, "memories"), 0o755); err != nil {
+		t.Fatalf("mkdir memories: %v", err)
+	}
+	const legacyMarker = "LEGACY_SESSION_A_SNAPSHOT_TOKEN"
+	if err := os.WriteFile(filepath.Join(wsRoot, "memories", "snapshot.md"), []byte(legacyMarker), 0o644); err != nil {
+		t.Fatalf("write legacy snapshot.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wsRoot, "memories", "snapshot.json"), []byte(`[{"content":"`+legacyMarker+`"}]`), 0o644); err != nil {
+		t.Fatalf("write legacy snapshot.json: %v", err)
+	}
+	if HasValidWorkspace(dataDir, cardID) {
+		t.Fatalf("workspace containing only denied memories/ snapshot must not be considered valid")
+	}
+	if listOnlyMem, err := WorkspaceList(wsRoot, ""); err != nil || len(listOnlyMem) != 0 {
+		t.Fatalf("WorkspaceList must omit memories/: err=%v files=%+v", err, listOnlyMem)
+	}
+	if _, err := WorkspaceRead(wsRoot, "memories/snapshot.md", 0); !errors.Is(err, ErrWorkspacePathForbidden) {
+		t.Fatalf("expected ErrWorkspacePathForbidden for historical memories/snapshot.md, got %v", err)
+	}
+	if hits, err := WorkspaceSearch(wsRoot, legacyMarker, 5); err != nil || len(hits) != 0 {
+		t.Fatalf("WorkspaceSearch must not match historical memories/snapshot.md: err=%v hits=%+v", err, hits)
+	}
+
 	sidecar := []byte(`{"version":1,"rules":[{"id":"c","kind":"clock"}]}`)
 	res, err := ExportCardToWorkspace(ExportWorkspaceOptions{
 		DataDir:          dataDir,
@@ -67,15 +95,19 @@ func TestWorkspaceExportLosslessAndReadOnlyContainment(t *testing.T) {
 		ParsedCard:       pc,
 		SourceCardPath:   srcPath,
 		SidecarRulesJSON: sidecar,
-		Memories: []ExportMemorySnapshot{
-			{ID: 7, Category: "promise", Content: "Met the archivist at dusk.", Importance: 80, Confidence: 0.9},
-		},
 	})
 	if err != nil {
 		t.Fatalf("ExportCardToWorkspace: %v", err)
 	}
-	if res.LoreExported != 2 || !res.SidecarExported || res.MemoriesExported != 1 {
+	if res.LoreExported != 2 || !res.SidecarExported {
 		t.Fatalf("unexpected export result: %+v", res)
+	}
+	// Re-export should clean up legacy memories/snapshot.{md,json}.
+	if _, err := os.Stat(filepath.Join(wsRoot, "memories", "snapshot.md")); !os.IsNotExist(err) {
+		t.Fatalf("expected ExportCardToWorkspace to remove legacy memories/snapshot.md, stat err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(wsRoot, "memories", "snapshot.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected ExportCardToWorkspace to remove legacy memories/snapshot.json, stat err=%v", err)
 	}
 	if !HasValidWorkspace(dataDir, cardID) {
 		t.Fatalf("expected HasValidWorkspace=true after export")

@@ -245,3 +245,161 @@ func TestCardCompatReportCharxAvatarSidecarAndWorkspaceAPIs(t *testing.T) {
 		t.Fatalf("source .charx card file checksum changed!")
 	}
 }
+
+func TestCardWorkspaceExportRejectsMemorySnapshotsAndHidesHistoricalMemories(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	st, err := store.Open(filepath.Join(dataDir, "test.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	h := NewHandlerWithOptions(st, Options{DataDir: dataDir})
+	ts := httptest.NewServer(h)
+	t.Cleanup(ts.Close)
+
+	cardJSON := []byte(`{
+		"spec": "chara_card_v2",
+		"spec_version": "2.0",
+		"data": {
+			"name": "DualSaveCard",
+			"description": "Shared card for sessions A and B.",
+			"first_mes": "Welcome!",
+			"character_book": {
+				"entries": [
+					{"uid":1,"comment":"Harbor Lore","keys":["harbor"],"content":"The harbor bell tolls at dusk.","constant":false,"enabled":true}
+				]
+			}
+		}
+	}`)
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	fw, _ := mw.CreateFormFile("files", "dual.json")
+	_, _ = fw.Write(cardJSON)
+	_ = mw.Close()
+
+	upResp, err := http.Post(ts.URL+"/api/cards/upload", mw.FormDataContentType(), &body)
+	if err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	defer upResp.Body.Close()
+	var upRes struct {
+		Imported []struct {
+			ID string `json:"id"`
+		} `json:"imported"`
+	}
+	if err := json.NewDecoder(upResp.Body).Decode(&upRes); err != nil || len(upRes.Imported) != 1 {
+		t.Fatalf("decode upload: err=%v res=%+v", err, upRes)
+	}
+	cardID := upRes.Imported[0].ID
+	cardFilePath, err := st.GetCardPath(ctx, cardID)
+	if err != nil {
+		t.Fatalf("GetCardPath: %v", err)
+	}
+	origBytes, err := os.ReadFile(cardFilePath)
+	if err != nil {
+		t.Fatalf("read card file: %v", err)
+	}
+	origHash := sha256.Sum256(origBytes)
+
+	// Same card, two independent sessions A and B.
+	sessA, err := st.CreateSession(ctx, "sess_iso_A", cardID, "Save A", "Welcome!", "{}")
+	if err != nil {
+		t.Fatalf("CreateSession A: %v", err)
+	}
+	sessB, err := st.CreateSession(ctx, "sess_iso_B", cardID, "Save B", "Welcome!", "{}")
+	if err != nil {
+		t.Fatalf("CreateSession B: %v", err)
+	}
+
+	const markerA = "SESSION_A_FLOOR_SECRET_7741"
+	turnA, err := st.AppendTurn(ctx, sessA.ID, "user", "Remember the secret vault code.", "")
+	if err != nil {
+		t.Fatalf("AppendTurn A: %v", err)
+	}
+	if _, err := st.AddMemoryWithMeta(ctx, cardID, "fact", "Vault code: "+markerA, sessA.ID, turnA.ID, 90, 0.95); err != nil {
+		t.Fatalf("AddMemoryWithMeta A: %v", err)
+	}
+
+	visA, err := st.SearchMemoriesVisible(ctx, cardID, sessA.ID, "", 50)
+	if err != nil || len(visA) != 1 || !strings.Contains(visA[0].Content, markerA) {
+		t.Fatalf("expected 1 visible memory in session A, got err=%v items=%+v", err, visA)
+	}
+	visB, err := st.SearchMemoriesVisible(ctx, cardID, sessB.ID, "", 50)
+	if err != nil || len(visB) != 0 {
+		t.Fatalf("expected 0 visible memories in session B, got err=%v items=%+v", err, visB)
+	}
+
+	// 1. Export with includeMemories=true must be rejected (400) and never write memories/snapshot.*.
+	badExpResp, err := http.Post(ts.URL+"/api/cards/workspace/export", "application/json", strings.NewReader(`{"cardId":"`+cardID+`","includeMemories":true,"sessionId":"`+sessA.ID+`"}`))
+	if err != nil {
+		t.Fatalf("export includeMemories: %v", err)
+	}
+	_ = badExpResp.Body.Close()
+	if badExpResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 when includeMemories=true, got %d", badExpResp.StatusCode)
+	}
+	wsRoot := filepath.Join(dataDir, "cards", cardID, "workspace")
+	if _, err := os.Stat(filepath.Join(wsRoot, "memories", "snapshot.md")); !os.IsNotExist(err) {
+		t.Fatalf("memories/snapshot.md must not be created when includeMemories=true is rejected")
+	}
+
+	// 2. Historical already-exported memories/snapshot.{md,json} on disk must not appear in GET /api/cards/workspace.
+	if err := os.MkdirAll(filepath.Join(wsRoot, "memories"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsRoot, "memories", "snapshot.md"), []byte("# Snapshot\n- "+markerA+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsRoot, "memories", "snapshot.json"), []byte(`[{"content":"`+markerA+`"}]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wsResp, err := http.Get(ts.URL + "/api/cards/workspace?id=" + cardID)
+	if err != nil {
+		t.Fatalf("get workspace: %v", err)
+	}
+	var wsRes struct {
+		Available bool `json:"available"`
+		Files     []struct {
+			Path string `json:"path"`
+		} `json:"files"`
+	}
+	_ = json.NewDecoder(wsResp.Body).Decode(&wsRes)
+	_ = wsResp.Body.Close()
+	if wsRes.Available {
+		t.Fatalf("workspace containing only historical memories/ must not report available=true")
+	}
+	for _, f := range wsRes.Files {
+		if strings.HasPrefix(f.Path, "memories") {
+			t.Fatalf("GET /api/cards/workspace leaked memories entry: %+v", f)
+		}
+	}
+
+	// 3. Valid export cleans up historical memories/snapshot.* and preserves original card + SQLite ledger.
+	okExpResp, err := http.Post(ts.URL+"/api/cards/workspace/export", "application/json", strings.NewReader(`{"cardId":"`+cardID+`"}`))
+	if err != nil {
+		t.Fatalf("export workspace: %v", err)
+	}
+	_ = okExpResp.Body.Close()
+	if okExpResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for static export, got %d", okExpResp.StatusCode)
+	}
+	if _, err := os.Stat(filepath.Join(wsRoot, "memories", "snapshot.md")); !os.IsNotExist(err) {
+		t.Fatalf("expected re-export to remove historical memories/snapshot.md")
+	}
+
+	// Original card file immutable & SQLite memory ledger untouched.
+	afterBytes, err := os.ReadFile(cardFilePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sha256.Sum256(afterBytes) != origHash {
+		t.Fatalf("source card file checksum changed!")
+	}
+	visAAfter, _ := st.SearchMemoriesVisible(ctx, cardID, sessA.ID, "", 50)
+	visBAfter, _ := st.SearchMemoriesVisible(ctx, cardID, sessB.ID, "", 50)
+	if len(visAAfter) != 1 || len(visBAfter) != 0 {
+		t.Fatalf("SQLite ledger boundary drifted: A=%d B=%d", len(visAAfter), len(visBAfter))
+	}
+}

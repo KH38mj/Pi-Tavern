@@ -175,6 +175,12 @@ func handleCardWorkspaceExportPost(w http.ResponseWriter, r *http.Request, st *s
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing cardId"})
 		return
 	}
+	if req.IncludeMemories {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error": "memory snapshot export into shared card workspace is disabled to prevent cross-session memory leakage",
+		})
+		return
+	}
 	id := strings.TrimSpace(req.CardID)
 	filePath, err := st.GetCardPath(r.Context(), id)
 	if err != nil {
@@ -195,28 +201,12 @@ func handleCardWorkspaceExportPost(w http.ResponseWriter, r *http.Request, st *s
 		}
 	}
 
-	var memSnapshots []card.ExportMemorySnapshot
-	if req.IncludeMemories && strings.TrimSpace(req.SessionID) != "" {
-		if items, mErr := st.SearchMemoriesVisible(r.Context(), id, strings.TrimSpace(req.SessionID), "", 200); mErr == nil {
-			for _, it := range items {
-				memSnapshots = append(memSnapshots, card.ExportMemorySnapshot{
-					ID:         it.ID,
-					Category:   it.Category,
-					Content:    it.Content,
-					Importance: it.Importance,
-					Confidence: it.Confidence,
-				})
-			}
-		}
-	}
-
 	res, err := card.ExportCardToWorkspace(card.ExportWorkspaceOptions{
 		DataDir:          dataDir,
 		CardID:           id,
 		ParsedCard:       parsed,
 		SourceCardPath:   filePath,
 		SidecarRulesJSON: sidecarRaw,
-		Memories:         memSnapshots,
 	})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})

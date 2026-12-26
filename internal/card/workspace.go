@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/pi-tavern/pi-tavern/internal/workspace"
 )
 
 const (
@@ -72,10 +74,27 @@ func HasValidWorkspace(dataDir, cardID string) bool {
 	if err != nil || !info.IsDir() {
 		return false
 	}
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return false
+	}
+	pol := workspace.LoadPolicy(realRoot)
 	found := false
-	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+	_ = filepath.WalkDir(realRoot, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil || found {
 			return nil
+		}
+		if p == realRoot {
+			return nil
+		}
+		if rel, rErr := filepath.Rel(realRoot, p); rErr == nil {
+			relSlash := filepath.ToSlash(rel)
+			if pol.IsDenied(relSlash) {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
 		}
 		if d.IsDir() {
 			return nil
@@ -137,6 +156,12 @@ func WorkspaceList(root, relDir string) ([]WorkspaceFileInfo, error) {
 	if err != nil {
 		return nil, err
 	}
+	pol := workspace.LoadPolicy(realRoot)
+	if relTarget, rErr := filepath.Rel(realRoot, target); rErr == nil {
+		if relSlash := filepath.ToSlash(relTarget); relSlash != "." && pol.IsDenied(relSlash) {
+			return nil, ErrWorkspacePathForbidden
+		}
+	}
 	entries, err := os.ReadDir(target)
 	if err != nil {
 		return nil, err
@@ -147,7 +172,7 @@ func WorkspaceList(root, relDir string) ([]WorkspaceFileInfo, error) {
 			break
 		}
 		full := filepath.Join(target, entry.Name())
-		// Reject symlinks escaping root
+		// Reject symlinks escaping root or pointing to denied paths
 		if entry.Type()&os.ModeSymlink != 0 {
 			realFull, err := filepath.EvalSymlinks(full)
 			if err != nil {
@@ -155,6 +180,9 @@ func WorkspaceList(root, relDir string) ([]WorkspaceFileInfo, error) {
 			}
 			relCheck, err := filepath.Rel(realRoot, realFull)
 			if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
+				continue
+			}
+			if pol.IsDenied(filepath.ToSlash(relCheck)) {
 				continue
 			}
 		}
@@ -166,8 +194,12 @@ func WorkspaceList(root, relDir string) ([]WorkspaceFileInfo, error) {
 		if err != nil {
 			continue
 		}
+		relSlash := filepath.ToSlash(rel)
+		if pol.IsDenied(relSlash) {
+			continue
+		}
 		out = append(out, WorkspaceFileInfo{
-			Path:  filepath.ToSlash(rel),
+			Path:  relSlash,
 			IsDir: entry.IsDir(),
 			Size:  info.Size(),
 		})
@@ -184,9 +216,16 @@ func WorkspaceRead(root, relPath string, maxBytes int) (string, error) {
 	if maxBytes <= 0 || maxBytes > MaxWorkspaceReadBytes {
 		maxBytes = MaxWorkspaceReadBytes
 	}
-	_, target, err := resolveConfinedWorkspacePath(root, relPath)
+	realRoot, target, err := resolveConfinedWorkspacePath(root, relPath)
 	if err != nil {
 		return "", err
+	}
+	pol := workspace.LoadPolicy(realRoot)
+	if pol.IsDenied(filepath.ToSlash(filepath.Clean(strings.TrimSpace(relPath)))) {
+		return "", ErrWorkspacePathForbidden
+	}
+	if relTarget, rErr := filepath.Rel(realRoot, target); rErr == nil && pol.IsDenied(filepath.ToSlash(relTarget)) {
+		return "", ErrWorkspacePathForbidden
 	}
 	info, err := os.Stat(target)
 	if err != nil {
@@ -218,6 +257,7 @@ func WorkspaceSearch(root, query string, limit int) ([]WorkspaceSearchHit, error
 	if err != nil {
 		return nil, err
 	}
+	pol := workspace.LoadPolicy(realRoot)
 	tokens := strings.Fields(q)
 	var (
 		hits    []WorkspaceSearchHit
@@ -226,6 +266,14 @@ func WorkspaceSearch(root, query string, limit int) ([]WorkspaceSearchHit, error
 	_ = filepath.WalkDir(realRoot, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil || len(hits) >= limit || scanned >= MaxWorkspaceSearchFiles {
 			return nil
+		}
+		if p != realRoot {
+			if rel, rErr := filepath.Rel(realRoot, p); rErr == nil && pol.IsDenied(filepath.ToSlash(rel)) {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
 		}
 		if d.IsDir() {
 			return nil

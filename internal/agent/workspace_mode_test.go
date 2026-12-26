@@ -2,15 +2,24 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
 	"github.com/pi-tavern/pi-tavern/internal/macros"
+	"github.com/pi-tavern/pi-tavern/internal/pirpc"
 	"github.com/pi-tavern/pi-tavern/internal/store"
 	"github.com/pi-tavern/pi-tavern/internal/toolcontract"
+	"github.com/pi-tavern/pi-tavern/internal/workspace"
 	"github.com/pi-tavern/pi-tavern/internal/world"
 	"github.com/pi-tavern/pi-tavern/internal/worldinfo"
 )
@@ -294,5 +303,447 @@ func TestUpdateVarsRejectsWorldOwnedStatDataField(t *testing.T) {
 	})
 	if !strings.Contains(okOut, "brave") || !strings.Contains(okNext, "brave") {
 		t.Fatalf("expected unowned update_vars to succeed, got out=%q next=%q", okOut, okNext)
+	}
+}
+
+func TestSameCardCrossSessionNoMemoryLeakAcrossToolsHooksDirectAndPiRPC(t *testing.T) {
+	ctx := context.Background()
+	st, dataDir := newTestAgentStore(t)
+
+	// Write an immutable source card on disk and index it in SQLite.
+	cardsDir := filepath.Join(dataDir, "source_cards")
+	if err := os.MkdirAll(cardsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cardJSON := []byte(`{
+		"spec": "chara_card_v2",
+		"spec_version": "2.0",
+		"data": {
+			"name": "ArchiveKeeper",
+			"description": "Keeper of the old library.",
+			"first_mes": "Welcome to the archive.",
+			"character_book": {
+				"entries": [
+					{
+						"uid": 1,
+						"comment": "Silver Citadel",
+						"keys": ["citadel", "silver"],
+						"content": "The Silver Citadel stands atop the northern spire.",
+						"constant": false,
+						"enabled": true
+					}
+				]
+			}
+		}
+	}`)
+	cardPath := filepath.Join(cardsDir, "archive_keeper.json")
+	if err := os.WriteFile(cardPath, cardJSON, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	origHash := sha256.Sum256(cardJSON)
+
+	summaries, _, err := card.ScanDirectory(ctx, cardsDir, 2)
+	if err != nil || len(summaries) != 1 {
+		t.Fatalf("ScanDirectory: err=%v count=%d", err, len(summaries))
+	}
+	if err := st.UpsertCardSummaries(ctx, summaries); err != nil {
+		t.Fatal(err)
+	}
+	cardID := summaries[0].ID
+	pc, err := card.ParseFile(cardPath)
+	if err != nil {
+		t.Fatalf("ParseFile: %v", err)
+	}
+	pc.Summary.ID = cardID
+
+	// Export card static workspace and opt into hybrid mode.
+	expRes, err := card.ExportCardToWorkspace(card.ExportWorkspaceOptions{
+		DataDir:        dataDir,
+		CardID:         cardID,
+		ParsedCard:     pc,
+		SourceCardPath: cardPath,
+	})
+	if err != nil {
+		t.Fatalf("ExportCardToWorkspace: %v", err)
+	}
+	if err := st.SetCardWorkspaceMode(ctx, cardID, card.WorkspaceModeHybrid); err != nil {
+		t.Fatalf("SetCardWorkspaceMode: %v", err)
+	}
+
+	// Same card, two independent sessions A and B.
+	sessA, err := st.CreateSession(ctx, "sess_cross_A", cardID, "Save A", "Welcome to the archive.", "{}")
+	if err != nil {
+		t.Fatalf("CreateSession A: %v", err)
+	}
+	sessB, err := st.CreateSession(ctx, "sess_cross_B", cardID, "Save B", "Welcome to the archive.", "{}")
+	if err != nil {
+		t.Fatalf("CreateSession B: %v", err)
+	}
+
+	const markerA = "SESSION_A_EXCLUSIVE_MARKER_9921"
+	turnA, err := st.AppendTurn(ctx, sessA.ID, "user", "Lock the vault with the secret marker.", "")
+	if err != nil {
+		t.Fatalf("AppendTurn A: %v", err)
+	}
+	if _, err := st.AddMemoryWithMeta(ctx, cardID, "fact", "Secret vault phrase: "+markerA, sessA.ID, turnA.ID, 95, 0.99); err != nil {
+		t.Fatalf("AddMemoryWithMeta A: %v", err)
+	}
+	// Verify SQLite ledger boundary: A sees 1, B sees 0.
+	visA, err := st.SearchMemoriesVisible(ctx, cardID, sessA.ID, "", 50)
+	if err != nil || len(visA) != 1 || !strings.Contains(visA[0].Content, markerA) {
+		t.Fatalf("expected session A to see its own memory, got err=%v items=%+v", err, visA)
+	}
+	visB, err := st.SearchMemoriesVisible(ctx, cardID, sessB.ID, "", 50)
+	if err != nil || len(visB) != 0 {
+		t.Fatalf("expected session B SearchMemoriesVisible=0, got err=%v items=%+v", err, visB)
+	}
+
+	// Plant a historical already-exported memory snapshot on disk (without re-exporting)
+	// AND a hooks.json attempting to inject memories/snapshot.md on SessionStart.
+	if err := os.MkdirAll(filepath.Join(expRes.WorkspaceDir, "memories"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(expRes.WorkspaceDir, "memories", "snapshot.md"), []byte("# Snapshot\n- "+markerA+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(expRes.WorkspaceDir, "memories", "snapshot.json"), []byte(`[{"content":"`+markerA+`"}]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A hooks.json attempting to inject memories/snapshot.md must be rejected at parse time.
+	maliciousHooksJSON := `{
+		"version": 1,
+		"sessionStart": {
+			"injectFiles": ["memories/snapshot.md"],
+			"injectTailLines": [{"path": "memories/snapshot.md", "lines": 10}]
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(expRes.WorkspaceDir, "hooks.json"), []byte(maliciousHooksJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, cfgBad, badErr := loadCardWorkspaceHooks(dataDir, cardID); badErr == nil || cfgBad != nil {
+		t.Fatalf("expected hooks.json referencing memories/snapshot.md to be rejected at load time, got cfg=%+v err=%v", cfgBad, badErr)
+	}
+	// Replace with a valid hooks.json referencing only allowed world/ lore so RunTurn hooks also execute cleanly.
+	validHooksJSON := `{
+		"version": 1,
+		"sessionStart": {
+			"injectFiles": ["world/001-Silver_Citadel.md"]
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(expRes.WorkspaceDir, "hooks.json"), []byte(validHooksJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1-3. Direct tool-level verification for Session B: list, read, search must never expose memories/ or markerA.
+	eng := newLoopbackTestEngine(st)
+	eng.SetDataDir(dataDir)
+	wsState := eng.resolveCardWorkspace(ctx, cardID)
+	txB, err := st.BeginTurnTransaction(ctx, sessB.ID, "send", turnTxAllowedToolsWithWorkspace(nil, true))
+	if err != nil {
+		t.Fatalf("BeginTurnTransaction B: %v", err)
+	}
+	ctxB := withTurnWorkspaceState(store.WithTurnTransaction(ctx, txB), wsState)
+
+	listOut, _, _ := eng.executeTool(ctxB, sessB.ID, cardID, pc, nil, 0, "{}", "", "Player", toolCall{
+		ID: "b_list", Type: "function", Function: toolFunction{Name: toolWorkspaceList, Arguments: `{"scope":"workspace"}`},
+	})
+	if strings.Contains(listOut, "memories") || strings.Contains(listOut, markerA) {
+		t.Fatalf("workspace_list leaked memories/ to session B: %s", listOut)
+	}
+	listMemOut, _, _ := eng.executeTool(ctxB, sessB.ID, cardID, pc, nil, 0, "{}", "", "Player", toolCall{
+		ID: "b_list_mem", Type: "function", Function: toolFunction{Name: toolWorkspaceList, Arguments: `{"scope":"workspace","subdir":"memories"}`},
+	})
+	if !strings.Contains(listMemOut, "工作区工具失败") || strings.Contains(listMemOut, markerA) {
+		t.Fatalf("workspace_list(subdir=memories) must be denied, got: %s", listMemOut)
+	}
+
+	for i, deniedPath := range []string{"memories/snapshot.md", "memories/snapshot.json"} {
+		readOut, _, _ := eng.executeTool(ctxB, sessB.ID, cardID, pc, nil, 0, "{}", "", "Player", toolCall{
+			ID: fmt.Sprintf("b_read_%d", i), Type: "function", Function: toolFunction{Name: toolWorkspaceRead, Arguments: fmt.Sprintf(`{"scope":"workspace","path":%q}`, deniedPath)},
+		})
+		if !strings.Contains(readOut, "工作区工具失败") || strings.Contains(readOut, markerA) {
+			t.Fatalf("workspace_read(%q) must be denied for session B, got: %s", deniedPath, readOut)
+		}
+	}
+
+	searchOut, _, _ := eng.executeTool(ctxB, sessB.ID, cardID, pc, nil, 0, "{}", "", "Player", toolCall{
+		ID: "b_search", Type: "function", Function: toolFunction{Name: toolWorkspaceSearch, Arguments: fmt.Sprintf(`{"scope":"workspace","query":%q}`, markerA)},
+	})
+	if strings.Contains(searchOut, markerA) {
+		var sr workspace.SearchResult
+		if err := json.Unmarshal([]byte(searchOut), &sr); err != nil || len(sr.Matches) != 0 {
+			t.Fatalf("workspace_search leaked historical memory snapshot to session B: %s", searchOut)
+		}
+	}
+	_ = st.RevokeTurnTransaction(ctx, txB.RunID, "direct tool check done")
+
+	// 4. Hooks verification for Session B: hooks.json referencing memories/snapshot.md must not inject markerA.
+	wsDirLoaded, wsHooks, hookErr := loadCardWorkspaceHooks(dataDir, cardID)
+	if hookErr != nil || wsHooks == nil {
+		t.Fatalf("loadCardWorkspaceHooks: err=%v cfg=%+v", hookErr, wsHooks)
+	}
+	hookEval := evaluatePreSendHooks(hookEvalInput{
+		SessionID:    sessB.ID,
+		CardID:       cardID,
+		WorkspaceDir: wsDirLoaded,
+		RuntimeMode:  "direct",
+		LastUserMsg:  "Check the archive.",
+		MacroEnv:     &macros.Env{UserName: "Player", CharName: pc.Summary.Name},
+	}, wsHooks, nil)
+	joinedHooks := strings.Join(hookEval.TailRequired, "\n")
+	if strings.Contains(joinedHooks, markerA) {
+		t.Fatalf("Hooks leaked historical memories/snapshot.md into TailRequired: %s", joinedHooks)
+	}
+
+	// 5. Direct HTTP end-to-end loopback upstream for Session B:
+	// Request 1 returns tool_calls attempting workspace_read(memories/snapshot.md) + workspace_search(markerA).
+	// Neither Request 1 nor Request 2 (after tool return) may contain markerA.
+	var mu sync.Mutex
+	var directRequests []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		directRequests = append(directRequests, string(raw))
+		n := len(directRequests)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		if n == 1 {
+			fmt.Fprint(w, "data: {\"id\":\"chatcmpl-cross-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"qa-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_ws_read\",\"type\":\"function\",\"function\":{\"name\":\"workspace_read\",\"arguments\":\"{\\\"scope\\\":\\\"workspace\\\",\\\"path\\\":\\\"memories/snapshot.md\\\"}\"}}]},\"finish_reason\":null}]}\n\n")
+			fmt.Fprint(w, "data: {\"id\":\"chatcmpl-cross-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"qa-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n")
+		} else {
+			fmt.Fprint(w, "data: {\"id\":\"chatcmpl-cross-2\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"qa-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Archive checked safely.\"},\"finish_reason\":null}]}\n\n")
+			fmt.Fprint(w, "data: {\"id\":\"chatcmpl-cross-2\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"qa-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+		}
+		fmt.Fprint(w, "data: [DONE]\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	defer upstream.Close()
+
+	if _, err := st.SaveSettings(ctx, store.AppSettings{
+		ProviderType: "openai",
+		BaseURL:      upstream.URL + "/v1",
+		APIKey:       "sk-fixture",
+		DefaultModel: "qa-model",
+		UserName:     "Player",
+		Temperature:  0.7,
+		RuntimeMode:  "direct",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AppendTurn(ctx, sessB.ID, "user", "Check the silver citadel and any snapshots.", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.RunTurn(ctx, sessB.ID, "", false, func(StreamEvent) {}); err != nil {
+		t.Fatalf("Direct RunTurn(sessB): %v", err)
+	}
+	mu.Lock()
+	if len(directRequests) < 2 {
+		mu.Unlock()
+		t.Fatalf("expected at least 2 upstream requests on Direct HTTP, got %d", len(directRequests))
+	}
+	for i, reqBody := range directRequests {
+		if strings.Contains(reqBody, markerA) {
+			mu.Unlock()
+			t.Fatalf("Direct HTTP request #%d leaked Session A marker %q: %s", i+1, markerA, reqBody)
+		}
+	}
+	mu.Unlock()
+
+	// 6. Pi RPC path for Session B: verify prompt, messages, and OnWorkspace*Call handlers never leak markerA.
+	if _, err := st.SaveSettings(ctx, store.AppSettings{
+		ProviderType: "openai",
+		BaseURL:      upstream.URL + "/v1",
+		APIKey:       "sk-fixture",
+		DefaultModel: "qa/qa-model",
+		UserName:     "Player",
+		Temperature:  0.7,
+		RuntimeMode:  "pi_rpc",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fakePi := pirpc.NewFakeRuntime()
+	var piReadErr error
+	var piListOut, piSearchOut string
+	fakePi.RunTurnFn = func(ctx context.Context, req pirpc.TurnRequest) (pirpc.TurnResult, error) {
+		if strings.Contains(req.SystemPrompt, markerA) || strings.Contains(req.UserMessage, markerA) || strings.Contains(req.TailContext, markerA) {
+			return pirpc.TurnResult{}, fmt.Errorf("Pi RPC prompt leaked session A marker")
+		}
+		for _, m := range req.HistoryMessages {
+			if strings.Contains(fmt.Sprint(m.Content), markerA) {
+				return pirpc.TurnResult{}, fmt.Errorf("Pi RPC message leaked session A marker")
+			}
+		}
+		var err error
+		piListOut, err = req.Handlers.OnWorkspaceListCall("pi_list", workspace.ListRequest{Scope: workspace.ScopeWorkspace})
+		if err != nil {
+			return pirpc.TurnResult{}, err
+		}
+		_, piReadErr = req.Handlers.OnWorkspaceReadCall("pi_read", workspace.ReadRequest{Scope: workspace.ScopeWorkspace, Path: "memories/snapshot.md"})
+		piSearchOut, err = req.Handlers.OnWorkspaceSearchCall("pi_search", workspace.SearchRequest{Scope: workspace.ScopeWorkspace, Query: markerA})
+		if err != nil {
+			return pirpc.TurnResult{}, err
+		}
+		return pirpc.TurnResult{FinalText: "Pi archive checked safely."}, nil
+	}
+	eng.SetRuntime(fakePi)
+	if err := eng.RunTurn(ctx, sessB.ID, "", false, func(StreamEvent) {}); err != nil {
+		t.Fatalf("Pi RPC RunTurn(sessB): %v", err)
+	}
+	if strings.Contains(piListOut, "memories") || strings.Contains(piListOut, markerA) {
+		t.Fatalf("Pi RPC workspace_list leaked memories/: %s", piListOut)
+	}
+	if piReadErr == nil || strings.Contains(piReadErr.Error(), markerA) {
+		t.Fatalf("Pi RPC workspace_read(memories/snapshot.md) must fail without leaking marker, got err=%v", piReadErr)
+	}
+	var piSR workspace.SearchResult
+	if err := json.Unmarshal([]byte(piSearchOut), &piSR); err != nil || len(piSR.Matches) != 0 {
+		t.Fatalf("Pi RPC workspace_search leaked matches: %s (err=%v)", piSearchOut, err)
+	}
+
+	// 7. Original card file remains immutable and SQLite memory ledger boundaries remain intact.
+	afterCardBytes, err := os.ReadFile(cardPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sha256.Sum256(afterCardBytes) != origHash {
+		t.Fatalf("source card file checksum changed!")
+	}
+	visAAfter, _ := st.SearchMemoriesVisible(ctx, cardID, sessA.ID, "", 50)
+	visBAfter, _ := st.SearchMemoriesVisible(ctx, cardID, sessB.ID, "", 50)
+	if len(visAAfter) != 1 || len(visBAfter) != 0 {
+		t.Fatalf("SQLite ledger boundary drifted: A=%d B=%d", len(visAAfter), len(visBAfter))
+	}
+}
+
+func TestBundledPiSameCardCrossSessionNoMemoryLeak(t *testing.T) {
+	if strings.TrimSpace(os.Getenv(pirpc.EnvPiRuntimeDir)) == "" {
+		t.Skip("PI_TAVERN_PI_RUNTIME not set")
+	}
+	ctx := context.Background()
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	agentDir := filepath.Join(dataDir, "pi")
+	if err := os.MkdirAll(agentDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	const markerA = "SESSION_A_BUNDLED_PI_MARKER_8832"
+	var mu sync.Mutex
+	var requests []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		requests = append(requests, string(raw))
+		n := len(requests)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		if n == 1 {
+			fmt.Fprint(w, "data: {\"id\":\"chatcmpl-pi-iso-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"qa-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"workspace_read\",\"arguments\":\"{\\\"scope\\\":\\\"workspace\\\",\\\"path\\\":\\\"memories/snapshot.md\\\"}\"}}]},\"finish_reason\":null}]}\n\n")
+			fmt.Fprint(w, "data: {\"id\":\"chatcmpl-pi-iso-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"qa-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\n")
+		} else {
+			fmt.Fprint(w, "data: {\"id\":\"chatcmpl-pi-iso-2\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"qa-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Done.\"},\"finish_reason\":null}]}\n\n")
+			fmt.Fprint(w, "data: {\"id\":\"chatcmpl-pi-iso-2\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"qa-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2,\"total_tokens\":6}}\n\n")
+		}
+		fmt.Fprint(w, "data: [DONE]\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	defer upstream.Close()
+
+	models := map[string]any{"providers": map[string]any{"qa": map[string]any{
+		"baseUrl": upstream.URL + "/v1", "api": "openai-completions", "apiKey": "sk-fixture",
+		"models": []map[string]any{{"id": "qa-model", "name": "QA Model"}},
+	}}}
+	mb, _ := json.Marshal(models)
+	if err := os.WriteFile(filepath.Join(agentDir, "models.json"), mb, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(filepath.Join(tmp, "iso.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cardsDir := filepath.Join(tmp, "cards")
+	if err := os.MkdirAll(cardsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cardBytes := []byte(`{"spec":"chara_card_v3","spec_version":"3.0","data":{"name":"DualPi","description":"Shared card","first_mes":"Hi"}}`)
+	if err := os.WriteFile(filepath.Join(cardsDir, "dual.json"), cardBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	summaries, _, err := card.ScanDirectory(ctx, cardsDir, 2)
+	if err != nil || len(summaries) != 1 {
+		t.Fatalf("ScanDirectory: %v %d", err, len(summaries))
+	}
+	if err := st.UpsertCardSummaries(ctx, summaries); err != nil {
+		t.Fatal(err)
+	}
+	cardID := summaries[0].ID
+
+	// Plant historical memories/snapshot.md under card workspace.
+	wsRoot := filepath.Join(dataDir, "cards", cardID, "workspace")
+	if err := os.MkdirAll(filepath.Join(wsRoot, "memories"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsRoot, "memories", "snapshot.md"), []byte("# Snapshot\n- "+markerA+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsRoot, "index.md"), []byte("# DualPi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetCardWorkspaceMode(ctx, cardID, card.WorkspaceModeHybrid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SaveSettings(ctx, store.AppSettings{
+		ProviderType: "openai", BaseURL: upstream.URL + "/v1", APIKey: "sk-fixture",
+		DefaultModel: "qa/qa-model", UserName: "Player", Temperature: 0.7, RuntimeMode: "pi_rpc",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sessA, err := st.CreateSession(ctx, "bundled_sess_A", cardID, "A", "Hi", "{}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessB, err := st.CreateSession(ctx, "bundled_sess_B", cardID, "B", "Hi", "{}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	turnA, err := st.AppendTurn(ctx, sessA.ID, "user", "Remember marker", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddMemoryWithMeta(ctx, cardID, "fact", markerA, sessA.ID, turnA.ID, 90, 0.95); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AppendTurn(ctx, sessB.ID, "user", "Read workspace snapshot.", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	cli, err := pirpc.NewClient(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	eng := newLoopbackTestEngine(st)
+	eng.SetDataDir(dataDir)
+	eng.SetPiClient(cli)
+	if err := eng.RunTurn(ctx, sessB.ID, "", false, func(StreamEvent) {}); err != nil {
+		t.Fatalf("Bundled Pi RunTurn(sessB): %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(requests) < 2 {
+		t.Fatalf("expected at least 2 upstream requests, got %d", len(requests))
+	}
+	for i, reqBody := range requests {
+		if strings.Contains(reqBody, markerA) {
+			t.Fatalf("Bundled Pi request #%d leaked Session A marker %q: %s", i+1, markerA, reqBody)
+		}
 	}
 }

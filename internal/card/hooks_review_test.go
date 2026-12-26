@@ -46,12 +46,17 @@ func TestHooksWorkspaceReadsShareConfinementPolicyAndUTF8Caps(t *testing.T) {
 	if err := os.MkdirAll(ws, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.MkdirAll(filepath.Join(ws, "memories"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	for name, content := range map[string]string{
-		".hidden.md": "hidden dotfile content",
-		".env":       "API_KEY=secret",
-		"head.md":    "你好世界",
-		"tail.txt":   strings.Repeat("甲", 2) + "世界",
-		"bad.md":     string([]byte{0xff, 0xfe, 0xfd}),
+		".hidden.md":             "hidden dotfile content",
+		".env":                   "API_KEY=secret",
+		"memories/snapshot.md":   "SESSION_A_HOOK_LEAK_MARKER",
+		"memories/snapshot.json": `[{"content":"SESSION_A_HOOK_LEAK_MARKER"}]`,
+		"head.md":                "你好世界",
+		"tail.txt":               strings.Repeat("甲", 2) + "世界",
+		"bad.md":                 string([]byte{0xff, 0xfe, 0xfd}),
 	} {
 		if err := os.WriteFile(filepath.Join(ws, name), []byte(content), 0o644); err != nil {
 			t.Fatal(err)
@@ -60,16 +65,26 @@ func TestHooksWorkspaceReadsShareConfinementPolicyAndUTF8Caps(t *testing.T) {
 	// A symlink inside the workspace must not bypass deny/ext policy on its target.
 	linkPath := filepath.Join(ws, "leak.md")
 	symlinkOK := os.Symlink(filepath.Join(ws, ".env"), linkPath) == nil
+	memLinkPath := filepath.Join(ws, "mem_leak.md")
+	memSymlinkOK := os.Symlink(filepath.Join(ws, "memories", "snapshot.md"), memLinkPath) == nil
 
 	policy := (&HooksConfig{Version: 1}).EffectiveWorkspacePolicy()
-	for _, denied := range []string{".hidden.md", ".env"} {
+	for _, denied := range []string{".hidden.md", ".env", "memories/snapshot.md", "memories/snapshot.json"} {
 		if _, _, err := ReadWorkspaceFile(ws, denied, policy); err == nil {
 			t.Fatalf("expected shared workspace policy to deny %q", denied)
+		}
+		if _, _, err := ReadWorkspaceTailLines(ws, denied, 5, policy); err == nil {
+			t.Fatalf("expected shared workspace policy tail read to deny %q", denied)
 		}
 	}
 	if symlinkOK {
 		if _, _, err := ReadWorkspaceFile(ws, "leak.md", policy); err == nil {
 			t.Fatalf("expected symlink to denied target to fail closed")
+		}
+	}
+	if memSymlinkOK {
+		if _, _, err := ReadWorkspaceFile(ws, "mem_leak.md", policy); err == nil {
+			t.Fatalf("expected symlink to memories/snapshot.md to fail closed")
 		}
 	}
 	if _, _, err := ReadWorkspaceFile(ws, "bad.md", policy); err == nil {

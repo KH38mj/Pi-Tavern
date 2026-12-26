@@ -44,6 +44,7 @@ var ImmutableDenyPatterns = []string{
 	"**/.env.*",
 	"**/.git/**",
 	"private/**",
+	"memories/**",
 }
 
 // Policy defines the effective host-bounded policy for a workspace scope.

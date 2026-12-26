@@ -11,24 +11,15 @@ import (
 	"strings"
 )
 
-// ExportMemorySnapshot is a read-only projection of a visible SQLite memory item
-// exported for human inspection (never re-ingested as authoritative state per D03).
-type ExportMemorySnapshot struct {
-	ID         int64   `json:"id"`
-	Category   string  `json:"category"`
-	Content    string  `json:"content"`
-	Importance int     `json:"importance"`
-	Confidence float64 `json:"confidence"`
-}
-
 // ExportWorkspaceOptions configures a one-way lossless export into <dataDir>/cards/<cardId>/workspace/.
+// Only card-level static assets (WorldInfo and optional sidecar rules) may be exported here;
+// session-scoped SQLite memories must never be written into the card-shared model workspace (D03).
 type ExportWorkspaceOptions struct {
 	DataDir          string
 	CardID           string
 	ParsedCard       *ParsedCard
 	SourceCardPath   string
 	SidecarRulesJSON []byte
-	Memories         []ExportMemorySnapshot
 }
 
 // ExportWorkspaceResult summarizes what was written by ExportCardToWorkspace.
@@ -37,7 +28,6 @@ type ExportWorkspaceResult struct {
 	FilesWritten     []string `json:"filesWritten"`
 	LoreExported     int      `json:"loreExported"`
 	SidecarExported  bool     `json:"sidecarExported"`
-	MemoriesExported int      `json:"memoriesExported"`
 	SourceCardSHA256 string   `json:"sourceCardSha256,omitempty"`
 }
 
@@ -61,8 +51,10 @@ func slugifyLoreFilename(comment string, idx int) string {
 }
 
 // ExportCardToWorkspace performs a one-way, non-destructive lossless export of a card's
-// WorldInfo entries, optional sidecar declarative bundle, and optional read-only memory snapshot
-// into <dataDir>/cards/<cardId>/workspace/. It never modifies the original card file or violates D03.
+// WorldInfo entries and optional sidecar declarative bundle into
+// <dataDir>/cards/<cardId>/workspace/. Session-scoped memories are never written into
+// the card-shared workspace, and any legacy exported memory snapshots are cleaned up.
+// It never modifies the original card file or violates D03.
 func ExportCardToWorkspace(opts ExportWorkspaceOptions) (*ExportWorkspaceResult, error) {
 	if opts.ParsedCard == nil {
 		return nil, fmt.Errorf("workspace export: parsed card is required")
@@ -171,30 +163,12 @@ func ExportCardToWorkspace(opts ExportWorkspaceOptions) (*ExportWorkspaceResult,
 		indexLines = append(indexLines, "- [sidecar/world_rules.json](sidecar/world_rules.json) (read-only copy)")
 	}
 
-	// 3. Optional one-way read-only memory snapshot (never re-ingested per D03)
-	if len(opts.Memories) > 0 {
-		var msb strings.Builder
-		msb.WriteString("# Read-Only Memory Snapshot (D03 One-Way Export)\n\n")
-		msb.WriteString("> Exported from SQLite `memory_store` for human inspection only. Never treated as authoritative state.\n\n")
-		for _, m := range opts.Memories {
-			fmt.Fprintf(&msb, "- `[#%d %s | imp=%d conf=%.2f]` %s\n", m.ID, m.Category, m.Importance, m.Confidence, m.Content)
-		}
-		if err := writeRel("memories/snapshot.md", []byte(msb.String())); err != nil {
-			return nil, err
-		}
-		memJSON, err := json.MarshalIndent(opts.Memories, "", "  ")
-		if err != nil {
-			return nil, err
-		}
-		if err := writeRel("memories/snapshot.json", memJSON); err != nil {
-			return nil, err
-		}
-		res.MemoriesExported = len(opts.Memories)
-		indexLines = append(indexLines, "")
-		indexLines = append(indexLines, fmt.Sprintf("## Read-Only Memory Snapshot (%d items)", len(opts.Memories)))
-		indexLines = append(indexLines, "")
-		indexLines = append(indexLines, "- [memories/snapshot.md](memories/snapshot.md) (one-way backup only; SQLite remains source of truth)")
-	}
+	// 3. Clean up any legacy memory snapshot files from earlier exports so historical
+	// session-scoped snapshots cannot linger inside the card-shared workspace.
+	legacyMemDir := filepath.Join(root, "memories")
+	_ = os.Remove(filepath.Join(legacyMemDir, "snapshot.md"))
+	_ = os.Remove(filepath.Join(legacyMemDir, "snapshot.json"))
+	_ = os.Remove(legacyMemDir) // succeeds only if empty
 
 	if err := writeRel("index.md", []byte(strings.Join(indexLines, "\n")+"\n")); err != nil {
 		return nil, err
