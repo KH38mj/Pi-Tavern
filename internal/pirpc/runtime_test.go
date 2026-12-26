@@ -1,6 +1,7 @@
 package pirpc
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -13,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 )
 
 type syntheticRuntime struct {
@@ -372,5 +374,52 @@ func TestDiscoverPackagedRuntimeRootAndVersionPointer(t *testing.T) {
 	}
 	if _, _, err := discoverPackagedRuntimeRoot(exeDir); err == nil {
 		t.Fatal("expected missing pointer target error")
+	}
+}
+
+// Manifest size/mtime can be restored by the writer; a bundled runtime manifest
+// edited with preserved metadata must still be re-hashed and rejected.
+func TestResolveBundledSourceRehashesManifestWhenMetadataIsPreserved(t *testing.T) {
+	rt := writeSyntheticRuntime(t)
+	ResetRuntimeValidationCache()
+	t.Cleanup(ResetRuntimeValidationCache)
+
+	manifestPath := filepath.Join(rt.root, runtimeManifestName)
+	old := time.Now().Add(-2 * time.Second)
+	if err := os.Chtimes(manifestPath, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolveBundledSource(rt.root); err != nil {
+		t.Fatalf("first resolveBundledSource failed: %v", err)
+	}
+
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	swapped := bytes.Replace(raw, []byte(`"version":"1.3.0"`), []byte(`"version":"1.3.1"`), 1)
+	if bytes.Equal(swapped, raw) {
+		t.Fatal("fixture: manifest version field not found")
+	}
+	before, err := os.Stat(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manifestPath, swapped, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(manifestPath, before.ModTime(), before.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Size() != before.Size() || !after.ModTime().Equal(before.ModTime()) {
+		t.Fatalf("precondition: metadata not preserved size=%d/%d mod=%v/%v", after.Size(), before.Size(), after.ModTime(), before.ModTime())
+	}
+
+	if _, err := resolveBundledSource(rt.root); err == nil {
+		t.Fatal("bundled runtime manifest change with preserved metadata was served from cache")
 	}
 }

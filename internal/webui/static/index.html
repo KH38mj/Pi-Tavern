@@ -25,6 +25,7 @@
 </head>
 <body>
   <div id="appShell" class="app-shell" data-theme="dark">
+    <a class="skip-link" href="#centerPane">跳到主内容</a>
     <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true" focusable="false" style="position:absolute;overflow:hidden">
       <defs>
         <g id="sky-plane" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round">
@@ -148,6 +149,7 @@
           <button type="button" id="paletteReset">恢复默认</button>
         </div>
         <ul id="paletteList" class="palette-list"></ul>
+        <p id="paletteEmpty" class="palette-empty" hidden></p>
       </section>
     </dialog>
 
@@ -225,7 +227,7 @@
         <div class="ink-artist"></div>
       </div>
       <div class="ink-menu-body">
-        <div class="ink-logo" aria-label="Pi-Tavern"><b>Pi</b><i>T</i><b>av</b><i>e</i><b>rn</b><em>!</em></div>
+        <div class="ink-logo" role="img" aria-label="Pi-Tavern"><b aria-hidden="true">Pi</b><i aria-hidden="true">T</i><b aria-hidden="true">av</b><i aria-hidden="true">e</i><b aria-hidden="true">rn</b><em aria-hidden="true">!</em></div>
         <nav id="inkChoices" aria-label="行动选择">
           <button type="button" id="inkResume" data-hint="回到当前会话" hidden>
             <span>继续故事</span><b lang="en">RESUME</b>
@@ -301,7 +303,7 @@
       </footer>
     </aside>
 
-    <main id="centerPane" class="center-pane">
+    <main id="centerPane" class="center-pane" tabindex="-1">
       <div id="sceneArt" aria-hidden="true" hidden><div id="sceneActor"></div></div>
       <header class="topbar">
         <button type="button" id="btnToggleLeft" aria-label="切换会话侧栏" title="切换会话侧栏" aria-controls="leftSidebar" aria-expanded="true">
@@ -313,12 +315,12 @@
         <button type="button" id="btnInkMenu" class="ink-only" title="行动菜单 (Alt+M)" aria-haspopup="dialog" aria-controls="inkMenu">
           <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-ink"/></svg>MENU
         </button>
-        <div class="breadcrumb" aria-label="当前会话">
+        <nav class="breadcrumb" aria-label="当前会话">
           <span id="breadcrumbCard">工作区</span>
           <span aria-hidden="true">/</span>
           <span id="breadcrumbThread">未选择会话</span>
-        </div>
-        <button id="btnAppearance" type="button" popovertarget="appearancePanel" aria-label="界面风格" title="界面风格">
+        </nav>
+        <button id="btnAppearance" type="button" popovertarget="appearancePanel" aria-label="外观" aria-description="界面风格" title="界面风格">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true">
             <path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/>
           </svg>
@@ -360,7 +362,7 @@
             </button>
           </div>
           <div class="story-tools">
-            <button type="button" id="btnReading" class="story-context-toggle" title="阅读设置" aria-label="阅读设置" popovertarget="readingPanel">
+            <button type="button" id="btnReading" class="story-context-toggle" title="阅读设置" aria-label="排版" aria-description="阅读设置" popovertarget="readingPanel">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7V4h12v3M9 4v16m-3 0h6m3-7v-2h7v2m-3.5-2v9m-2 0h4"/></svg>
               <span>排版</span>
             </button>
@@ -416,7 +418,7 @@
             <button type="button" id="btnClosePersonaDrawer" class="topbar-pill">收起</button>
           </div>
         </div>
-        <div id="personaChipsList" class="persona-chips-list" role="listbox" aria-label="已保存的主控人设"></div>
+        <div id="personaChipsList" class="persona-chips-list" role="group" aria-label="已保存的主控人设"></div>
         <div id="personaEditForm" class="persona-edit-form">
           <div class="persona-edit-top">
             <button type="button" id="btnPickPersonaAvatar" class="persona-avatar-picker" title="点击上传主控头像图片">
@@ -425,12 +427,14 @@
             </button>
             <div class="persona-edit-fields">
               <div class="persona-name-row">
+                <label class="sr-only" for="personaFormName">主控名字</label>
                 <input id="personaFormName" type="text" placeholder="主控名字 ({{user}}，如：老师 / 灰风 / 旅行者)">
                 <label class="persona-default-chk">
                   <input id="personaFormDefault" type="checkbox">
                   <span>设为全局默认</span>
                 </label>
               </div>
+              <label class="field-label-compact" for="personaFormDesc">主控详细设定</label>
               <textarea id="personaFormDesc" rows="2" placeholder="主控详细设定 ({{persona}}：外貌、身份、性格或与角色的关系，自动注入顶层前缀与宏)"></textarea>
             </div>
           </div>
@@ -444,7 +448,10 @@
         </div>
       </section>
       <section id="scratchPromptDrawer" class="scratch-prompt-drawer" aria-label="本局临时设定" hidden>
-        <textarea id="scratchPromptInput" rows="2" placeholder="选填：输入本局临时 System Prompt / 角色设定 / 试车指令（留空则自由对话，发消息时自动生效）"></textarea>
+        <div class="scratch-prompt-field">
+          <label class="field-label-compact" for="scratchPromptInput">本局临时设定</label>
+          <textarea id="scratchPromptInput" rows="2" placeholder="选填：输入本局临时 System Prompt / 角色设定 / 试车指令（留空则自由对话，发消息时自动生效）"></textarea>
+        </div>
         <div class="scratch-prompt-actions">
           <button type="button" id="btnSaveScratchPrompt" class="topbar-pill topbar-pill-primary">应用设定</button>
           <button type="button" id="btnCloseScratchPrompt" class="topbar-pill">收起</button>
@@ -462,12 +469,12 @@
           <span>写下第一句，故事由你开场。</span>
         </div>
         <section id="startupStatus" class="empty-workspace" role="status">
-          <h1>正在打开酒馆…</h1>
+          <h2>正在打开酒馆…</h2>
           <p>正在读取设置和会话，首次检查本地文件可能需要一点时间。</p>
         </section>
         <section id="emptyWorkspace" class="empty-workspace" hidden>
           <div class="tape-only tape-art" aria-hidden="true"></div>
-          <h1><span class="classic-only">新建会话</span><span class="tape-only">装入故事磁带</span></h1>
+          <h2><span class="classic-only">新建会话</span><span class="tape-only">装入故事磁带</span></h2>
           <p class="classic-only">选择一张卡片，开启灵感模式随手试车，或直接将 .png / .json 卡片拖入窗口任意位置。</p>
           <p class="tape-only">从卡片库挑选角色，或开启一段临时对话。</p>
           <div class="empty-actions">
@@ -517,7 +524,7 @@
             <button type="button" id="tapeNext" aria-label="下一楼" title="下一楼">
               <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-rewind" transform="rotate(180 12 12)"/></svg>
             </button>
-            <button type="button" id="tapeLatest" aria-label="回到最新消息" title="回到最新消息">
+            <button type="button" id="tapeLatest" aria-label="最新" aria-description="回到最新消息" title="回到最新消息">
               <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M4 4v16l12-8zM17 4h3v16h-3z"/></svg>
               <span>最新</span>
             </button>
@@ -528,7 +535,7 @@
             <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-prev" transform="rotate(-90 12 12)"/></svg>
           </button>
         </div>
-        <div id="composerImagesStrip" class="composer-images-strip" aria-label="待发送图片附件" hidden></div>
+        <div id="composerImagesStrip" class="composer-images-strip" role="group" aria-label="待发送图片附件" hidden></div>
         <textarea id="composerInput" name="content" rows="2" placeholder="输入消息（支持直接 Ctrl+V 粘贴截图/立绘，或点下方 🖼️ 附图演戏）" aria-label="消息内容"></textarea>
         <div class="composer-toolbar" id="composerToolbar">
           <button type="button" id="btnAttachImage" class="composer-icon-btn" title="上传参考图 / 角色立绘 / 截图（也支持直接在输入框 Ctrl+V 粘贴）" aria-label="添加图片附件">
@@ -551,20 +558,20 @@
       </form>
     </main>
 
-    <div id="rightResizer" class="pane-resizer" role="separator" aria-orientation="vertical" aria-controls="rightPane" aria-label="调整详情面板宽度"></div>
+    <div id="rightResizer" class="pane-resizer" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="rightPane" aria-label="调整详情面板宽度" aria-valuemin="240" aria-valuemax="960" aria-valuenow="316"></div>
     <aside id="rightPane" class="right-pane" aria-label="会话详情">
       <header class="right-header">
         <div class="tab-bar" role="tablist" aria-label="详情视图">
-          <button type="button" class="tab-btn is-active" data-tab="canvas" role="tab" aria-controls="panelCanvas" aria-selected="true"><span id="canvasLiveDot" class="live-dot" aria-hidden="true"></span>前端画布</button>
-          <button type="button" class="tab-btn" data-tab="memory" role="tab" aria-controls="panelMemory" aria-selected="false">记忆长卷 <span id="tabMemoryCount" class="subtab-count" hidden>0</span></button>
-          <button type="button" class="tab-btn" data-tab="diff" role="tab" aria-controls="panelDiff" aria-selected="false">变量 Diff</button>
-          <button type="button" class="tab-btn" data-tab="inspector" role="tab" aria-controls="panelInspector" aria-selected="false">设定与世界书</button>
+          <button type="button" id="tabCanvas" class="tab-btn is-active" data-tab="canvas" role="tab" tabindex="0" aria-controls="panelCanvas" aria-selected="true"><span id="canvasLiveDot" class="live-dot" aria-hidden="true"></span>前端画布</button>
+          <button type="button" id="tabMemory" class="tab-btn" data-tab="memory" role="tab" tabindex="-1" aria-controls="panelMemory" aria-selected="false">记忆长卷 <span id="tabMemoryCount" class="subtab-count" hidden>0</span></button>
+          <button type="button" id="tabDiff" class="tab-btn" data-tab="diff" role="tab" tabindex="-1" aria-controls="panelDiff" aria-selected="false">变量 Diff</button>
+          <button type="button" id="tabInspector" class="tab-btn" data-tab="inspector" role="tab" tabindex="-1" aria-controls="panelInspector" aria-selected="false">设定与世界书</button>
         </div>
         <button type="button" id="btnCloseRight" aria-label="关闭详情面板">
           <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-close"/></svg>
         </button>
       </header>
-      <section id="panelCanvas" class="tab-panel is-active" role="tabpanel" aria-label="前端画布">
+      <section id="panelCanvas" class="tab-panel is-active" role="tabpanel" aria-labelledby="tabCanvas">
         <div class="canvas-toolbar">
           <span id="canvasTitle">画布预览</span>
           <button type="button" id="btnCanvasInlineToggle" aria-pressed="false">内嵌显示</button>
@@ -573,10 +580,12 @@
           </button>
         </div>
         <div id="canvasTabBar" class="canvas-tab-bar" role="tablist" aria-label="前端面板分段" hidden></div>
-        <iframe id="artifactFrame" class="artifact-frame" sandbox="allow-scripts allow-modals" title="画布预览" hidden></iframe>
-        <div id="canvasEmptyState" class="empty-hint">暂无画布内容</div>
+        <div id="canvasPreviewPanel" class="canvas-preview-panel" role="tabpanel" aria-label="画布预览">
+          <iframe id="artifactFrame" class="artifact-frame" sandbox="allow-scripts allow-modals" title="画布预览" hidden></iframe>
+          <div id="canvasEmptyState" class="empty-hint">暂无画布内容</div>
+        </div>
       </section>
-      <section id="panelDiff" class="tab-panel" role="tabpanel" aria-label="变量 Diff" hidden>
+      <section id="panelDiff" class="tab-panel" role="tabpanel" aria-labelledby="tabDiff" hidden>
         <h2>变量变更</h2>
         <div id="varsDiffView" class="diff-view" aria-live="polite">暂无变更</div>
         <details id="worldPanel" hidden><summary>世界状态</summary></details>
@@ -589,14 +598,14 @@
           <div id="varsLedgerView" class="vars-ledger" aria-live="polite">暂无账本记录</div>
         </div>
       </section>
-      <section id="panelInspector" class="tab-panel" role="tabpanel" aria-label="设定与世界书" hidden>
+      <section id="panelInspector" class="tab-panel" role="tabpanel" aria-labelledby="tabInspector" hidden>
         <div class="inspector-subtabs" role="tablist" aria-label="设定子导航">
-          <button type="button" class="subtab-btn is-active" data-subtab="lore" role="tab" aria-selected="true">🌍 世界书 <span id="subtabLoreCount" class="subtab-count">0</span></button>
-          <button type="button" class="subtab-btn" data-subtab="prompts" role="tab" aria-selected="false">👤 角色设定</button>
-          <button type="button" class="subtab-btn" data-subtab="meta" role="tab" aria-selected="false">⚙️ 正则与卡片</button>
+          <button type="button" id="subtabLore" class="subtab-btn is-active" data-subtab="lore" role="tab" tabindex="0" aria-controls="inspSubLore" aria-selected="true">🌍 世界书 <span id="subtabLoreCount" class="subtab-count">0</span></button>
+          <button type="button" id="subtabPrompts" class="subtab-btn" data-subtab="prompts" role="tab" tabindex="-1" aria-controls="inspSubPrompts" aria-selected="false">👤 角色设定</button>
+          <button type="button" id="subtabMeta" class="subtab-btn" data-subtab="meta" role="tab" tabindex="-1" aria-controls="inspSubMeta" aria-selected="false">⚙️ 正则与卡片</button>
         </div>
 
-        <div id="inspSubLore" class="insp-subpanel">
+        <div id="inspSubLore" class="insp-subpanel" role="tabpanel" aria-labelledby="subtabLore">
           <div class="ext-wb-box">
             <div class="ext-wb-head">
               <span class="ext-wb-title">📚 外置独立世界书 <span id="extWbActiveCount" class="subtab-count">0</span></span>
@@ -621,17 +630,17 @@
           <div id="inspectorLoreList" class="lore-card-list"></div>
         </div>
 
-        <div id="inspSubPrompts" class="insp-subpanel" hidden>
+        <div id="inspSubPrompts" class="insp-subpanel" role="tabpanel" aria-labelledby="subtabPrompts" hidden>
           <div id="inspectorPrompts" class="insp-card-stack"></div>
         </div>
 
-        <div id="inspSubMeta" class="insp-subpanel" hidden>
+        <div id="inspSubMeta" class="insp-subpanel" role="tabpanel" aria-labelledby="subtabMeta" hidden>
           <div id="inspectorMeta" class="insp-meta-card"></div>
           <h3 class="insp-sub-heading">正则脚本 <span id="inspRegexCount" class="subtab-count">0</span></h3>
           <div id="inspectorRegexList" class="insp-card-stack"></div>
         </div>
       </section>
-      <section id="panelMemory" class="tab-panel" role="tabpanel" aria-label="记忆长卷" hidden>
+      <section id="panelMemory" class="tab-panel" role="tabpanel" aria-labelledby="tabMemory" hidden>
         <div class="mem-hero-card">
           <div class="mem-hero-top">
             <button type="button" id="btnMagicToggle" class="mem-toggle-pill is-on" aria-pressed="true" title="开启或暂停本应用酒馆版 Magic Context">
@@ -697,6 +706,7 @@
 
         <div class="mem-flashback-box">
           <div class="mem-flash-bar">
+            <label class="sr-only" for="memFlashQuery">远古原文闪回搜索</label>
             <input id="memFlashQuery" type="search" placeholder="测试毫秒级远古原文闪回：输入台词 / 信物 / 地名…" autocomplete="off">
             <button type="button" id="btnMemFlashTest">闪回</button>
           </div>
@@ -719,6 +729,7 @@
           <div class="mem-longterm-head">
             <span>长期记忆账本</span>
             <span class="mem-longterm-tools">
+              <label class="sr-only" for="memLongTermQuery">筛选长期记忆</label>
               <input id="memLongTermQuery" type="search" placeholder="筛选长期记忆…" autocomplete="off">
               <button type="button" id="btnRefreshLongTerm">刷新</button>
             </span>
@@ -729,8 +740,8 @@
       </section>
     </aside>
 
-    <div id="cardLibraryModal" class="modal-backdrop" hidden>
-      <section class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="libraryHeading">
+    <dialog id="cardLibraryModal" class="modal-dialog" aria-labelledby="libraryHeading">
+      <div class="modal-surface">
         <header class="modal-header">
           <h2 id="libraryHeading">卡片库</h2>
           <button type="button" id="modalCloseBtn" aria-label="关闭卡片库">
@@ -749,7 +760,7 @@
           <span class="drop-hint">也可直接拖拽卡片文件到窗口</span>
           <span id="scanStatusText" role="status"></span>
         </div>
-        <div id="watchedDirsBar" class="watched-dirs-bar" aria-label="已挂载目录"></div>
+        <div id="watchedDirsBar" class="watched-dirs-bar" role="region" aria-label="已挂载目录"></div>
         <div class="library-toolbar">
           <input id="libSearchInput" type="search" placeholder="搜索名称、作者或标签" aria-label="搜索卡片" autocomplete="off">
           <div id="libFilterBar" role="group" aria-label="筛选卡片">
@@ -760,15 +771,15 @@
             <button type="button" class="filter-chip" data-filter="html" aria-pressed="false">前端画布</button>
           </div>
         </div>
-        <div id="libVirtualViewport" class="lib-viewport" aria-label="卡片列表" tabindex="0">
+        <div id="libVirtualViewport" class="lib-viewport" role="region" aria-label="卡片列表" tabindex="0">
           <div id="libVirtualSpacer" class="lib-spacer" style="position:relative"></div>
           <div class="tape-only tape-library-empty" id="tapeLibraryEmpty" hidden>
             <svg width="44" height="44" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-tape"/></svg>
             <span id="tapeLibraryHint"></span>
           </div>
         </div>
-      </section>
-    </div>
+      </div>
+    </dialog>
 
     <template id="projectGroupTemplate">
       <section class="project-group">
@@ -830,27 +841,30 @@
         <button type="button" class="btn-start-card">新建会话</button>
       </article>
     </template>
-    <div id="settingsModal" class="modal-backdrop" hidden>
-      <section class="modal-dialog settings-dialog" role="dialog" aria-modal="true" aria-labelledby="settingsHeading">
+    <dialog id="settingsModal" class="modal-dialog settings-dialog" aria-labelledby="settingsHeading">
+      <div class="modal-surface">
         <header class="modal-header">
           <h2 id="settingsHeading">推理内核、模型与玩家人设</h2>
           <button type="button" id="settingsCloseBtn" aria-label="关闭设置">
             <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-close"/></svg>
           </button>
         </header>
-        <div class="runtime-mode-bar" role="radiogroup" aria-label="推理内核切换">
-          <button type="button" class="runtime-mode-card is-active" id="btnModePiRpc" data-runtime-mode="pi_rpc">
-            <div class="runtime-mode-title">🧠 Pi 运行时 (RPC) <span id="piHealthDot" class="pi-health-tag">检测中</span></div>
-            <div class="runtime-mode-desc">使用已校验的随包 Pi（未打包时兼容外部 Pi）：同步分组模型、Skills/MCP 与扩展，剥离代码修改工具</div>
-          </button>
-          <button type="button" class="runtime-mode-card" id="btnModeDirect" data-runtime-mode="direct">
-            <div class="runtime-mode-title">⚡ 内置轻量直连</div>
-            <div class="runtime-mode-desc">不依赖本机 Pi 安装，直接连接下方配置的 OpenAI / Gemini 接口（适合单文件分发）</div>
-          </button>
-        </div>
+        <fieldset class="runtime-mode-bar">
+          <legend class="sr-only">推理内核切换</legend>
+          <label class="runtime-mode-card is-active" id="btnModePiRpc" data-runtime-mode="pi_rpc">
+            <input type="radio" class="sr-only" name="runtimeMode" id="radioModePiRpc" value="pi_rpc" checked>
+            <span class="runtime-mode-title">🧠 Pi 运行时 (RPC) <span id="piHealthDot" class="pi-health-tag">检测中</span></span>
+            <span class="runtime-mode-desc">使用已校验的随包 Pi（未打包时兼容外部 Pi）：同步分组模型、Skills/MCP 与扩展，剥离代码修改工具</span>
+          </label>
+          <label class="runtime-mode-card" id="btnModeDirect" data-runtime-mode="direct">
+            <input type="radio" class="sr-only" name="runtimeMode" id="radioModeDirect" value="direct">
+            <span class="runtime-mode-title">⚡ 内置轻量直连</span>
+            <span class="runtime-mode-desc">不依赖本机 Pi 安装，直接连接下方配置的 OpenAI / Gemini 接口（适合单文件分发）</span>
+          </label>
+        </fieldset>
         <div id="piRpcPanel" class="pi-rpc-info-bar">
           <span id="piRpcDetailText" class="drop-hint">正在检查 Pi 运行时状态…</span>
-          <span id="piModelsConfigBadge" class="drop-hint" aria-label="Pi 模型配置来源"></span>
+          <span id="piModelsConfigBadge" class="drop-hint"></span>
           <select id="cfgRuntimeSource" title="Pi 运行时来源" aria-label="Pi 运行时来源">
             <option value="auto">自动（随包优先）</option>
             <option value="bundled">仅随包 Pi</option>
@@ -878,13 +892,13 @@
               <span>API 密钥 <small id="cfgKeyHint"></small></span>
               <input id="cfgApiKey" type="password" placeholder="留空则保持已存密钥不变" autocomplete="off">
             </label>
-            <label class="field-item field-wide">
-              <span>接口地址 (Base URL)</span>
+            <div class="field-item field-wide">
+              <label for="cfgBaseUrl">接口地址 (Base URL)</label>
               <div class="inline-field-row">
                 <input id="cfgBaseUrl" type="url" placeholder="http://127.0.0.1:8790/v1" spellcheck="false">
                 <button type="button" id="btnFetchModels">自动拉取模型列表</button>
               </div>
-            </label>
+            </div>
           </div>
         </div>
         <div class="settings-grid">
@@ -935,7 +949,7 @@
           </label>
           <div class="field-item field-wide preset-workbench">
             <div class="inline-field-row preset-workbench-head">
-              <span>写作风格与酒馆预设 (.json)</span>
+              <label for="cfgStylePrompt">写作风格与酒馆预设 (.json)</label>
               <div class="inline-field-row preset-head-actions">
                 <select id="cfgPresetSelect" aria-label="已导入预设"><option value="">-- 自定义 / 未选预设 --</option></select>
                 <button type="button" id="btnTogglePresetEntries" class="topbar-pill" hidden>🎛️ 条目开关</button>
@@ -952,8 +966,8 @@
           <span id="settingsStatusText" class="drop-hint" role="status"></span>
           <button type="button" id="btnSaveSettings" class="btn-primary-action">保存设置</button>
         </footer>
-      </section>
-    </div>
+      </div>
+    </dialog>
 
     <input id="fallbackFileInput" type="file" accept=".png,.json,.charx,.jsonl" multiple hidden>
     <input id="fallbackDirInput" type="file" webkitdirectory directory multiple hidden>
@@ -965,6 +979,23 @@
     <textarea id="send_textarea" tabindex="-1" aria-hidden="true" style="position:fixed;left:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;"></textarea>
     <button id="send_but" type="button" tabindex="-1" aria-hidden="true" hidden></button>
     <iframe id="scriptHostFrame" class="script-host-frame" sandbox="allow-scripts" title="角色脚本宿主" tabindex="-1" aria-hidden="true"></iframe>
+    <dialog id="authLoginDialog" class="auth-login-dialog" aria-labelledby="authLoginTitle">
+      <form id="authLoginForm" class="auth-login-form" method="dialog" novalidate>
+        <header class="auth-login-head">
+          <h2 id="authLoginTitle">需要访问令牌</h2>
+        </header>
+        <p class="auth-login-note">当前服务已绑定非回环地址。请输入启动终端打印的一次性令牌，或通过 <code>PI_TAVERN_WEB_TOKEN</code> / <code>--web-token-file</code> 配置的令牌以建立安全会话。</p>
+        <label class="auth-login-field" for="authTokenInput">
+          <span>访问令牌</span>
+          <input id="authTokenInput" type="password" autocomplete="current-password" spellcheck="false" placeholder="粘贴访问令牌" required>
+        </label>
+        <p id="authLoginError" class="auth-login-error" role="alert" aria-live="polite" hidden></p>
+        <footer class="auth-login-actions">
+          <button type="submit" id="authLoginSubmit" class="btn-primary-action">验证并进入</button>
+        </footer>
+      </form>
+    </dialog>
+
     <div id="toastBar" class="toast-bar" role="status" aria-live="polite" hidden></div>
     <div id="dropOverlay" class="drop-overlay" hidden>
       <div class="drop-card">

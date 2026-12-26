@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -19,10 +20,13 @@ type presetRequestProcessor struct {
 	ctx *goja.Object
 }
 
-func newPresetRequestProcessor(script string) (*presetRequestProcessor, error) {
+func newPresetRequestProcessor(ctx context.Context, script string) (*presetRequestProcessor, error) {
 	script = strings.TrimSpace(script)
 	if script == "" {
 		return nil, nil
+	}
+	if err := validatePresetScriptSize(script); err != nil {
+		return nil, fmt.Errorf("编译请求改写脚本失败: %w", err)
 	}
 	rt := goja.New()
 	console := rt.NewObject()
@@ -31,16 +35,18 @@ func newPresetRequestProcessor(script string) (*presetRequestProcessor, error) {
 		_ = console.Set(name, noop)
 	}
 	_ = rt.Set("console", console)
-	ctx := rt.NewObject()
+	sillyCtx := rt.NewObject()
 	window := rt.NewObject()
 	silly := rt.NewObject()
-	_ = silly.Set("getContext", func(call goja.FunctionCall) goja.Value { return ctx })
+	_ = silly.Set("getContext", func(call goja.FunctionCall) goja.Value { return sillyCtx })
 	_ = window.Set("SillyTavern", silly)
 	_ = rt.Set("window", window)
 	_ = rt.Set("SillyTavern", silly)
 	_ = rt.Set("TavernHelper", rt.NewObject())
 	expr := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(script), ";"))
-	value, err := rt.RunString("(" + expr + ")")
+	value, err := runWithGojaTimeout(ctx, rt, presetScriptTimeout, func() (goja.Value, error) {
+		return rt.RunString("(" + expr + ")")
+	})
 	if err != nil {
 		return nil, fmt.Errorf("编译请求改写脚本失败: %w", err)
 	}
@@ -48,12 +54,12 @@ func newPresetRequestProcessor(script string) (*presetRequestProcessor, error) {
 	if !ok {
 		return nil, fmt.Errorf("请求改写脚本不是可调用函数")
 	}
-	return &presetRequestProcessor{rt: rt, fn: fn, ctx: ctx}, nil
+	return &presetRequestProcessor{rt: rt, fn: fn, ctx: sillyCtx}, nil
 }
 
 // Process runs the hook and maps a returned OpenAI-style request back into
 // chatMsg entries. The boolean reports whether messages actually changed.
-func (p *presetRequestProcessor) Process(msgs []chatMsg, model, userName, charName, sessionID string, tools []map[string]any) ([]chatMsg, bool, error) {
+func (p *presetRequestProcessor) Process(ctx context.Context, msgs []chatMsg, model, userName, charName, sessionID string, tools []map[string]any) ([]chatMsg, bool, error) {
 	if p == nil {
 		return msgs, false, nil
 	}
@@ -89,13 +95,17 @@ func (p *presetRequestProcessor) Process(msgs []chatMsg, model, userName, charNa
 	if err != nil {
 		return msgs, false, fmt.Errorf("序列化原始请求失败: %w", err)
 	}
-	reqVal, err := p.rt.RunString("(" + string(rawReq) + ")")
+	reqVal, err := runWithGojaTimeout(ctx, p.rt, presetScriptTimeout, func() (goja.Value, error) {
+		return parseJSONInGoja(p.rt, string(rawReq))
+	})
 	if err != nil {
 		return msgs, false, fmt.Errorf("构建沙箱请求对象失败: %w", err)
 	}
 	arg := p.rt.NewObject()
 	_ = arg.Set("request", reqVal)
-	res, err := p.fn(goja.Undefined(), arg)
+	res, err := runWithGojaTimeout(ctx, p.rt, presetScriptTimeout, func() (goja.Value, error) {
+		return p.fn(goja.Undefined(), arg)
+	})
 	if err != nil {
 		return msgs, false, err
 	}

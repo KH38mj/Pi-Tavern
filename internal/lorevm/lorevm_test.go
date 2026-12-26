@@ -213,7 +213,7 @@ func TestLoreVMTemplateCacheReuseErrorsAndIsolation(t *testing.T) {
 		t.Fatalf("expected stripFallbackEJSBlocks on compile error, got %q", got)
 	}
 
-	// Runtime error falls back cleanly and does not poison cached template execution when fixed.
+	// Runtime error falls back cleanly and does not poison template execution when fixed.
 	runtimeTpl := `ok:<% if (getvar('boom')) { throw new Error('boom'); } %><%= getvar('name') %>`
 	ecBoom := &EvalContext{Vars: map[string]any{"boom": true, "name": "A"}}
 	if got := ecBoom.Eval(runtimeTpl); got != "ok:" {
@@ -269,7 +269,7 @@ func BenchmarkLoreVMEJSEval200Turns(b *testing.B) {
 	}
 	tpl := `<%_ const sd = getMessageVar('stat_data'); _%>Hero: <%= sd.hero.name %> | Credits: <%= sd.hero.credits %> | Ammo: <%= getvar('stat_data.hero.ammo', { defaults: 0 }) %>`
 
-	// Warm up VM pool once outside timing.
+	// Warm up one-shot program compilation outside timing.
 	if out := ec.Eval(tpl); !strings.Contains(out, "Chiba") {
 		b.Fatalf("unexpected warmup output: %q", out)
 	}
@@ -281,5 +281,54 @@ func BenchmarkLoreVMEJSEval200Turns(b *testing.B) {
 		if !strings.Contains(out, "Credits: 1250") {
 			b.Fatalf("unexpected benchmark output: %q", out)
 		}
+	}
+}
+
+func TestLoreVMFreshRuntimeIsolationAcrossPrototypeAndBaselineMutations(t *testing.T) {
+	// 1. Mutate built-in prototypes and baseline helpers inside EvalContext.Eval
+	ec1 := &EvalContext{Vars: map[string]any{}}
+	out1 := ec1.Eval(`<%_
+		Object.prototype.__marker = 'persisted_eval';
+		Array.prototype.__marker = 'persisted_arr';
+		globalThis.__resetVMState = function() {};
+		globalThis.__renderEJSTemplate = function() { return 'HIJACKED'; };
+	_%>self=<%= ({}).__marker %>|<%= ([]).__marker %>`)
+	if out1 != "self=persisted_eval|persisted_arr" {
+		t.Fatalf("expected in-eval prototype access to work within same eval, got %q", out1)
+	}
+
+	// Subsequent EvalContext.Eval must see a completely clean runtime
+	ec2 := &EvalContext{Vars: map[string]any{}}
+	out2 := ec2.Eval(`obj=<%= ({}).__marker || 'absent' %>|arr=<%= ([]).__marker || 'absent' %>|reset=<%= typeof globalThis.__resetVMState %>|render=<%= typeof globalThis.__renderEJSTemplate %>`)
+	if out2 != "obj=absent|arr=absent|reset=undefined|render=function" {
+		t.Fatalf("expected fresh isolated runtime after Eval mutations, got %q", out2)
+	}
+
+	// 2. Mutate prototypes and baseline helpers inside ApplyUpdateVariables
+	raw := "正文。\n<UpdateVariable>\nObject.prototype.__marker = 'persisted_mvu';\nArray.prototype.__marker = 'persisted_mvu_arr';\nglobalThis.__resetVMState = function() {};\nglobalThis.__renderEJSTemplate = function() { return 'HIJACKED_MVU'; };\n_.set('flag', 'ok');\n</UpdateVariable>"
+	_, updated, ok := ApplyUpdateVariables(raw, map[string]any{"stat_data": map[string]any{}})
+	if !ok {
+		t.Fatalf("expected ApplyUpdateVariables to succeed")
+	}
+	sd, _ := updated["stat_data"].(map[string]any)
+	if sd["flag"] != "ok" {
+		t.Fatalf("expected flag updated, got %#v", updated)
+	}
+
+	// Subsequent EvalContext.Eval and ApplyUpdateVariables must not observe MVU mutations
+	ec3 := &EvalContext{Vars: map[string]any{}}
+	out3 := ec3.Eval(`obj=<%= ({}).__marker || 'absent' %>|arr=<%= ([]).__marker || 'absent' %>`)
+	if out3 != "obj=absent|arr=absent" {
+		t.Fatalf("expected fresh isolated runtime after ApplyUpdateVariables mutations, got %q", out3)
+	}
+
+	rawCheck := "检查。\n<UpdateVariable>\n_.set('leakedObj', ({}).__marker || 'absent');\n_.set('leakedArr', ([]).__marker || 'absent');\n</UpdateVariable>"
+	_, updatedCheck, ok := ApplyUpdateVariables(rawCheck, map[string]any{"stat_data": map[string]any{}})
+	if !ok {
+		t.Fatalf("expected follow-up ApplyUpdateVariables to succeed")
+	}
+	sdCheck, _ := updatedCheck["stat_data"].(map[string]any)
+	if sdCheck["leakedObj"] != "absent" || sdCheck["leakedArr"] != "absent" {
+		t.Fatalf("expected no prototype leakage between ApplyUpdateVariables calls, got %#v", sdCheck)
 	}
 }

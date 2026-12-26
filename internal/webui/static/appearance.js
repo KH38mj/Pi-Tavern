@@ -13,8 +13,10 @@ export function setupAppearance(shell, host) {
   function render() {
     const style = host.getStyle();
     const meta = host.describe(style);
+    const label = meta.label || '外观';
     for (const option of options) option.setAttribute('aria-pressed', String(option.dataset.style === style));
-    $('appearanceLabel').textContent = meta.label || '外观';
+    $('appearanceLabel').textContent = label;
+    trigger.setAttribute('aria-label', label);
     $('composerInput').placeholder = meta.placeholder || basePlaceholder;
   }
 

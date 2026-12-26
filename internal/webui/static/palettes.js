@@ -3,6 +3,7 @@
 // checks before using any value and never treats pack content as markup, CSS,
 // HTML, URLs or code.
 import { createResourceScope } from './ui-registry.js';
+import { createModalDialog } from './modal-dialog.js';
 
 const ENDPOINT = '/api/settings/palettes';
 const MAX_PACK_BYTES = 4096;
@@ -183,6 +184,7 @@ export function setupPalettes(shell, { api, notify } = {}) {
   const installBtn = $('#paletteInstall');
   const resetBtn = $('#paletteReset');
   const listEl = $('#paletteList');
+  const emptyEl = $('#paletteEmpty');
   const toast = typeof notify === 'function' ? notify : () => {};
   const scope = createResourceScope();
 
@@ -288,39 +290,57 @@ export function setupPalettes(shell, { api, notify } = {}) {
     const fragment = doc.createDocumentFragment();
     const packs = state?.packs || [];
     if (!packs.length) {
-      const empty = doc.createElement('p');
-      empty.className = 'palette-empty';
-      empty.textContent = state ? '尚未安装配色包' : '尚未读取配色设置';
-      fragment.append(empty);
-    } else {
-      for (const pack of packs) {
-        const active = state.active === pack.id;
-        const item = doc.createElement('li');
-        item.className = 'palette-item';
-        const info = doc.createElement('div');
-        info.className = 'palette-item-info';
-        const title = doc.createElement('strong');
-        title.textContent = pack.name;
-        const meta = doc.createElement('span');
-        meta.className = 'palette-meta';
-        meta.textContent = `${pack.id} · v${pack.version}${active ? ' · 已启用' : ''}`;
-        info.append(title, meta);
-        const actions = doc.createElement('div');
-        actions.className = 'palette-item-actions';
-        const enable = doc.createElement('button');
-        enable.type = 'button';
-        enable.textContent = active ? '已启用' : '启用';
-        enable.setAttribute('aria-pressed', String(active));
-        enable.addEventListener('click', () => selectPack(pack));
-        const remove = doc.createElement('button');
-        remove.type = 'button';
-        remove.textContent = '卸载';
-        remove.addEventListener('click', () => removePack(pack));
-        actions.append(enable, remove);
-        item.append(info, actions);
-        fragment.append(item);
-        listButtons.push({ button: enable, alwaysDisabled: active }, { button: remove, alwaysDisabled: false });
+      const emptyText = state ? '尚未安装配色包' : '尚未读取配色设置';
+      listEl.replaceChildren();
+      if (emptyEl) {
+        emptyEl.textContent = emptyText;
+        emptyEl.hidden = false;
+        listEl.hidden = true;
+      } else {
+        listEl.hidden = false;
+        const empty = doc.createElement('li');
+        empty.className = 'palette-empty';
+        empty.textContent = emptyText;
+        fragment.append(empty);
+        listEl.replaceChildren(fragment);
       }
+      updateButtons();
+      return;
+    }
+    if (emptyEl) {
+      emptyEl.hidden = true;
+      emptyEl.textContent = '';
+    }
+    listEl.hidden = false;
+    for (const pack of packs) {
+      const active = state.active === pack.id;
+      const item = doc.createElement('li');
+      item.className = 'palette-item';
+      const info = doc.createElement('div');
+      info.className = 'palette-item-info';
+      const title = doc.createElement('strong');
+      title.textContent = pack.name;
+      const meta = doc.createElement('span');
+      meta.className = 'palette-meta';
+      meta.textContent = `${pack.id} · v${pack.version}${active ? ' · 已启用' : ''}`;
+      info.append(title, meta);
+      const actions = doc.createElement('div');
+      actions.className = 'palette-item-actions';
+      const enable = doc.createElement('button');
+      enable.type = 'button';
+      enable.textContent = active ? '已启用' : '启用';
+      enable.setAttribute('aria-pressed', String(active));
+      enable.setAttribute('aria-label', active ? `已启用配色 ${pack.name}` : `启用配色 ${pack.name}`);
+      enable.addEventListener('click', () => selectPack(pack));
+      const remove = doc.createElement('button');
+      remove.type = 'button';
+      remove.textContent = '卸载';
+      remove.setAttribute('aria-label', `卸载配色 ${pack.name}`);
+      remove.addEventListener('click', () => removePack(pack));
+      actions.append(enable, remove);
+      item.append(info, actions);
+      fragment.append(item);
+      listButtons.push({ button: enable, alwaysDisabled: active }, { button: remove, alwaysDisabled: false });
     }
     listEl.replaceChildren(fragment);
     updateButtons();
@@ -484,18 +504,30 @@ export function setupPalettes(shell, { api, notify } = {}) {
     await mutate({ action: 'remove', id: pack.id }, wasActive ? `已卸载配色「${pack.name}」并恢复默认` : `已卸载配色「${pack.name}」`);
   }
 
+  const modalCtrl = createModalDialog(dialog, {
+    doc,
+    initialFocus: () => closeBtn,
+    fallbackOpener: () => doc.getElementById('btnAppearance') || $('#btnAppearance'),
+    onClose: () => {
+      if (disposed) return;
+      previewToken += 1;
+      clearPreview();
+      setStatus('');
+    }
+  });
+
   async function openDialog() {
     if (disposed || dialog.open || busy) return;
     resetTransient();
     renderList();
-    dialog.showModal();
+    modalCtrl.open({ opener: trigger });
     setBusy(true);
     await refreshState({ report: true });
     if (!disposed) setBusy(false);
   }
 
   function closeDialog() {
-    if (dialog.open) dialog.close();
+    modalCtrl.close();
   }
 
   scope.listen(trigger, 'click', () => {
@@ -507,12 +539,7 @@ export function setupPalettes(shell, { api, notify } = {}) {
   scope.listen(fileInput, 'change', () => { onFileChange(); });
   scope.listen(installBtn, 'click', () => { installPreview(); });
   scope.listen(resetBtn, 'click', () => { resetPalette(); });
-  scope.listen(dialog, 'close', () => {
-    if (disposed) return;
-    previewToken += 1;
-    clearPreview();
-    setStatus('');
-  });
+  scope.add(() => modalCtrl.dispose());
 
   const view = doc.defaultView || globalThis;
   const Observer = view.MutationObserver || globalThis.MutationObserver;

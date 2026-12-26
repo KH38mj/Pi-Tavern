@@ -3,6 +3,8 @@ package store
 import (
 	"encoding/json"
 	"errors"
+
+	"github.com/pi-tavern/pi-tavern/internal/world"
 )
 
 var (
@@ -39,6 +41,10 @@ type pageOperation struct {
 // Caller holds the transaction or ephemeral lock. Never return a receipt for a
 // stale frame, a non-selected page, a different actor or a new session.
 func planPageWrite(p MessagePage, m MessageWrite, current, presented MessageBinding, now int64, tail bool, prior *pageOperation) (pageOperation, error) {
+	return planPageWriteWithWorld(p, m, current, presented, now, tail, prior, nil)
+}
+
+func planPageWriteWithWorld(p MessagePage, m MessageWrite, current, presented MessageBinding, now int64, tail bool, prior *pageOperation, spec *world.Spec) (pageOperation, error) {
 	var zero pageOperation
 	digest, err := m.Fingerprint()
 	if err != nil {
@@ -58,6 +64,9 @@ func planPageWrite(p MessagePage, m MessageWrite, current, presented MessageBind
 			return zero, ErrMessageOperation
 		}
 		return *prior, nil
+	}
+	if err := world.CheckMessageWriteOwnership(spec, m.Value); err != nil {
+		return zero, err
 	}
 	if p.Revision != m.BaseRevision {
 		return zero, ErrMessageConflict

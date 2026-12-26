@@ -7,7 +7,6 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/dop251/goja"
@@ -33,7 +32,6 @@ var (
 	ejsProgram    *goja.Program
 	bootProgram   *goja.Program
 	compileErr    error
-	vmPool        sync.Pool
 )
 
 const bootHelperJS = `
@@ -434,24 +432,13 @@ const bootHelperJS = `
 		return state;
 	};
 
-	const baselineKeys = new Set(Object.getOwnPropertyNames(global));
-	baselineKeys.add('__resetVMState');
-	global.__resetVMState = function() {
-		global.localStorage.clear();
-		for (const k of Object.getOwnPropertyNames(global)) {
-			if (!baselineKeys.has(k)) {
-				try { delete global[k]; } catch {}
-			}
-		}
-	};
 })(this);
 `
 
-type pooledVM struct {
+type loreVM struct {
 	vm        *goja.Runtime
 	lodashVal goja.Value
 	evalFn    goja.Callable
-	resetFn   goja.Callable
 }
 
 func ensureCompiled() error {
@@ -469,14 +456,9 @@ func ensureCompiled() error {
 	return compileErr
 }
 
-func acquireVM() (*pooledVM, error) {
+func acquireVM() (*loreVM, error) {
 	if err := ensureCompiled(); err != nil {
 		return nil, err
-	}
-	if pooled := vmPool.Get(); pooled != nil {
-		pvm := pooled.(*pooledVM)
-		pvm.vm.ClearInterrupt()
-		return pvm, nil
 	}
 	vm := goja.New()
 	if _, err := vm.RunProgram(lodashProgram); err != nil {
@@ -492,27 +474,18 @@ func acquireVM() (*pooledVM, error) {
 	if !ok {
 		return nil, fmt.Errorf("init boot: missing __evalLoreTemplate")
 	}
-	resetFn, ok := goja.AssertFunction(vm.Get("__resetVMState"))
-	if !ok {
-		return nil, fmt.Errorf("init boot: missing __resetVMState")
-	}
-	return &pooledVM{
+	return &loreVM{
 		vm:        vm,
 		lodashVal: vm.Get("_"),
 		evalFn:    evalFn,
-		resetFn:   resetFn,
 	}, nil
 }
 
-func releaseVM(pvm *pooledVM) {
+func releaseVM(pvm *loreVM) {
 	if pvm == nil || pvm.vm == nil {
 		return
 	}
 	pvm.vm.ClearInterrupt()
-	if _, err := pvm.resetFn(goja.Undefined()); err != nil {
-		return
-	}
-	vmPool.Put(pvm)
 }
 
 // InjectedPrompt mirrors ST-Prompt-Template injectPrompt(...) calls made inside EJS entries.
@@ -956,17 +929,11 @@ func (ec *EvalContext) Eval(content string) string {
 	}
 	char := ec.CharName
 
-	var interrupted atomic.Bool
 	timer := time.AfterFunc(350*time.Millisecond, func() {
-		interrupted.Store(true)
 		vm.Interrupt("ejs execution timeout")
 	})
-	defer func() {
-		stopped := timer.Stop()
-		if stopped && !interrupted.Load() {
-			releaseVM(pvm)
-		}
-	}()
+	defer timer.Stop()
+	defer releaseVM(pvm)
 
 	ctxObj := vm.NewObject()
 	_ = ctxObj.Set("_", pvm.lodashVal)
@@ -1177,17 +1144,11 @@ func ApplyUpdateVariables(assistantText string, vars map[string]any) (string, ma
 	}
 	vm := pvm.vm
 
-	var interrupted atomic.Bool
 	timer := time.AfterFunc(250*time.Millisecond, func() {
-		interrupted.Store(true)
 		vm.Interrupt("mvu update timeout")
 	})
-	defer func() {
-		stopped := timer.Stop()
-		if stopped && !interrupted.Load() {
-			releaseVM(pvm)
-		}
-	}()
+	defer timer.Stop()
+	defer releaseVM(pvm)
 
 	mutated := false
 	_ = vm.Set("__vars", cloned)

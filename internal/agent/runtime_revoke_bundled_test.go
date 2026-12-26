@@ -258,7 +258,7 @@ func TestBundledRuntimeResourceRevokeBlocksWritesAndFutureTurn(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cli.Close()
-	eng := NewEngine(st)
+	eng := newLoopbackTestEngine(st)
 	eng.SetPiClient(cli)
 	piCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()

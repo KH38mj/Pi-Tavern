@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"strconv"
 	"time"
+
+	"github.com/pi-tavern/pi-tavern/internal/world"
 )
 
 // ramPages holds ephemeral message page state and operation receipts in memory.
@@ -20,6 +22,10 @@ func (r *ramPages) receiptKey(sessionID, operationID string) string {
 // write applies one message write using the shared planning rules. Replays of
 // the same operation return the original receipt without mutating the page.
 func (r *ramPages) write(m MessageWrite, current, presented MessageBinding, tail bool) (MessageReceipt, error) {
+	return r.writeWithWorld(m, current, presented, tail, nil)
+}
+
+func (r *ramPages) writeWithWorld(m MessageWrite, current, presented MessageBinding, tail bool, spec *world.Spec) (MessageReceipt, error) {
 	var zero MessageReceipt
 	if _, err := m.Fingerprint(); err != nil {
 		return zero, ErrMessageShape
@@ -53,7 +59,7 @@ func (r *ramPages) write(m MessageWrite, current, presented MessageBinding, tail
 	if op, ok := r.receipts[key]; ok {
 		prior = &op
 	}
-	op, err := planPageWrite(pages[idx], m, current, presented, now, tail, prior)
+	op, err := planPageWriteWithWorld(pages[idx], m, current, presented, now, tail, prior, spec)
 	if err != nil {
 		return zero, err
 	}

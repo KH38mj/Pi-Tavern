@@ -5,6 +5,7 @@ Windows: python -m pip install websocket-client
 Uses installed Edge (or --browser). All model responses are local fixtures.
 """
 import argparse
+import base64
 import http.server
 import json
 import os
@@ -17,6 +18,7 @@ import threading
 import time
 import urllib.request
 import urllib.error
+import zipfile
 
 import websocket
 
@@ -575,7 +577,7 @@ window.addEventListener('message', async e => {
         }
     }
 
-    folder = root / 'coffee-cards'
+    folder = root
     folder.mkdir(exist_ok=True)
     (folder / 'coffee-status.json').write_text(json.dumps(card, ensure_ascii=False), encoding='utf-8')
     api('cards/scan', {'dir': str(folder)})
@@ -953,10 +955,30 @@ def check_imports(browser, api, root):
     browser.until('personaFormAvatarPreview.querySelector("img")?.naturalWidth === 4', 'avatar preview')
     print('PASS file and folder card pickers, worldbook, JSONL, composer image and avatar')
 
+    charx = root / 'Lantern.charx'
+    icon = 'assets/icon/images/main.png'
+    card = {'spec': 'chara_card_v3', 'spec_version': '3.0', 'data': {
+        'name': 'Lantern CHARX Portrait', 'description': 'Portrait fixture', 'first_mes': 'Lantern greeting',
+        'assets': [{'type': 'icon', 'uri': 'embeded://' + icon, 'name': 'main'}],
+    }}
+    pixel = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a6XcAAAAASUVORK5CYII=')
+    with zipfile.ZipFile(charx, 'w') as archive:
+        archive.writestr('card.json', json.dumps(card))
+        archive.writestr(icon, pixel)
+    pick('fallbackFileInput', charx)
+    browser.until('messageList.innerText.includes("Lantern greeting")', 'CHARX picker imported the card')
+    browser.until('storyCharacterPortrait.querySelector("img")?.naturalWidth === 1', 'CHARX story portrait')
+    browser.js('btnOpenLibrary.click(); libSearchInput.value = "Lantern CHARX Portrait"; libSearchInput.dispatchEvent(new Event("input"))')
+    browser.until('libVirtualViewport.querySelector(".lib-row")?.textContent.includes("Lantern CHARX Portrait")'
+                  ' && libVirtualViewport.querySelector(".lib-avatar img")?.naturalWidth === 1', 'CHARX library portrait')
+    browser.js('modalCloseBtn.click()')
+    print('PASS imported CHARX portrait renders on the story and card shelf')
+
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--binary', required=True, type=Path)
+    parser.add_argument('--web-auth', action='store_true', help='exercise the browser login with a fixture token on loopback')
     parser.add_argument('--browser', type=Path, default=Path(os.environ.get('ProgramFiles(x86)', 'C:/Program Files (x86)')) / 'Microsoft/Edge/Application/msedge.exe')
     args = parser.parse_args()
     upstream = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Upstream)
@@ -967,13 +989,20 @@ def main():
         base = f'http://127.0.0.1:{ui_port}'
         processes = []
         browser = None
+        fixture_token = 'pi-tavern-local-regression-token'
+        server_env = os.environ.copy()
+        server_env.pop('PI_TAVERN_WEB_TOKEN', None)
+        auth_headers = {}
+        if args.web_auth:
+            server_env['PI_TAVERN_WEB_TOKEN'] = fixture_token
+            auth_headers['Authorization'] = 'Bearer ' + fixture_token
         with (root / 'server.log').open('wb') as log:
             try:
-                processes.append(subprocess.Popen([str(args.binary.resolve()), '--web', f'127.0.0.1:{ui_port}', '--data-dir', str(root / 'data')], stdout=log, stderr=log))
+                processes.append(subprocess.Popen([str(args.binary.resolve()), '--web', f'127.0.0.1:{ui_port}', '--data-dir', str(root / 'data')], stdout=log, stderr=log, env=server_env))
 
                 def api(path, data=None, headers=None):
                     body = json.dumps(data).encode() if data is not None else None
-                    req = urllib.request.Request(base + '/api/' + path, body, headers={'Content-Type': 'application/json', **(headers or {})})
+                    req = urllib.request.Request(base + '/api/' + path, body, headers={'Content-Type': 'application/json', **auth_headers, **(headers or {})})
                     with urllib.request.urlopen(req, timeout=5) as res:
                         return json.load(res)
 
@@ -985,7 +1014,7 @@ def main():
                     api('sessions/turn', {'sessionId': sid, 'role': role, 'content': content})
                 def stream_chat(sid, content='', regenerate=False):
                     payload = json.dumps({'sessionId': sid, 'content': content, 'regenerate': regenerate}).encode()
-                    req = urllib.request.Request(base + '/api/chat/stream', payload, headers={'Content-Type': 'application/json'})
+                    req = urllib.request.Request(base + '/api/chat/stream', payload, headers={'Content-Type': 'application/json', **auth_headers})
                     with urllib.request.urlopen(req, timeout=20) as res:
                         return res.read().decode('utf-8')
                 append(b, 'assistant', 'SESSION_B_ONLY')
@@ -1044,6 +1073,14 @@ sendTavernMessage('INLINE_SEND_SHOULD_NOT_APPEAR').catch(()=>{{}});
                 browser.call('Network.setBlockedURLs', urls=['https://*'])
                 browser.call('Emulation.setDeviceMetricsOverride', width=1440, height=900, deviceScaleFactor=1, mobile=False)
                 browser.call('Page.navigate', url=base)
+                if args.web_auth:
+                    browser.until('document.querySelector("#authLoginDialog")?.open', 'unauthenticated browser prompted to log in')
+                    browser.js('authTokenInput.value = "wrong-fixture-token"; authLoginForm.requestSubmit()')
+                    browser.until('!authLoginError.hidden && authLoginError.textContent.includes("令牌无效") && authLoginDialog.open', 'wrong token rejected')
+                    browser.js(f'authTokenInput.value = {json.dumps(fixture_token)}; authLoginForm.requestSubmit()')
+                    browser.until('!authLoginDialog.open && startupStatus.hidden', 'valid token loads the app')
+                    assert browser.js('fetch("/api/sessions").then(r => r.status)') == 200
+                    print('PASS browser rejects wrong login token and resumes over session cookie')
                 browser.until("document.querySelector('#messageList')?.textContent.includes('Original reply marker')", 'initial session A')
                 assert browser.js("document.querySelector('link[rel=icon]')?.href.startsWith('data:')"), 'unexpected implicit favicon request'
                 browser.until("document.querySelectorAll('#canvasTabBar button').length === 2", 'all canvas tabs including offscreen history')
@@ -1078,7 +1115,16 @@ sendTavernMessage('INLINE_SEND_SHOULD_NOT_APPEAR').catch(()=>{{}});
                 browser.until("document.activeElement?.classList.contains('turn-edit-area')", 'edit row focused')
                 browser.js("document.querySelector('#messageViewport').scrollTop=0")
                 browser.until("document.querySelector('#messageList [data-floor=\"1\"]') && document.activeElement?.classList.contains('turn-edit-area') && document.querySelectorAll('#messageList .msg-row').length < 35", 'focused row pinned while new viewport renders')
-                browser.js("[...document.activeElement.parentElement.querySelectorAll('button')].find(b=>b.textContent==='取消').click();document.querySelector('#messageViewport').scrollTop=document.querySelector('#messageViewport').scrollHeight")
+                browser.js("""(() => {
+                  const edit = document.activeElement, row = edit.closest('.msg-row');
+                  if (!edit.labels?.length) throw Error('unlabelled edit field');
+                  const cancel = [...row.querySelectorAll('button')].find(b => b.textContent === '取消');
+                  if (!cancel || cancel.disabled) throw Error('cancel unavailable');
+                  cancel.click();
+                })()""")
+                browser.until("!document.querySelector('#messageList .turn-edit-area')", 'cancel closed editor')
+                browser.js("document.querySelector('#messageViewport').scrollTop=document.querySelector('#messageViewport').scrollHeight")
+                browser.until("document.querySelector('#messageList').innerText.includes('Original reply marker')", 'cancel restored original prose')
                 print('PASS focused virtual history scroll')
                 browser.until("[...document.querySelectorAll('#messageList button')].some(b=>b.textContent.includes('重新生成'))", 'regenerate button')
                 browser.js("[...document.querySelectorAll('#messageList button')].find(b=>b.textContent.includes('重新生成')).click()")
@@ -1096,15 +1142,45 @@ sendTavernMessage('INLINE_SEND_SHOULD_NOT_APPEAR').catch(()=>{{}});
                 browser.until("document.querySelector('#messageList').textContent.includes('New stream marker') && !document.querySelector('.stream-preview') && document.querySelector('#btnSend').textContent.includes('发送')", 'saved turn')
                 assert api(f'sessions/detail?id={a}')['turns'][-1]['content'] == Upstream.response
                 print('PASS streaming text and saved final panel')
-                # Delay A's completion refresh after a persisted SSE done event; then select B.
-                browser.js(f'''(()=>{{const real=window.fetch;window.fetch=async (url,opts)=>{{const res=await real(url,opts);if(window.holdA&&String(url).includes('sessions/detail?id={a}')){{window.holdA=false;window.refreshHeld=true;await new Promise(resolve=>window.releaseRefresh=resolve)}}return res}};window.holdA=true}})()''')
+                # Hold A's persisted done frame until B is open. The normal
+                # incremental completion path no longer fetches sessions/detail.
+                browser.js(r"""(() => {
+                  const real = window.fetch;
+                  window.fetch = async (url, opts) => {
+                    const res = await real(url, opts);
+                    if (url !== '/api/chat/stream') return res;
+                    window.fetch = real;
+                    const reader = res.body.getReader(), decoder = new TextDecoder();
+                    let buf = '';
+                    return {ok: res.ok, status: res.status, body: {getReader: () => ({read: async () => {
+                      const chunk = await reader.read();
+                      if (chunk.done) return chunk;
+                      buf += decoder.decode(chunk.value, {stream: true});
+                      let at;
+                      while ((at = buf.indexOf('\n\n')) !== -1) {
+                        const frame = buf.slice(0, at).trim(); buf = buf.slice(at + 2);
+                        if (!frame.startsWith('data:')) continue;
+                        const raw = frame.slice(5).trim();
+                        if (!raw || raw === '[DONE]') continue;
+                        const event = JSON.parse(raw);
+                        if (event.type !== 'done' || !event.turn) continue;
+                        await new Promise(resolve => window.releaseDone = resolve);
+                        window.doneReleased = true;
+                        break;
+                      }
+                      return chunk;
+                    }})}};
+                  };
+                })()""")
                 Upstream.response = 'OLD_SESSION_RACE_MARKER'
                 browser.js("document.querySelector('#composerInput').value='Race message';document.querySelector('#btnSend').click()")
-                browser.until('window.refreshHeld === true', 'completion refresh delayed')
+                browser.until("typeof window.releaseDone === 'function'", 'persisted done frame held')
+                assert api(f'sessions/detail?id={a}')['turns'][-1]['content'] == Upstream.response
                 browser.js("[...document.querySelectorAll('.thread-title')].find(b=>b.textContent==='Regression B').click()")
-                browser.until("document.querySelector('#messageList').textContent.includes('SESSION_B_ONLY')", 'select B during A refresh')
-                browser.js('window.releaseRefresh()')
-                time.sleep(.4)
+                browser.until("document.querySelector('#messageList').textContent.includes('SESSION_B_ONLY')", 'select B before A done')
+                browser.js('window.releaseDone()')
+                browser.until('window.doneReleased === true', 'A done frame released')
+                browser.js('new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))')
                 assert browser.js("document.querySelector('#messageList').textContent.includes('SESSION_B_ONLY') && !document.querySelector('#messageList').textContent.includes('OLD_SESSION_RACE_MARKER')")
                 print('PASS completion cannot overwrite another session')
                 three_srcdoc = browser.until("(()=>{const f=document.querySelector('iframe.inline-iframe-embed[title=\"Three 探针\"]');return f?f.srcdoc:null})()", 'three probe frame mounted')
@@ -1154,7 +1230,7 @@ const probeChat = (tries = 0) => {
                         }]]]}
                     }
                 }
-                fixture_dir = root / 'fixture-cards'
+                fixture_dir = root / 'data' / 'cards'
                 fixture_dir.mkdir(exist_ok=True)
                 (fixture_dir / 'facade-probe.json').write_text(json.dumps(fixture_card, ensure_ascii=False), encoding='utf-8')
                 api('cards/scan', {'dir': str(fixture_dir)})

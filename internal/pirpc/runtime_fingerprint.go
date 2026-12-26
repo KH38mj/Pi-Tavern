@@ -8,13 +8,19 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 )
 
 // runtimeFingerprint captures the host-approved resource manifest, MCP config,
-// provider/model config and the files they reference. A running Pi process is
-// tied to the fingerprint it was launched with; any change forces a restart
-// before the next status/command/turn so revocation takes effect immediately.
+// provider/model config and the files they reference.
 func runtimeFingerprint(agentDir string, src PiSource, extPath string) string {
+	return runtimeFingerprintForScope(agentDir, src, extPath, ResourceScope{}, time.Now())
+}
+
+// runtimeFingerprintForScope includes the active card ID, card version, and
+// resolved grant set so switching cards, updating a card version, or expiring a
+// grant forces a clean Pi RPC process restart before the next turn starts.
+func runtimeFingerprintForScope(agentDir string, src PiSource, extPath string, scope ResourceScope, now time.Time) string {
 	h := sha256.New()
 	write := func(tag, value string) {
 		h.Write([]byte(tag))
@@ -27,6 +33,8 @@ func runtimeFingerprint(agentDir string, src PiSource, extPath string) string {
 	write("source.args", strings.Join(src.BaseArgs, "\x00"))
 	write("source.agentDir", agentDir)
 	write("bridge.ext", extPath)
+	write("scope.cardId", strings.TrimSpace(scope.CardID))
+	write("scope.cardVersion", strings.TrimSpace(scope.CardVersion))
 	if strings.TrimSpace(agentDir) == "" {
 		return hex.EncodeToString(h.Sum(nil))
 	}
@@ -40,7 +48,7 @@ func runtimeFingerprint(agentDir string, src PiSource, extPath string) string {
 			write("file-missing:"+name, "")
 		}
 	}
-	res, err := loadRuntimeResources(agentDir)
+	res, _, err := loadRuntimeResourcesForScope(agentDir, scope, now)
 	if err != nil {
 		write("resources.error", err.Error())
 		return hex.EncodeToString(h.Sum(nil))

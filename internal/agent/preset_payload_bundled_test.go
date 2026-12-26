@@ -351,7 +351,7 @@ func TestBundledPiPresetPayloadSamplingAndToolProxy(t *testing.T) {
 	if _, err := st.SaveSettings(ctx, settings); err != nil {
 		t.Fatalf("SaveSettings direct: %v", err)
 	}
-	eng := NewEngine(st)
+	eng := newLoopbackTestEngine(st)
 	stateJSON := `{"images":[{"mimeType":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC","name":"clue.png"}]}`
 	makeSession := func(id string) *store.Session {
 		s, err := st.CreateSession(ctx, id, summaries[0].ID, "预设载荷对照", "你好", `{}`)
