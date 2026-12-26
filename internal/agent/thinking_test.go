@@ -29,7 +29,7 @@ func TestThinkingEffortAtOpenAIEndpoints(t *testing.T) {
 				}
 				w.Write([]byte("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
 			}))
-			eng := NewEngine(nil)
+			eng := newLoopbackTestEngine(nil)
 			call := eng.streamOpenAIOnce
 			if responses {
 				call = eng.streamOpenAIResponsesOnce

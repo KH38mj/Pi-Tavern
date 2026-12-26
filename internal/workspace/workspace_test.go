@@ -292,3 +292,48 @@ func TestWorkspaceSkillScopeConfinedReads(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkspaceReadAndSearchEnforceFileSizeCeilings(t *testing.T) {
+	dataDir, wsDir := setupTestCardWorkspace(t, "card_big")
+
+	// A valid UTF-8 text file above the host read ceiling must fail closed
+	// instead of loading the whole file into memory and paging from it.
+	hugePath := filepath.Join(wsDir, "huge.md")
+	if err := os.WriteFile(hugePath, []byte(strings.Repeat("A", int(MaxReadFileBytes)+1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := Context{DataDir: dataDir, CardID: "card_big"}
+	if _, err := Read(ctx, ReadRequest{Path: "huge.md"}); err == nil {
+		t.Fatal("expected Read to reject file above MaxReadFileBytes")
+	} else if !strings.Contains(err.Error(), "size limit") || strings.Contains(err.Error(), dataDir) {
+		t.Fatalf("unexpected size error: %v", err)
+	}
+
+	// Skill scope uses the same host ceiling even for an approved single file.
+	skillDir := t.TempDir()
+	skillFile := filepath.Join(skillDir, "SKILL.md")
+	if err := os.WriteFile(skillFile, []byte(strings.Repeat("B", int(MaxReadFileBytes)+1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	skillCtx := Context{ApprovedSkills: []SkillRoot{{Name: "big", ID: "skill:big", SkillFile: skillFile}}}
+	if _, err := Read(skillCtx, ReadRequest{Scope: ScopeSkill, Path: "big/SKILL.md"}); err == nil {
+		t.Fatal("expected skill Read to reject file above MaxReadFileBytes")
+	}
+
+	// Single-file skills keep read and search working through the confined path.
+	smallDir := t.TempDir()
+	smallFile := filepath.Join(smallDir, "SKILL.md")
+	if err := os.WriteFile(smallFile, []byte("---\nname: small\n---\nNeedle in single skill\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	smallCtx := Context{ApprovedSkills: []SkillRoot{{Name: "small", ID: "skill:small", SkillFile: smallFile}}}
+	readRes, err := Read(smallCtx, ReadRequest{Scope: ScopeSkill, Path: "small/SKILL.md"})
+	if err != nil || !strings.Contains(readRes.Content, "Needle in single skill") {
+		t.Fatalf("single-file skill read failed: res=%+v err=%v", readRes, err)
+	}
+	searchRes, err := Search(smallCtx, SearchRequest{Scope: ScopeSkill, Query: "needle"})
+	if err != nil || len(searchRes.Matches) != 1 || searchRes.Matches[0].Path != "small/SKILL.md" {
+		t.Fatalf("single-file skill search failed: res=%+v err=%v", searchRes, err)
+	}
+}

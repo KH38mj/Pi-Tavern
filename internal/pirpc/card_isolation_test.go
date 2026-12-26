@@ -2,6 +2,7 @@ package pirpc
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -261,4 +262,34 @@ func TestBridgeSkillReadAndWorkspaceRoutesEnforceApprovalAndConfinement(t *testi
 	if _, isErr = post("/tool/workspace_list", map[string]any{"scope": "workspace"}); !isErr {
 		t.Fatal("revoked grant must block /tool/workspace_list")
 	}
+}
+
+func TestStrictViewRejectsCardScopedGrantExtension(t *testing.T) {
+	rt := writeSyntheticRuntime(t)
+	t.Setenv(EnvPiRuntimeDir, rt.root)
+	t.Setenv(EnvPiBin, "")
+	dataDir := t.TempDir()
+	agentDir := filepath.Join(dataDir, "pi")
+	if err := os.MkdirAll(agentDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agentDir, "ext.ts"), []byte("export default function () {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `{"grants":[{"id":"g-card-x","card_id":"card_x","extensions":["ext.ts"]}]}`
+	if err := os.WriteFile(filepath.Join(agentDir, runtimeResourcesFile), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cli, err := NewClient(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	_, runErr := cli.RunTurn(context.Background(), TurnRequest{
+		StrictView: true, ViewID: "view-1", CardID: "card_x", UserMessage: "hi",
+	})
+	if runErr == nil || !strings.Contains(runErr.Error(), "严格视角") {
+		t.Fatalf("card-scoped extension grant must fail strict view, got %v", runErr)
+	}
+	assertNoPiProcess(t, cli)
 }

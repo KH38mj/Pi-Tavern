@@ -69,7 +69,8 @@ type trigger struct {
 }
 
 type replayState struct {
-	notes noteLog
+	profile RuleProfile
+	notes   noteLog
 	Projection
 	scheduled map[string]Event
 	lastItem  map[string]Event
@@ -83,6 +84,11 @@ func validKey(k string) bool {
 // Plan returns exactly one append, never a replacement state. The caller must
 // check its durable receipt before Plan and compare-and-swap the head on commit.
 func Plan(session, head string, events []Event, c Command, id string, recordedAt int64) (Event, error) {
+	return PlanWithProfile(session, head, events, c, id, recordedAt, DefaultRuleProfile())
+}
+
+// PlanWithProfile is like Plan but evaluates commands against a validated host RuleProfile.
+func PlanWithProfile(session, head string, events []Event, c Command, id string, recordedAt int64, profile RuleProfile) (Event, error) {
 	for i := range events {
 		if events[i].ID == id {
 			return Event{}, ErrDuplicateEventID
@@ -91,7 +97,7 @@ func Plan(session, head string, events []Event, c Command, id string, recordedAt
 			return Event{}, ErrDuplicateOperation
 		}
 	}
-	s, err := restore(session, head, events)
+	s, err := restoreWithProfile(session, head, events, profile)
 	if err != nil {
 		return Event{}, err
 	}
@@ -99,16 +105,45 @@ func Plan(session, head string, events []Event, c Command, id string, recordedAt
 }
 
 func Replay(session, head string, events []Event) (Projection, error) {
-	s, err := restore(session, head, events)
+	return ReplayWithProfile(session, head, events, DefaultRuleProfile())
+}
+
+// ReplayWithProfile deterministically replays events against a validated host RuleProfile.
+func ReplayWithProfile(session, head string, events []Event, profile RuleProfile) (Projection, error) {
+	s, err := restoreWithProfile(session, head, events, profile)
 	if err != nil {
 		return Projection{}, err
 	}
 	return s.Projection, nil
 }
 
+func normalizeRuleProfile(p RuleProfile) RuleProfile {
+	def := DefaultRuleProfile()
+	if p.DeliveryDelay <= 0 || p.DeliveryDelay > MaxAdvanceMinutes {
+		p.DeliveryDelay = def.DeliveryDelay
+	}
+	if p.MaxAdvanceMinutes <= 0 || p.MaxAdvanceMinutes > MaxAdvanceMinutes {
+		p.MaxAdvanceMinutes = def.MaxAdvanceMinutes
+	}
+	if p.MaxSettlements <= 0 || p.MaxSettlements > MaxSettlements {
+		p.MaxSettlements = def.MaxSettlements
+	}
+	if p.MaxTaskDelay <= 0 || p.MaxTaskDelay > MaxAdvanceMinutes {
+		p.MaxTaskDelay = def.MaxTaskDelay
+	}
+	if p.MaxItemDelta <= 0 || p.MaxItemDelta > DefaultMaxItemDelta {
+		p.MaxItemDelta = def.MaxItemDelta
+	}
+	return p
+}
+
 // Recompute all derived fields rather than trusting persisted timestamps,
 // compensation links or claimed settlements. Sibling branches are never applied.
 func restore(session, head string, events []Event) (*replayState, error) {
+	return restoreWithProfile(session, head, events, DefaultRuleProfile())
+}
+
+func restoreWithProfile(session, head string, events []Event, profile RuleProfile) (*replayState, error) {
 	if session == "" {
 		return nil, ErrInvalidCommand
 	}
@@ -125,7 +160,13 @@ func restore(session, head string, events []Event) (*replayState, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &replayState{Projection: Projection{Jobs: map[string]Job{}, Items: map[string]int64{}}, scheduled: map[string]Event{}, lastItem: map[string]Event{}, fired: map[trigger]bool{}}
+	s := &replayState{
+		profile:    normalizeRuleProfile(profile),
+		Projection: Projection{Jobs: map[string]Job{}, Items: map[string]int64{}},
+		scheduled:  map[string]Event{},
+		lastItem:   map[string]Event{},
+		fired:      map[trigger]bool{},
+	}
 	for _, i := range chain {
 		e := events[i]
 		if e.Version != RuleVersion {
@@ -171,7 +212,7 @@ func (s *replayState) apply(session, head string, c Command, id string, at int64
 		for _, job := range s.Jobs {
 			jobs = append(jobs, job)
 		}
-		next, due, err := DueBetween(s.Minute, c.Amount, jobs)
+		next, due, err := DueBetweenWithLimits(s.Minute, c.Amount, jobs, s.profile.MaxAdvanceMinutes, s.profile.MaxSettlements)
 		if err != nil {
 			return Event{}, err
 		}
@@ -197,7 +238,9 @@ func (s *replayState) apply(session, head string, c Command, id string, at int64
 			if delay != 0 {
 				return Event{}, ErrInvalidCommand
 			}
-			delay = deliveryDelay
+			delay = s.profile.DeliveryDelay
+		} else if delay > s.profile.MaxTaskDelay {
+			return Event{}, ErrInvalidCommand
 		}
 		if delay <= 0 || delay > math.MaxInt64-s.Minute {
 			return Event{}, ErrInvalidCommand

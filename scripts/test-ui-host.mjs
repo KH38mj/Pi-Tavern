@@ -180,7 +180,7 @@ class FakeDocument {
 function makeApp({ extraStyles = [] } = {}) {
   const document = new FakeDocument();
   const shell = document.ensure('appShell');
-  const dialogIds = new Set(['skyLobby', 'inkMenu']);
+  const dialogIds = new Set(['skyLobby', 'inkMenu', 'cardLibraryModal', 'settingsModal']);
   const inputIds = new Set(['composerInput']);
   const ids = [
     'appearancePanel', 'btnAppearance', 'composerInput', 'appearanceLabel', 'btnThemeToggle',
@@ -194,8 +194,7 @@ function makeApp({ extraStyles = [] } = {}) {
     'scriptHostFrame', 'startupStatus'
   ];
   for (const id of ids) {
-    const element = document.ensure(id, dialogIds.has(id) ? 'dialog' : inputIds.has(id) ? 'input' : 'div');
-    if (id === 'cardLibraryModal' || id === 'settingsModal') element.hidden = true;
+    document.ensure(id, dialogIds.has(id) ? 'dialog' : inputIds.has(id) ? 'input' : 'div');
   }
   const panel = document.ensure('appearancePanel');
   for (const style of ['dark', 'light', 'cassette', 'crimson', 'sky', ...extraStyles]) {

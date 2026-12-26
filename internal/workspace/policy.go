@@ -2,7 +2,6 @@ package workspace
 
 import (
 	"encoding/json"
-	"os"
 	"path"
 	"path/filepath"
 	"strings"
@@ -16,6 +15,7 @@ const (
 	MaxSearchMatchesCeiling = 50
 	MaxSearchBytesCeiling   = 16384
 	MaxSearchFileBytes      = 256 * 1024
+	MaxReadFileBytes        = 4 * 1024 * 1024
 	MaxCharxEntryBytes      = 4 * 1024 * 1024
 )
 
@@ -105,8 +105,8 @@ func LoadPolicy(workspaceRoot string) Policy {
 	if err != nil {
 		return pol
 	}
-	raw, err := os.ReadFile(hooksPath)
-	if err != nil || len(raw) > 256*1024 {
+	raw, err := readBoundedFile(hooksPath, 256*1024)
+	if err != nil {
 		return pol
 	}
 	var hf hooksFile

@@ -6,6 +6,7 @@ package workspace
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -47,6 +48,19 @@ func ResolveConfinedPath(root, rel string, allowDir bool) (string, error) {
 		return "", errors.New("path escapes the approved root")
 	}
 
+	// A link into a denied subtree can bypass policy even when its target
+	// remains inside the approved root. Check each lexical component.
+	current := absRoot
+	for _, name := range strings.Split(cleanRel, string(filepath.Separator)) {
+		current = filepath.Join(current, name)
+		entry, err := os.Lstat(current)
+		if errors.Is(err, os.ErrNotExist) {
+			return "", os.ErrNotExist
+		}
+		if err != nil || redirectedEntry(entry) {
+			return "", errors.New("path component is inaccessible or redirected")
+		}
+	}
 	info, err := os.Stat(absTarget)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -73,6 +87,31 @@ func ResolveConfinedPath(root, rel string, allowDir bool) (string, error) {
 		return "", errors.New("path resolves outside the approved root")
 	}
 	return absTarget, nil
+}
+
+// readBoundedFile reads a regular file up to limit bytes without trusting
+// caller-supplied sizes or following an oversized target into memory.
+func readBoundedFile(path string, limit int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, errors.New("file could not be read")
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, errors.New("target path must be a regular file")
+	}
+	if info.Size() > limit {
+		return nil, errors.New("file exceeds size limit")
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, errors.New("file could not be read")
+	}
+	if int64(len(raw)) > limit {
+		return nil, errors.New("file exceeds size limit")
+	}
+	return raw, nil
 }
 
 // ValidateVirtualPath validates and normalizes a slash-separated virtual path

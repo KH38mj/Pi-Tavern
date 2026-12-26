@@ -29,7 +29,8 @@ type WorldChange struct {
 }
 
 type WorldView struct {
-	Recent []WorldChange
+	Recent  []WorldChange
+	Profile world.RuleProfile `json:"-"`
 	WorldAnchor
 	world.Projection
 }
@@ -85,6 +86,7 @@ func NewWorldOperation(sid string) string { return worldDigest(sid) + ":" + worl
 type worldLedger struct {
 	sid             string
 	revision, epoch int64
+	profile         world.RuleProfile
 	path            []world.Selection
 	events          []world.Event
 }
@@ -112,7 +114,11 @@ func (l *worldLedger) addTurn(id int64, raw string, pages []MessagePage) error {
 	return nil
 }
 func readWorldLedger(ctx context.Context, tx *sql.Tx, sid string, through int64) (*worldLedger, error) {
-	l := &worldLedger{sid: sid}
+	spec, err := loadSessionWorldSpecTx(ctx, tx, sid)
+	if err != nil {
+		return nil, err
+	}
+	l := &worldLedger{sid: sid, profile: world.ProfileFromSpec(spec)}
 	if err := tx.QueryRowContext(ctx, `SELECT state_revision FROM sessions WHERE id=?`, sid).Scan(&l.revision); err != nil {
 		return nil, err
 	}
@@ -157,11 +163,15 @@ func readWorldLedger(ctx context.Context, tx *sql.Tx, sid string, through int64)
 	l.events, err = loadWorldEvents(ctx, tx, sid, through)
 	return l, err
 }
-func (e *ephemeralEntry) worldLedger(through int64) (*worldLedger, error) {
+func (e *ephemeralEntry) worldLedger(through int64, profile ...world.RuleProfile) (*worldLedger, error) {
 	if e == nil {
 		return nil, sql.ErrNoRows
 	}
-	l := &worldLedger{sid: e.session.ID, revision: e.revision}
+	prof := world.DefaultRuleProfile()
+	if len(profile) > 0 {
+		prof = profile[0]
+	}
+	l := &worldLedger{sid: e.session.ID, revision: e.revision, profile: prof}
 	for _, t := range e.turns {
 		if t.Role == "system" || through > 0 && t.ID > through {
 			continue
@@ -194,7 +204,7 @@ func (l *worldLedger) view() (WorldView, error) {
 	if err != nil {
 		return WorldView{}, err
 	}
-	p, err := world.Replay(l.sid, a.Head, l.events)
+	p, err := world.ReplayWithProfile(l.sid, a.Head, l.events, l.profile)
 	if err != nil {
 		return WorldView{}, err
 	}
@@ -216,7 +226,7 @@ func (l *worldLedger) view() (WorldView, error) {
 		}
 		id = e.Parent
 	}
-	return WorldView{WorldAnchor: a, Projection: p, Recent: recent}, nil
+	return WorldView{WorldAnchor: a, Projection: p, Recent: recent, Profile: l.profile}, nil
 }
 
 // snapshotWorld detaches the selected immutable events and candidate IDs
@@ -228,7 +238,11 @@ func (s *Store) snapshotWorld(ctx context.Context, sid string) (*worldLedger, er
 	if IsEphemeralSession(sid) {
 		s.ephMu.RLock()
 		defer s.ephMu.RUnlock()
-		return s.ephSessions[sid].worldLedger(0)
+		e := s.ephSessions[sid]
+		if e == nil {
+			return nil, sql.ErrNoRows
+		}
+		return e.worldLedger(0, world.ProfileFromSpec(e.worldSpec))
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -291,7 +305,7 @@ func (l *worldLedger) prepare(w WorldWrite, prior worldReceiptRecord) (world.Eve
 		if e.ID != prior.EventID || e.Command != c || e.Parent != b.Head {
 			return empty, zero, ErrWorldJournalCorrupt
 		}
-		if _, err = world.Replay(l.sid, a.Head, l.events); err != nil {
+		if _, err = world.ReplayWithProfile(l.sid, a.Head, l.events, l.profile); err != nil {
 			return empty, zero, err
 		}
 		return empty, prior, nil
@@ -299,7 +313,7 @@ func (l *worldLedger) prepare(w WorldWrite, prior worldReceiptRecord) (world.Eve
 	if a != b {
 		return empty, zero, ErrTurnConflict
 	}
-	e, err := world.Plan(l.sid, a.Head, l.events, c, worldID(), time.Now().UnixMilli())
+	e, err := world.PlanWithProfile(l.sid, a.Head, l.events, c, worldID(), time.Now().UnixMilli(), l.profile)
 	if err != nil {
 		return empty, zero, err
 	}
@@ -348,7 +362,10 @@ func (s *Store) applyWorld(ctx context.Context, w WorldWrite, out *WorldView) (W
 		s.ephMu.Lock()
 		defer s.ephMu.Unlock()
 		e := s.ephSessions[sid]
-		l, err := e.worldLedger(0)
+		if e == nil {
+			return zero, sql.ErrNoRows
+		}
+		l, err := e.worldLedger(0, world.ProfileFromSpec(e.worldSpec))
 		if err != nil {
 			return zero, err
 		}

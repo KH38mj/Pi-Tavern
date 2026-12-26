@@ -91,7 +91,7 @@ func TestChatStreamPiRecoveryResetsFailedFragmentAndCommitsOnlySuccess(t *testin
 		t.Fatal(err)
 	}
 	fake := &truncatedRecoveryFakeRuntime{}
-	srv := httptest.NewServer(NewHandlerWithOptions(st, Options{PiRuntime: fake}))
+	srv := httptest.NewServer(NewHandlerWithOptions(st, Options{PiRuntime: fake, AllowLoopbackUpstream: true}))
 	defer srv.Close()
 
 	body, _ := json.Marshal(map[string]any{"sessionId": sess.ID, "content": "测试截断补救", "model": "qa/qa-model"})
