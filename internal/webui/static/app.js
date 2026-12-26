@@ -5285,6 +5285,12 @@ import {
               if ($('cacheStatusBadge').textContent.startsWith('思考')) $('cacheStatusBadge').textContent = '已完成';
             } else if (ev.type === 'error') {
               terminalError = true;
+              if (ev.code) {
+                throw new ApiError(ev.error || '生成中断', {
+                  status: ev.code === 'retry_turn_stale' ? 409 : 0,
+                  code: ev.code
+                });
+              }
               throw new Error(ev.error || '生成中断');
             }
           }

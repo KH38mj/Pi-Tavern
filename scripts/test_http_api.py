@@ -220,9 +220,11 @@ class HttpApiCheckerTests(unittest.TestCase):
         self.assertFalse(reuse_ver["required"])
         self.assertEqual(reuse_ver["type"], "string")
         errors = {(e["status"], e["error"]) for e in route["errors"]}
+        self.assertIn((400, "reuseTurnVersion is required when reuseTurnId is set"), errors)
         self.assertIn((409, "retry_turn_stale"), errors)
         self.assertIn("reuseTurnId", self.doc)
         self.assertIn("reuseTurnVersion", self.doc)
+        self.assertIn("reuseTurnVersion is required when reuseTurnId is set", self.doc)
         self.assertIn("retry_turn_stale", self.doc)
 
     def test_cards_detail_script_source_version_is_not_authorization(self):

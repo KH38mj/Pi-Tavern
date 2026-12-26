@@ -60,9 +60,7 @@ func (s *sseStream) done() {
 }
 
 func turnReuseVersion(t store.Turn) string {
-	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "%d\x00%s\x00%s\x00%s\x00%d", t.ID, t.Role, t.Content, t.StateJSON, t.CreatedAt)
-	return hex.EncodeToString(h.Sum(nil))
+	return agent.TurnReuseVersion(t)
 }
 
 func (s *sseStream) writeFrame(frame string) {
@@ -1168,6 +1166,10 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid reuseTurnId"})
 			return
 		}
+		if req.ReuseTurnID > 0 && strings.TrimSpace(req.ReuseTurnVersion) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "reuseTurnVersion is required when reuseTurnId is set"})
+			return
+		}
 		if req.ReuseTurnID > 0 && (req.Regenerate || strings.TrimSpace(req.Content) != "" || len(req.Images) > 0) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "reuseTurnId cannot be combined with regenerate, content, or images"})
 			return
@@ -1199,27 +1201,24 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 
 		var userTurn *store.Turn
 		if req.ReuseTurnID > 0 {
+			reuseTarget := agent.TurnReuseTarget{
+				SessionID: req.SessionID,
+				TurnID:    req.ReuseTurnID,
+				Version:   strings.TrimSpace(req.ReuseTurnVersion),
+			}
 			turns, err := st.ListTurns(r.Context(), req.SessionID)
 			if err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 				return
 			}
-			if len(turns) == 0 {
+			if err := agent.ValidateTurnReuseSnapshot(req.SessionID, turns, reuseTarget); err != nil {
 				writeJSON(w, http.StatusConflict, map[string]any{
-					"error": "待重试的用户消息已变更或不再是最新楼层，请重新发送",
+					"error": err.Error(),
 					"code":  "retry_turn_stale",
 				})
 				return
 			}
-			tail := turns[len(turns)-1]
-			wantVersion := strings.TrimSpace(req.ReuseTurnVersion)
-			if tail.ID != req.ReuseTurnID || tail.Role != "user" || (wantVersion != "" && turnReuseVersion(tail) != wantVersion) {
-				writeJSON(w, http.StatusConflict, map[string]any{
-					"error": "待重试的用户消息已变更或不再是最新楼层，请重新发送",
-					"code":  "retry_turn_stale",
-				})
-				return
-			}
+			turnCtx = agent.WithTurnReuse(turnCtx, reuseTarget)
 		} else if !req.Regenerate && (strings.TrimSpace(req.Content) != "" || len(parsedImgs) > 0) {
 			stateStr := ""
 			if len(parsedImgs) > 0 {
@@ -1254,7 +1253,11 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			stream.send(ev)
 		})
 		if err != nil {
-			stream.send(agent.StreamEvent{Type: "error", Error: err.Error()})
+			ev := agent.StreamEvent{Type: "error", Error: err.Error()}
+			if errors.Is(err, agent.ErrReuseTurnStale) {
+				ev.Code = "retry_turn_stale"
+			}
+			stream.send(ev)
 		}
 		stream.done()
 	})
