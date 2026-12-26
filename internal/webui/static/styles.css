@@ -4148,6 +4148,10 @@ dialog.settings-dialog {
   line-height: 1.45;
 }
 
+.composer-context-note.is-warn {
+  color: var(--accent);
+}
+
 .composer-present-group {
   display: flex;
   flex-direction: column;
@@ -4159,10 +4163,38 @@ dialog.settings-dialog {
   opacity: 0.55;
 }
 
+.composer-present-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 .composer-present-label {
   font-size: 0.75rem;
   color: var(--secondary);
   font-weight: 600;
+}
+
+.composer-present-clear {
+  padding: 2px 8px;
+  border: 1px solid var(--hairline);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--secondary);
+  font-size: 0.7rem;
+  line-height: 1.3;
+  cursor: pointer;
+}
+
+.composer-present-clear:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.composer-present-clear:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .composer-present-chips {

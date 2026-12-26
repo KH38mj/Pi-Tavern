@@ -1,5 +1,6 @@
 import { setupWorld } from './world-panel.js';
 import { setupWorldKnowledgePanel } from './world-knowledge-panel.js';
+import { createStrictViewController } from './strict-view.js';
 import { activityReport } from './activity-report.js';
 import { setupCatchup } from './catchup-panel.js';
 import { setupMessageAccess } from './message-access.js';
@@ -327,6 +328,7 @@ import {
       await api(`sessions${query(s.id)}`, undefined, 'DELETE');
       sessions = sessions.filter(item => item.id !== s.id);
       greetingIndices.delete(s.id);
+      strictView.deleteSession(s.id);
       if (active?.id === s.id) {
         clear();
         if (sessions.length) await select(recent()[0].id);
@@ -1473,19 +1475,41 @@ import {
     let scriptSourceVersion = '';
     const archiveChannel = window.__ptClaimCatchup?.();
     const operatorAvailable = typeof archiveChannel?.stream === 'function';
-    const strictViewState = { enabled: false, present: [] };
-    function collectStrictPresent() {
-      const picked = new Set();
-      for (const cb of document.querySelectorAll('#strictPresentPresets input[name="strictPresent"]:checked')) {
-        const val = String(cb.value || '').trim();
-        if (val) picked.add(val);
+    const strictView = createStrictViewController({ operatorAvailable });
+    function collectStrictPresent(expectedSessionId = active?.id) {
+      return strictView.collectPresent(expectedSessionId);
+    }
+    function syncStrictPresentDOM(st) {
+      const presetsEl = $('strictPresentPresets');
+      const customInput = $('strictPresentCustomInput');
+      const clearBtn = $('btnStrictPresentClear');
+      const interactive = Boolean(st?.operatorAvailable && st?.bound && st?.enabled);
+      if (presetsEl) {
+        const list = Array.isArray(st?.publicParticipants) ? st.publicParticipants : [];
+        const selected = new Set(Array.isArray(st?.selectedPublic) ? st.selectedPublic : []);
+        presetsEl.replaceChildren();
+        presetsEl.hidden = list.length === 0;
+        for (const name of list) {
+          const label = node('label', 'composer-present-chip');
+          const cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.name = 'strictPresent';
+          cb.value = name;
+          cb.checked = interactive && selected.has(name);
+          cb.disabled = !interactive;
+          const span = node('span', '', name);
+          label.append(cb, span);
+          presetsEl.append(label);
+        }
       }
-      const customRaw = String($('strictPresentCustomInput')?.value || '');
-      for (const part of customRaw.split(/[,，\s]+/)) {
-        const val = part.trim();
-        if (val) picked.add(val);
+      if (customInput) {
+        const nextVal = st?.bound && st?.operatorAvailable ? (st.customRaw || '') : '';
+        if (customInput.value !== nextVal) customInput.value = nextVal;
+        customInput.disabled = !interactive;
       }
-      return [...picked];
+      if (clearBtn) {
+        clearBtn.disabled = !interactive || !(st?.present?.length > 0 || st?.customRaw);
+      }
     }
     function formatWindowShort(win) {
       if (!Number.isInteger(win) || win <= 0) return '未知';
@@ -1501,22 +1525,19 @@ import {
       const strictToggle = $('strictViewToggle');
       const strictHint = $('strictViewHint');
       const presentGroup = $('strictPresentGroup');
-      const customInput = $('strictPresentCustomInput');
       const isOn = settings?.magicContextEnabled !== false;
       const contextWindow = Number.isInteger(settings?.contextWindow) && settings.contextWindow >= 1024 && settings.contextWindow <= CONTEXT_WINDOW_MAX
         ? settings.contextWindow
         : 0;
       const windowUnknown = contextWindow === 0;
-      if (!operatorAvailable) {
-        strictViewState.enabled = false;
-        strictViewState.present = [];
-      } else {
-        strictViewState.present = collectStrictPresent();
-      }
-      const strictActive = operatorAvailable && strictViewState.enabled;
+      const st = strictView.getState(active?.id || '');
+      const hasBoundSession = Boolean(st?.bound && active?.id && st.sessionId === active.id);
+      const strictActive = Boolean(operatorAvailable && hasBoundSession && st.enabled);
+      const presentCount = strictActive ? st.present.length : 0;
+      const unconfirmedStrict = strictActive && !st.confirmed;
       const winLabel = windowUnknown ? '窗口未知' : `窗口 ${formatWindowShort(contextWindow)}`;
       const strictLabel = strictActive
-        ? `严格视角: 开${strictViewState.present.length ? ` (${strictViewState.present.length})` : ''}`
+        ? (presentCount ? `严格视角: 开 (${presentCount})` : '严格视角: 仅公开')
         : '严格视角: 关';
       if (label) {
         label.textContent = `${isOn ? 'Magic Context' : 'Magic Context: 关'} · ${winLabel}${operatorAvailable ? ` · ${strictLabel}` : ''}`;
@@ -1536,21 +1557,27 @@ import {
         windowStateEl.classList.toggle('is-warn', windowUnknown);
       }
       if (strictToggle) {
-        strictToggle.disabled = !operatorAvailable;
+        strictToggle.disabled = !operatorAvailable || !hasBoundSession;
         strictToggle.checked = strictActive;
       }
       if (strictHint) {
-        strictHint.textContent = operatorAvailable
-          ? '仅检索在场参与者可见的世界事实与记忆。'
-          : '桌面端专属：浏览器（--web）模式不支持严格视角，请在桌面应用中使用。';
+        if (!operatorAvailable) {
+          strictHint.textContent = '桌面端专属：浏览器（--web）模式不支持严格视角，请在桌面应用中使用。';
+        } else if (!hasBoundSession) {
+          strictHint.textContent = '请先打开一个会话再配置严格视角。';
+        } else if (unconfirmedStrict) {
+          strictHint.textContent = '当前会话视角未确认，默认仅检索公开信息（present: []）；如需特定参与者可见内容，请在本会话手动输入。';
+        } else if (strictActive && presentCount === 0) {
+          strictHint.textContent = '当前会话仅检索公开信息（present: []）；不会暴露任何私密世界事实。';
+        } else {
+          strictHint.textContent = '仅检索当前会话已选在场参与者可见的世界事实与记忆；切换或分支会话后不会沿用别局选择。';
+        }
+        strictHint.classList.toggle('is-warn', unconfirmedStrict);
       }
       if (presentGroup) {
-        presentGroup.classList.toggle('is-disabled', !operatorAvailable || !strictActive);
-        for (const cb of presentGroup.querySelectorAll('input[type="checkbox"]')) {
-          cb.disabled = !operatorAvailable || !strictActive;
-        }
+        presentGroup.classList.toggle('is-disabled', !strictActive);
       }
-      if (customInput) customInput.disabled = !operatorAvailable || !strictActive;
+      syncStrictPresentDOM(st);
     }
     const worldRoot = $('worldPanel');
     const worldPanel = setupWorld({root:worldRoot, request:archiveChannel?.world,
@@ -2307,6 +2334,8 @@ import {
       panelDirty.memory = panelDirty.usage = panelDirty.diff = false;
       worldPanel.reset();
       worldKnowledgePanel.reset();
+      strictView.unbind();
+      renderComposerContextStatus();
       worldbookEntries = [];
       loreOverrides = {};
       expandedLoreKeys.clear();
@@ -3122,6 +3151,10 @@ import {
       if (token !== generation) return;
       worldPanel.reset();
       worldKnowledgePanel.reset();
+      if (id !== active?.id) {
+        strictView.unbind();
+        renderComposerContextStatus();
+      }
       if (!opts.keepScriptHost || id !== active?.id) messageAccess.drop();
       cancelSendForNavigation();
       const knownCardId = loaded?.session?.cardId || sessions.find(s => s.id === id)?.cardId || (active?.id === id ? active.cardId : '');
@@ -3154,6 +3187,8 @@ import {
       loadedCardDetail = { cardId: data.session.cardId, result };
       cancelSendForNavigation();
       active = data.session;
+      strictView.bindSession(active.id);
+      renderComposerContextStatus();
       upsert(active);
       const nextSource = result.scriptSourceVersion || '';
       const sourceChanged = nextSource !== scriptSourceVersion;
@@ -3300,8 +3335,11 @@ import {
     }
     async function resetActiveEphemeral() {
       if (!active?.ephemeral) return;
-      const data = await api('sessions/reset', { sessionId: active.id, greetingIndex: greeting });
+      const oldId = active.id;
+      const data = await api('sessions/reset', { sessionId: oldId, greetingIndex: greeting });
       if (!data?.session) return;
+      strictView.resetSession(oldId);
+      strictView.resetSession(data.session.id);
       await select(data.session.id, data, greeting);
       showToast('已清空当前临时对话');
     }
@@ -4024,6 +4062,10 @@ import {
       };
 
       try {
+        const turnView = strictView.resolveTurnView(id);
+        if (!turnView.ok || !current()) {
+          throw new Error('当前会话视角已变更，本次未发送，请核对后再试');
+        }
         const body = {
             sessionId: id,
             content: (regenerate || triggerExisting) ? '' : text,
@@ -4032,10 +4074,10 @@ import {
             regenerate,
             images: attachedImages.map(im => ({ dataUrl: im.dataUrl, mimeType: im.mimeType, name: im.name }))
         };
-        const useStrictView = operatorAvailable && strictViewState.enabled;
+        const useStrictView = operatorAvailable && turnView.strictView;
         if (useStrictView) {
           body.strictView = true;
-          body.present = collectStrictPresent();
+          body.present = [...turnView.present];
         }
         const scope = trustedSubmit && fromComposer && model === settings?.defaultModel && catchup.scope();
         const useOperatorStream = operatorAvailable && (scope || useStrictView);
@@ -4950,19 +4992,34 @@ import {
     on('mobileDrawerScrim', 'click', () => closeAllMobileOverlays());
 
     on('strictViewToggle', 'change', e => {
-      if (!operatorAvailable) {
+      if (!operatorAvailable || !active?.id || strictView.getBoundSessionId() !== active.id) {
         e.target.checked = false;
-        strictViewState.enabled = false;
         renderComposerContextStatus();
         return;
       }
-      strictViewState.enabled = !!e.target.checked;
+      strictView.setEnabled(!!e.target.checked, active.id);
       renderComposerContextStatus();
     });
-    for (const cb of document.querySelectorAll('#strictPresentPresets input[name="strictPresent"]')) {
-      cb.addEventListener('change', () => renderComposerContextStatus());
-    }
-    on('strictPresentCustomInput', 'input', () => renderComposerContextStatus());
+    on('strictPresentPresets', 'change', e => {
+      const target = e.target;
+      if (!target || target.name !== 'strictPresent' || !active?.id) return;
+      strictView.togglePublicParticipant(target.value, !!target.checked, active.id);
+      renderComposerContextStatus();
+    });
+    on('strictPresentCustomInput', 'input', e => {
+      if (!operatorAvailable || !active?.id || strictView.getBoundSessionId() !== active.id) {
+        e.target.value = '';
+        renderComposerContextStatus();
+        return;
+      }
+      strictView.setCustomInput(e.target.value, active.id);
+      renderComposerContextStatus();
+    });
+    on('btnStrictPresentClear', 'click', () => {
+      if (!operatorAvailable || !active?.id || strictView.getBoundSessionId() !== active.id) return;
+      strictView.clearPresent(active.id);
+      renderComposerContextStatus();
+    });
     on('btnOpenMemoryFromComposer', 'click', () => {
       $('composerContextPopover')?.hidePopover?.();
       tab('memory');

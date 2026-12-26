@@ -578,17 +578,16 @@
             <input type="checkbox" id="strictViewToggle">
             <span>启用严格视角（Strict View）</span>
           </label>
-          <p id="strictViewHint" class="composer-context-note">仅检索在场参与者可见的世界事实与记忆。</p>
+          <p id="strictViewHint" class="composer-context-note">仅检索当前会话在场参与者可见的世界事实与记忆；未指定参与者时默认仅检索公开信息。</p>
           <div id="strictPresentGroup" class="composer-present-group" role="group" aria-label="在场参与者">
-            <span class="composer-present-label">在场参与者（present）</span>
-            <div id="strictPresentPresets" class="composer-present-chips">
-              <label class="composer-present-chip"><input type="checkbox" name="strictPresent" value="player"><span>玩家 (player)</span></label>
-              <label class="composer-present-chip"><input type="checkbox" name="strictPresent" value="clerk"><span>店员 (clerk)</span></label>
-              <label class="composer-present-chip"><input type="checkbox" name="strictPresent" value="messenger"><span>信使 (messenger)</span></label>
+            <div class="composer-present-head">
+              <span class="composer-present-label">在场参与者（present）</span>
+              <button type="button" id="btnStrictPresentClear" class="composer-present-clear">仅公开（清空）</button>
             </div>
+            <div id="strictPresentPresets" class="composer-present-chips" hidden></div>
             <div class="composer-present-custom">
-              <label class="sr-only" for="strictPresentCustomInput">自定义在场参与者（逗号分隔）</label>
-              <input id="strictPresentCustomInput" type="text" placeholder="其他参与者（逗号分隔，可选）" autocomplete="off">
+              <label class="sr-only" for="strictPresentCustomInput">输入在场参与者 ID（逗号分隔）</label>
+              <input id="strictPresentCustomInput" type="text" placeholder="手动输入在场参与者 ID（逗号分隔；留空=仅公开）" autocomplete="off">
             </div>
           </div>
         </div>
