@@ -4311,3 +4311,855 @@ dialog.settings-dialog {
   justify-content: flex-end;
   margin-top: 2px;
 }
+
+/* =========================================================================
+   Unified Error Surfaces, Inline Alerts & Ephemeral Stream Error Card
+   ========================================================================= */
+.toast-bar.is-error {
+  border-color: var(--removed);
+  background: var(--sheet-elevated);
+  color: var(--del-text);
+}
+
+.toast-bar.is-warn {
+  border-color: var(--badge-warn-fg);
+  background: var(--sheet-elevated);
+  color: var(--mod-text);
+}
+
+.inline-alert {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.75rem;
+  line-height: 1.45;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.inline-alert.is-error {
+  border-color: color-mix(in srgb, var(--removed) 55%, var(--hairline));
+  background: var(--del-fill);
+  color: var(--del-text);
+}
+
+.inline-alert.is-warn {
+  border-color: color-mix(in srgb, var(--badge-warn-fg) 55%, var(--hairline));
+  background: var(--mod-fill);
+  color: var(--mod-text);
+}
+
+.inline-alert-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.inline-alert-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.inline-alert-title {
+  font-size: 0.76rem;
+  font-weight: 700;
+}
+
+.inline-alert-msg,
+.inline-alert-note {
+  margin: 0;
+  font-size: 0.74rem;
+}
+
+.inline-alert-note {
+  color: var(--secondary);
+}
+
+.inline-alert-code {
+  display: inline-block;
+  align-self: flex-start;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  font-family: var(--mono);
+  font-size: 0.68rem;
+  color: var(--secondary);
+}
+
+.inline-alert-field {
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  font-weight: 600;
+}
+
+.inline-alert-dismiss {
+  flex: none;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-size: 0.95rem;
+  line-height: 1;
+}
+
+.inline-alert-dismiss:hover {
+  background: var(--hover);
+}
+
+.inline-alert-list {
+  margin: 2px 0 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.inline-alert-mono {
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  overflow-wrap: anywhere;
+}
+
+.panel-info-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  background: var(--surface);
+  font-size: 0.74rem;
+  color: var(--secondary);
+  min-width: 0;
+}
+
+.panel-info-title {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.owned-path-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.owned-path-chip {
+  padding: 2px 6px;
+  border: 1px solid var(--hairline);
+  border-radius: 5px;
+  background: var(--bg);
+  color: var(--mod-text);
+  font-family: var(--mono);
+  font-size: 0.68rem;
+  overflow-wrap: anywhere;
+}
+
+.stream-error-notice {
+  width: min(100%, var(--thread-width));
+  margin: 8px auto 12px;
+  padding-inline: 16px;
+}
+
+.msg-stream-error {
+  border: 1px solid color-mix(in srgb, var(--removed) 55%, var(--hairline));
+  border-radius: 12px;
+  background: var(--del-fill);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.msg-stream-error .msg-meta {
+  color: var(--del-text);
+  font-weight: 600;
+}
+
+.msg-stream-error-body {
+  font-size: 0.85rem;
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.app-shell .msg-stream-error .btn-stream-retry {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
+/* =========================================================================
+   Reusable Async Prompt Dialog (modal-dialog.js -> createPromptDialog)
+   ========================================================================= */
+dialog.prompt-dialog {
+  width: min(calc(100vw - 32px), 460px);
+}
+
+.prompt-surface {
+  gap: 12px;
+}
+
+.prompt-title {
+  margin: 0;
+  font-size: 0.95rem;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.app-shell .prompt-close-btn {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0 6px;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--secondary);
+  cursor: pointer;
+  font-size: 1rem;
+  line-height: 1;
+}
+
+.app-shell .prompt-close-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.prompt-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.prompt-message {
+  margin: 0;
+  font-size: 0.85rem;
+  color: var(--secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.prompt-option-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.app-shell .prompt-option-btn {
+  width: 100%;
+  justify-content: flex-start;
+  text-align: left;
+  padding: 8px 12px;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.85rem;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.app-shell .prompt-option-btn:hover {
+  background: var(--hover);
+  border-color: var(--accent);
+}
+
+.app-shell .prompt-option-btn.is-selected {
+  background: var(--active);
+  border-color: var(--accent);
+  font-weight: 600;
+}
+
+.prompt-input,
+.prompt-editor {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.85rem;
+}
+
+.prompt-editor {
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  resize: vertical;
+  min-height: 120px;
+}
+
+.prompt-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.prompt-shortcut-hint {
+  margin-inline-end: auto;
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+
+.app-shell .prompt-btn-cancel {
+  padding: 6px 12px;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+
+.app-shell .prompt-btn-confirm {
+  padding: 6px 14px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: 0.8rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.app-shell .prompt-btn-confirm:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.app-shell .prompt-btn-confirm.is-danger {
+  background: var(--removed);
+  color: #fff;
+}
+
+.app-shell .prompt-btn-confirm:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* =========================================================================
+   Card Compatibility, Workspace & Sidecar Inspector (#inspectorCompatWorkspace)
+   ========================================================================= */
+.compat-ws-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px;
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  background: var(--bg);
+  min-width: 0;
+}
+
+.compat-ws-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.compat-ws-title {
+  margin: 0;
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.compat-ws-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hairline);
+  min-width: 0;
+}
+
+.compat-ws-section:first-of-type {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.compat-ws-label {
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: var(--secondary);
+}
+
+.compat-ws-sub {
+  font-size: 0.7rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.compat-badge-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.compat-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--secondary);
+  font-size: 0.68rem;
+  font-weight: 500;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.compat-chip.is-warn {
+  border-color: color-mix(in srgb, var(--badge-warn-fg) 45%, var(--hairline));
+  background: var(--mod-fill);
+  color: var(--mod-text);
+}
+
+.compat-chip.is-ok {
+  border-color: color-mix(in srgb, var(--badge-live-fg) 40%, var(--hairline));
+  background: var(--add-fill);
+  color: var(--add-text);
+}
+
+.compat-warn-callout {
+  padding: 6px 8px;
+  border: 1px solid color-mix(in srgb, var(--badge-warn-fg) 45%, var(--hairline));
+  border-radius: 7px;
+  background: var(--mod-fill);
+  color: var(--mod-text);
+  font-size: 0.71rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.compat-warn-more {
+  color: var(--secondary);
+  font-size: 0.68rem;
+}
+
+.compat-details {
+  font-size: 0.72rem;
+  color: var(--secondary);
+  min-width: 0;
+}
+
+.compat-details > summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--text);
+  padding: 2px 0;
+  user-select: none;
+}
+
+.compat-details-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+  padding-left: 8px;
+  border-left: 2px solid var(--hairline);
+  min-width: 0;
+}
+
+.compat-detail-heading {
+  font-size: 0.68rem;
+  font-weight: 700;
+  color: var(--secondary);
+}
+
+.compat-detail-list {
+  margin: 0;
+  padding-left: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 0.7rem;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.compat-mono-item {
+  font-family: var(--mono);
+  font-size: 0.67rem;
+}
+
+.compat-script-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.compat-script-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 7px;
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  background: var(--surface);
+}
+
+.compat-script-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 0.72rem;
+  color: var(--text);
+}
+
+.compat-script-meta {
+  font-size: 0.67rem;
+  color: var(--muted);
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.compat-mode-seg {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 3px;
+  padding: 3px;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.app-shell .compat-mode-btn {
+  padding: 5px 4px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--secondary);
+  font-size: 0.71rem;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.app-shell .compat-mode-btn:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.app-shell .compat-mode-btn.is-active {
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 700;
+}
+
+.compat-file-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 160px;
+  overflow-y: auto;
+}
+
+.compat-file-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 3px 6px;
+  border-radius: 5px;
+  background: var(--surface);
+  font-size: 0.68rem;
+  min-width: 0;
+}
+
+.compat-file-path {
+  font-family: var(--mono);
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.compat-file-size {
+  flex: none;
+  color: var(--muted);
+  font-size: 0.66rem;
+}
+
+.compat-export-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.compat-export-btn {
+  padding: 5px 10px;
+  border: 1px solid var(--hairline);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+  flex: none;
+}
+
+.compat-export-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--hover);
+}
+
+.compat-export-ok {
+  padding: 6px 8px;
+  border: 1px solid color-mix(in srgb, var(--badge-live-fg) 40%, var(--hairline));
+  border-radius: 7px;
+  background: var(--add-fill);
+  color: var(--add-text);
+  font-size: 0.71rem;
+  overflow-wrap: anywhere;
+}
+
+.compat-sidecar-details {
+  min-width: 0;
+}
+
+.compat-sidecar-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+
+.compat-sidecar-summary::-webkit-details-marker {
+  display: none;
+}
+
+.compat-sidecar-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.compat-sidecar-title {
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.compat-sidecar-pill {
+  flex: none;
+  padding: 3px 8px;
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--secondary);
+  font-size: 0.68rem;
+  font-weight: 600;
+}
+
+.compat-sidecar-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+  min-width: 0;
+}
+
+.compat-sidecar-editor {
+  width: 100%;
+  min-height: 140px;
+  padding: 7px 8px;
+  border: 1px solid var(--hairline);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 0.71rem;
+  line-height: 1.45;
+  resize: vertical;
+}
+
+.compat-sidecar-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.compat-sidecar-size {
+  font-size: 0.67rem;
+  color: var(--muted);
+  font-family: var(--mono);
+}
+
+.compat-sidecar-size.is-over {
+  color: var(--del-text);
+  font-weight: 700;
+}
+
+.app-shell .compat-sidecar-save {
+  padding: 5px 10px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: 0.72rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.app-shell .compat-sidecar-save:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.app-shell .compat-sidecar-save:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* =========================================================================
+   Card Library Import Diagnostics Banner (#cardImportDiagnostics)
+   ========================================================================= */
+.import-diag-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.78rem;
+  min-width: 0;
+}
+
+.import-diag-banner.has-errors {
+  border-color: color-mix(in srgb, var(--removed) 55%, var(--hairline));
+  background: var(--del-fill);
+}
+
+.import-diag-banner.has-warnings {
+  border-color: color-mix(in srgb, var(--badge-warn-fg) 55%, var(--hairline));
+  background: var(--mod-fill);
+}
+
+.import-diag-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.import-diag-title {
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.import-diag-dismiss {
+  flex: none;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--secondary);
+  cursor: pointer;
+  font-size: 1rem;
+  line-height: 1;
+}
+
+.import-diag-dismiss:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.import-diag-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.import-diag-subtitle {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--secondary);
+}
+
+.import-diag-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 140px;
+  overflow-y: auto;
+}
+
+.import-diag-item {
+  font-size: 0.74rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.import-diag-file {
+  font-family: var(--mono);
+  font-weight: 600;
+  margin-right: 6px;
+}
+
+.import-diag-code {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--hairline);
+  background: var(--bg);
+  font-family: var(--mono);
+  font-size: 0.68rem;
+  color: var(--del-text);
+}
+
+.import-diag-card-name {
+  margin-right: 6px;
+}
+
+.import-diag-reason {
+  color: var(--secondary);
+}

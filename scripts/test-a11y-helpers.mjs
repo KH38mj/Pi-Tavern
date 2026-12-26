@@ -4,7 +4,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const root = path.resolve(import.meta.dirname, '..', 'internal/webui/static');
-const { createModalDialog } = await import(pathToFileURL(path.join(root, 'modal-dialog.js')).href);
+const { createModalDialog, createPromptDialog } = await import(pathToFileURL(path.join(root, 'modal-dialog.js')).href);
 const { initTablist } = await import(pathToFileURL(path.join(root, 'aria-tabs.js')).href);
 
 class MockNode {
@@ -17,8 +17,21 @@ class MockNode {
     this.classList = {
       set: new Set(),
       add(c) { this.set.add(c); },
-      contains(c) { return this.set.has(c); }
+      contains(c) { return this.set.has(c); },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (this.set.has(c)) { this.set.delete(c); return false; }
+          this.set.add(c); return true;
+        }
+        if (force) this.set.add(c); else this.set.delete(c);
+        return !!force;
+      }
     };
+    this.dataset = {};
+    this.className = '';
+    this.textContent = '';
+    this.value = '';
+    this.tabIndex = 0;
     this.open = false;
     this.hidden = false;
     this.disabled = false;
@@ -27,6 +40,8 @@ class MockNode {
     this.focusCount = 0;
   }
   get firstElementChild() { return this.children[0] || null; }
+  append(...nodes) { this.children.push(...nodes); }
+  replaceChildren(...nodes) { this.children = [...nodes]; }
   addEventListener(type, fn) {
     if (!this.listeners.has(type)) this.listeners.set(type, new Set());
     this.listeners.get(type).add(fn);
@@ -194,4 +209,68 @@ class MockNode {
   ctrl.dispose();
 }
 
-console.log('PASS a11y helpers: modal-dialog focus lifecycle, Escape close, hidden reflection and aria-tabs roving navigation');
+// 4. createPromptDialog: confirm, select keyboard nav, input, editor, Escape cancel, and FIFO queue
+{
+  const opener = new MockNode('button', 'btnPromptOpener');
+  const dialog = new MockNode('dialog', 'appPromptDialog');
+  dialog.setAttribute('aria-labelledby', 'appPromptTitle');
+  const mockDoc = {
+    activeElement: opener,
+    createElement(tag) { return new MockNode(tag); }
+  };
+  const findAll = (rootNode, pred, out = []) => {
+    if (pred(rootNode)) out.push(rootNode);
+    for (const ch of rootNode.children || []) {
+      if (ch && typeof ch === 'object') findAll(ch, pred, out);
+    }
+    return out;
+  };
+  const prompt = createPromptDialog(dialog, { doc: mockDoc });
+
+  // Queue two concurrent requests (FIFO): first select, second confirm
+  const p1 = prompt.select({ title: 'Pick mode', options: ['alpha', 'beta', 'gamma'] });
+  const p2 = prompt.confirm({ title: 'Second queued', message: 'Proceed?' });
+
+  // Wait a microtask for p1 to open
+  await Promise.resolve();
+  assert.equal(dialog.open, true);
+  const optBtns = findAll(dialog, n => n.className === 'prompt-option-btn');
+  assert.equal(optBtns.length, 3);
+  assert.equal(optBtns[0].getAttribute('aria-selected'), 'true');
+  // Navigate down with ArrowDown then press Enter on 'beta'
+  optBtns[0].dispatchEvent({ type: 'keydown', key: 'ArrowDown', preventDefault() {} });
+  assert.equal(optBtns[1].getAttribute('aria-selected'), 'true');
+  optBtns[1].dispatchEvent({ type: 'keydown', key: 'Enter', preventDefault() {} });
+
+  const r1 = await p1;
+  assert.deepEqual(r1, { value: 'beta', cancelled: false });
+
+  // Wait a microtask for queued p2 to open
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(dialog.open, true);
+  // Cancel p2 via Escape
+  dialog.dispatchEvent({ type: 'keydown', key: 'Escape', preventDefault() {} });
+  const r2 = await p2;
+  assert.deepEqual(r2, { confirmed: false, cancelled: true });
+
+  // Test input mode with Enter submission
+  const p3 = prompt.input({ title: 'Enter name', defaultValue: 'init' });
+  await Promise.resolve();
+  const inp = findAll(dialog, n => n.className === 'prompt-input')[0];
+  inp.value = 'MistHarbor';
+  inp.dispatchEvent({ type: 'keydown', key: 'Enter', preventDefault() {} });
+  assert.deepEqual(await p3, { value: 'MistHarbor', cancelled: false });
+
+  // Test editor mode with Ctrl+Enter submission
+  const p4 = prompt.editor({ title: 'Edit note', prefill: 'line1' });
+  await Promise.resolve();
+  const area = findAll(dialog, n => n.className === 'prompt-editor')[0];
+  area.value = 'line1\nline2';
+  area.dispatchEvent({ type: 'keydown', key: 'Enter', ctrlKey: true, preventDefault() {} });
+  assert.deepEqual(await p4, { value: 'line1\nline2', cancelled: false });
+
+  prompt.dispose();
+}
+
+console.log('PASS a11y helpers: modal-dialog focus lifecycle, createPromptDialog FIFO/modes, Escape close, hidden reflection and aria-tabs roving navigation');
