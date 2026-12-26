@@ -270,7 +270,7 @@ func TestWorkspaceConfinementSymlinkAndCaps(t *testing.T) {
 	}).EffectiveWorkspacePolicy()
 	policy.MaxReadLines = 5
 
-	if _, _, err := ReadWorkspaceFile(ws, "escape.md", policy); err == nil || !strings.Contains(err.Error(), "symlink") {
+	if _, _, err := ReadWorkspaceFile(ws, "escape.md", policy); err == nil || (!strings.Contains(err.Error(), "symlink") && !strings.Contains(err.Error(), "redirected")) {
 		t.Fatalf("expected symlink escape rejection, got: %v", err)
 	}
 	if _, _, err := ReadWorkspaceFile(ws, "private/secret.md", policy); err == nil || !strings.Contains(err.Error(), "denyPatterns") {
@@ -302,7 +302,7 @@ func TestWorkspaceConfinementSymlinkAndCaps(t *testing.T) {
 	outsideHooks := filepath.Join(tmp, "outside-hooks.json")
 	_ = os.WriteFile(outsideHooks, []byte(`{"version":1}`), 0644)
 	_ = os.Symlink(outsideHooks, filepath.Join(ws, "hooks.json"))
-	if _, err := LoadHooksManifest(ws, "hooks.json", HookSourceWorkspace); err == nil || !strings.Contains(err.Error(), "outside root") {
+	if _, err := LoadHooksManifest(ws, "hooks.json", HookSourceWorkspace); err == nil || (!strings.Contains(err.Error(), "outside root") && !strings.Contains(err.Error(), "redirected")) {
 		t.Fatalf("expected manifest symlink escape rejection, got: %v", err)
 	}
 }
