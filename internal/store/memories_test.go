@@ -296,4 +296,3 @@ func BenchmarkSyncMemoriesActiveForTurn10k(b *testing.B) {
 		}
 	}
 }
-

@@ -392,4 +392,3 @@ func BenchmarkManagedMemories100Items(b *testing.B) {
 		}
 	}
 }
-

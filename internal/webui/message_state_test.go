@@ -114,7 +114,7 @@ func newMessageStateFixture(t *testing.T) *messageStateFixture {
 		t.Fatal(err)
 	}
 	return &messageStateFixture{
-		ctx: ctx, st: st, op: op, handler: NewHandlerWithOptions(st, Options{Operator: op}),
+		ctx: ctx, st: st, op: op, handler: NewHandlerWithOptions(st, Options{Operator: op, AllowLoopbackUpstream: true}),
 		cardPath: cardPath, cardID: cardID, source: source,
 		sid: sid, otherSID: otherSID, turnID: turnID, otherTurn: otherTurn,
 		page: page, otherPage: otherPage,

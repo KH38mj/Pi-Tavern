@@ -18,7 +18,7 @@ Pi-Tavern rejects generic AI dark-purple SaaS dashboards in favor of an **offsta
 | `--sheet-elevated` | `#27231f` | Active slip & raised control face |
 | `--ink-primary` | `#ece3d4` | Primary script & UI ink (high contrast, zero glare) |
 | `--ink-secondary` | `#b4a796` | Warm parchment metadata ink (≥ 5.4:1 on walnut) |
-| `--ink-muted` | `#8e8171` | Gutter callout & telemetry ink (≥ 3.8:1 non-body) |
+| `--ink-muted` | `#a09383` | Gutter callout & telemetry ink (≥ 4.5:1 WCAG 2.2 AA minimum) |
 | `--cue-amber` | `#d9822b` | Primary stage-manager worklamp action accent |
 | `--verdigris-ok` | `#529e8e` | Cache-window & healthy engine indicator |
 | `--role-ribbon` | Dynamic (7-hue theatrical set) | Deterministic per-character top desk rule, lamp dot & active slip edge |

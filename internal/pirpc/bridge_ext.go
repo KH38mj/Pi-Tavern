@@ -7,7 +7,6 @@ import (
 )
 
 const bridgeExtensionTemplate = `import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import fs from "node:fs";
 
 interface BridgeTurnContext {
 	budgetTurn?: number;
@@ -64,7 +63,7 @@ async function callBridge<T = any>(path: string, body?: unknown): Promise<T> {
 export default function tavernRpcBridge(pi: ExtensionAPI) {
 	let cachedTurnCtx: BridgeTurnContext | null = null;
 	let turnContextFailed = false;
-	const approvedSkillFiles = new Map<string, string>();
+	const approvedSkillIds = new Map<string, string>();
 
 	function escapeSkillXml(value: string): string {
 		return String(value ?? "")
@@ -79,37 +78,57 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 		if (!Array.isArray(skills) || skills.length === 0) return "";
 		const lines = [
 			"The following skills provide specialized instructions for specific tasks.",
-			"Use the skill_read tool with the skill name to load a skill's full file when the task matches its description.",
+			"Use the skill_read tool with the skill name or id to load a skill's full instructions when the task matches its description.",
 			"",
 			"<available_skills>",
 		];
 		for (const skill of skills) {
+			const name = String(skill?.name ?? "").trim();
+			if (!name) continue;
+			const id = "skill:" + name;
 			lines.push("  <skill>");
-			lines.push("	<name>" + escapeSkillXml(skill.name) + "</name>");
+			lines.push("	<name>" + escapeSkillXml(name) + "</name>");
+			lines.push("	<id>" + escapeSkillXml(id) + "</id>");
 			lines.push("	<description>" + escapeSkillXml(skill.description) + "</description>");
-			lines.push("	<location>" + escapeSkillXml(skill.filePath) + "</location>");
 			lines.push("  </skill>");
 		}
 		lines.push("</available_skills>");
 		return lines.join("\n");
 	}
 
-	// Host-trusted on-demand reader for skills explicitly loaded by Pi. The model
-	// only selects a name; arbitrary filesystem paths are never accepted here.
+	// Host-brokered on-demand reader for skills explicitly approved by Go host.
+	// The model only selects a skill name/id; Go verifies active grants,
+	// normalizes paths, checks symlinks/junctions, and enforces size caps.
 	pi.registerTool({
 		name: "skill_read",
 		label: "Read Skill",
-		description: "Load the full instructions of an approved skill by name when its catalog description matches the current task.",
-		parameters: { type: "object", properties: { name: { type: "string", description: "Exact skill name from the available skills list." } }, required: ["name"] },
+		description: "Load the full instructions of an approved skill by name or id when its catalog description matches the current task.",
+		parameters: {
+			type: "object",
+			properties: {
+				name: { type: "string", description: "Exact skill name or opaque id from the available skills list." },
+				path: { type: "string", description: "Optional relative reference file path inside the approved skill directory (defaults to SKILL.md)." },
+			},
+			required: ["name"],
+		},
 		async execute(_id: string, params: any) {
-			const name = String(params?.name ?? "");
-			const file = approvedSkillFiles.get(name);
-			if (!file) {
-				return { content: [{ type: "text", text: "Unknown approved skill: " + name }], details: { error: true }, isError: true };
+			const name = String(params?.name ?? "").trim();
+			const relPath = typeof params?.path === "string" ? params.path : "";
+			if (!name) {
+				return { content: [{ type: "text", text: "Skill name is required" }], details: { error: true }, isError: true };
 			}
 			try {
-				const text = fs.readFileSync(file, "utf8");
-				return { content: [{ type: "text", text }], details: { skill: name } };
+				const out = await callBridge<{ result: string; isError?: boolean }>("/tool/skill_read", {
+					callId: String(_id || ""),
+					name,
+					id: approvedSkillIds.get(name) || name,
+					path: relPath,
+				});
+				return {
+					content: [{ type: "text", text: String(out.result ?? "") }],
+					details: { skill: name },
+					...(out.isError ? { isError: true } : {}),
+				};
 			} catch (err: any) {
 				return { content: [{ type: "text", text: "Failed to read skill " + name + ": " + String(err?.message ?? err) }], details: { error: true }, isError: true };
 			}
@@ -121,6 +140,7 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 	pi.on("before_agent_start", async (event: any) => {
 		turnContextFailed = false;
 		cachedTurnCtx = null;
+		approvedSkillIds.clear();
 		try {
 			const ctx = await callBridge<BridgeTurnContext>("/turn-context");
 			cachedTurnCtx = ctx;
@@ -129,7 +149,7 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 				return undefined;
 			}
 			if (ctx.strictView === true) {
-				approvedSkillFiles.clear();
+				approvedSkillIds.clear();
 				pi.setActiveTools([]);
 				return { systemPrompt: typeof ctx.systemPrompt === "string" ? ctx.systemPrompt : "" };
 			}
@@ -137,9 +157,10 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 			const skills = Array.isArray(event?.systemPromptOptions?.skills)
 				? event.systemPromptOptions.skills.filter((s: any) => s && !s.disableModelInvocation)
 				: [];
-			approvedSkillFiles.clear();
+			approvedSkillIds.clear();
 			for (const skill of skills) {
-				if (skill?.name && skill?.filePath) approvedSkillFiles.set(String(skill.name), String(skill.filePath));
+				const sName = String(skill?.name ?? "").trim();
+				if (sName) approvedSkillIds.set(sName, "skill:" + sName);
 			}
 			const currentTools = pi.getActiveTools();
 			const active = new Set<string>(currentTools);
@@ -165,6 +186,7 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 			}
 		} catch (_err) {
 			cachedTurnCtx = null;
+			approvedSkillIds.clear();
 			turnContextFailed = true;
 		}
 		return undefined;
