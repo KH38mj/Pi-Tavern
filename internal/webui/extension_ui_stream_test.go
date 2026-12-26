@@ -80,7 +80,7 @@ func TestChatStreamExtensionUIDialogResponseAndStaleRejection(t *testing.T) {
 		t.Fatal(err)
 	}
 	fake := &extensionUIFakeRuntime{}
-	h := NewHandlerWithOptions(st, Options{PiRuntime: fake})
+	h := NewHandlerWithOptions(st, Options{PiRuntime: fake, AllowLoopbackUpstream: true})
 	srv := httptest.NewServer(h)
 	defer srv.Close()
 

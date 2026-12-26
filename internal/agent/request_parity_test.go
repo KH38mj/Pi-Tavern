@@ -82,7 +82,7 @@ func TestDirectAndPiHostTurnInputsPreserveSameFrozenContext(t *testing.T) {
 	}
 	directSess := makeSession("s_parity_direct")
 	piSess := makeSession("s_parity_pi")
-	eng := NewEngine(st)
+	eng := newLoopbackTestEngine(st)
 	eng.SetRuntime(pirpc.NewFakeRuntime())
 
 	if err := eng.RunTurn(ctx, directSess.ID, "", false, func(StreamEvent) {}); err != nil {

@@ -88,7 +88,7 @@ func setupPlaceholderEngine(t *testing.T, defaultModel string) (*store.Store, *E
 		mu.Unlock()
 		return pirpc.TurnResult{FinalText: "模型响应", ActiveModel: "qa/sample"}, nil
 	}
-	eng := NewEngine(st)
+	eng := newLoopbackTestEngine(st)
 	eng.SetRuntime(fake)
 	return st, eng, sess.ID, recorded
 }

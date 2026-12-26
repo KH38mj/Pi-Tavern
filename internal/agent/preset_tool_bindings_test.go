@@ -110,7 +110,7 @@ func TestPresetToolBindingsMergedIntoUpstreamRequestAndExecuted(t *testing.T) {
 	}
 	sess, _ := st.CreateSession(ctx, "s_preset_tool", store.ScratchCardID, "工具绑定测试", "", `{}`)
 	_, _ = st.AppendTurn(ctx, sess.ID, "user", "叫我一下", "")
-	eng := NewEngine(st)
+	eng := newLoopbackTestEngine(st)
 	if err := eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {}); err != nil {
 		t.Fatalf("RunTurn: %v", err)
 	}

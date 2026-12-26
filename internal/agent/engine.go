@@ -9,12 +9,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	neturl "net/url"
 	"os"
 	"regexp"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
@@ -56,6 +58,9 @@ type Engine struct {
 	piClient   pirpc.Runtime
 	dataDir    string
 
+	allowLoopback atomic.Bool
+	lookupIP      func(ctx context.Context, network, host string) ([]netip.Addr, error)
+
 	uiMu      sync.Mutex
 	uiPending map[string]pendingExtensionUI
 }
@@ -66,7 +71,12 @@ type pendingExtensionUI struct {
 }
 
 func NewEngine(st *store.Store) *Engine {
+	e := &Engine{
+		store:     st,
+		uiPending: map[string]pendingExtensionUI{},
+	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.DialContext = e.safeDialContext
 	tr.Proxy = func(req *http.Request) (*neturl.URL, error) {
 		h := req.URL.Hostname()
 		if h == "127.0.0.1" || h == "localhost" || h == "::1" {
@@ -74,14 +84,21 @@ func NewEngine(st *store.Store) *Engine {
 		}
 		return http.ProxyFromEnvironment(req)
 	}
-	return &Engine{
-		store: st,
-		httpClient: &http.Client{
-			Timeout:   240 * time.Second,
-			Transport: tr,
+	e.httpClient = &http.Client{
+		Timeout:   240 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return ErrOutboundRedirectBlocked
 		},
-		uiPending: map[string]pendingExtensionUI{},
 	}
+	return e
+}
+
+// SetAllowLoopbackUpstream enables or disables outbound LLM requests to loopback
+// addresses (127.0.0.0/8, ::1) for local servers such as Ollama or LM Studio.
+// Private LAN, link-local, unspecified, and multicast addresses remain blocked.
+func (e *Engine) SetAllowLoopbackUpstream(allow bool) {
+	e.allowLoopback.Store(allow)
 }
 
 func (e *Engine) SetPiClient(c *pirpc.Client) {
@@ -419,6 +436,9 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	scopeBudget(&cfg, model, usePi)
 	if !usePi && strings.TrimSpace(cfg.BaseURL) == "" {
 		return errors.New("尚未配置模型接口地址，请点击左下角「设置」选择预设或填入接口")
+	}
+	if err := e.validateRuntimeOutboundURL(cfg.BaseURL, usePi); err != nil {
+		return err
 	}
 
 	turns, err := e.store.ListTurns(ctx, sessionID)
@@ -1330,8 +1350,8 @@ func inferVariableChangeSource(traces []TraceRecord) string {
 
 // FetchModels queries /models (OpenAI) or /v1beta/models (Gemini) so users never have to hand-type model IDs.
 func (e *Engine) FetchModels(ctx context.Context, cfg store.AppSettings) ([]string, error) {
-	if strings.TrimSpace(cfg.BaseURL) == "" {
-		return nil, errors.New("接口地址为空")
+	if _, err := e.validateOutboundURL(cfg.BaseURL); err != nil {
+		return nil, err
 	}
 	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
 	if strings.EqualFold(cfg.ProviderType, "gemini") {
@@ -1340,12 +1360,9 @@ func (e *Engine) FetchModels(ctx context.Context, cfg store.AppSettings) ([]stri
 			url += "/v1beta"
 		}
 		url += "/models"
-		if cfg.APIKey != "" {
-			url += "?key=" + cfg.APIKey
-		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
-			return nil, err
+			return nil, sanitizeOutboundError(err, cfg.APIKey)
 		}
 		if cfg.APIKey != "" {
 			req.Header.Set("x-goog-api-key", cfg.APIKey)
@@ -1353,12 +1370,12 @@ func (e *Engine) FetchModels(ctx context.Context, cfg store.AppSettings) ([]stri
 		}
 		resp, err := e.httpClient.Do(req)
 		if err != nil {
-			return nil, err
+			return nil, sanitizeOutboundError(err, cfg.APIKey)
 		}
 		defer resp.Body.Close()
-		if resp.StatusCode >= 400 {
-			b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-			return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		if resp.StatusCode >= 300 {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			return nil, fmt.Errorf("上游返回 HTTP %d (%s)", resp.StatusCode, http.StatusText(resp.StatusCode))
 		}
 		var body struct {
 			Models []struct {
@@ -1366,7 +1383,7 @@ func (e *Engine) FetchModels(ctx context.Context, cfg store.AppSettings) ([]stri
 			} `json:"models"`
 		}
 		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-			return nil, err
+			return nil, errors.New("上游返回了无效的模型列表响应")
 		}
 		out := make([]string, 0, len(body.Models))
 		for _, m := range body.Models {
@@ -1382,19 +1399,19 @@ func (e *Engine) FetchModels(ctx context.Context, cfg store.AppSettings) ([]stri
 	url := base + "/models"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, err
+		return nil, sanitizeOutboundError(err, cfg.APIKey)
 	}
 	if cfg.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
 	}
 	resp, err := e.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, sanitizeOutboundError(err, cfg.APIKey)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	if resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("上游返回 HTTP %d (%s)", resp.StatusCode, http.StatusText(resp.StatusCode))
 	}
 	var body struct {
 		Data []struct {
@@ -1402,7 +1419,7 @@ func (e *Engine) FetchModels(ctx context.Context, cfg store.AppSettings) ([]stri
 		} `json:"data"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		return nil, err
+		return nil, errors.New("上游返回了无效的模型列表响应")
 	}
 	out := make([]string, 0, len(body.Data))
 	for _, m := range body.Data {
@@ -1775,6 +1792,9 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 	usePi := e.UsePiRPC(cfg)
 	if !usePi && strings.TrimSpace(cfg.BaseURL) == "" {
 		return "", errors.New("尚未配置模型接口地址")
+	}
+	if err := e.validateRuntimeOutboundURL(cfg.BaseURL, usePi); err != nil {
+		return "", err
 	}
 	if req.Temperature != nil && *req.Temperature >= 0 {
 		cfg.Temperature = *req.Temperature
@@ -2265,6 +2285,9 @@ func (e *Engine) streamOpenAIOnce(
 	onDelta func(string),
 	extraTools []map[string]any,
 ) (resultCalls []toolCall, usedInput, usedRead int, sendErr error) {
+	if _, err := e.validateOutboundURL(cfg.BaseURL); err != nil {
+		return nil, 0, 0, err
+	}
 	url := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/") + "/chat/completions"
 	payload := map[string]any{
 		"model":          model,
@@ -2305,7 +2328,7 @@ func (e *Engine) streamOpenAIOnce(
 	defer ledger.direct(ctx, "chat", &sendErr, &usedInput, &usedRead)()
 	resp, err := e.httpClient.Do(req)
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, sanitizeOutboundError(err, cfg.APIKey)
 	}
 	defer resp.Body.Close()
 
@@ -2524,6 +2547,9 @@ func (e *Engine) streamGeminiOnce(
 	onDelta func(string),
 	extraTools []map[string]any,
 ) (resultCalls []toolCall, usedInput, usedRead int, sendErr error) {
+	if _, err := e.validateOutboundURL(cfg.BaseURL); err != nil {
+		return nil, 0, 0, err
+	}
 	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
 	if !strings.Contains(base, "/v1beta") {
 		base += "/v1beta"
@@ -2652,7 +2678,7 @@ func (e *Engine) streamGeminiOnce(
 	defer ledger.direct(ctx, "gemini", &sendErr, &usedInput, &usedRead)()
 	resp, err := e.httpClient.Do(req)
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, sanitizeOutboundError(err, cfg.APIKey)
 	}
 	defer resp.Body.Close()
 
@@ -2785,6 +2811,9 @@ func (e *Engine) streamOpenAIResponsesOnce(
 	onDelta func(string),
 	extraTools []map[string]any,
 ) (resultCalls []toolCall, usedInput, usedRead int, sendErr error) {
+	if _, err := e.validateOutboundURL(cfg.BaseURL); err != nil {
+		return nil, 0, 0, err
+	}
 	url := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/") + "/responses"
 	var instructions string
 	input := make([]map[string]any, 0, len(msgs))
@@ -2878,7 +2907,7 @@ func (e *Engine) streamOpenAIResponsesOnce(
 	defer ledger.direct(ctx, "responses", &sendErr, &usedInput, &usedRead)()
 	resp, err := e.httpClient.Do(req)
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, sanitizeOutboundError(err, cfg.APIKey)
 	}
 	defer resp.Body.Close()
 

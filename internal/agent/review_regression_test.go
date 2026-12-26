@@ -19,7 +19,7 @@ func TestReviewTruncatedOpenAIStreamIsRejected(t *testing.T) {
 		fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial only\"},\"finish_reason\":null}]}\n\n")
 	}))
 	defer upstream.Close()
-	e := NewEngine(nil)
+	e := newLoopbackTestEngine(nil)
 	cfg := store.DefaultAppSettings()
 	cfg.BaseURL = upstream.URL + "/v1"
 	cfg.APIKey = "fixture"
@@ -44,7 +44,7 @@ func TestReviewOpenAIStreamTerminationMarkersAccepted(t *testing.T) {
 				fmt.Fprint(w, tc.payload)
 			}))
 			defer upstream.Close()
-			e := NewEngine(nil)
+			e := newLoopbackTestEngine(nil)
 			cfg := store.DefaultAppSettings()
 			cfg.BaseURL = upstream.URL + "/v1"
 			cfg.APIKey = "fixture"

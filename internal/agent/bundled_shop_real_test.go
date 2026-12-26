@@ -159,7 +159,7 @@ rl.on('line', (line) => {
 		t.Fatal(err)
 	}
 	defer cli.Close()
-	eng := NewEngine(st)
+	eng := newLoopbackTestEngine(st)
 	eng.SetPiClient(cli)
 	var finalText string
 	if err := eng.RunTurn(ctx, sess.ID, "", false, func(ev StreamEvent) {
