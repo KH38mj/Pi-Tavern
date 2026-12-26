@@ -17,7 +17,7 @@
 - [x] **W7** 单店限时信示范：取回与投递两支独立，离场角色不获取私信正文。`03df9a6`：[双路径](../scripts/test-w7-letter-e2e.py)直连与随包 `pi_rpc` 各 3 轮、每轮 22/22、轨迹一致；A 支 0 投递，B 支 2880 投递 1 次，重开额外请求 0，信使/未知视角请求体 0 命中信文哨兵。
 - [ ] **W8** 双路径、双端、旧库、重卡、长稳与费用验收。`03df9a6` 隔离合成通过：[集成](../scripts/test-w8-integration.py) 251/251（Edge+WebView2 四套布局、本地 vendor 离线、旧库迁移与转正失败回滚、601 楼流式 507 采点 p50=4.2 ms/p95=4.3 ms）及 devtools、桥策略、活动/追赶/上下文/重试/用量/历史/断流与面板回归。**未验**：`scripts/desktop_soak.py --duration 7200` 两小时真机桌面长稳、物理高刷呈现（rAF 采点不能替代）、真实第三方重卡与真实付费模型回复质量、上游真实缓存命中与账单复核（须另行授权）；真实资源和费用单独授权，缺项不签收。
 
-**待评审提案（不改变 W8 顺序）**：[主 AI 按需查资料：自主召回对照实验](AGENTIC_RECALL.md)。先比较现行机制、主动查阅与轻量提醒，再决定是否立项。
+**待评审提案（不改变 W8 顺序）**：[主 AI 按需查资料：自主召回对照实验](AGENTIC_RECALL.md)（独立评审见[自主召回提案评审](AGENTIC_RECALL_REVIEW.md)）。先比较现行机制、主动查阅与轻量提醒，再决定是否立项。
 
 ## 已有项目路线与接手规则
 
@@ -72,6 +72,23 @@
 - [ ] **REL-1** 核清[第三方声明](THIRD_PARTY.md)列出的早期 SillyTavern 兼容实现来源、授权义务与随包许可材料。
 - [ ] **REL-2** 准备玩家快速入门、原创示范卡、Bug 和兼容性反馈模板、实测硬件条件、已知问题和 GitHub Releases 说明。
 - [ ] **REL-3** 候选签收、授权问题解决后，另请维护者确认是否推标签和发布。准备好文件不等于获准公开。
+
+## 待讨论的产品建议（未确认优先级，非已决路线）
+
+以下事项仅整理现状观察与待讨论方向，**未确认优先级、未立项、不构成已决路线**，也不改变 W8 验收标准与公开发行暂缓状态，须由维护者决定是否排期与取舍：
+
+- **W9 自主召回实验前置技术观察（详见[自主召回提案评审](AGENTIC_RECALL_REVIEW.md)）**：
+  - **现状**：`buildStableSystemPromptWithWorkspace` 会把最多 10 条 `deferredTitles` 拼入 `<agent_tools_guide>`，存在提前透露线索的风险；`POST /api/chat/stream` 尚未接入 `agent.TurnView.AllowRetrieval`；直连 HTTP 硬编码 `for step := 0; step < 4; step++` 循环上限，而随包 Pi RPC 侧暂无宿主步数硬上限。
+  - **待讨论方案**：优先用隔离夹具与仅测试可见控制点完成机制验证，不预设修改生产 HTTP API 或放宽权限；是否引入中性 `<agent_tools_guide>` 开关、双路径统一最大步数上限 $S_{\max}$ 或实验阶段控制点，待维护者审阅[独立评审文档](AGENTIC_RECALL_REVIEW.md)后决定。
+- **公测准备与发布自动化（对应 REL-1 / REL-2 / REL-3 细化建议）**：
+  - 版权与许可核查线索：按 `c6b2f9c` 净室重写核对 `docs/THIRD_PARTY.md`（`internal/macros/rule_pipeline.go`、`internal/worldinfo/keyword.go`）、核查 `internal/worldinfo/worldinfo.go` 中 `1:1 with WI_TIMED_EFFECTS` 来源、锁定 `zod-yaml.min.js` 版本并补齐 `internal/webui/static/vendor/` 其余随包 JS 库的独立许可文件。
+  - 示范包缺口：`examples/` 目前仅含纯文本 `examples/cards/fog-harbor.json` 与 `examples/palettes/harbor.ptui`，是否补充原创交互面板示范卡、W5–W7 世界状态示范卡及独立世界书待讨论。
+  - CI 发布自动化：是否将 [.github/workflows/release.yml](../.github/workflows/release.yml) 扩展为标签触发的 Windows x64 便携包 **Draft** Release 构建与溯源证明，待维护者决定。
+- **`--web` 局域网模式操作员边界（涉及权限模型，须单独安全评审）**：
+  - **现状**：`--web` 局域网模式未挂载 `DesktopOperator`，世界状态、世界知识面板、长聊追赶、消息页写入及流式请求中的 `strictView`/`catchupScope` 控制返回 HTTP 403。
+  - **待讨论方向**：是否引入默认关闭、令牌绑定的受限 Web 会话操作员（并保持主机管理、原生对话框及文件系统接口仅限桌面端），或维持现状仅补齐界面状态提示，须由维护者按[安全模型](SECURITY_MODEL.md)决定。
+- **重度玩家与创作者工作流建议**：
+  - 卡库收藏/标签/排序与单张受管卡片删除、多份命名 LLM 连接档案、独立世界书 CRUD / 应用内词条编辑，以及 CLI 卡片校验与无损 `.charx` 导出等需求，均留待维护者评估后再决定是否立项。
 
 ## 暂缓与分工
 
