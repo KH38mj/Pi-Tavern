@@ -53,13 +53,20 @@ import {
     let scriptHostSession = null;
     const frameContexts = new WeakMap();
     const bridgeTurns = () => turns.filter(t => !t.__pending);
+    const activeColorScheme = () => {
+      const cs = shell ? String(getComputedStyle(shell).colorScheme || '').trim().toLowerCase() : '';
+      if (cs === 'light' || cs === 'dark') return cs;
+      return shell?.dataset?.theme === 'light' || shell?.dataset?.theme === 'sky' ? 'light' : 'dark';
+    };
     const bindFrame = (frame, opts = {}) => {
       if (opts.iframeName) frame.name = opts.iframeName;
       const initial = currVars;
       frameContexts.set(frame, { sessionId: active?.id, generation: activeGeneration });
       // postMessage can arrive before a new document installs its listener.
       frame.addEventListener('load', () => {
-        if (frameIsCurrent(frame) && currVars !== initial) syncCanvasVars(frame);
+        if (!frameIsCurrent(frame)) return;
+        if (currVars !== initial) syncCanvasVars(frame);
+        syncFrameTheme(frame);
       }, { once: true });
     };
     const frameIsCurrent = frame => frame?.isConnected && frameContexts.get(frame)?.sessionId === active?.id && frameContexts.get(frame)?.generation === generation;
@@ -1101,9 +1108,10 @@ import {
         ...cardMeta.meta
       };
       const origin = window.location.origin;
-      // Follow the embedding theme live. Chromium paints an opaque canvas when
-      // a transparent frame and its parent disagree, hiding the UI under the script host.
-      const vendorHead = `<base href="${origin}/"><meta name="color-scheme" content="light dark"><style>*,*::before,*::after{box-sizing:border-box;}html{--TH-viewport-height:${window.innerHeight || 800}px;color-scheme:light dark;}html,body{margin:0;max-width:100%;background:transparent;}</style><script src="${origin}/vendor/lodash.min.js"><\/script><script src="${origin}/vendor/jquery-3.5.1.min.js"><\/script><script src="${origin}/vendor/showdown.min.js"><\/script><script src="${origin}/vendor/vue.global.prod.min.js"><\/script><script src="${origin}/vendor/vue-router.global.prod.min.js"><\/script><script src="${origin}/vendor/zod-yaml.min.js"><\/script>`;
+      const scheme = activeColorScheme();
+      // Match the embedding shell's resolved color-scheme. Chromium paints an opaque
+      // white canvas when a transparent iframe and its parent disagree on color-scheme.
+      const vendorHead = `<base href="${origin}/"><meta name="color-scheme" content="${scheme}"><style>*,*::before,*::after{box-sizing:border-box;}html{--TH-viewport-height:${window.innerHeight || 800}px;color-scheme:${scheme};}html,body{margin:0;max-width:100%;background:transparent;}</style><script src="${origin}/vendor/lodash.min.js"><\/script><script src="${origin}/vendor/jquery-3.5.1.min.js"><\/script><script src="${origin}/vendor/showdown.min.js"><\/script><script src="${origin}/vendor/vue.global.prod.min.js"><\/script><script src="${origin}/vendor/vue-router.global.prod.min.js"><\/script><script src="${origin}/vendor/zod-yaml.min.js"><\/script>`;
       const safeTurns = bridgeTurns();
       const b = vendorHead + makeBridge(currVars, storeSeed, safeTurns.length, meta, {
         turns: safeTurns,
@@ -1128,6 +1136,24 @@ import {
         seen.add(win);
         try { win.postMessage(payload, '*'); } catch {}
       }
+    }
+    function syncFrameTheme(only = null) {
+      const payload = { type: 'pi-tavern-sync-theme', colorScheme: activeColorScheme() };
+      const seen = new Set();
+      const targets = only ? [only] : [inlineFrame, dock, $('scriptHostFrame'), ...inlineLiveFrames.values()];
+      for (const f of targets) {
+        const win = f?.contentWindow;
+        if (!frameIsCurrent(f) || !win || seen.has(win)) continue;
+        if (f.id !== 'scriptHostFrame' && f.hidden) continue;
+        seen.add(win);
+        try { win.postMessage(payload, '*'); } catch {}
+      }
+    }
+    if (shell && typeof MutationObserver === 'function') {
+      new MutationObserver(() => syncFrameTheme()).observe(shell, {
+        attributes: true,
+        attributeFilter: ['data-theme']
+      });
     }
     function renderCanvasTabs() {
       const bar = $('canvasTabBar');
@@ -2966,7 +2992,7 @@ import {
         if (ev.reason) item.append(node('div', 'vars-ledger-reason', ev.reason));
         let patchText = ev.patchJson || '';
         try { patchText = JSON.stringify(JSON.parse(patchText), null, 2); } catch {}
-        const rollback = button('撤销此步（回到变更前）', async () => {
+        const rollback = button('vars-ledger-rollback', '撤销此步（回到变更前）', async () => {
           if (!active) return;
           const session = active;
           try {
@@ -2982,7 +3008,6 @@ import {
             showToast(`已撤销变量账本 #${ev.id}，并记录回滚审计`);
           } catch (err) { showToast(`回滚失败：${err.message}`); }
         });
-        rollback.classList.add('vars-ledger-rollback');
         item.append(head, node('pre', 'vars-ledger-patch', patchText || '{}'), rollback);
         frag.append(item);
       }
