@@ -256,6 +256,7 @@
       </footer>
     </dialog>
     <div class="ink-only" id="inkCut" aria-hidden="true"><b></b></div>
+    <div id="mobileDrawerScrim" class="mobile-drawer-scrim" hidden aria-hidden="true"></div>
 
     <aside id="leftSidebar" class="left-sidebar" aria-label="会话侧栏">
       <div class="ink-only ink-archive"><b>ARCHIVE</b> 会话档案</div>
@@ -550,6 +551,10 @@
             <option value="claude-fable-5.1">claude-fable-5.1</option>
           </select>
           <select id="chatThinking" aria-label="聊天思考强度" title="思考强度只在当前窗口生效。要长期使用，请在模型设置中保存。"></select>
+          <button type="button" id="composerContextPill" class="composer-context-pill" popovertarget="composerContextPopover" aria-haspopup="dialog" aria-controls="composerContextPopover" title="查看 Magic Context、上下文窗口与严格视角设置">
+            <span id="composerContextLabel">Magic Context · 窗口未知</span>
+            <svg width="10" height="6" viewBox="0 0 10 6" aria-hidden="true"><path d="m1 1 4 4 4-4" stroke="currentColor" stroke-width="1.5" fill="none"/></svg>
+          </button>
           <span id="cacheStatusBadge" role="status">未缓存</span>
           <button id="btnSend" type="submit">
             <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-send"/></svg>
@@ -557,6 +562,37 @@
           </button>
         </div>
       </form>
+      <section id="composerContextPopover" class="composer-context-popover" popover aria-labelledby="composerContextTitle">
+        <header class="composer-context-head">
+          <h2 id="composerContextTitle">上下文与视角控制</h2>
+          <button type="button" popovertarget="composerContextPopover" popovertargetaction="hide" aria-label="关闭上下文控制">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m5 5 14 14M19 5 5 19"/></svg>
+          </button>
+        </header>
+        <div class="composer-context-status-block">
+          <div id="composerMagicState" class="composer-context-row">Magic Context：已开启</div>
+          <div id="composerWindowState" class="composer-context-row">上下文窗口：未知（0）</div>
+          <button type="button" id="btnOpenMemoryFromComposer" class="composer-context-link">前往记忆长卷配置 →</button>
+        </div>
+        <div class="composer-context-strict-block">
+          <label class="composer-strict-toggle">
+            <input type="checkbox" id="strictViewToggle">
+            <span>启用严格视角（Strict View）</span>
+          </label>
+          <p id="strictViewHint" class="composer-context-note">仅检索当前会话在场参与者可见的世界事实与记忆；未指定参与者时默认仅检索公开信息。</p>
+          <div id="strictPresentGroup" class="composer-present-group" role="group" aria-label="在场参与者">
+            <div class="composer-present-head">
+              <span class="composer-present-label">在场参与者（present）</span>
+              <button type="button" id="btnStrictPresentClear" class="composer-present-clear">仅公开（清空）</button>
+            </div>
+            <div id="strictPresentPresets" class="composer-present-chips" hidden></div>
+            <div class="composer-present-custom">
+              <label class="sr-only" for="strictPresentCustomInput">输入在场参与者 ID（逗号分隔）</label>
+              <input id="strictPresentCustomInput" type="text" placeholder="手动输入在场参与者 ID（逗号分隔；留空=仅公开）" autocomplete="off">
+            </div>
+          </div>
+        </div>
+      </section>
     </main>
 
     <div id="rightResizer" class="pane-resizer" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="rightPane" aria-label="调整详情面板宽度" aria-valuemin="240" aria-valuemax="960" aria-valuenow="316"></div>
@@ -591,6 +627,7 @@
         <div id="varsDiffView" class="diff-view" aria-live="polite">暂无变更</div>
         <details id="worldPanel" hidden><summary>世界状态</summary></details>
         <details id="worldKnowledgePanel" hidden><summary>世界事实与知情视图</summary></details>
+        <div id="worldWebNotice" class="desktop-only-badge" role="note" hidden>桌面端专属 · 世界状态与世界事实面板仅在桌面应用可用</div>
         <div id="varsOwnedNotice" class="panel-info-banner" hidden></div>
         <div id="varsErrorBanner" class="inline-alert is-error" role="alert" hidden></div>
         <label for="varsEditor">会话变量</label>
@@ -673,9 +710,12 @@
                 <input id="memContextRetryInput" type="checkbox">
                 <span>允许一次明确超窗后的缩减重试（默认关；仅在明确超窗、未执行工具且未输出时触发，可能产生额外请求与费用）</span>
               </label>
-              <label class="mem-cfg-wide mem-cfg-check">
+              <label class="mem-cfg-wide mem-cfg-check mem-idle-rollup-field">
                 <input id="memIdleRollupInput" type="checkbox">
-                <span>允许空闲自动后台归档（默认关；会话空闲超过提示缓存 TTL 后自动在后台归档旧章节，可能产生额外模型调用与费用）</span>
+                <span class="mem-idle-rollup-copy">
+                  <span>允许空闲自动后台归档（默认关；会话空闲超过提示缓存 TTL 后自动在后台归档旧章节，可能产生额外模型调用与费用）</span>
+                  <span id="memIdleRollupHelper" class="mem-idle-helper">需同时开启本开关并在桌面端授予长聊追赶额度方可生效</span>
+                </span>
               </label>
               <p class="mem-cfg-wide mem-cfg-note">窗口 0 表示容量未知；请按当前模型实际容量填写。预估用量不等于计费量，图片误差可能较大。若内置 Pi 的默认回复上限不小于窗口，则改用窗口的四分之一；预设指定的回复上限不变。输入上限按「窗口 − 回复预留 − 工具续轮预留 − 估算余量」估算，仍放不下会明确失败。开启重试只在明确超窗时复用同一用户楼缩减再请求一次，不重复提交用户楼。更换模型、模型列表来源、接口地址、协议、运行模式或运行时来源后，窗口与重试授权会清空，请重新设置。</p>
               <label class="mem-cfg-wide">
@@ -712,6 +752,7 @@
             <button type="button" id="btnCatchupRevoke">撤销授权</button>
           </div>
         </section>
+        <div id="catchupWebNotice" class="desktop-only-badge" role="note" hidden>桌面端专属 · 长聊追赶授权仅在桌面应用可用</div>
 
         <div class="mem-flashback-box">
           <div class="mem-flash-bar">

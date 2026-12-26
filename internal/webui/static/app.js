@@ -1,5 +1,6 @@
 import { setupWorld } from './world-panel.js';
 import { setupWorldKnowledgePanel } from './world-knowledge-panel.js';
+import { createStrictViewController } from './strict-view.js';
 import { activityReport } from './activity-report.js';
 import { setupCatchup } from './catchup-panel.js';
 import { setupMessageAccess } from './message-access.js';
@@ -496,6 +497,7 @@ import {
       await api(`sessions${query(s.id)}`, undefined, 'DELETE');
       sessions = sessions.filter(item => item.id !== s.id);
       greetingIndices.delete(s.id);
+      strictView.deleteSession(s.id);
       if (active?.id === s.id) {
         clear();
         if (sessions.length) await select(recent()[0].id);
@@ -850,12 +852,16 @@ import {
       const drawer = $('personaDrawer');
       if (!drawer) return;
       const nextOpen = typeof force === 'boolean' ? force : drawer.hidden;
+      if (nextOpen && mobileSidebarQuery?.matches) {
+        closeAllMobileOverlays({ except: 'persona' });
+      }
       drawer.hidden = !nextOpen;
       $('btnTopbarPersona')?.setAttribute('aria-expanded', String(nextOpen));
       if (nextOpen) {
         const curBound = personas.find(p => p.id === active?.personaId) || personas.find(p => p.isDefault) || personas[0] || null;
         selectPersonaForEdit(curBound);
       }
+      syncMobileScrim();
     }
     async function bindSessionPersona(personaId, silent = false) {
       if (!active) return;
@@ -1140,6 +1146,9 @@ import {
       }
     }
     function tab(name) {
+      if (mobileSidebarQuery?.matches) {
+        closeAllMobileOverlays({ except: 'right' });
+      }
       shell.classList.remove('right-collapsed');
       $('btnToggleRight').setAttribute('aria-expanded', 'true');
       for (const b of document.querySelectorAll('.tab-btn[data-tab]')) {
@@ -1154,6 +1163,7 @@ import {
       }
       rightTabs?.sync();
       refreshVisibleDirtyPanels();
+      syncMobileScrim();
     }
     function compile(list) {
       const out = [];
@@ -1473,12 +1483,36 @@ import {
       frame.srcdoc = withBridge(artifact.html, { iframeName, messageId: artifact.turnIndex });
       frameTurn = active.id;
     }
-    function makeTraceNode(title, detailText) {
-      const trace = node('details', 'tool-trace');
+    function makeTraceItem(title, detailText) {
+      const item = node('div', 'tool-trace-item');
+      item.append(node('div', 'tool-trace-item-title', title || '工具调用'));
       const body = node('div', 'tool-trace-body');
       body.append(node('pre', '', detailText || ''));
-      trace.append(node('summary', 'tool-trace-summary', title), body);
-      return trace;
+      item.append(body);
+      return item;
+    }
+    function appendTraceEntry(traceSlot, title, detailText) {
+      if (!traceSlot) return null;
+      let group = traceSlot.querySelector(':scope > details.tool-trace-group');
+      let summary, list;
+      if (!group) {
+        group = node('details', 'tool-trace-group');
+        summary = node('summary', 'tool-trace-chip', '工具与上下文 · 0 步');
+        list = node('div', 'tool-trace-list');
+        group.append(summary, list);
+        group.addEventListener('toggle', () => {
+          messageVirtual?.scheduleExtentUpdate?.();
+        });
+        traceSlot.append(group);
+      } else {
+        summary = group.querySelector(':scope > summary.tool-trace-chip');
+        list = group.querySelector(':scope > .tool-trace-list');
+      }
+      list.append(makeTraceItem(title, detailText));
+      const count = list.childElementCount;
+      if (summary) summary.textContent = `工具与上下文 · ${count} 步`;
+      traceSlot.hidden = false;
+      return group;
     }
     async function switchSwipe(turnId, nextIdx) {
       const token = generation, reqSessionId = active?.id;
@@ -1497,13 +1531,15 @@ import {
     }
     async function forkFromTurn(turnId) {
       if (!active) return;
-      const res = await api('sessions/fork', { sessionId: active.id, upToTurnId: turnId });
+      const sourceId = active.id, token = generation;
+      const res = await api('sessions/fork', { sessionId: sourceId, upToTurnId: turnId });
       if (!res?.session) return;
       if (!res.session.ephemeral) {
         upsert(res.session);
         collapsed.delete(res.session.cardId);
         tree();
       }
+      if (token !== generation || active?.id !== sourceId) return;
       await select(res.session.id, res);
     }
     async function deleteTurnItem(turnId) {
@@ -1737,11 +1773,121 @@ import {
     }
     let scriptSourceVersion = '';
     const archiveChannel = window.__ptClaimCatchup?.();
+    function isOperatorAvailable() {
+      return typeof archiveChannel?.stream === 'function';
+    }
+    const strictView = createStrictViewController({ operatorAvailable: isOperatorAvailable });
+    function collectStrictPresent(expectedSessionId = active?.id) {
+      return strictView.collectPresent(expectedSessionId);
+    }
+    function syncStrictPresentDOM(st) {
+      const presetsEl = $('strictPresentPresets');
+      const customInput = $('strictPresentCustomInput');
+      const clearBtn = $('btnStrictPresentClear');
+      const interactive = Boolean(st?.operatorAvailable && st?.bound && st?.enabled);
+      if (presetsEl) {
+        const list = Array.isArray(st?.publicParticipants) ? st.publicParticipants : [];
+        const selected = new Set(Array.isArray(st?.selectedPublic) ? st.selectedPublic : []);
+        presetsEl.replaceChildren();
+        presetsEl.hidden = list.length === 0;
+        for (const name of list) {
+          const label = node('label', 'composer-present-chip');
+          const cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.name = 'strictPresent';
+          cb.value = name;
+          cb.checked = interactive && selected.has(name);
+          cb.disabled = !interactive;
+          const span = node('span', '', name);
+          label.append(cb, span);
+          presetsEl.append(label);
+        }
+      }
+      if (customInput) {
+        const nextVal = st?.bound && st?.operatorAvailable ? (st.customRaw || '') : '';
+        if (customInput.value !== nextVal) customInput.value = nextVal;
+        customInput.disabled = !interactive;
+      }
+      if (clearBtn) {
+        clearBtn.disabled = !interactive || !(st?.present?.length > 0 || st?.customRaw);
+      }
+    }
+    function formatWindowShort(win) {
+      if (!Number.isInteger(win) || win <= 0) return '未知';
+      if (win >= 1000000) return `${(win / 1000000).toFixed(win % 1000000 === 0 ? 0 : 1)}M`;
+      if (win >= 1000) return `${Math.round(win / 1000)}k`;
+      return String(win);
+    }
+    function renderComposerContextStatus() {
+      const pill = $('composerContextPill');
+      const label = $('composerContextLabel');
+      const magicStateEl = $('composerMagicState');
+      const windowStateEl = $('composerWindowState');
+      const strictToggle = $('strictViewToggle');
+      const strictHint = $('strictViewHint');
+      const presentGroup = $('strictPresentGroup');
+      const isOn = settings?.magicContextEnabled !== false;
+      const contextWindow = Number.isInteger(settings?.contextWindow) && settings.contextWindow >= 1024 && settings.contextWindow <= CONTEXT_WINDOW_MAX
+        ? settings.contextWindow
+        : 0;
+      const windowUnknown = contextWindow === 0;
+      const st = strictView.getState(active?.id || '');
+      const canOperate = isOperatorAvailable();
+      const hasBoundSession = Boolean(st?.bound && active?.id && st.sessionId === active.id);
+      const strictActive = Boolean(canOperate && hasBoundSession && st.enabled);
+      const presentCount = strictActive ? st.present.length : 0;
+      const unconfirmedStrict = strictActive && !st.confirmed;
+      const winLabel = windowUnknown ? '窗口未知' : `窗口 ${formatWindowShort(contextWindow)}`;
+      const strictLabel = strictActive
+        ? (presentCount ? `严格视角: 开 (${presentCount})` : '严格视角: 仅公开')
+        : '严格视角: 关';
+      if (label) {
+        label.textContent = `${isOn ? 'Magic Context' : 'Magic Context: 关'} · ${winLabel}${canOperate ? ` · ${strictLabel}` : ''}`;
+      }
+      if (pill) {
+        pill.classList.toggle('is-warn', windowUnknown);
+        pill.classList.toggle('is-off', !isOn);
+        pill.classList.toggle('is-strict', strictActive);
+      }
+      if (magicStateEl) {
+        magicStateEl.textContent = `Magic Context：${isOn ? '已开启' : '已暂停'}`;
+      }
+      if (windowStateEl) {
+        windowStateEl.textContent = windowUnknown
+          ? '上下文窗口：未知（0）— 建议在记忆长卷中设置实际窗口容量'
+          : `上下文窗口：${contextWindow.toLocaleString()} tokens（${formatWindowShort(contextWindow)}）`;
+        windowStateEl.classList.toggle('is-warn', windowUnknown);
+      }
+      if (strictToggle) {
+        strictToggle.disabled = !canOperate || !hasBoundSession;
+        strictToggle.checked = strictActive;
+      }
+      if (strictHint) {
+        if (!canOperate) {
+          strictHint.textContent = '桌面端专属：浏览器（--web）模式不支持严格视角，请在桌面应用中使用。';
+        } else if (!hasBoundSession) {
+          strictHint.textContent = '请先打开一个会话再配置严格视角。';
+        } else if (unconfirmedStrict) {
+          strictHint.textContent = '当前会话视角未确认，默认仅检索公开信息（present: []）；如需特定参与者可见内容，请在本会话手动输入。';
+        } else if (strictActive && presentCount === 0) {
+          strictHint.textContent = '当前会话仅检索公开信息（present: []）；不会暴露任何私密世界事实。';
+        } else {
+          strictHint.textContent = '仅检索当前会话已选在场参与者可见的世界事实与记忆；切换或分支会话后不会沿用别局选择。';
+        }
+        strictHint.classList.toggle('is-warn', unconfirmedStrict);
+      }
+      if (presentGroup) {
+        presentGroup.classList.toggle('is-disabled', !strictActive);
+      }
+      syncStrictPresentDOM(st);
+    }
     const worldRoot = $('worldPanel');
     const worldPanel = setupWorld({root:worldRoot, request:archiveChannel?.world,
       current:()=>active?.id || '', busy:()=>sending || varsBusy || awaitingReceipt(active?.id)});
     const worldKnowledgeRoot = $('worldKnowledgePanel');
     if (worldKnowledgeRoot && archiveChannel?.worldKnowledge) worldKnowledgeRoot.hidden = false;
+    const worldWebNotice = $('worldWebNotice');
+    if (worldWebNotice) worldWebNotice.hidden = Boolean(archiveChannel?.world || archiveChannel?.worldKnowledge);
     const worldKnowledgePanel = setupWorldKnowledgePanel({root:worldKnowledgeRoot, request:archiveChannel?.worldKnowledge,
       currentSession:()=>active?.id || '', busy:()=>sending || varsBusy || awaitingReceipt(active?.id)});
     function syncWorld() {
@@ -1825,10 +1971,12 @@ import {
       metaRow.append(node('span', '', floorNum > 0 ? `${speakerLabel} · #${floorNum}` : speakerLabel));
       row.append(metaRow);
       const st = turnStateCache.get(t);
-      if (st && !user) {
-        for (const tr of st.traces || []) {
-          row.append(makeTraceNode(tr.title || tr.toolName, tr.detail || ''));
+      if (st && !user && Array.isArray(st.traces) && st.traces.length) {
+        const traceSlot = node('div', 'msg-traces');
+        for (const tr of st.traces) {
+          appendTraceEntry(traceSlot, tr.title || tr.toolName, tr.detail || '');
         }
+        row.append(traceSlot);
       }
       const turnImages = Array.isArray(t.images) && t.images.length ? t.images : (Array.isArray(st?.images) ? st.images : []);
       if (turnImages.length) {
@@ -3032,6 +3180,8 @@ import {
       panelDirty.memory = panelDirty.usage = panelDirty.diff = false;
       worldPanel.reset();
       worldKnowledgePanel.reset();
+      strictView.unbind();
+      renderComposerContextStatus();
       worldbookEntries = [];
       loreOverrides = {};
       expandedLoreKeys.clear();
@@ -3713,6 +3863,7 @@ import {
       if ($('memContextRetryInput')) $('memContextRetryInput').checked = settings?.contextRetry === true;
       if ($('memIdleRollupInput')) $('memIdleRollupInput').checked = settings?.idleRollupEnabled === true;
       if ($('memSummaryModelInput') && document.activeElement !== $('memSummaryModelInput')) $('memSummaryModelInput').value = settings?.summaryModel || '';
+      renderComposerContextStatus();
 
       const countBadge = $('tabMemoryCount');
       if (countBadge) {
@@ -3849,6 +4000,10 @@ import {
       if (token !== generation) return;
       worldPanel.reset();
       worldKnowledgePanel.reset();
+      if (id !== active?.id) {
+        strictView.unbind();
+        renderComposerContextStatus();
+      }
       if (!opts.keepScriptHost || id !== active?.id) messageAccess.drop();
       cancelSendForNavigation();
       const knownCardId = loaded?.session?.cardId || sessions.find(s => s.id === id)?.cardId || (active?.id === id ? active.cardId : '');
@@ -3881,6 +4036,8 @@ import {
       loadedCardDetail = { cardId: data.session.cardId, result };
       cancelSendForNavigation();
       active = data.session;
+      strictView.bindSession(active.id);
+      renderComposerContextStatus();
       upsert(active);
       const nextSource = result.scriptSourceVersion || '';
       const sourceChanged = nextSource !== scriptSourceVersion;
@@ -4022,17 +4179,23 @@ import {
     }
     async function promoteActiveSession() {
       if (!active?.ephemeral) return;
-      const data = await api('sessions/promote', { sessionId: active.id });
+      const oldId = active.id, token = generation;
+      const data = await api('sessions/promote', { sessionId: oldId });
       if (!data?.session) return;
       upsert(data.session);
       collapsed.delete(data.session.cardId);
+      if (token !== generation || active?.id !== oldId) return;
       await select(data.session.id, data, greeting);
       showToast(`已转正保存为正式会话：「${data.session.title}」`);
     }
     async function resetActiveEphemeral() {
       if (!active?.ephemeral) return;
-      const data = await api('sessions/reset', { sessionId: active.id, greetingIndex: greeting });
+      const oldId = active.id, token = generation;
+      const data = await api('sessions/reset', { sessionId: oldId, greetingIndex: greeting });
       if (!data?.session) return;
+      strictView.resetSession(oldId);
+      strictView.resetSession(data.session.id);
+      if (token !== generation || active?.id !== oldId) return;
       await select(data.session.id, data, greeting);
       showToast('已清空当前临时对话');
     }
@@ -4040,6 +4203,9 @@ import {
       const drawer = $('scratchPromptDrawer');
       if (!drawer || !active) return;
       const nextOpen = typeof force === 'boolean' ? force : drawer.hidden;
+      if (nextOpen && mobileSidebarQuery?.matches) {
+        closeAllMobileOverlays({ except: 'scratch' });
+      }
       drawer.hidden = !nextOpen;
       $('btnToggleScratchPrompt')?.setAttribute('aria-expanded', String(nextOpen));
       if (nextOpen) {
@@ -4047,6 +4213,7 @@ import {
         if (inp && !inp.value.trim()) inp.value = active.scratchPrompt || '';
         inp?.focus();
       }
+      syncMobileScrim();
     }
     async function saveScratchPrompt(silent = false) {
       if (!active) return;
@@ -4837,6 +5004,7 @@ import {
         if (assistRow || !current()) return;
         assistRow = node('article', 'msg-row msg-assistant');
         traceSlot = node('div', 'msg-traces');
+        traceSlot.hidden = true;
         proseNode = node('div', 'msg-prose stream-preview', '');
         assistRow.append(node('div', 'msg-meta', detail?.summary.name || '角色'), traceSlot, proseNode);
         assistRow.dataset.virtualIndex = String(turns.length);
@@ -4871,6 +5039,22 @@ import {
       };
 
       try {
+        const canOperateNow = isOperatorAvailable();
+        const turnView = strictView.resolveTurnView(id);
+        const useStrictView = Boolean(effectiveStrictView || turnView.strictView);
+        if (!turnView.ok || !current() || (useStrictView && !canOperateNow)) {
+          if (userTurnState === 'unknown') userTurnState = 'not_persisted';
+          throw new Error(
+            turnView.reason === 'operator_unavailable' || (useStrictView && !canOperateNow)
+              ? '桌面操作员权限已失效，严格视角本次未发送'
+              : '当前会话视角已变更，本次未发送，请核对后再试'
+          );
+        }
+        const usePresent = effectiveStrictView && Array.isArray(effectivePresent)
+          ? [...effectivePresent]
+          : [...turnView.present];
+        effectiveStrictView = useStrictView;
+        effectivePresent = useStrictView ? usePresent : undefined;
         const body = {
             sessionId: id,
             content: (effectiveRegenerate || effectiveTriggerExisting || effectiveReuseTurnId > 0) ? '' : text,
@@ -4885,12 +5069,14 @@ import {
           body.reuseTurnId = effectiveReuseTurnId;
           if (effectiveReuseTurnVersion) body.reuseTurnVersion = effectiveReuseTurnVersion;
         }
-        if (effectiveStrictView) {
+        if (useStrictView) {
           body.strictView = true;
-          if (Array.isArray(effectivePresent)) body.present = [...effectivePresent];
+          body.present = usePresent;
         }
         const scope = resolvedCatchupScope;
-        const res = scope ? await archiveChannel.stream({...body, catchupScope:scope}, controller.signal)
+        const useOperatorStream = canOperateNow && Boolean(scope || useStrictView);
+        const res = useOperatorStream
+          ? await archiveChannel.stream(scope ? { ...body, catchupScope: scope } : body, controller.signal)
           : await fetch('/api/chat/stream', {method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body), signal:controller.signal});
         if (!res.ok) {
           if (userTurnState === 'unknown') userTurnState = 'not_persisted';
@@ -5007,7 +5193,7 @@ import {
               }
             } else if (ev.type === 'tool_trace' || ev.type === 'context_budget') {
               ensureAssistantRow();
-              traceSlot.append(makeTraceNode(ev.toolTitle || ev.toolName, ev.toolDetail || ''));
+              appendTraceEntry(traceSlot, ev.toolTitle || ev.toolName, ev.toolDetail || '');
               messageVirtual.scheduleExtentUpdate({ stickToBottom: true });
             } else if (ev.type === 'vars_updated' && ev.varsJson) {
               active.varsJson = ev.varsJson;
@@ -5825,6 +6011,41 @@ import {
     on('btnCanvasReload', 'click', () => canvas(true));
     on('btnCanvasInlineToggle', 'click', () => { inline = !inline; canvas(true); bottom(); });
     const mobileSidebarQuery = window.matchMedia('(width < 820px)');
+    function syncMobileScrim() {
+      const scrim = $('mobileDrawerScrim');
+      if (!scrim) return;
+      if (!mobileSidebarQuery.matches) {
+        scrim.hidden = true;
+        shell.classList.remove('has-mobile-overlay');
+        return;
+      }
+      const leftOpen = !shell.classList.contains('left-collapsed');
+      const rightOpen = !shell.classList.contains('right-collapsed');
+      const personaOpen = !!($('personaDrawer') && !$('personaDrawer').hidden);
+      const scratchOpen = !!($('scratchPromptDrawer') && !$('scratchPromptDrawer').hidden);
+      const anyOpen = leftOpen || rightOpen || personaOpen || scratchOpen;
+      scrim.hidden = !anyOpen;
+      shell.classList.toggle('has-mobile-overlay', anyOpen);
+    }
+    function closeAllMobileOverlays({ except = '' } = {}) {
+      if (except !== 'left' && !shell.classList.contains('left-collapsed')) {
+        shell.classList.add('left-collapsed');
+        $('btnToggleLeft')?.setAttribute('aria-expanded', 'false');
+      }
+      if (except !== 'right' && !shell.classList.contains('right-collapsed')) {
+        shell.classList.add('right-collapsed');
+        $('btnToggleRight')?.setAttribute('aria-expanded', 'false');
+      }
+      if (except !== 'persona' && $('personaDrawer') && !$('personaDrawer').hidden) {
+        $('personaDrawer').hidden = true;
+        $('btnTopbarPersona')?.setAttribute('aria-expanded', 'false');
+      }
+      if (except !== 'scratch' && $('scratchPromptDrawer') && !$('scratchPromptDrawer').hidden) {
+        $('scratchPromptDrawer').hidden = true;
+        $('btnToggleScratchPrompt')?.setAttribute('aria-expanded', 'false');
+      }
+      syncMobileScrim();
+    }
     const syncSidebarForViewport = () => {
       const toggle = $('btnToggleLeft');
       if (!toggle) return;
@@ -5832,23 +6053,74 @@ import {
       const collapse = mobileSidebarQuery.matches || uiHost.isReading();
       shell.classList.toggle('left-collapsed', collapse);
       toggle.setAttribute('aria-expanded', String(!collapse));
+      if (mobileSidebarQuery.matches && !shell.classList.contains('right-collapsed')) {
+        shell.classList.add('right-collapsed');
+        $('btnToggleRight')?.setAttribute('aria-expanded', 'false');
+      }
+      syncMobileScrim();
     };
     syncSidebarForViewport();
     mobileSidebarQuery.addEventListener?.('change', syncSidebarForViewport);
+    on('mobileDrawerScrim', 'click', () => closeAllMobileOverlays());
+
+    on('strictViewToggle', 'change', e => {
+      if (!isOperatorAvailable() || !active?.id || strictView.getBoundSessionId() !== active.id) {
+        e.target.checked = false;
+        renderComposerContextStatus();
+        return;
+      }
+      strictView.setEnabled(!!e.target.checked, active.id);
+      renderComposerContextStatus();
+    });
+    on('strictPresentPresets', 'change', e => {
+      const target = e.target;
+      if (!target || target.name !== 'strictPresent' || !active?.id) return;
+      strictView.togglePublicParticipant(target.value, !!target.checked, active.id);
+      renderComposerContextStatus();
+    });
+    on('strictPresentCustomInput', 'input', e => {
+      if (!isOperatorAvailable() || !active?.id || strictView.getBoundSessionId() !== active.id) {
+        e.target.value = '';
+        renderComposerContextStatus();
+        return;
+      }
+      strictView.setCustomInput(e.target.value, active.id);
+      renderComposerContextStatus();
+    });
+    on('btnStrictPresentClear', 'click', () => {
+      if (!isOperatorAvailable() || !active?.id || strictView.getBoundSessionId() !== active.id) return;
+      strictView.clearPresent(active.id);
+      renderComposerContextStatus();
+    });
+    on('btnOpenMemoryFromComposer', 'click', () => {
+      $('composerContextPopover')?.hidePopover?.();
+      tab('memory');
+    });
+    renderComposerContextStatus();
 
     on('btnToggleLeft', 'click', () => {
-      shell.classList.toggle('left-collapsed');
-      $('btnToggleLeft').setAttribute('aria-expanded', String(!shell.classList.contains('left-collapsed')));
+      const willOpen = shell.classList.contains('left-collapsed');
+      if (willOpen && mobileSidebarQuery.matches) {
+        closeAllMobileOverlays({ except: 'left' });
+      }
+      shell.classList.toggle('left-collapsed', !willOpen);
+      $('btnToggleLeft').setAttribute('aria-expanded', String(willOpen));
+      syncMobileScrim();
     });
     on('btnToggleRight', 'click', () => {
-      shell.classList.toggle('right-collapsed');
-      const expanded = !shell.classList.contains('right-collapsed');
-      $('btnToggleRight').setAttribute('aria-expanded', String(expanded));
-      if (expanded) refreshVisibleDirtyPanels();
+      const willOpen = shell.classList.contains('right-collapsed');
+      if (willOpen && mobileSidebarQuery.matches) {
+        closeAllMobileOverlays({ except: 'right' });
+      }
+      shell.classList.toggle('right-collapsed', !willOpen);
+      $('btnToggleRight').setAttribute('aria-expanded', String(willOpen));
+      if (willOpen) refreshVisibleDirtyPanels();
+      syncMobileScrim();
     });
     on('btnCloseRight', 'click', () => {
       shell.classList.add('right-collapsed');
       $('btnToggleRight').setAttribute('aria-expanded', 'false');
+      syncMobileScrim();
     });
     setupReading(api);
     // Start on the conversation rather than an empty canvas; explicit panels open it on demand.
@@ -5891,9 +6163,26 @@ import {
     }, { passive: true, capture: true });
     document.addEventListener('keydown', e => {
       if (e.isComposing || shell.querySelector('dialog[open]') || (e.key === 'Escape' && shell.querySelector(':popover-open'))) return;
+      if (e.key === 'Escape') {
+        const personaOpen = !!($('personaDrawer') && !$('personaDrawer').hidden);
+        const scratchOpen = !!($('scratchPromptDrawer') && !$('scratchPromptDrawer').hidden);
+        const mobileOverlayOpen = mobileSidebarQuery.matches && (
+          !shell.classList.contains('left-collapsed') || !shell.classList.contains('right-collapsed')
+        );
+        if (personaOpen || scratchOpen || mobileOverlayOpen) {
+          e.preventDefault();
+          if (mobileSidebarQuery.matches) {
+            closeAllMobileOverlays();
+          } else {
+            if (personaOpen) togglePersonaDrawer(false);
+            if (scratchOpen) toggleScratchDrawer(false);
+          }
+        }
+        return;
+      }
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
       if (lower(e.key) === 'k') { e.preventDefault(); openModal(); }
-      if (lower(e.key) === 'b') { e.preventDefault(); shell.classList.toggle('left-collapsed'); }
+      if (lower(e.key) === 'b') { e.preventDefault(); shell.classList.toggle('left-collapsed'); syncMobileScrim(); }
     });
     function setupPaneResizer(resizer, container, pane, { minWidth = 240, maxRatio = 0.75, defaultWidth = 316 } = {}) {
       if (!resizer || !container || !pane) return;
