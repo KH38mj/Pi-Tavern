@@ -575,7 +575,7 @@ window.addEventListener('message', async e => {
         }
     }
 
-    folder = root / 'coffee-cards'
+    folder = root
     folder.mkdir(exist_ok=True)
     (folder / 'coffee-status.json').write_text(json.dumps(card, ensure_ascii=False), encoding='utf-8')
     api('cards/scan', {'dir': str(folder)})
@@ -1154,7 +1154,7 @@ const probeChat = (tries = 0) => {
                         }]]]}
                     }
                 }
-                fixture_dir = root / 'fixture-cards'
+                fixture_dir = root / 'data' / 'cards'
                 fixture_dir.mkdir(exist_ok=True)
                 (fixture_dir / 'facade-probe.json').write_text(json.dumps(fixture_card, ensure_ascii=False), encoding='utf-8')
                 api('cards/scan', {'dir': str(fixture_dir)})
