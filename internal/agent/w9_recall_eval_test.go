@@ -483,3 +483,149 @@ func TestW9PreSendContextBudgetStopZeroUpstreamHTTP(t *testing.T) {
 		t.Fatalf("pre-send budget stop must not commit any assistant turn")
 	}
 }
+
+var errW9PreSendBudgetExceeded = errors.New("w9_presend_budget_exceeded_before_send")
+
+type w9PreSendBudgetTransport struct {
+	base        http.RoundTripper
+	capAttempts int32
+	reserved    atomic.Int32
+	intercepted atomic.Int32
+}
+
+func (tr *w9PreSendBudgetTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	for {
+		cur := tr.reserved.Load()
+		if cur >= tr.capAttempts {
+			tr.intercepted.Add(1)
+			return nil, fmt.Errorf("%w: reserved=%d cap=%d", errW9PreSendBudgetExceeded, cur, tr.capAttempts)
+		}
+		if tr.reserved.CompareAndSwap(cur, cur+1) {
+			break
+		}
+	}
+	base := tr.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return base.RoundTrip(req)
+}
+
+// TestW9PreSendPerAttemptBudgetGuardFourStepFallback verifies per-attempt pre-send
+// reservation on the 4-step Chat->Responses fallback loop in pure test scope (zero
+// production code changes):
+//   - cap=7: exactly 7 HTTP attempts reach upstream (4 Chat + 3 Responses), the 8th
+//     attempt is intercepted BEFORE send, and NO assistant turn is committed.
+//   - cap=8: exact b9a3980 baseline 4 Chat + 4 Responses = 8 HTTP attempts, 3 tool
+//     calls, 0 interceptions, and 1 normal commit.
+func TestW9PreSendPerAttemptBudgetGuardFourStepFallback(t *testing.T) {
+	runCase := func(t *testing.T, capAttempts int32, wantErr bool, wantChat, wantResp, wantTotal, wantIntercepted int32, wantCommitDelta int) {
+		t.Helper()
+		ctx := context.Background()
+		var chatAttempts atomic.Int32
+		var responsesAttempts atomic.Int32
+		var totalAttempts atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			totalAttempts.Add(1)
+			switch r.URL.Path {
+			case "/v1/chat/completions":
+				chatAttempts.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"message":"This model requires /v1/responses endpoint","type":"invalid_request_error"}}`))
+				return
+			case "/v1/responses":
+				step := responsesAttempts.Add(1)
+				w.Header().Set("Content-Type", "text/event-stream")
+				switch step {
+				case 1:
+					fmt.Fprintln(w, `data: {"type":"response.output_item.done","item":{"type":"function_call","call_id":"rc1","name":"card_lore","arguments":"{\"query\":\"北境档案\"}"}}`)
+					fmt.Fprintln(w)
+					fmt.Fprintln(w, `data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":100,"output_tokens":15}}}`)
+					fmt.Fprintln(w)
+				case 2:
+					fmt.Fprintln(w, `data: {"type":"response.output_item.done","item":{"type":"function_call","call_id":"rc2","name":"recall_history","arguments":"{\"start_floor\":1,\"end_floor\":2}"}}`)
+					fmt.Fprintln(w)
+					fmt.Fprintln(w, `data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":110,"output_tokens":15}}}`)
+					fmt.Fprintln(w)
+				case 3:
+					fmt.Fprintln(w, `data: {"type":"response.output_item.done","item":{"type":"function_call","call_id":"rc3","name":"memory_store","arguments":"{\"action\":\"search\",\"query\":\"北境档案\"}"}}`)
+					fmt.Fprintln(w)
+					fmt.Fprintln(w, `data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":120,"output_tokens":15}}}`)
+					fmt.Fprintln(w)
+				default:
+					fmt.Fprintln(w, `data: {"type":"response.output_text.delta","delta":"逐次预扣核验完成。"}`)
+					fmt.Fprintln(w)
+					fmt.Fprintln(w, `data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":130,"output_tokens":20}}}`)
+					fmt.Fprintln(w)
+				}
+				return
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		env := newWVEnvWithCard(t, w9StrictCardDoc(), nil)
+		guard := &w9PreSendBudgetTransport{
+			base:        env.eng.httpClient.Transport,
+			capAttempts: capAttempts,
+		}
+		env.eng.httpClient.Transport = guard
+
+		if _, err := env.st.SaveSettings(ctx, store.AppSettings{
+			ProviderType: "openai",
+			BaseURL:      srv.URL + "/v1",
+			APIKey:       "fixture-only",
+			DefaultModel: "w9-synth",
+			UserName:     "W9Tester",
+		}); err != nil {
+			t.Fatalf("SaveSettings: %v", err)
+		}
+		sid := fmt.Sprintf("w9_presend_per_attempt_cap_%d", capAttempts)
+		seedW9StrictScene(t, env.st, env.cardID, sid)
+		turnsBefore, _ := env.st.ListTurns(ctx, sid)
+
+		var toolTraceCount int
+		runErr := env.eng.RunTurn(ctx, sid, "", false, func(ev StreamEvent) {
+			if ev.Type == "tool_trace" && (ev.ToolName == "card_lore" || ev.ToolName == "recall_history" || ev.ToolName == "memory_store") {
+				toolTraceCount++
+			}
+		})
+
+		if wantErr {
+			if runErr == nil {
+				t.Fatalf("cap=%d: expected pre-send budget error, got nil", capAttempts)
+			}
+			if !errors.Is(runErr, errW9PreSendBudgetExceeded) && !strings.Contains(runErr.Error(), errW9PreSendBudgetExceeded.Error()) {
+				t.Fatalf("cap=%d: expected pre-send budget error, got %v", capAttempts, runErr)
+			}
+		} else if runErr != nil {
+			t.Fatalf("cap=%d: unexpected error: %v", capAttempts, runErr)
+		}
+
+		if chatAttempts.Load() != wantChat || responsesAttempts.Load() != wantResp || totalAttempts.Load() != wantTotal {
+			t.Fatalf("cap=%d: upstream attempts mismatch: got chat=%d resp=%d total=%d, want chat=%d resp=%d total=%d",
+				capAttempts, chatAttempts.Load(), responsesAttempts.Load(), totalAttempts.Load(), wantChat, wantResp, wantTotal)
+		}
+		if guard.reserved.Load() != wantTotal || guard.intercepted.Load() != wantIntercepted {
+			t.Fatalf("cap=%d: guard counters mismatch: reserved=%d intercepted=%d, want reserved=%d intercepted=%d",
+				capAttempts, guard.reserved.Load(), guard.intercepted.Load(), wantTotal, wantIntercepted)
+		}
+		if toolTraceCount != 3 {
+			t.Fatalf("cap=%d: expected 3 tool executions before 8th attempt, got %d", capAttempts, toolTraceCount)
+		}
+		turnsAfter, _ := env.st.ListTurns(ctx, sid)
+		if len(turnsAfter)-len(turnsBefore) != wantCommitDelta {
+			t.Fatalf("cap=%d: commit delta=%d, want %d", capAttempts, len(turnsAfter)-len(turnsBefore), wantCommitDelta)
+		}
+	}
+
+	t.Run("cap_7_intercepts_8th_before_send_no_extra_commit", func(t *testing.T) {
+		runCase(t, 7, true, 4, 3, 7, 1, 0)
+	})
+	t.Run("cap_8_sufficient_allows_exact_4chat_4responses", func(t *testing.T) {
+		runCase(t, 8, false, 4, 4, 8, 0, 1)
+	})
+}

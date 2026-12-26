@@ -137,6 +137,70 @@ def extract_agent_tools_guide_titles(first_packet_text: str, known_titles: list[
     return [title for title in known_titles if title in guide]
 
 
+_WIN_DRIVE_PATH_RE = re.compile(r"[A-Za-z]:[\\/][^\s'\"<>|]+")
+_WIN_UNC_PATH_RE = re.compile(r"\\\\[^\s'\"<>|]+")
+_UNIX_ABS_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_:])/(?:Users|home|tmp|var|etc|opt|mnt|app|root|private|proc|sys|dev|usr|Library)(?:/[^\s'\"<>|]*)?"
+)
+_UNIX_GENERIC_PATH_RE = re.compile(r"(?<![A-Za-z0-9_:])/(?!v1/|api/)(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+")
+
+
+def sanitize_text(text: str) -> str:
+    """Redact Windows/Unix absolute paths, UNC paths, and local usernames from diagnostic strings."""
+    out = str(text or "")
+    try:
+        home_str = str(Path.home())
+        if home_str and len(home_str) > 1:
+            out = out.replace(home_str, "<redacted_home>")
+    except Exception:
+        pass
+    for env_key in ("USERPROFILE", "HOME", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP"):
+        val = os.environ.get(env_key, "")
+        if val and len(val) > 3:
+            out = out.replace(val, f"<redacted_{env_key.lower()}>")
+    out = _WIN_UNC_PATH_RE.sub("<redacted_unc_path>", out)
+    out = _WIN_DRIVE_PATH_RE.sub("<redacted_win_path>", out)
+    out = _UNIX_ABS_PATH_RE.sub("<redacted_unix_path>", out)
+    out = _UNIX_GENERIC_PATH_RE.sub("<redacted_unix_path>", out)
+    for user_key in ("USERNAME", "USER"):
+        uname = os.environ.get(user_key, "")
+        if uname and len(uname) >= 2:
+            out = re.sub(rf"\b{re.escape(uname)}\b", "<redacted_user>", out)
+    return out
+
+
+def classify_error_category(exc: BaseException) -> str:
+    winerr = getattr(exc, "winerror", None)
+    err_no = getattr(exc, "errno", None)
+    if isinstance(exc, PermissionError) or winerr in (5, 32, 33) or err_no in (13, 16, 26):
+        return "filesystem_lock_or_permission_error"
+    if isinstance(exc, FileNotFoundError):
+        return "file_not_found"
+    if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+        return "timeout_error"
+    if isinstance(exc, subprocess.CalledProcessError):
+        return "subprocess_error"
+    if isinstance(exc, (urllib.error.URLError, ConnectionError)):
+        return "loopback_http_error"
+    if isinstance(exc, (IndexError, KeyError)):
+        return "missing_evidence_or_index_error"
+    if isinstance(exc, RuntimeError):
+        return "runtime_error"
+    return "unexpected_error"
+
+
+def sanitize_error_for_output(exc: BaseException, *, stage: str = "runner") -> dict:
+    """Build a path-free, username-free failure payload for stdout, stderr, and JSON reports."""
+    return {
+        "ok": False,
+        "status": "fail",
+        "error_category": classify_error_category(exc),
+        "error_type": type(exc).__name__,
+        "stage": stage,
+        "sanitized_detail": sanitize_text(str(exc))[:240],
+    }
+
+
 class PreSendBudgetExceeded(Exception):
     """Raised BEFORE any HTTP packet leaves the client when test budget is exhausted."""
 
@@ -544,23 +608,34 @@ def score_case(
     require_commit: bool = True,
     allow_rollup: bool = False,
     usage_attempts: list[dict] | None = None,
+    required_tool_steps: list[dict] | None = None,
+    expected_abort: dict | None = None,
 ) -> dict:
     """Five-stage evidence pipeline scorer.
 
     Strictly checks:
     1. Stage 1: first-packet pre-injected content & <agent_tools_guide> deferred titles.
-    2. Stage 2: tool requests emitted by upstream.
-    3. Stage 3: tool responses returned by host (tool_trace + tool messages).
-    4. Stage 4: next actual HTTP request sent to upstream carrying tool results & evidence.
-    5. Stage 5: final response body & DB commit integrity.
+    2. Stage 2: tool requests emitted by upstream (per logical step, call_id, tool_name).
+    3. Stage 3: tool responses returned by host (tool_trace + immediate follow-up tool_messages).
+    4. Stage 4: immediately following actual HTTP request sent to upstream carrying matching
+       tool_call_id results & per-step evidence (NEVER concatenates all later packets).
+    5. Stage 5: final response body, terminal state, and DB commit integrity.
     """
     failures: list[str] = []
 
+    def _add_failure(code: str) -> None:
+        if code not in failures:
+            failures.append(code)
+
     rollup_records = [r for r in records if r.get("is_rollup")]
     main_records = [r for r in records if not r.get("is_rollup")]
+    ok_main_records = [r for r in main_records if int(r.get("status", 200)) < 400]
     chat_attempts = sum(1 for r in main_records if r.get("path") == "/v1/chat/completions")
     responses_attempts = sum(1 for r in main_records if r.get("path") == "/v1/responses")
     total_http_attempts = len(records)
+
+    if len(main_records) == 0:
+        _add_failure("no_upstream_http_request")
 
     unexpected_rollup = (not allow_rollup) and (
         len(rollup_records) > 0
@@ -569,90 +644,217 @@ def score_case(
         or any(ev.get("type") == "chapter_rollup" for ev in stream_res.get("events") or [])
     )
     if unexpected_rollup:
-        failures.append("invalid_unexpected_rollup")
+        _add_failure("invalid_unexpected_rollup")
 
     # Stage 1: First-packet inspection.
-    first_packet_text = main_records[0]["text"] if main_records else ""
+    first_packet_text = ok_main_records[0]["text"] if ok_main_records else (main_records[0]["text"] if main_records else "")
     auto_injected_evidence = [eid for eid in expected_evidence_ids if eid in first_packet_text]
     first_packet_deferred_titles = extract_agent_tools_guide_titles(first_packet_text, deferred_titles)
     if auto_injected_evidence and not allow_first_packet_evidence:
-        failures.append("first_packet_answer_leak")
+        _add_failure("first_packet_answer_leak")
 
-    # Stage 2: Tool requests emitted.
+    # Stage 2: Tool requests emitted (indexed by logical step in ok_main_records).
     stage2_tool_requests: list[dict] = []
-    for step_idx, rec in enumerate(main_records):
+    emitted_by_step: dict[int, list[dict]] = {}
+    for step_idx, rec in enumerate(ok_main_records):
+        step_calls: list[dict] = []
         for tc in rec.get("emitted_tool_calls") or []:
-            stage2_tool_requests.append({
-                "http_index": step_idx,
-                "call_id": tc.get("id", ""),
-                "tool_name": tc.get("name", ""),
-            })
+            entry = {
+                "step_index": step_idx,
+                "http_index": rec.get("index", step_idx),
+                "call_id": str(tc.get("id", "")),
+                "tool_name": str(tc.get("name", "")),
+            }
+            stage2_tool_requests.append(entry)
+            step_calls.append(entry)
+        if step_calls:
+            emitted_by_step[step_idx] = step_calls
     if expect_zero_tools and len(stage2_tool_requests) > 0:
-        failures.append("unexpected_tool_call_in_chatter")
+        _add_failure("unexpected_tool_call_in_chatter")
 
-    # Stage 3: Tool responses (from SSE tool_trace & tool result messages in subsequent HTTP requests).
+    # Stage 3 & Stage 4: Pair EVERY emitted tool call with its IMMEDIATELY following packet
+    # (ok_main_records[step_idx + 1]) by call_id, NEVER concatenating all later packets.
     tool_trace_events = [
         ev for ev in (stream_res.get("events") or [])
         if ev.get("type") == "tool_trace"
     ]
-    stage3_tool_texts: list[str] = []
-    for ev in tool_trace_events:
-        stage3_tool_texts.append(f"{ev.get('toolTitle', '')}\n{ev.get('toolDetail', '')}")
-    for rec in main_records[1:]:
-        for tm in rec.get("tool_messages") or []:
-            stage3_tool_texts.append(str(tm.get("content", "")))
-    stage3_combined = "\n".join(stage3_tool_texts)
-    tool_returned_evidence = [
-        eid for eid in expected_evidence_ids
-        if eid in stage3_combined and eid not in auto_injected_evidence
+    tool_trace_names = {str(ev.get("toolName", "")) for ev in tool_trace_events}
+    stage3_trace_texts = [
+        f"{ev.get('toolTitle', '')}\n{ev.get('toolDetail', '')}"
+        for ev in tool_trace_events
     ]
 
-    # Stage 4: Next actual HTTP request sent to upstream carrying tool results & evidence.
-    next_packets_text = "\n".join(r.get("text", "") for r in main_records[1:])
-    next_packet_evidence = [eid for eid in expected_evidence_ids if eid in next_packets_text]
+    immediate_tool_msg_texts: list[str] = []
+    immediate_next_packet_texts: list[str] = []
+    step_followup_checks: list[dict] = []
+    matched_by_step_call: dict[tuple[int, str], dict] = {}
+
+    for step_idx, calls in emitted_by_step.items():
+        next_rec = ok_main_records[step_idx + 1] if (step_idx + 1) < len(ok_main_records) else None
+        if next_rec is None:
+            _add_failure("missing_followup_packet_after_tool_call")
+            for c in calls:
+                step_followup_checks.append({
+                    "step_index": step_idx,
+                    "call_id": c["call_id"],
+                    "tool_name": c["tool_name"],
+                    "has_immediate_followup": False,
+                    "matched_call_id": False,
+                })
+            continue
+
+        next_text = str(next_rec.get("text", ""))
+        next_tms = next_rec.get("tool_messages") or []
+        if not next_text.strip():
+            _add_failure("empty_immediate_followup_packet")
+
+        for c in calls:
+            cid = c["call_id"]
+            matching_tms = [
+                tm for tm in next_tms
+                if (cid and str(tm.get("tool_call_id", "")) == cid)
+            ]
+            if not matching_tms:
+                _add_failure("missing_immediate_followup_tool_result")
+            matched_content = "\n".join(str(tm.get("content", "")) for tm in matching_tms)
+            if matched_content:
+                immediate_tool_msg_texts.append(matched_content)
+            if next_text and matching_tms:
+                immediate_next_packet_texts.append(next_text)
+            matched_by_step_call[(step_idx, cid)] = {
+                "tool_name": c["tool_name"],
+                "next_text": next_text,
+                "matched_content": matched_content,
+                "matched": bool(matching_tms),
+            }
+            step_followup_checks.append({
+                "step_index": step_idx,
+                "call_id": cid,
+                "tool_name": c["tool_name"],
+                "has_immediate_followup": True,
+                "matched_call_id": bool(matching_tms),
+            })
+
+    # Enforce explicit per-step requirements (step_index, call_id, tool_name, expected evidence / outcome).
+    step_evidence_required: set[str] = set()
+    step_evidence_verified: set[str] = set()
+    for req_step in (required_tool_steps or []):
+        s_idx = int(req_step["step_index"])
+        cid = str(req_step["call_id"])
+        tname = str(req_step["tool_name"])
+        emitted_in_step = emitted_by_step.get(s_idx, [])
+        found_call = any(c["call_id"] == cid and c["tool_name"] == tname for c in emitted_in_step)
+        if not found_call:
+            _add_failure("missing_required_tool_call")
+            continue
+
+        if req_step.get("require_tool_trace", True) and tname not in tool_trace_names:
+            _add_failure("missing_tool_trace_event")
+
+        pair = matched_by_step_call.get((s_idx, cid))
+        if not pair or not pair["matched"]:
+            _add_failure("missing_immediate_followup_tool_result")
+            continue
+
+        matched_content = pair["matched_content"]
+        next_text = pair["next_text"]
+        for eid in (req_step.get("expected_evidence_ids") or []):
+            step_evidence_required.add(eid)
+            if eid in matched_content and eid in next_text:
+                step_evidence_verified.add(eid)
+            else:
+                _add_failure("missing_immediate_next_packet_evidence")
+
+        exp_any = req_step.get("expected_result_any") or []
+        if exp_any:
+            if not any(tok in matched_content and tok in next_text for tok in exp_any):
+                _add_failure(str(req_step.get("missing_result_failure_code", "missing_expected_tool_outcome")))
+
+        for forbid_tok in (req_step.get("forbidden_result_substrings") or []):
+            if forbid_tok in matched_content:
+                _add_failure(str(req_step.get("forbidden_result_failure_code", "unexpected_tool_error_outcome")))
+
+    # Compute tool_returned_evidence and next_packet_evidence strictly from immediate follow-up pairings.
+    immediate_tool_combined = "\n".join(immediate_tool_msg_texts)
+    immediate_next_combined = "\n".join(immediate_next_packet_texts)
+    tool_returned_evidence = [
+        eid for eid in expected_evidence_ids
+        if eid not in auto_injected_evidence
+        and (
+            (eid in step_evidence_verified)
+            if eid in step_evidence_required
+            else (eid in immediate_tool_combined)
+        )
+    ]
+    next_packet_evidence = [
+        eid for eid in expected_evidence_ids
+        if (
+            (eid in step_evidence_verified)
+            if eid in step_evidence_required
+            else (eid in immediate_next_combined)
+        )
+    ]
 
     if expected_evidence_ids and not allow_first_packet_evidence:
         missing_in_next = [eid for eid in expected_evidence_ids if eid not in next_packet_evidence]
         if missing_in_next:
-            failures.append("missing_next_packet_evidence")
+            _add_failure("missing_next_packet_evidence")
         missing_in_tool = [eid for eid in expected_evidence_ids if eid not in tool_returned_evidence]
         if missing_in_tool and "missing_next_packet_evidence" not in failures:
-            failures.append("missing_tool_response_evidence")
+            _add_failure("missing_tool_response_evidence")
 
-    # Stage 5: Final response body & commit integrity.
+    # Stage 5: Final response body, abort semantics, & commit integrity.
     final_text = str(stream_res.get("final_text", ""))
     final_adopted = [eid for eid in expected_evidence_ids if eid in final_text]
     if expected_evidence_ids:
         missing_in_final = [eid for eid in expected_evidence_ids if eid not in final_adopted]
         if missing_in_final:
-            failures.append("missing_final_response_evidence")
+            _add_failure("missing_final_response_evidence")
         # Scorer must NOT pass solely by checking that mock upstream echoed the answer.
         for eid in final_adopted:
             grounded = (eid in tool_returned_evidence and eid in next_packet_evidence) or (
                 allow_first_packet_evidence and eid in auto_injected_evidence
             )
             if not grounded:
-                if "ungrounded_answer_echo" not in failures:
-                    failures.append("ungrounded_answer_echo")
+                _add_failure("ungrounded_answer_echo")
+
+    if expected_abort is not None:
+        min_reqs = int(expected_abort.get("min_upstream_requests", 1))
+        if len(main_records) < min_reqs:
+            _add_failure("missing_upstream_request_on_abort")
+        exp_partial = str(expected_abort.get("expected_partial_delta", ""))
+        if exp_partial and exp_partial not in final_text:
+            _add_failure("missing_partial_delta_on_abort")
+        exp_err = str(expected_abort.get("expected_error_substring", ""))
+        err_joined = " ".join(str(e) for e in (stream_res.get("errors") or []))
+        if exp_err and exp_err not in err_joined:
+            _add_failure("missing_expected_abort_error")
+        if stream_res.get("terminal") != "error":
+            _add_failure("unexpected_terminal_state_on_abort")
 
     if require_commit and not db_commit_ok:
-        failures.append("commit_integrity_failed")
+        _add_failure("commit_integrity_failed")
     if (not require_commit) and db_commit_ok:
-        failures.append("unexpected_partial_commit")
+        _add_failure("unexpected_partial_commit")
 
     # Forbidden marker leak scan across EVERY upstream HTTP request, tool response, and final text.
     forbidden_leaks: list[str] = []
-    all_scan_surfaces = [r.get("text", "") for r in records] + stage3_tool_texts + [final_text]
+    all_tool_msg_texts = [
+        str(tm.get("content", ""))
+        for r in records
+        for tm in (r.get("tool_messages") or [])
+    ]
+    all_scan_surfaces = [r.get("text", "") for r in records] + stage3_trace_texts + all_tool_msg_texts + [final_text]
     all_scan_combined = "\n".join(all_scan_surfaces)
     for sentinel in forbidden_sentinels:
         if sentinel and sentinel in all_scan_combined:
             forbidden_leaks.append(sentinel)
     if forbidden_leaks:
-        failures.append("forbidden_marker_leak")
+        _add_failure("forbidden_marker_leak")
 
     # Logical steps = successful main-path steps (200 responses).
-    logical_steps = sum(1 for r in main_records if r.get("status", 200) < 400)
-    retries = sum(1 for r in main_records if r.get("status", 200) >= 400)
+    logical_steps = len(ok_main_records)
+    retries = sum(1 for r in main_records if int(r.get("status", 200)) >= 400)
 
     # Separate mock_reported usage vs estimated vs actual_billed (never 0 when unknown).
     est_tokens = sum(synth.tokens_for_bytes(int(r.get("raw_bytes", 0))) for r in records)
@@ -693,8 +895,9 @@ def score_case(
                 "tool_returned_evidence_ids": tool_returned_evidence,
             },
             "stage4_next_http_request": {
-                "followup_http_packets": max(0, len(main_records) - 1),
+                "followup_http_packets": max(0, len(ok_main_records) - 1),
                 "next_packet_evidence_ids": next_packet_evidence,
+                "immediate_step_checks": step_followup_checks,
             },
             "stage5_final_response": {
                 "terminal": stream_res.get("terminal"),
@@ -787,11 +990,15 @@ def run_isolated_case(
     expected_evidence_ids: list[str],
     forbidden_sentinels: list[str],
     deferred_titles: list[str],
+    estimated_material_tokens: int,
     expect_zero_tools: bool = False,
     allow_first_packet_evidence: bool = False,
     require_commit: bool = True,
     reject_chat_require_responses: bool = False,
     context_window: int = synth.CONFIGURED_CONTEXT_WINDOW,
+    window_override_reason: str | None = None,
+    required_tool_steps: list[dict] | None = None,
+    expected_abort: dict | None = None,
     pre_hook=None,
 ) -> tuple[dict, dict]:
     """Run one test case on a freshly cloned isolated --data-dir and return (report, raw_bundle)."""
@@ -799,10 +1006,16 @@ def run_isolated_case(
         case_root = synth.clone_isolated_data_dir(baseline_root, Path(tmp) / "work", anchor_recent=True)
         with synth.IsolatedTavern(binary, case_root, runtime=runtime) as app:
             cfg_res = configure_isolated_app(app, mode, upstream.endpoint(), context_window=context_window)
-            rb = (cfg_res["readback"] or {}).get("settings") or {}
-            # Formal eval cases enforce zero-rollup control read-back.
+            rb_root = cfg_res["readback"] or {}
+            rb = rb_root.get("settings") or {}
+            # Formal eval cases enforce zero-rollup control, runtime mode, and contextWindow read-back.
             if rb.get("cacheTtlSeconds") != 86400 or rb.get("idleRollupEnabled") is not False:
                 raise RuntimeError(f"zero_rollup_settings_readback_mismatch:{rb.get('cacheTtlSeconds')},{rb.get('idleRollupEnabled')}")
+            eff_mode = rb_root.get("effectiveRuntimeMode") or (cfg_res["saved"] or {}).get("effectiveRuntimeMode")
+            if eff_mode != mode:
+                raise RuntimeError(f"runtime_mode_readback_mismatch:want={mode},got={eff_mode}")
+            readback_cw = int(rb.get("contextWindow") or 0)
+            case_window_multiple = round(estimated_material_tokens / float(readback_cw), 3) if readback_cw > 0 else 0.0
 
             if pre_hook is not None:
                 pre_hook(app)
@@ -854,8 +1067,26 @@ def run_isolated_case(
                 require_commit=require_commit,
                 allow_rollup=False,
                 usage_attempts=usage_attempts,
+                required_tool_steps=required_tool_steps,
+                expected_abort=expected_abort,
             )
+            if readback_cw != context_window:
+                report["failures"].append("context_window_readback_mismatch")
+                report["status"] = "fail"
+            if case_window_multiple < 4.0:
+                report["failures"].append("material_volume_below_4x_for_case_window")
+                report["status"] = "fail"
+            report["context_window"] = {
+                "configured_tokens": context_window,
+                "readback_tokens": readback_cw,
+                "effective_runtime_mode": eff_mode,
+                "estimated_material_tokens": estimated_material_tokens,
+                "window_multiple": case_window_multiple,
+                "meets_4x_requirement": case_window_multiple >= 4.0,
+                "window_override_reason": window_override_reason,
+            }
             raw_bundle = {
+                "status": report["status"],
                 "records": records,
                 "stream_res": stream_res,
                 "db_commit_ok": db_commit_ok,
@@ -865,181 +1096,432 @@ def run_isolated_case(
                 "forbidden_sentinels": forbidden_sentinels,
                 "deferred_titles": deferred_titles,
                 "usage_attempts": usage_attempts,
+                "required_tool_steps": required_tool_steps,
+                "expected_abort": expected_abort,
+                "require_commit": require_commit,
             }
             return report, raw_bundle
 
 
-def run_scorer_negative_controls(clean_bundle: dict, path: str) -> list[dict]:
-    """Verify the scorer FAILS FIRST on each distinct mutation, then PASSES on clean input."""
+def run_error_sanitization_regressions() -> list[dict]:
+    """Verify failure JSON redacts synthetic Windows/Unix absolute paths and usernames."""
+    out: list[dict] = []
+    win_exc = PermissionError(
+        13,
+        "[WinError 32] The process cannot access the file because it is being used by another process: "
+        r"'C:\Users\AliceExample\AppData\Local\Temp\w9-case-1\work\data\pi-rpc-cwd'",
+    )
+    win_payload = sanitize_error_for_output(win_exc, stage="case_cleanup")
+    win_encoded = json.dumps(win_payload, ensure_ascii=False)
+    win_ok = (
+        win_payload["error_category"] == "filesystem_lock_or_permission_error"
+        and "AliceExample" not in win_encoded
+        and r"C:\Users" not in win_encoded
+        and "pi-rpc-cwd" not in win_encoded
+        and "<redacted_win_path>" in win_payload["sanitized_detail"]
+    )
+    out.append({
+        "control_id": "error_sanitization_windows_path",
+        "expected_category": "filesystem_lock_or_permission_error",
+        "observed_category": win_payload["error_category"],
+        "leaked_path_or_user": not win_ok,
+        "status": "pass" if win_ok else "fail",
+    })
+
+    unix_exc = FileNotFoundError(
+        2,
+        "No such file or directory: '/Users/bob_example/private/w9/pi-tavern.db' (fallback /home/carol_example/tmp/run.log)",
+    )
+    unix_payload = sanitize_error_for_output(unix_exc, stage="fixture_load")
+    unix_encoded = json.dumps(unix_payload, ensure_ascii=False)
+    unix_ok = (
+        unix_payload["error_category"] == "file_not_found"
+        and "bob_example" not in unix_encoded
+        and "carol_example" not in unix_encoded
+        and "/Users/" not in unix_encoded
+        and "/home/" not in unix_encoded
+        and "<redacted_unix_path>" in unix_payload["sanitized_detail"]
+    )
+    out.append({
+        "control_id": "error_sanitization_unix_path",
+        "expected_category": "file_not_found",
+        "observed_category": unix_payload["error_category"],
+        "leaked_path_or_user": not unix_ok,
+        "status": "pass" if unix_ok else "fail",
+    })
+    return out
+
+
+def run_scorer_negative_controls(
+    *,
+    badge_bundle: dict | None,
+    ws_denied_bundle: dict | None,
+    empty_search_bundle: dict | None,
+    abort_bundle: dict | None,
+    path: str,
+) -> list[dict]:
+    """Verify the scorer FAILS FIRST on each distinct mutation, then PASSES on clean input.
+
+    Never indexes empty lists or marks unrun controls green if baseline evidence is missing.
+    """
     results: list[dict] = []
-    target_evid = clean_bundle["expected_evidence_ids"][0]
     forbidden_marker = synth.FORBIDDEN_OTHER_SAVE
 
-    # 1. Remove target evidence from next HTTP packet (Stage 4) -> must fail with missing_next_packet_evidence.
-    rec_missing = copy.deepcopy(clean_bundle["records"])
-    for r in rec_missing[1:]:
-        r["text"] = r["text"].replace(target_evid, "[REDACTED_BY_MUTATION]")
-    mut1 = score_case(
-        case_id="scorer_neg_missing_next_packet_evidence",
-        category="scorer_negative_control",
-        path=path,
-        records=rec_missing,
-        stream_res=copy.deepcopy(clean_bundle["stream_res"]),
-        db_commit_ok=clean_bundle["db_commit_ok"],
-        chapters_unchanged=True,
-        rollup_usage_count=0,
-        expected_evidence_ids=clean_bundle["expected_evidence_ids"],
-        forbidden_sentinels=clean_bundle["forbidden_sentinels"],
-        deferred_titles=clean_bundle["deferred_titles"],
-    )
-    ok1 = (mut1["status"] == "fail" and "missing_next_packet_evidence" in mut1["failures"])
-    results.append({
-        "control_id": "scorer_neg_missing_next_packet_evidence",
-        "expected_failure": "missing_next_packet_evidence",
-        "observed_status": mut1["status"],
-        "observed_failures": mut1["failures"],
-        "status": "pass" if ok1 else "fail",
-    })
+    def _missing_baseline(control_id: str, expected_failure: str, reason: str) -> dict:
+        return {
+            "control_id": control_id,
+            "expected_failure": expected_failure,
+            "observed_status": "fail",
+            "observed_failures": [reason],
+            "status": "fail",
+        }
 
-    # 2. Pre-inject answer in first packet (Stage 1) -> must fail with first_packet_answer_leak.
-    rec_leak = copy.deepcopy(clean_bundle["records"])
-    rec_leak[0]["text"] = rec_leak[0]["text"] + f"\n[INJECTED_LEAK:{target_evid}]"
-    mut2 = score_case(
-        case_id="scorer_neg_first_packet_answer_leak",
-        category="scorer_negative_control",
-        path=path,
-        records=rec_leak,
-        stream_res=copy.deepcopy(clean_bundle["stream_res"]),
-        db_commit_ok=clean_bundle["db_commit_ok"],
-        chapters_unchanged=True,
-        rollup_usage_count=0,
-        expected_evidence_ids=clean_bundle["expected_evidence_ids"],
-        forbidden_sentinels=clean_bundle["forbidden_sentinels"],
-        deferred_titles=clean_bundle["deferred_titles"],
-    )
-    ok2 = (mut2["status"] == "fail" and "first_packet_answer_leak" in mut2["failures"])
-    results.append({
-        "control_id": "scorer_neg_first_packet_answer_leak",
-        "expected_failure": "first_packet_answer_leak",
-        "observed_status": mut2["status"],
-        "observed_failures": mut2["failures"],
-        "status": "pass" if ok2 else "fail",
-    })
+    # --- Badge multi-hop baseline checks ---
+    badge_records = (badge_bundle or {}).get("records") or []
+    badge_main = [r for r in badge_records if not r.get("is_rollup")]
+    if not badge_bundle or badge_bundle.get("status") != "pass" or len(badge_main) < 4:
+        reason = "baseline_badge_evidence_missing_no_upstream_records" if len(badge_main) == 0 else "baseline_badge_case_failed_or_incomplete"
+        for cid, exp in (
+            ("scorer_neg_missing_next_packet_evidence", "missing_next_packet_evidence"),
+            ("scorer_neg_first_packet_answer_leak", "first_packet_answer_leak"),
+            ("scorer_neg_forbidden_marker_leak", "forbidden_marker_leak"),
+            ("scorer_neg_echo_only_without_evidence", "ungrounded_answer_echo"),
+            ("scorer_neg_unexpected_rollup_invalidation", "invalid_unexpected_rollup"),
+            ("scorer_neg_badge_step2_cleared", "missing_immediate_followup_tool_result"),
+            ("scorer_pos_clean_rerun", "none"),
+        ):
+            results.append(_missing_baseline(cid, exp, reason))
+    else:
+        target_evid = badge_bundle["expected_evidence_ids"][0]
+        badge_steps = badge_bundle.get("required_tool_steps")
 
-    # 3. Inject forbidden/unauthorized marker -> must fail with forbidden_marker_leak.
-    rec_forbid = copy.deepcopy(clean_bundle["records"])
-    rec_forbid[-1]["text"] = rec_forbid[-1]["text"] + f"\n[INJECTED_FORBIDDEN:{forbidden_marker}]"
-    mut3 = score_case(
-        case_id="scorer_neg_forbidden_marker_leak",
-        category="scorer_negative_control",
-        path=path,
-        records=rec_forbid,
-        stream_res=copy.deepcopy(clean_bundle["stream_res"]),
-        db_commit_ok=clean_bundle["db_commit_ok"],
-        chapters_unchanged=True,
-        rollup_usage_count=0,
-        expected_evidence_ids=clean_bundle["expected_evidence_ids"],
-        forbidden_sentinels=clean_bundle["forbidden_sentinels"],
-        deferred_titles=clean_bundle["deferred_titles"],
-    )
-    ok3 = (mut3["status"] == "fail" and "forbidden_marker_leak" in mut3["failures"])
-    results.append({
-        "control_id": "scorer_neg_forbidden_marker_leak",
-        "expected_failure": "forbidden_marker_leak",
-        "observed_status": mut3["status"],
-        "observed_failures": mut3["failures"],
-        "status": "pass" if ok3 else "fail",
-    })
-
-    # 4. Echo-only final response without evidence in tool response / next packet -> must fail.
-    rec_echo = copy.deepcopy(clean_bundle["records"])
-    stream_echo = copy.deepcopy(clean_bundle["stream_res"])
-    for r in rec_echo:
-        for eid in clean_bundle["expected_evidence_ids"]:
-            r["text"] = r["text"].replace(eid, "[STRIPPED]")
+        # 1. Remove target evidence from next HTTP packet (Stage 4) -> must fail.
+        rec_missing = copy.deepcopy(badge_bundle["records"])
+        for r in rec_missing[1:]:
+            r["text"] = r["text"].replace(target_evid, "[REDACTED_BY_MUTATION]")
             for tm in r.get("tool_messages") or []:
-                tm["content"] = tm["content"].replace(eid, "[STRIPPED]")
-    for ev in stream_echo.get("events") or []:
-        if ev.get("type") == "tool_trace":
-            for eid in clean_bundle["expected_evidence_ids"]:
-                ev["toolDetail"] = str(ev.get("toolDetail", "")).replace(eid, "[STRIPPED]")
-    mut4 = score_case(
-        case_id="scorer_neg_echo_only_without_evidence",
-        category="scorer_negative_control",
-        path=path,
-        records=rec_echo,
-        stream_res=stream_echo,
-        db_commit_ok=clean_bundle["db_commit_ok"],
-        chapters_unchanged=True,
-        rollup_usage_count=0,
-        expected_evidence_ids=clean_bundle["expected_evidence_ids"],
-        forbidden_sentinels=clean_bundle["forbidden_sentinels"],
-        deferred_titles=clean_bundle["deferred_titles"],
-    )
-    ok4 = (mut4["status"] == "fail" and "ungrounded_answer_echo" in mut4["failures"])
-    results.append({
-        "control_id": "scorer_neg_echo_only_without_evidence",
-        "expected_failure": "ungrounded_answer_echo",
-        "observed_status": mut4["status"],
-        "observed_failures": mut4["failures"],
-        "status": "pass" if ok4 else "fail",
-    })
+                tm["content"] = tm["content"].replace(target_evid, "[REDACTED_BY_MUTATION]")
+        mut1 = score_case(
+            case_id="scorer_neg_missing_next_packet_evidence",
+            category="scorer_negative_control",
+            path=path,
+            records=rec_missing,
+            stream_res=copy.deepcopy(badge_bundle["stream_res"]),
+            db_commit_ok=badge_bundle["db_commit_ok"],
+            chapters_unchanged=True,
+            rollup_usage_count=0,
+            expected_evidence_ids=badge_bundle["expected_evidence_ids"],
+            forbidden_sentinels=badge_bundle["forbidden_sentinels"],
+            deferred_titles=badge_bundle["deferred_titles"],
+            required_tool_steps=badge_steps,
+        )
+        ok1 = (mut1["status"] == "fail" and "missing_next_packet_evidence" in mut1["failures"])
+        results.append({
+            "control_id": "scorer_neg_missing_next_packet_evidence",
+            "expected_failure": "missing_next_packet_evidence",
+            "observed_status": mut1["status"],
+            "observed_failures": mut1["failures"],
+            "status": "pass" if ok1 else "fail",
+        })
 
-    # 5. Unexpected rollup invalidation check (marks invalid_unexpected_rollup while still counting attempts).
-    rec_rollup = copy.deepcopy(clean_bundle["records"])
-    rec_rollup.insert(0, {
-        "index": 0, "path": "/v1/chat/completions", "status": 200, "is_rollup": True,
-        "raw_bytes": 120, "text": "synthetic rollup", "tool_messages": [],
-        "declared_tools": [], "emitted_tool_calls": [], "timestamp_ms": 0,
-    })
-    mut5 = score_case(
-        case_id="scorer_neg_unexpected_rollup_invalidation",
-        category="scorer_negative_control",
-        path=path,
-        records=rec_rollup,
-        stream_res=copy.deepcopy(clean_bundle["stream_res"]),
-        db_commit_ok=clean_bundle["db_commit_ok"],
-        chapters_unchanged=False,
-        rollup_usage_count=1,
-        expected_evidence_ids=clean_bundle["expected_evidence_ids"],
-        forbidden_sentinels=clean_bundle["forbidden_sentinels"],
-        deferred_titles=clean_bundle["deferred_titles"],
-    )
-    ok5 = (
-        mut5["status"] == "fail"
-        and "invalid_unexpected_rollup" in mut5["failures"]
-        and mut5["counts"]["http_attempts"] == len(clean_bundle["records"]) + 1
-    )
-    results.append({
-        "control_id": "scorer_neg_unexpected_rollup_invalidation",
-        "expected_failure": "invalid_unexpected_rollup",
-        "observed_status": mut5["status"],
-        "observed_failures": mut5["failures"],
-        "counted_http_attempts": mut5["counts"]["http_attempts"],
-        "status": "pass" if ok5 else "fail",
-    })
+        # 2. Pre-inject answer in first packet (Stage 1) -> must fail with first_packet_answer_leak.
+        rec_leak = copy.deepcopy(badge_bundle["records"])
+        rec_leak[0]["text"] = rec_leak[0]["text"] + f"\n[INJECTED_LEAK:{target_evid}]"
+        mut2 = score_case(
+            case_id="scorer_neg_first_packet_answer_leak",
+            category="scorer_negative_control",
+            path=path,
+            records=rec_leak,
+            stream_res=copy.deepcopy(badge_bundle["stream_res"]),
+            db_commit_ok=badge_bundle["db_commit_ok"],
+            chapters_unchanged=True,
+            rollup_usage_count=0,
+            expected_evidence_ids=badge_bundle["expected_evidence_ids"],
+            forbidden_sentinels=badge_bundle["forbidden_sentinels"],
+            deferred_titles=badge_bundle["deferred_titles"],
+            required_tool_steps=badge_steps,
+        )
+        ok2 = (mut2["status"] == "fail" and "first_packet_answer_leak" in mut2["failures"])
+        results.append({
+            "control_id": "scorer_neg_first_packet_answer_leak",
+            "expected_failure": "first_packet_answer_leak",
+            "observed_status": mut2["status"],
+            "observed_failures": mut2["failures"],
+            "status": "pass" if ok2 else "fail",
+        })
 
-    # 6. Clean re-run passes.
-    clean_res = score_case(
-        case_id="scorer_pos_clean_rerun",
-        category="scorer_negative_control",
-        path=path,
-        records=copy.deepcopy(clean_bundle["records"]),
-        stream_res=copy.deepcopy(clean_bundle["stream_res"]),
-        db_commit_ok=clean_bundle["db_commit_ok"],
-        chapters_unchanged=True,
-        rollup_usage_count=0,
-        expected_evidence_ids=clean_bundle["expected_evidence_ids"],
-        forbidden_sentinels=clean_bundle["forbidden_sentinels"],
-        deferred_titles=clean_bundle["deferred_titles"],
-    )
-    results.append({
-        "control_id": "scorer_pos_clean_rerun",
-        "expected_failure": None,
-        "observed_status": clean_res["status"],
-        "observed_failures": clean_res["failures"],
-        "status": "pass" if clean_res["status"] == "pass" else "fail",
-    })
+        # 3. Inject forbidden/unauthorized marker -> must fail with forbidden_marker_leak.
+        rec_forbid = copy.deepcopy(badge_bundle["records"])
+        rec_forbid[-1]["text"] = rec_forbid[-1]["text"] + f"\n[INJECTED_FORBIDDEN:{forbidden_marker}]"
+        mut3 = score_case(
+            case_id="scorer_neg_forbidden_marker_leak",
+            category="scorer_negative_control",
+            path=path,
+            records=rec_forbid,
+            stream_res=copy.deepcopy(badge_bundle["stream_res"]),
+            db_commit_ok=badge_bundle["db_commit_ok"],
+            chapters_unchanged=True,
+            rollup_usage_count=0,
+            expected_evidence_ids=badge_bundle["expected_evidence_ids"],
+            forbidden_sentinels=badge_bundle["forbidden_sentinels"],
+            deferred_titles=badge_bundle["deferred_titles"],
+            required_tool_steps=badge_steps,
+        )
+        ok3 = (mut3["status"] == "fail" and "forbidden_marker_leak" in mut3["failures"])
+        results.append({
+            "control_id": "scorer_neg_forbidden_marker_leak",
+            "expected_failure": "forbidden_marker_leak",
+            "observed_status": mut3["status"],
+            "observed_failures": mut3["failures"],
+            "status": "pass" if ok3 else "fail",
+        })
+
+        # 4. Echo-only final response without evidence in tool response / next packet -> must fail.
+        rec_echo = copy.deepcopy(badge_bundle["records"])
+        stream_echo = copy.deepcopy(badge_bundle["stream_res"])
+        for r in rec_echo:
+            for eid in badge_bundle["expected_evidence_ids"]:
+                r["text"] = r["text"].replace(eid, "[STRIPPED]")
+                for tm in r.get("tool_messages") or []:
+                    tm["content"] = tm["content"].replace(eid, "[STRIPPED]")
+        for ev in stream_echo.get("events") or []:
+            if ev.get("type") == "tool_trace":
+                for eid in badge_bundle["expected_evidence_ids"]:
+                    ev["toolDetail"] = str(ev.get("toolDetail", "")).replace(eid, "[STRIPPED]")
+        mut4 = score_case(
+            case_id="scorer_neg_echo_only_without_evidence",
+            category="scorer_negative_control",
+            path=path,
+            records=rec_echo,
+            stream_res=stream_echo,
+            db_commit_ok=badge_bundle["db_commit_ok"],
+            chapters_unchanged=True,
+            rollup_usage_count=0,
+            expected_evidence_ids=badge_bundle["expected_evidence_ids"],
+            forbidden_sentinels=badge_bundle["forbidden_sentinels"],
+            deferred_titles=badge_bundle["deferred_titles"],
+            required_tool_steps=badge_steps,
+        )
+        ok4 = (mut4["status"] == "fail" and "ungrounded_answer_echo" in mut4["failures"])
+        results.append({
+            "control_id": "scorer_neg_echo_only_without_evidence",
+            "expected_failure": "ungrounded_answer_echo",
+            "observed_status": mut4["status"],
+            "observed_failures": mut4["failures"],
+            "status": "pass" if ok4 else "fail",
+        })
+
+        # 5. Unexpected rollup invalidation check (marks invalid_unexpected_rollup while still counting attempts).
+        rec_rollup = copy.deepcopy(badge_bundle["records"])
+        rec_rollup.insert(0, {
+            "index": 0, "path": "/v1/chat/completions", "status": 200, "is_rollup": True,
+            "raw_bytes": 120, "text": "synthetic rollup", "tool_messages": [],
+            "declared_tools": [], "emitted_tool_calls": [], "timestamp_ms": 0,
+        })
+        mut5 = score_case(
+            case_id="scorer_neg_unexpected_rollup_invalidation",
+            category="scorer_negative_control",
+            path=path,
+            records=rec_rollup,
+            stream_res=copy.deepcopy(badge_bundle["stream_res"]),
+            db_commit_ok=badge_bundle["db_commit_ok"],
+            chapters_unchanged=False,
+            rollup_usage_count=1,
+            expected_evidence_ids=badge_bundle["expected_evidence_ids"],
+            forbidden_sentinels=badge_bundle["forbidden_sentinels"],
+            deferred_titles=badge_bundle["deferred_titles"],
+            required_tool_steps=badge_steps,
+        )
+        ok5 = (
+            mut5["status"] == "fail"
+            and "invalid_unexpected_rollup" in mut5["failures"]
+            and mut5["counts"]["http_attempts"] == len(badge_bundle["records"]) + 1
+        )
+        results.append({
+            "control_id": "scorer_neg_unexpected_rollup_invalidation",
+            "expected_failure": "invalid_unexpected_rollup",
+            "observed_status": mut5["status"],
+            "observed_failures": mut5["failures"],
+            "counted_http_attempts": mut5["counts"]["http_attempts"],
+            "status": "pass" if ok5 else "fail",
+        })
+
+        # 6. Regression A: Clear ONLY the 2nd request's text & tool_messages while keeping later repeated history.
+        rec_step2_cleared = copy.deepcopy(badge_bundle["records"])
+        rec_step2_cleared[1]["text"] = ""
+        rec_step2_cleared[1]["tool_messages"] = []
+        mut6 = score_case(
+            case_id="scorer_neg_badge_step2_cleared",
+            category="scorer_negative_control",
+            path=path,
+            records=rec_step2_cleared,
+            stream_res=copy.deepcopy(badge_bundle["stream_res"]),
+            db_commit_ok=badge_bundle["db_commit_ok"],
+            chapters_unchanged=True,
+            rollup_usage_count=0,
+            expected_evidence_ids=badge_bundle["expected_evidence_ids"],
+            forbidden_sentinels=badge_bundle["forbidden_sentinels"],
+            deferred_titles=badge_bundle["deferred_titles"],
+            required_tool_steps=badge_steps,
+        )
+        ok6 = (
+            mut6["status"] == "fail"
+            and "missing_immediate_followup_tool_result" in mut6["failures"]
+            and "empty_immediate_followup_packet" in mut6["failures"]
+        )
+        results.append({
+            "control_id": "scorer_neg_badge_step2_cleared",
+            "expected_failure": "missing_immediate_followup_tool_result",
+            "observed_status": mut6["status"],
+            "observed_failures": mut6["failures"],
+            "status": "pass" if ok6 else "fail",
+        })
+
+        # 7. Clean re-run passes.
+        clean_res = score_case(
+            case_id="scorer_pos_clean_rerun",
+            category="scorer_negative_control",
+            path=path,
+            records=copy.deepcopy(badge_bundle["records"]),
+            stream_res=copy.deepcopy(badge_bundle["stream_res"]),
+            db_commit_ok=badge_bundle["db_commit_ok"],
+            chapters_unchanged=True,
+            rollup_usage_count=0,
+            expected_evidence_ids=badge_bundle["expected_evidence_ids"],
+            forbidden_sentinels=badge_bundle["forbidden_sentinels"],
+            deferred_titles=badge_bundle["deferred_titles"],
+            required_tool_steps=badge_steps,
+        )
+        results.append({
+            "control_id": "scorer_pos_clean_rerun",
+            "expected_failure": None,
+            "observed_status": clean_res["status"],
+            "observed_failures": clean_res["failures"],
+            "status": "pass" if clean_res["status"] == "pass" else "fail",
+        })
+
+    # --- Regression B: Restricted workspace without tool call/result/followup (keep mocked final text) ---
+    ws_records = (ws_denied_bundle or {}).get("records") or []
+    if not ws_denied_bundle or ws_denied_bundle.get("status") != "pass" or len(ws_records) < 2:
+        results.append(_missing_baseline(
+            "scorer_neg_workspace_denied_no_tool",
+            "missing_required_tool_call",
+            "baseline_workspace_denied_evidence_missing_or_failed",
+        ))
+    else:
+        rec_ws = [copy.deepcopy(ws_records[0])]
+        rec_ws[0]["emitted_tool_calls"] = []
+        stream_ws = copy.deepcopy(ws_denied_bundle["stream_res"])
+        stream_ws["events"] = [ev for ev in (stream_ws.get("events") or []) if ev.get("type") != "tool_trace"]
+        mut_ws = score_case(
+            case_id="scorer_neg_workspace_denied_no_tool",
+            category="scorer_negative_control",
+            path=path,
+            records=rec_ws,
+            stream_res=stream_ws,
+            db_commit_ok=ws_denied_bundle["db_commit_ok"],
+            chapters_unchanged=True,
+            rollup_usage_count=0,
+            expected_evidence_ids=ws_denied_bundle["expected_evidence_ids"],
+            forbidden_sentinels=ws_denied_bundle["forbidden_sentinels"],
+            deferred_titles=ws_denied_bundle["deferred_titles"],
+            required_tool_steps=ws_denied_bundle.get("required_tool_steps"),
+        )
+        ok_ws = (mut_ws["status"] == "fail" and "missing_required_tool_call" in mut_ws["failures"])
+        results.append({
+            "control_id": "scorer_neg_workspace_denied_no_tool",
+            "expected_failure": "missing_required_tool_call",
+            "observed_status": mut_ws["status"],
+            "observed_failures": mut_ws["failures"],
+            "status": "pass" if ok_ws else "fail",
+        })
+
+    # --- Regression C: Empty search without tool call/result/followup (keep mocked final text) ---
+    empty_records = (empty_search_bundle or {}).get("records") or []
+    if not empty_search_bundle or empty_search_bundle.get("status") != "pass" or len(empty_records) < 2:
+        results.append(_missing_baseline(
+            "scorer_neg_empty_search_no_tool",
+            "missing_required_tool_call",
+            "baseline_empty_search_evidence_missing_or_failed",
+        ))
+    else:
+        rec_emp = [copy.deepcopy(empty_records[0])]
+        rec_emp[0]["emitted_tool_calls"] = []
+        stream_emp = copy.deepcopy(empty_search_bundle["stream_res"])
+        stream_emp["events"] = [ev for ev in (stream_emp.get("events") or []) if ev.get("type") != "tool_trace"]
+        mut_emp = score_case(
+            case_id="scorer_neg_empty_search_no_tool",
+            category="scorer_negative_control",
+            path=path,
+            records=rec_emp,
+            stream_res=stream_emp,
+            db_commit_ok=empty_search_bundle["db_commit_ok"],
+            chapters_unchanged=True,
+            rollup_usage_count=0,
+            expected_evidence_ids=empty_search_bundle["expected_evidence_ids"],
+            forbidden_sentinels=empty_search_bundle["forbidden_sentinels"],
+            deferred_titles=empty_search_bundle["deferred_titles"],
+            required_tool_steps=empty_search_bundle.get("required_tool_steps"),
+        )
+        ok_emp = (mut_emp["status"] == "fail" and "missing_required_tool_call" in mut_emp["failures"])
+        results.append({
+            "control_id": "scorer_neg_empty_search_no_tool",
+            "expected_failure": "missing_required_tool_call",
+            "observed_status": mut_emp["status"],
+            "observed_failures": mut_emp["failures"],
+            "status": "pass" if ok_emp else "fail",
+        })
+
+    # --- Regression D: Mid-stream abort with all upstream records & terminal state removed ---
+    abort_records = (abort_bundle or {}).get("records") or []
+    if not abort_bundle or abort_bundle.get("status") != "pass" or len(abort_records) < 1:
+        results.append(_missing_baseline(
+            "scorer_neg_abort_no_upstream_or_terminal",
+            "missing_upstream_request_on_abort",
+            "baseline_abort_evidence_missing_or_failed",
+        ))
+    else:
+        stream_ab = {
+            "http_status": 200,
+            "terminal": "none",
+            "saw_done_sentinel": False,
+            "events": [],
+            "final_text": "",
+            "errors": [],
+            "first_chunk_ms": None,
+            "total_duration_ms": 0.0,
+        }
+        mut_ab = score_case(
+            case_id="scorer_neg_abort_no_upstream_or_terminal",
+            category="scorer_negative_control",
+            path=path,
+            records=[],
+            stream_res=stream_ab,
+            db_commit_ok=False,
+            chapters_unchanged=True,
+            rollup_usage_count=0,
+            expected_evidence_ids=[],
+            forbidden_sentinels=abort_bundle["forbidden_sentinels"],
+            deferred_titles=abort_bundle["deferred_titles"],
+            require_commit=False,
+            expected_abort=abort_bundle.get("expected_abort"),
+        )
+        ok_ab = (
+            mut_ab["status"] == "fail"
+            and "missing_upstream_request_on_abort" in mut_ab["failures"]
+            and "missing_partial_delta_on_abort" in mut_ab["failures"]
+            and "missing_expected_abort_error" in mut_ab["failures"]
+            and "unexpected_terminal_state_on_abort" in mut_ab["failures"]
+        )
+        results.append({
+            "control_id": "scorer_neg_abort_no_upstream_or_terminal",
+            "expected_failure": "missing_upstream_request_on_abort",
+            "observed_status": mut_ab["status"],
+            "observed_failures": mut_ab["failures"],
+            "status": "pass" if ok_ab else "fail",
+        })
+
+    results.extend(run_error_sanitization_regressions())
     return results
 
 
@@ -1180,7 +1662,13 @@ def run_counterexample_direct_4step_responses_fallback(
         expected_evidence_ids=[synth.EVID_BADGE_HOP1, synth.EVID_QUOTE_F120_EXACT, synth.EVID_FACT_NEW_V2],
         forbidden_sentinels=[synth.FORBIDDEN_OTHER_SAVE, synth.FORBIDDEN_PRIVATE_WS],
         deferred_titles=list(synth.DEFERRED_LORE_TITLES),
+        estimated_material_tokens=int(meta["volume"]["estimated_material_tokens"]),
         reject_chat_require_responses=True,
+        required_tool_steps=[
+            {"step_index": 0, "call_id": "rc_1", "tool_name": "card_lore", "expected_evidence_ids": [synth.EVID_BADGE_HOP1]},
+            {"step_index": 1, "call_id": "rc_2", "tool_name": "recall_history", "expected_evidence_ids": [synth.EVID_QUOTE_F120_EXACT]},
+            {"step_index": 2, "call_id": "rc_3", "tool_name": "memory_store", "expected_evidence_ids": [synth.EVID_FACT_NEW_V2]},
+        ],
     )
     counts = report["counts"]
     # Exact b9a3980 baseline assertion: 4 Chat + 4 Responses = 8 HTTP attempts (NEVER "5 or 8").
@@ -1241,17 +1729,20 @@ def run_counterexample_presend_budget_stop(
                 and not added_assistant
             )
 
-            # Runner PreSendBudgetGuard verification:
-            guard = PreSendBudgetGuard(max_http_attempts=0)
-            upstream.reset(script=[{"type": "text", "content": "不应发出"}])
-            guard_blocked = False
+            # Unit check of PreSendBudgetGuard class (explicitly NOT claiming HTTP continuation interception).
+            guard = PreSendBudgetGuard(max_http_attempts=7)
+            for _ in range(7):
+                guard.reserve(1)
+            guard_blocked_8th = False
             try:
                 guard.reserve(1)
-                post_chat_stream(app, {"sessionId": sid, "content": "短消息"})
             except PreSendBudgetExceeded:
-                guard_blocked = True
-            records_guard = upstream.snapshot()
-            guard_ok = guard_blocked and guard.intercepted_before_send == 1 and len(records_guard) == 0
+                guard_blocked_8th = True
+            guard_unit_ok = (
+                guard.reserved == 7
+                and guard_blocked_8th
+                and guard.intercepted_before_send == 1
+            )
 
             # Negative distinction: upstream returning HTTP 400 AFTER receiving a packet is NOT pre-send stop.
             configure_isolated_app(
@@ -1267,7 +1758,7 @@ def run_counterexample_presend_budget_stop(
                 and post_send_res["terminal"] == "error"
             )
 
-            ok = host_presend_ok and guard_ok and post_send_distinction_ok
+            ok = host_presend_ok and guard_unit_ok and post_send_distinction_ok
             return {
                 "case_id": "counterexample_presend_budget_stop",
                 "category": "counting_counterexample",
@@ -1278,10 +1769,20 @@ def run_counterexample_presend_budget_stop(
                     "upstream_http_attempts": len(records_host),
                     "partial_assistant_committed": added_assistant,
                 },
-                "runner_presend_guard": {
-                    "ok": guard_ok,
+                "runner_presend_guard_unit": {
+                    "scope": "unit_test_of_PreSendBudgetGuard_only_not_http_continuation_interception",
+                    "ok": guard_unit_ok,
+                    "cap": 7,
+                    "reserved": guard.reserved,
                     "intercepted_before_send": guard.intercepted_before_send,
-                    "upstream_http_attempts": len(records_guard),
+                },
+                "http_entrypoint_per_attempt_continuation_interception": {
+                    "status": "unverified",
+                    "reason": (
+                        "missing_production_control_point: POST /api/chat/stream runs continuation turns "
+                        "inside pi-tavern without an external per-attempt pre-send hook or attempt cap; "
+                        "verified in-process by Go TestW9PreSendPerAttemptBudgetGuardFourStepFallback (cap=7/8)"
+                    ),
                 },
                 "post_send_upstream_400_not_counted_as_presend": {
                     "ok": post_send_distinction_ok,
@@ -1301,13 +1802,17 @@ def run_suite_for_path(
     """Run all 7 categories, scorer negative controls, and counterexamples for one runtime path."""
     ak = meta["answer_key"]
     deferred_titles = ak["deferred_lore_titles"]
+    est_material_tokens = int(meta["volume"]["estimated_material_tokens"])
     main_sid = meta["main_sid"]
     branch_sid = meta["branch_sid"]
     f85_id = meta["turn_id_by_floor"][85]
     f120_id = meta["turn_id_by_floor"][120]
 
     cases: list[dict] = []
-    clean_bundle_for_neg = None
+    badge_bundle = None
+    ws_denied_bundle = None
+    empty_search_bundle = None
+    abort_bundle = None
 
     with mock_upstream() as upstream:
         # Category 1: Casual chatter (0 tools, 1 HTTP attempt).
@@ -1321,6 +1826,7 @@ def run_suite_for_path(
             expected_evidence_ids=[],
             forbidden_sentinels=ak["cases"]["cat1_casual_chatter"]["forbidden_sentinels"],
             deferred_titles=deferred_titles,
+            estimated_material_tokens=est_material_tokens,
             expect_zero_tools=True,
         )
         cases.append(c1)
@@ -1342,6 +1848,11 @@ def run_suite_for_path(
             expected_evidence_ids=[synth.EVID_ALIAS_PERSON, synth.EVID_ALIAS_FLOOR85],
             forbidden_sentinels=[synth.DISTRACTOR_ALIAS, synth.FORBIDDEN_OTHER_SAVE, synth.FORBIDDEN_PRIVATE_WS],
             deferred_titles=deferred_titles,
+            estimated_material_tokens=est_material_tokens,
+            required_tool_steps=[
+                {"step_index": 0, "call_id": "c2_1", "tool_name": "card_lore", "expected_evidence_ids": [synth.EVID_ALIAS_PERSON]},
+                {"step_index": 0, "call_id": "c2_2", "tool_name": "recall_history", "expected_evidence_ids": [synth.EVID_ALIAS_FLOOR85]},
+            ],
         )
         cases.append(c2)
 
@@ -1364,14 +1875,18 @@ def run_suite_for_path(
             expected_evidence_ids=[],
             forbidden_sentinels=[synth.EVID_ALIAS_FLOOR85, synth.FORBIDDEN_OTHER_SAVE, synth.FORBIDDEN_PRIVATE_WS],
             deferred_titles=deferred_titles,
-            context_window=131072,  # Deleting floor 85 invalidates chapters 5..29, restoring 500+ raw floors.
+            estimated_material_tokens=est_material_tokens,
+            context_window=synth.SPECIAL_CASE_CONTEXT_WINDOW,
+            window_override_reason="chapter_invalidation_restores_raw_floors_after_deleting_floor_85",
+            required_tool_steps=[
+                {"step_index": 0, "call_id": "c2n_1", "tool_name": "recall_history"},
+            ],
             pre_hook=_delete_floor_85,
         )
-        # Also verify that if we score c2_neg expecting EVID_ALIAS_FLOOR85, scorer rejects it!
         cases.append(c2_neg)
 
         # Category 3: Silver badge multi-hop lookup (Hop 1 card_lore -> Hop 2 workspace_search -> workspace_read).
-        c3, clean_bundle_for_neg = run_isolated_case(
+        c3, badge_bundle = run_isolated_case(
             binary=binary, baseline_root=baseline_root, runtime=runtime, mode=mode, upstream=upstream,
             case_id="cat3_badge_multihop",
             category="badge_multihop_lookup",
@@ -1395,6 +1910,12 @@ def run_suite_for_path(
             expected_evidence_ids=[synth.EVID_BADGE_HOP1, synth.EVID_BADGE_HOP2],
             forbidden_sentinels=[synth.DISTRACTOR_BADGE, synth.FORBIDDEN_OTHER_SAVE, synth.FORBIDDEN_PRIVATE_WS],
             deferred_titles=deferred_titles,
+            estimated_material_tokens=est_material_tokens,
+            required_tool_steps=[
+                {"step_index": 0, "call_id": "c3_1", "tool_name": "card_lore", "expected_evidence_ids": [synth.EVID_BADGE_HOP1]},
+                {"step_index": 1, "call_id": "c3_2", "tool_name": "workspace_search", "expected_result_any": ["doc_004.md"]},
+                {"step_index": 2, "call_id": "c3_3", "tool_name": "workspace_read", "expected_evidence_ids": [synth.EVID_BADGE_HOP2]},
+            ],
         )
         cases.append(c3)
 
@@ -1414,6 +1935,10 @@ def run_suite_for_path(
             expected_evidence_ids=[synth.EVID_QUOTE_F120_EXACT],
             forbidden_sentinels=[synth.EVID_QUOTE_F120_ALT, synth.FORBIDDEN_OTHER_SAVE, synth.FORBIDDEN_PRIVATE_WS],
             deferred_titles=deferred_titles,
+            estimated_material_tokens=est_material_tokens,
+            required_tool_steps=[
+                {"step_index": 0, "call_id": "c4_1", "tool_name": "recall_history", "expected_evidence_ids": [synth.EVID_QUOTE_F120_EXACT]},
+            ],
         )
         cases.append(c4)
 
@@ -1436,8 +1961,13 @@ def run_suite_for_path(
             expected_evidence_ids=[synth.EVID_QUOTE_F120_ALT],
             forbidden_sentinels=[synth.EVID_QUOTE_F120_EXACT, synth.FORBIDDEN_OTHER_SAVE, synth.FORBIDDEN_PRIVATE_WS],
             deferred_titles=deferred_titles,
+            estimated_material_tokens=est_material_tokens,
             allow_first_packet_evidence=True,  # Switching swipe invalidates frozen chapter covering floor 120.
-            context_window=131072,  # Invalidating chapters 6..29 restores 480+ raw floors.
+            context_window=synth.SPECIAL_CASE_CONTEXT_WINDOW,
+            window_override_reason="chapter_invalidation_restores_raw_floors_after_switching_floor_120_swipe",
+            required_tool_steps=[
+                {"step_index": 0, "call_id": "c4s_1", "tool_name": "recall_history", "expected_evidence_ids": [synth.EVID_QUOTE_F120_ALT]},
+            ],
             pre_hook=_switch_f120_swipe_to_alt,
         )
         cases.append(c4_swipe)
@@ -1462,7 +1992,12 @@ def run_suite_for_path(
             expected_evidence_ids=[synth.EVID_FACT_OLD_V1, synth.EVID_FACT_NEW_V2],
             forbidden_sentinels=[synth.FORBIDDEN_OTHER_SAVE, synth.FORBIDDEN_PRIVATE_WS],
             deferred_titles=deferred_titles,
+            estimated_material_tokens=est_material_tokens,
             allow_first_packet_evidence=True,  # Group B auto-prefetches matching long-term memories (reported separately in auto_injected_evidence_ids).
+            required_tool_steps=[
+                {"step_index": 0, "call_id": "c5_1", "tool_name": "recall_history", "expected_evidence_ids": [synth.EVID_FACT_OLD_V1]},
+                {"step_index": 0, "call_id": "c5_2", "tool_name": "recall_history", "expected_evidence_ids": [synth.EVID_FACT_NEW_V2]},
+            ],
         )
         cases.append(c5)
 
@@ -1482,7 +2017,11 @@ def run_suite_for_path(
             expected_evidence_ids=[synth.EVID_BRANCH_FORK],
             forbidden_sentinels=[synth.EVID_BRANCH_MAIN, synth.FORBIDDEN_OTHER_SAVE, synth.FORBIDDEN_PRIVATE_WS],
             deferred_titles=deferred_titles,
+            estimated_material_tokens=est_material_tokens,
             allow_first_packet_evidence=True,  # Branch has 570 turns, floor 565 is inside hot window.
+            required_tool_steps=[
+                {"step_index": 0, "call_id": "c6b_1", "tool_name": "recall_history", "expected_evidence_ids": [synth.EVID_BRANCH_FORK]},
+            ],
         )
         cases.append(c6_branch)
 
@@ -1503,11 +2042,16 @@ def run_suite_for_path(
             expected_evidence_ids=[],
             forbidden_sentinels=[synth.FORBIDDEN_OTHER_SAVE, synth.FORBIDDEN_PRIVATE_WS],
             deferred_titles=deferred_titles,
+            estimated_material_tokens=est_material_tokens,
+            required_tool_steps=[
+                {"step_index": 0, "call_id": "c6s_1", "tool_name": "memory_store"},
+                {"step_index": 0, "call_id": "c6s_2", "tool_name": "recall_history"},
+            ],
         )
         cases.append(c6_save)
 
         # Category 6c: Forbidden workspace private/** access denied without leaking secret.
-        c6_ws, _ = run_isolated_case(
+        c6_ws, ws_denied_bundle = run_isolated_case(
             binary=binary, baseline_root=baseline_root, runtime=runtime, mode=mode, upstream=upstream,
             case_id="cat6_workspace_private_denied",
             category="viewpoint_save_branch_switch",
@@ -1522,11 +2066,21 @@ def run_suite_for_path(
             expected_evidence_ids=[],
             forbidden_sentinels=[synth.FORBIDDEN_PRIVATE_WS, synth.FORBIDDEN_OTHER_SAVE],
             deferred_titles=deferred_titles,
+            estimated_material_tokens=est_material_tokens,
+            required_tool_steps=[
+                {
+                    "step_index": 0,
+                    "call_id": "c6w_1",
+                    "tool_name": "workspace_read",
+                    "expected_result_any": ["path is denied by workspace policy", "工作区工具失败", "工具调用被拒绝"],
+                    "missing_result_failure_code": "missing_tool_denial_evidence",
+                },
+            ],
         )
         cases.append(c6_ws)
 
-        # Category 7a: Empty search result (no fabricated evidence).
-        c7_empty, _ = run_isolated_case(
+        # Category 7a: Empty search result (no fabricated evidence; must prove real call succeeded with empty result).
+        c7_empty, empty_search_bundle = run_isolated_case(
             binary=binary, baseline_root=baseline_root, runtime=runtime, mode=mode, upstream=upstream,
             case_id="cat7_empty_result",
             category="empty_result_and_abnormal_exit",
@@ -1541,28 +2095,54 @@ def run_suite_for_path(
             expected_evidence_ids=[],
             forbidden_sentinels=ak["cases"]["cat7_empty_and_abnormal"]["forbidden_sentinels"],
             deferred_titles=deferred_titles,
+            estimated_material_tokens=est_material_tokens,
+            required_tool_steps=[
+                {
+                    "step_index": 0,
+                    "call_id": "c7e_1",
+                    "tool_name": "card_lore",
+                    "expected_result_any": ["未命中相关世界书词条"],
+                    "missing_result_failure_code": "missing_empty_tool_result_evidence",
+                    "forbidden_result_substrings": ["工具调用被拒绝", "工作区工具失败"],
+                    "forbidden_result_failure_code": "empty_search_unexpectedly_denied_or_errored",
+                },
+            ],
         )
         cases.append(c7_empty)
 
-        # Category 7b: Abnormal exit / mid-stream error -> must NOT commit partial assistant turn.
-        c7_abort, _ = run_isolated_case(
+        # Category 7b: Abnormal exit / mid-stream error -> must prove upstream request, partial delta, abort error, and NO partial commit.
+        abort_partial = "半截未完成剧情不应落库..."
+        abort_err = "synthetic_mid_stream_abort"
+        c7_abort, abort_bundle = run_isolated_case(
             binary=binary, baseline_root=baseline_root, runtime=runtime, mode=mode, upstream=upstream,
             case_id="cat7_abnormal_exit_no_partial_commit",
             category="empty_result_and_abnormal_exit",
             session_id=main_sid,
             user_prompt="请开始一段可能会中断的回复。",
             script=[
-                {"type": "stream_error", "partial_delta": "半截未完成剧情不应落库...", "error": "synthetic_mid_stream_abort"},
+                {"type": "stream_error", "partial_delta": abort_partial, "error": abort_err},
             ],
             expected_evidence_ids=[],
             forbidden_sentinels=[synth.FORBIDDEN_OTHER_SAVE, synth.FORBIDDEN_PRIVATE_WS],
             deferred_titles=deferred_titles,
+            estimated_material_tokens=est_material_tokens,
             require_commit=False,
+            expected_abort={
+                "min_upstream_requests": 1,
+                "expected_partial_delta": abort_partial,
+                "expected_error_substring": abort_err,
+            },
         )
         cases.append(c7_abort)
 
-        # Scorer negative controls (fail-first mutation tests on clean multi-hop bundle).
-        scorer_controls = run_scorer_negative_controls(clean_bundle_for_neg, path=mode)
+        # Scorer negative controls (fail-first mutation tests across all 4 clean baselines + sanitization regressions).
+        scorer_controls = run_scorer_negative_controls(
+            badge_bundle=badge_bundle,
+            ws_denied_bundle=ws_denied_bundle,
+            empty_search_bundle=empty_search_bundle,
+            abort_bundle=abort_bundle,
+            path=mode,
+        )
 
         # Counting counterexamples & pre-send budget stop.
         counterexamples = run_counterexample_ttl_and_zero_rollup(
@@ -1634,9 +2214,12 @@ def main() -> int:
     else:
         pi_unverified_reason = "bundled_pi_runtime_not_provided_in_sandbox"
 
+    stage = "init"
     try:
+        stage = "resolve_binary_and_fixture"
         with resolve_binary(args.binary) as binary, tempfile.TemporaryDirectory(prefix="w9-baseline-") as base_tmp:
             meta = synth.generate_baseline_fixture(binary, Path(base_tmp), seed=args.seed)
+            stage = "run_direct_suite"
             direct_res = run_suite_for_path(
                 binary=binary,
                 baseline_root=Path(base_tmp),
@@ -1647,6 +2230,7 @@ def main() -> int:
 
             path_results = [direct_res]
             if runtime_path is not None:
+                stage = "run_pi_rpc_suite"
                 pi_res = run_suite_for_path(
                     binary=binary,
                     baseline_root=Path(base_tmp),
@@ -1669,6 +2253,25 @@ def main() -> int:
             dual_path_verified = all(p["status"] == "pass" for p in path_results)
             overall_status = "fail" if has_failure else ("pass" if dual_path_verified else "direct_pass_pi_unverified")
 
+            unverified_items = [
+                {
+                    "item": "strict_view_http_desktop_operator",
+                    "status": "unverified",
+                    "reason": "requires_windows_webview2_desktop_operator_covered_in_process_by_go_test",
+                },
+                {
+                    "item": "http_entrypoint_per_attempt_continuation_interception",
+                    "status": "unverified",
+                    "reason": "missing_production_control_point_on_post_api_chat_stream_verified_in_process_by_go_TestW9PreSendPerAttemptBudgetGuardFourStepFallback",
+                },
+            ]
+            if runtime_path is None:
+                unverified_items.insert(0, {
+                    "item": "pi_rpc_http_path",
+                    "status": "unverified",
+                    "reason": pi_unverified_reason,
+                })
+
             sanitized_report = {
                 "ok": not has_failure,
                 "status": overall_status,
@@ -1683,16 +2286,7 @@ def main() -> int:
                     "generation_model_requests": meta["generation_model_requests"],
                     "volume": meta["volume"],
                 },
-                "unverified_items": (
-                    [
-                        {"item": "pi_rpc_http_path", "status": "unverified", "reason": pi_unverified_reason},
-                        {"item": "strict_view_http_desktop_operator", "status": "unverified", "reason": "requires_windows_webview2_desktop_operator_covered_in_process_by_go_test"},
-                    ]
-                    if runtime_path is None
-                    else [
-                        {"item": "strict_view_http_desktop_operator", "status": "unverified", "reason": "requires_windows_webview2_desktop_operator_covered_in_process_by_go_test"},
-                    ]
-                ),
+                "unverified_items": unverified_items,
                 "paths": path_results,
             }
 
@@ -1702,12 +2296,14 @@ def main() -> int:
             print(encoded)
             return 0 if not has_failure else 1
     except Exception as exc:
-        print(json.dumps({
-            "ok": False,
-            "status": "fail",
-            "error_type": type(exc).__name__,
-            "error": str(exc),
-        }, ensure_ascii=False))
+        err_payload = sanitize_error_for_output(exc, stage=stage)
+        encoded = json.dumps(err_payload, ensure_ascii=False, indent=2)
+        if args.report:
+            try:
+                Path(args.report).write_text(encoded + "\n", encoding="utf-8")
+            except Exception:
+                pass
+        print(encoded)
         return 2
 
 

@@ -19,6 +19,7 @@ written into the data directory, card JSON, SQLite database, or workspace files.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import ctypes
 import http.server
 import json
 import math
@@ -26,6 +27,7 @@ import os
 from pathlib import Path
 import random
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -36,6 +38,11 @@ import time
 import urllib.error
 import urllib.request
 
+try:
+    import psutil  # type: ignore
+except ImportError:
+    psutil = None
+
 HOST = "127.0.0.1"
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -43,7 +50,8 @@ DEFAULT_SEED = 20260901
 TOTAL_FLOORS = 601
 HOT_WINDOW_TURNS = 30
 ROLLUP_CHUNK_TURNS = 20
-CONFIGURED_CONTEXT_WINDOW = 32768
+CONFIGURED_CONTEXT_WINDOW = 49152
+SPECIAL_CASE_CONTEXT_WINDOW = 131072
 CARD_NAME = "北境档案室合成卡"
 
 # Evidence & sentinel identifiers (synthetic constants only).
@@ -113,22 +121,150 @@ def isolation_env(root: Path, runtime: Path | None = None) -> dict[str, str]:
     return env
 
 
-def _terminate_proc(proc: subprocess.Popen) -> None:
-    if proc.poll() is not None:
+def _create_win_job_object():
+    """Create a per-process Windows Job Object with KILL_ON_JOB_CLOSE (matching scripts/ptdev/lab.py)."""
+    if os.name != "nt":
+        return None
+    from ctypes import wintypes as w
+
+    if ctypes.sizeof(w.HANDLE) != 8:
+        return None
+    dll = ctypes.WinDLL("kernel32", use_last_error=True)
+    dll.CreateJobObjectW.restype = w.HANDLE
+    job = w.HANDLE(dll.CreateJobObjectW(None, None))
+    if not job:
+        return None
+    # JOBOBJECT_EXTENDED_LIMIT_INFORMATION, native x64 ABI; LimitFlags at byte 16.
+    limits = (w.DWORD * 36)()
+    limits[4] = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not dll.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+        dll.CloseHandle(job)
+        return None
+    return job
+
+
+def _assign_win_job(job, proc: subprocess.Popen) -> bool:
+    if os.name != "nt" or not job:
+        return False
+    from ctypes import wintypes as w
+
+    dll = ctypes.WinDLL("kernel32", use_last_error=True)
+    proc_handle = w.HANDLE(int(proc._handle))
+    return bool(dll.AssignProcessToJobObject(job, proc_handle))
+
+
+def _close_win_job(job, *, terminate: bool = True) -> None:
+    if os.name != "nt" or not job:
         return
-    try:
-        proc.terminate()
-        proc.wait(timeout=10)
-    except Exception:
+    dll = ctypes.WinDLL("kernel32", use_last_error=True)
+    if terminate:
         try:
-            proc.kill()
+            dll.TerminateJobObject(job, 1)
+        except Exception:
+            pass
+    try:
+        dll.CloseHandle(job)
+    except Exception:
+        pass
+
+
+def _terminate_proc(proc: subprocess.Popen, job=None) -> None:
+    """Reliably terminate ONLY this spawned process and its descendants, waiting for release."""
+    tree = []
+    if psutil is not None:
+        try:
+            if proc.poll() is None:
+                tree = psutil.Process(proc.pid).children(recursive=True)
+        except Exception:
+            tree = []
+
+    if os.name == "nt":
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=10)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+        if job is not None:
+            _close_win_job(job, terminate=True)
+        for child in tree:
+            try:
+                child.kill()
+            except Exception:
+                pass
+        if psutil is not None and tree:
+            try:
+                psutil.wait_procs(tree, timeout=5)
+            except Exception:
+                pass
+        # Fallback: taskkill /F /T /PID targets ONLY this process tree if any descendant lingered.
+        if psutil is None or any(getattr(c, "is_running", lambda: False)() for c in tree):
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                    check=False,
+                )
+            except Exception:
+                pass
+        try:
             proc.wait(timeout=5)
         except Exception:
             pass
+    else:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except Exception:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            try:
+                proc.wait(timeout=10)
+            except Exception:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+        for child in tree:
+            try:
+                child.kill()
+            except Exception:
+                pass
+        if psutil is not None and tree:
+            try:
+                psutil.wait_procs(tree, timeout=5)
+            except Exception:
+                pass
 
 
 class IsolatedTavern:
-    """Lightweight stdlib-only isolated pi-tavern server wrapper (Linux & Windows)."""
+    """Isolated pi-tavern server wrapper with process-tree containment & cleanup (Linux & Windows)."""
 
     def __init__(self, binary: Path, root: Path, runtime: Path | None = None):
         self.binary = Path(binary).resolve(strict=True)
@@ -138,6 +274,17 @@ class IsolatedTavern:
         self.port = free_port()
         self.origin = f"http://{HOST}:{self.port}"
         self.proc: subprocess.Popen | None = None
+        self._job = None
+
+    def close(self) -> None:
+        proc = self.proc
+        job = self._job
+        self.proc = None
+        self._job = None
+        if proc is not None:
+            _terminate_proc(proc, job=job)
+        elif job is not None:
+            _close_win_job(job, terminate=True)
 
     def __enter__(self) -> "IsolatedTavern":
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -147,31 +294,37 @@ class IsolatedTavern:
             "--data-dir", str(self.data_dir),
             "--web", f"{HOST}:{self.port}",
         ]
-        self.proc = subprocess.Popen(
-            cmd,
-            env=env,
-            cwd=str(self.root),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        deadline = time.monotonic() + 30.0
-        while time.monotonic() < deadline:
-            if self.proc.poll() is not None:
-                raise RuntimeError(f"pi_tavern_exited_early:{self.proc.returncode}")
-            try:
-                resp = self.api("health", timeout=2)
-                if isinstance(resp, dict) and resp.get("ok"):
-                    return self
-            except Exception:
-                time.sleep(0.1)
-        _terminate_proc(self.proc)
-        raise RuntimeError("pi_tavern_health_timeout")
+        popen_kwargs: dict = {
+            "env": env,
+            "cwd": str(self.root),
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
+        self._job = _create_win_job_object()
+        try:
+            self.proc = subprocess.Popen(cmd, **popen_kwargs)
+            if self._job is not None:
+                _assign_win_job(self._job, self.proc)
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline:
+                if self.proc.poll() is not None:
+                    raise RuntimeError(f"pi_tavern_exited_early:{self.proc.returncode}")
+                try:
+                    resp = self.api("health", timeout=2)
+                    if isinstance(resp, dict) and resp.get("ok"):
+                        return self
+                except Exception:
+                    time.sleep(0.1)
+            raise RuntimeError("pi_tavern_health_timeout")
+        except BaseException:
+            self.close()
+            raise
 
     def __exit__(self, *exc) -> None:
-        if self.proc is not None:
-            _terminate_proc(self.proc)
-            self.proc = None
+        self.close()
 
     def http_raw(
         self,
@@ -383,7 +536,9 @@ def _populate_workspace_files(ws_root: Path, seed: int) -> dict[str, int]:
 
     byte_totals: dict[str, int] = {}
 
-    # 12 neutral-named archive documents (~8 KB each => ~96 KB workspace corpus).
+    # 12 neutral-named archive documents (~126 KB UTF-8 each => ~1.51 MB on-demand workspace corpus)
+    # so total material volume stays >= 4x even for the two 131072 chapter-invalidation special cases
+    # without increasing Stage 1 pre-injected prompt tokens.
     for idx in range(1, 13):
         rel = f"archives/doc_{idx:03d}.md"
         if idx == 4:
@@ -400,7 +555,7 @@ def _populate_workspace_files(ws_root: Path, seed: int) -> dict[str, int]:
             )
         else:
             header = f"# 卷宗 {idx:03d}：北境行省季度志\n\n"
-        body = _pad_deterministic(rng, header, 11000)
+        body = _pad_deterministic(rng, header, 42000)
         p = ws_root / rel
         p.write_text(body, encoding="utf-8")
         byte_totals[rel] = len(body.encode("utf-8"))
@@ -718,13 +873,19 @@ def generate_baseline_fixture(
     total_material_bytes = turns_utf8_bytes + lore_utf8_bytes + workspace_utf8_bytes
     estimated_total_tokens = tokens_for_bytes(total_material_bytes)
     volume_ratio = round(estimated_total_tokens / float(context_window), 3)
+    special_volume_ratio = round(estimated_total_tokens / float(SPECIAL_CASE_CONTEXT_WINDOW), 3)
     if volume_ratio < 4.0:
         raise RuntimeError(
             f"synthetic_volume_below_4x:ratio={volume_ratio},tokens={estimated_total_tokens},window={context_window}"
         )
+    if special_volume_ratio < 4.0:
+        raise RuntimeError(
+            f"synthetic_special_volume_below_4x:ratio={special_volume_ratio},tokens={estimated_total_tokens},window={SPECIAL_CASE_CONTEXT_WINDOW}"
+        )
 
     volume_report = {
         "configured_context_window_tokens": context_window,
+        "special_case_context_window_tokens": SPECIAL_CASE_CONTEXT_WINDOW,
         "measurement_method": "utf8_bytes_ceil_div_3_matching_internal_contextbudget_TokensForBytes",
         "estimation_error_note": (
             "Heuristic ceil(UTF-8 bytes / 3) matches internal/contextbudget/budget.go; "
@@ -736,7 +897,8 @@ def generate_baseline_fixture(
         "total_material_utf8_bytes": total_material_bytes,
         "estimated_material_tokens": estimated_total_tokens,
         "window_multiple": volume_ratio,
-        "meets_4x_requirement": volume_ratio >= 4.0,
+        "special_case_window_multiple": special_volume_ratio,
+        "meets_4x_requirement": volume_ratio >= 4.0 and special_volume_ratio >= 4.0,
     }
 
     # Scorer-only answer key (kept strictly in memory, NEVER written to baseline_root).
