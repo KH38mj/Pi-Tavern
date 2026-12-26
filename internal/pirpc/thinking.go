@@ -11,7 +11,7 @@ import (
 
 // Pi acknowledges set_thinking_level even when it silently clamps to "off"
 // for a custom model. Only the bundled bridge can supply wire fields directly.
-func (c *Client) configureThinking(ctx context.Context, level string, isolated bool, params *ProviderParams) (*ProviderParams, error) {
+func (w *rpcWorker) configureThinking(ctx context.Context, level string, isolated bool, params *ProviderParams) (*ProviderParams, error) {
 	level = strings.ToLower(strings.TrimSpace(level))
 	if level == "" {
 		return params, nil
@@ -19,14 +19,14 @@ func (c *Client) configureThinking(ctx context.Context, level string, isolated b
 	if !thinking.Valid(level) {
 		return nil, errors.New("未知的思考强度")
 	}
-	res, err := c.sendCmd(ctx, map[string]any{"type": "set_thinking_level", "level": level})
+	res, err := w.sendCmd(ctx, map[string]any{"type": "set_thinking_level", "level": level})
 	if err != nil {
 		return nil, err
 	}
 	if !res.Success {
 		return nil, errors.New("Pi 未能设置思考强度，请改选默认")
 	}
-	res, err = c.sendCmd(ctx, map[string]any{"type": "get_state"})
+	res, err = w.sendCmd(ctx, map[string]any{"type": "get_state"})
 	if err != nil {
 		return nil, err
 	}

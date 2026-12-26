@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -17,14 +18,19 @@ type presetToolCallFormatter struct {
 	fn goja.Callable
 }
 
-func newPresetToolCallFormatter(script string) (*presetToolCallFormatter, error) {
+func newPresetToolCallFormatter(ctx context.Context, script string) (*presetToolCallFormatter, error) {
 	script = strings.TrimSpace(script)
 	if script == "" {
 		return nil, nil
 	}
+	if err := validatePresetScriptSize(script); err != nil {
+		return nil, fmt.Errorf("编译工具调用格式化脚本失败: %w", err)
+	}
 	rt := presetScriptRuntime()
 	expr := strings.TrimSpace(strings.TrimSuffix(script, ";"))
-	value, err := rt.RunString("(" + expr + ")")
+	value, err := runWithGojaTimeout(ctx, rt, presetScriptTimeout, func() (goja.Value, error) {
+		return rt.RunString("(" + expr + ")")
+	})
 	if err != nil {
 		return nil, fmt.Errorf("编译工具调用格式化脚本失败: %w", err)
 	}
@@ -35,7 +41,7 @@ func newPresetToolCallFormatter(script string) (*presetToolCallFormatter, error)
 	return &presetToolCallFormatter{rt: rt, fn: fn}, nil
 }
 
-func (f *presetToolCallFormatter) Format(calls []toolCall, defaultText string) (string, error) {
+func (f *presetToolCallFormatter) Format(ctx context.Context, calls []toolCall, defaultText string) (string, error) {
 	if f == nil {
 		return defaultText, nil
 	}
@@ -65,7 +71,9 @@ func (f *presetToolCallFormatter) Format(calls []toolCall, defaultText string) (
 	_ = arg.Set("stream", true)
 	_ = arg.Set("final", true)
 	_ = arg.Set("channel", "chat")
-	res, err := f.fn(goja.Undefined(), arg)
+	res, err := runWithGojaTimeout(ctx, f.rt, presetScriptTimeout, func() (goja.Value, error) {
+		return f.fn(goja.Undefined(), arg)
+	})
 	if err != nil {
 		return "", err
 	}

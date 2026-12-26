@@ -100,7 +100,7 @@ func runChapterCoverageEngineTurn(t *testing.T, turnCount int, buildChapters fun
 			t.Fatalf("AppendTurn pending user: %v", err)
 		}
 	}
-	eng := NewEngine(st)
+	eng := newLoopbackTestEngine(st)
 	if err := eng.RunTurn(ctx, sess.ID, "", regenerate, func(StreamEvent) {}); err != nil {
 		t.Fatalf("RunTurn: %v", err)
 	}

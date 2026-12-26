@@ -52,6 +52,7 @@ func (e *Engine) CatchupScope(ctx context.Context, sid string) (store.AppSetting
 }
 
 type recoveryAttempt struct {
+	afterArchive       bool
 	estimate           contextbudget.Estimate
 	history            []store.Turn
 	chapters, injected []store.SessionChapter
@@ -103,7 +104,7 @@ func (e *Engine) RunTurnWithThinking(ctx context.Context, sid, model string, reg
 	var pinned []store.Turn
 	prev := 0
 	for n := 1; ; n++ {
-		r := &recoveryAttempt{history: pinned}
+		r := &recoveryAttempt{history: pinned, afterArchive: n > 1}
 		err := e.runPlannedTurn(ctx, sid, model, false, level, emit, r)
 		// Only a pre-dispatch, local budget refusal is eligible. No provider
 		// retries, tool continuations, scratch sessions or partial outputs.

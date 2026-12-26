@@ -94,10 +94,11 @@ func prepareChildEnv(dataDir string, src PiSource, agentDir, bridgeURL, bridgeTo
 		return envMapSlice(m), nil
 	}
 
-	// External Pi: filter only code-injection and runtime-selection variables.
+	// External Pi: filter only code-injection, web-auth, and runtime-selection variables.
 	blocked := map[string]bool{
 		"NODE_OPTIONS": true, "NODE_PATH": true,
 		"PI_TAVERN_PI_RUNTIME": true, "PI_TAVERN_PI_BIN": true,
+		"PI_TAVERN_WEB_TOKEN": true,
 		"PI_CODING_AGENT_DIR": true, "PI_TAVERN_BRIDGE_URL": true, "PI_TAVERN_BRIDGE_TOKEN": true,
 	}
 	env := make([]string, 0, len(os.Environ())+3)

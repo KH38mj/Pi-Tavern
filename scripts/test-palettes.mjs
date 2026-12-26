@@ -109,7 +109,7 @@ class FakeWindow {
 const IDS = [
   'btnPalettes', 'paletteDialog', 'paletteClose', 'paletteFile', 'paletteStatus',
   'palettePreview', 'palettePreviewName', 'palettePreviewMeta', 'paletteSwatchDark',
-  'paletteSwatchLight', 'paletteDarkHex', 'paletteLightHex', 'paletteInstall', 'paletteReset', 'paletteList'
+  'paletteSwatchLight', 'paletteDarkHex', 'paletteLightHex', 'paletteInstall', 'paletteReset', 'paletteList', 'paletteEmpty'
 ];
 
 function makeApp() {
@@ -247,8 +247,10 @@ await test('loads state without applying CSS and lists empty store', async () =>
     assert.equal(styleNodes(app.doc).length, 0);
     assert.equal(app.doc.getElementById('paletteReset').disabled, true);
     assert.equal(app.doc.getElementById('paletteInstall').disabled, true);
-    assert.equal(app.doc.getElementById('paletteList').children.length, 1);
-    assert.equal(app.doc.getElementById('paletteList').children[0].textContent, '尚未安装配色包');
+    assert.equal(app.doc.getElementById('paletteList').children.length, 0);
+    assert.equal(app.doc.getElementById('paletteList').hidden, true);
+    assert.equal(app.doc.getElementById('paletteEmpty').hidden, false);
+    assert.equal(app.doc.getElementById('paletteEmpty').textContent, '尚未安装配色包');
   } finally { instance.dispose(); restore(); }
 });
 
@@ -431,7 +433,10 @@ await test('remove active pack resets default; 409 conflict refreshes and keeps 
     assert.equal(server.state.active, '');
     assert.equal(server.state.revision, 11);
     assert.equal(styleNodes(app.doc).length, 0);
-    assert.equal(app.doc.getElementById('paletteList').children[0].textContent, '尚未安装配色包');
+    assert.equal(app.doc.getElementById('paletteList').children.length, 0);
+    assert.equal(app.doc.getElementById('paletteList').hidden, true);
+    assert.equal(app.doc.getElementById('paletteEmpty').hidden, false);
+    assert.equal(app.doc.getElementById('paletteEmpty').textContent, '尚未安装配色包');
   } finally { instance.dispose(); restore(); }
 });
 

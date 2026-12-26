@@ -84,7 +84,7 @@ func TestMagicContextRollupDeferredUntilCacheTTLIdle(t *testing.T) {
 	}
 	// Fresh activity must not trigger a rollup during the TTL window.
 	_, _ = st.AppendTurn(ctx, sess.ID, "user", "刚说完的新问题", "")
-	eng := NewEngine(st)
+	eng := newLoopbackTestEngine(st)
 	defer eng.Close()
 	if err := eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {}); err != nil {
 		t.Fatalf("RunTurn fresh: %v", err)
@@ -203,7 +203,7 @@ func TestMagicContextIdleRollupCancelledOnInteractiveResume(t *testing.T) {
 		_, _ = st.AppendTurn(ctx, sess.ID, "assistant", "旧回答", "")
 	}
 	_, _ = st.AppendTurn(ctx, sess.ID, "user", "首轮问题", "")
-	eng := NewEngine(st)
+	eng := newLoopbackTestEngine(st)
 	defer eng.Close()
 	if err := eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {}); err != nil {
 		t.Fatalf("RunTurn initial: %v", err)
@@ -261,6 +261,9 @@ func (f *blockingPiRuntime) ListModels(context.Context) ([]pirpc.ModelInfo, stri
 }
 func (f *blockingPiRuntime) SelectModel(context.Context, string) (string, error) { return "", nil }
 func (f *blockingPiRuntime) CaptureResourceApproval() (*pirpc.ResourceApproval, error) {
+	return nil, nil
+}
+func (f *blockingPiRuntime) CaptureResourceApprovalForScope(pirpc.ResourceScope) (*pirpc.ResourceApproval, error) {
 	return nil, nil
 }
 func (f *blockingPiRuntime) Abort(context.Context) error { return nil }
@@ -332,7 +335,7 @@ func TestMagicContextIdleRollupPiRPCCancelsOtherSessionBeforeRunTurn(t *testing.
 		rollupStarted:   make(chan struct{}, 1),
 		rollupCancelled: make(chan struct{}, 1),
 	}
-	eng := NewEngine(st)
+	eng := newLoopbackTestEngine(st)
 	eng.SetRuntime(fake)
 	defer eng.Close()
 
@@ -438,7 +441,7 @@ func TestMagicContextIdleRollupConflictIsBenignSkip(t *testing.T) {
 	}
 	_, _ = st.AppendTurn(ctx, sess.ID, "user", "首轮问题", "")
 
-	eng := NewEngine(st)
+	eng := newLoopbackTestEngine(st)
 	defer eng.Close()
 	if err := eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {}); err != nil {
 		t.Fatalf("RunTurn: %v", err)
@@ -532,7 +535,7 @@ func BenchmarkMagicContextIdleResumeTTFT(b *testing.B) {
 			_, _ = st.AppendTurn(ctx, sess.ID, "assistant", "旧回答", "")
 		}
 		_, _ = st.AppendTurn(ctx, sess.ID, "user", "刚说完的新问题", "")
-		eng := NewEngine(st)
+		eng := newLoopbackTestEngine(st)
 		if err := eng.RunTurnWithThinking(ctx, sess.ID, "", false, nil, func(StreamEvent) {}); err != nil {
 			eng.Close()
 			st.Close()

@@ -3,10 +3,13 @@ package agent
 import "github.com/pi-tavern/pi-tavern/internal/toolcontract"
 
 const (
-	toolCardLore      = toolcontract.ToolCardLore
-	toolUpdateVars    = toolcontract.ToolUpdateVars
-	toolMemoryStore   = toolcontract.ToolMemoryStore
-	toolRecallHistory = toolcontract.ToolRecallHistory
+	toolCardLore        = toolcontract.ToolCardLore
+	toolUpdateVars      = toolcontract.ToolUpdateVars
+	toolMemoryStore     = toolcontract.ToolMemoryStore
+	toolRecallHistory   = toolcontract.ToolRecallHistory
+	toolWorkspaceList   = toolcontract.ToolWorkspaceList
+	toolWorkspaceRead   = toolcontract.ToolWorkspaceRead
+	toolWorkspaceSearch = toolcontract.ToolWorkspaceSearch
 )
 
 // toolSpec is the Tavern host tool contract shared with the Pi RPC bridge.
