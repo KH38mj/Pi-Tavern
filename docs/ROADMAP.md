@@ -17,12 +17,7 @@
 - [x] **W7** 单店限时信示范：取回与投递两支独立，离场角色不获取私信正文。`03df9a6`：[双路径](../scripts/test-w7-letter-e2e.py)直连与随包 `pi_rpc` 各 3 轮、每轮 22/22、轨迹一致；A 支 0 投递，B 支 2880 投递 1 次，重开额外请求 0，信使/未知视角请求体 0 命中信文哨兵。
 - [ ] **W8** 双路径、双端、旧库、重卡、长稳与费用验收。`03df9a6` 隔离合成通过：[集成](../scripts/test-w8-integration.py) 251/251（Edge+WebView2 四套布局、本地 vendor 离线、旧库迁移与转正失败回滚、601 楼流式 507 采点 p50=4.2 ms/p95=4.3 ms）及 devtools、桥策略、活动/追赶/上下文/重试/用量/历史/断流与面板回归。**未验**：`scripts/desktop_soak.py --duration 7200` 两小时真机桌面长稳、物理高刷呈现（rAF 采点不能替代）、真实第三方重卡与真实付费模型回复质量、上游真实缓存命中与账单复核（须另行授权）；真实资源和费用单独授权，缺项不签收。
 
-**待评审提案（P2，不改变 W8 顺序，须在 W8 签收后再推进）**：[主 AI 按需查资料：自主召回对照实验](AGENTIC_RECALL.md)。先比较现行机制、主动查阅与轻量提醒，再决定是否立项。在执行四组（A/B/C/D）对照前，需先补齐以下评估前置条件：
-
-- 在 `internal/agent/engine.go` 增加默认关闭、显式开启的实验开关，解耦关键词世界书扫描、自动原文闪回（`BuildColdFlashbackTail`）、默认最多 5 条长期记忆预取（`SearchMemoriesVisibleExcludingTurn`）、工具启用（`useTools`）以及中性 `<agent_tools_guide>` 模式（省略 `deferredTitles` 偏置提示）。
-- 在 `POST /api/chat/stream`（`internal/webui/server.go`）暴露受操作员权限门控的 `allowRetrieval` 参数，使严格视角检索对照可经正式 HTTP 入口运行。
-- 将直连 HTTP 硬编码的 `step < 4` 工具续轮上限改为可配置，增加回合内工具输出预算守卫，并与随包 Pi RPC 工具步数上限对齐。
-- 构建隔离的 601 楼合成评估夹具，并预先冻结质量、费用、延迟与安全准入/拒绝（go/no-go）门禁。
+**待评审提案（不改变 W8 顺序）**：[主 AI 按需查资料：自主召回对照实验](AGENTIC_RECALL.md)（独立评审见[自主召回提案评审](qa/AGENTIC_RECALL_REVIEW.md)）。先比较现行机制、主动查阅与轻量提醒，再决定是否立项。
 
 ## 已有项目路线与接手规则
 
@@ -74,30 +69,23 @@
 
 ## 6. 首次公开测试版（暂定 v0.1.0-beta.1）
 
-**当前聚焦范围（P1）**：先打通 Windows x64 便携公测版（`v0.1.0-beta.1`）的版权清理、候选验收与发布自动化阻塞项；多平台安装包（Windows arm64、macOS、Linux）、原生安装器、代码签名与可选自动更新明确延后至 `v0.1.0-beta.1` 之后。
+- [ ] **REL-1** 核清[第三方声明](THIRD_PARTY.md)列出的早期 SillyTavern 兼容实现来源、授权义务与随包许可材料。
+- [ ] **REL-2** 准备玩家快速入门、原创示范卡、Bug 和兼容性反馈模板、实测硬件条件、已知问题和 GitHub Releases 说明。
+- [ ] **REL-3** 候选签收、授权问题解决后，另请维护者确认是否推标签和发布。准备好文件不等于获准公开。
 
-- [ ] **REL-1**（P1）核清[第三方声明](THIRD_PARTY.md)列出的早期 SillyTavern 兼容实现来源、授权义务与随包许可材料：
-  - 按提交 `c6b2f9c` 的净室重写结果更新 `docs/THIRD_PARTY.md`（覆盖 `internal/macros/rule_pipeline.go`、`internal/worldinfo/keyword.go`）；
-  - 核查 `internal/worldinfo/worldinfo.go` 中的 `1:1 with WI_TIMED_EFFECTS` 注释与对应实现来源；
-  - 锁定 `zod-yaml.min.js` 版本，并为 `internal/webui/static/vendor/` 中其余 5 个随包 JS 库（jQuery、Lodash、Showdown、Vue、Zod/YAML）补齐独立 `LICENSE-*.txt` 许可文件。
-- [ ] **REL-2**（P2）准备玩家快速入门、原创示范卡、Bug 和兼容性反馈模板、实测硬件条件、已知问题和 GitHub Releases 说明：
-  - **现状缺口**：`examples/` 目前仅随仓提供纯文本 `examples/cards/fog-harbor.json` 与 `examples/palettes/harbor.ptui`，缺少 [README](../README.md) 展示的交互面板与 W5–W7 世界状态示范。
-  - **目标示范包**：保留 `examples/cards/fog-harbor.json` 作为零脚本纯文本基线；新增原创且沙箱安全的交互式 MVU/HTML 状态栏示范卡、W5–W7 世界状态示范卡（含 `extensions.pi_tavern_world` 与 `pi_tavern_audience`）及位于 `examples/worldbooks/` 的原创独立世界书，并同步更新 [README](../README.md)、[快速入门](QUICKSTART.md) 与自动化回归检查。
-- [ ] **REL-3**（P1）候选（`RC-1`–`RC-3`）签收、授权问题解决后，另请维护者确认是否推标签和发布。准备好文件不等于获准公开：
-  - **CI 发布自动化**：将 [.github/workflows/release.yml](../.github/workflows/release.yml) 从手动预检升级为标签触发（`v*`）的 Windows x64 便携包构建流程，产出 `Pi-Tavern-windows-x64.zip`、`Pi-Tavern-windows-x64-app-update.zip`、`SHA256SUMS` 与 GitHub 构建溯源证明（build provenance attestation），仅上传至 **Draft** GitHub Release，待维护者按 `REL-3` 明确批准后公开。
+## 待讨论的产品建议（未确认优先级，非已决路线）
 
-## 7. 公测后规划与积压项（Post-beta / Backlog）
+以下事项仅整理现状观察与待讨论方向，**未确认优先级、未立项、不构成已决路线**，也不改变 W8 验收标准与公开发行暂缓状态，须由维护者决定是否排期与取舍：
 
-以下能力均排在 `v0.1.0-beta.1` 之后，不阻塞 W8 签收与首次公测：
-
-- **`--web` 局域网移动模式操作员能力对齐（P2）**：
-  - **现状**：`--web` 局域网浏览器模式当前未挂载 `DesktopOperator`，导致世界状态、世界知识面板、长聊追赶、消息页写入以及流式请求中的 `strictView`/`catchupScope` 控制均返回 HTTP 403 并在浏览器端静默隐藏。
-  - **计划方向**：引入默认关闭、显式开启的令牌绑定受限 Web 会话操作员（要求配置 `PI_TAVERN_WEB_TOKEN`、每会话 CSRF 请求头、严格同源 / `Sec-Fetch-Site: same-origin` 校验与登出吊销），同时保持主机管理、原生对话框及文件系统接口严格仅限桌面端；当操作员能力不可用时在界面显示明确的状态横幅提示。
-- **大型卡库整理、独立世界书编辑与命名模型档案（P2）**：面向 850+ 张卡片玩家的日常工作流补齐三项高频缺口：
-  - **卡库整理（`cardLibraryModal`）**：支持持久化收藏、自定义标签、排序控制（按名称、修改时间、收藏优先）以及单张受管卡片删除（`DELETE /api/cards`，严格限定仅作用于 `managedCardsDir`）。
-  - **命名 LLM 连接档案**：在 `settingsModal` 与 SQLite 中支持多份命名连接档案及按档案隔离的 API Key，自动迁移现有单端点 `AppSettings`，避免切换服务商时覆盖已保存凭证。
-  - **独立世界书编辑**：提供独立世界书 CRUD 与应用内词条编辑弹窗（及/或 SillyTavern 兼容 JSON 导出），保存后立即刷新当前活跃会话。
-- **创作者工具补充（P2）**：WebUI 侧卡片兼容、工作区与侧车检查入口已在独立 WebUI UX PR 中推进，此处不重复；公测后剩余创作者工具聚焦 CLI 卡片校验与无损 `.charx` 导出能力。
+- **公测准备与发布自动化（对应 REL-1 / REL-2 / REL-3 细化建议）**：
+  - 版权与许可核查线索：按 `c6b2f9c` 净室重写核对 `docs/THIRD_PARTY.md`（`internal/macros/rule_pipeline.go`、`internal/worldinfo/keyword.go`）、核查 `internal/worldinfo/worldinfo.go` 中 `1:1 with WI_TIMED_EFFECTS` 来源、锁定 `zod-yaml.min.js` 版本并补齐 `internal/webui/static/vendor/` 其余随包 JS 库的独立许可文件。
+  - 示范包缺口：`examples/` 目前仅含纯文本 `examples/cards/fog-harbor.json` 与 `examples/palettes/harbor.ptui`，是否补充原创交互面板示范卡、W5–W7 世界状态示范卡及独立世界书待讨论。
+  - CI 发布自动化：是否将 [.github/workflows/release.yml](../.github/workflows/release.yml) 扩展为标签触发的 Windows x64 便携包 **Draft** Release 构建与溯源证明，待维护者决定。
+- **`--web` 局域网模式操作员边界（涉及权限模型，须单独安全评审）**：
+  - **现状**：`--web` 局域网模式未挂载 `DesktopOperator`，世界状态、世界知识面板、长聊追赶、消息页写入及流式请求中的 `strictView`/`catchupScope` 控制返回 HTTP 403。
+  - **待讨论方向**：是否引入默认关闭、令牌绑定的受限 Web 会话操作员（并保持主机管理、原生对话框及文件系统接口仅限桌面端），或维持现状仅补齐界面状态提示，须由维护者按[安全模型](SECURITY_MODEL.md)决定。
+- **重度玩家与创作者工作流建议**：
+  - 卡库收藏/标签/排序与单张受管卡片删除、多份命名 LLM 连接档案、独立世界书 CRUD / 应用内词条编辑，以及 CLI 卡片校验与无损 `.charx` 导出等需求，均留待维护者评估后再决定是否立项。
 
 ## 暂缓与分工
 
