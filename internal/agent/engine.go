@@ -626,9 +626,6 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	}
 
 	wsState := e.resolveCardWorkspace(ctx, sess.CardID)
-	if evalCtx != nil && !isScratch {
-		evalCtx.Vars = e.projectSidecarWorldMirror(ctx, sess.CardID, sessionID, evalCtx.Vars)
-	}
 
 	var sysPrompt string
 	if strictView != nil {
@@ -2251,14 +2248,6 @@ func (e *Engine) executeToolInner(ctx context.Context, sessionID, cardID string,
 			Patch map[string]any `json:"patch"`
 		}
 		_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
-		if ownedPath, ownErr := e.checkSidecarStatDataOwnership(cardID, args.Patch); ownErr != nil {
-			msg := fmt.Sprintf("工具调用被拒绝: 字段 %s 由声明式世界规则独占写入（只读 stat_data 镜像不可通过 update_vars 修改）", ownedPath)
-			return msg, TraceRecord{
-				ToolName: "update_vars",
-				Title:    fmt.Sprintf("拒绝写入世界独占字段 · %s", ownedPath),
-				Detail:   ownErr.Error(),
-			}, ""
-		}
 		spec, specErr := e.store.SessionWorldSpec(ctx, sessionID)
 		if specErr != nil {
 			out := "工具调用被拒绝: 会话世界声明读取失败"

@@ -484,7 +484,7 @@ func (s *Store) CreateSessionWithSwipes(ctx context.Context, id, cardID, title s
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	spec, err := captureCardWorldSpec(ctx, tx, cardID)
+	spec, err := s.captureCardWorldSpec(ctx, tx, cardID)
 	if err != nil {
 		return nil, err
 	}

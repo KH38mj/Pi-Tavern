@@ -304,6 +304,80 @@ func TestUpdateVarsRejectsWorldOwnedStatDataField(t *testing.T) {
 	if !strings.Contains(okOut, "brave") || !strings.Contains(okNext, "brave") {
 		t.Fatalf("expected unowned update_vars to succeed, got out=%q next=%q", okOut, okNext)
 	}
+
+	// Fork old session & create ephemeral session BEFORE sidecar changes coins -> gems.
+	forkS1, err := st.ForkSession(ctx, "s1_fork", "s1", 0)
+	if err != nil {
+		t.Fatalf("ForkSession: %v", err)
+	}
+	ephS, err := st.CreateEphemeralSession(ctx, store.EphemeralPrefix+"own_1", pc.Summary.ID, pc.Summary.Name, "EphOwn", "hi", `{}`, "")
+	if err != nil {
+		t.Fatalf("CreateEphemeralSession: %v", err)
+	}
+
+	// Update card-level sidecar: replace coins with gems.
+	manifestV2 := []byte(`{
+		"version": 1,
+		"rules": [{"id": "gems", "kind": "item", "subject": "gems", "initialAmount": 5}],
+		"mirrors": [{"statPath": "stat_data.items.gems", "primitive": "item", "subject": "gems", "field": "count"}]
+	}`)
+	if _, _, err := world.SaveSidecarManifest(dataDir, pc.Summary.ID, manifestV2); err != nil {
+		t.Fatalf("SaveSidecarManifest v2: %v", err)
+	}
+
+	// Promote ephemeral session after sidecar update -> promoted session must retain coins ownership, not gems.
+	promoted, _, err := st.PromoteSession(ctx, ephS.ID, "s_promoted", "PromotedOwn")
+	if err != nil {
+		t.Fatalf("PromoteSession: %v", err)
+	}
+	// New session created after sidecar update pins gems, not coins.
+	if _, err := st.CreateSession(ctx, "s2_new", pc.Summary.ID, "NewOwnTest", "hi", `{}`); err != nil {
+		t.Fatalf("CreateSession s2_new: %v", err)
+	}
+
+	// Close & reopen store to simulate restart.
+	dbPath := filepath.Join(dataDir, "test.db")
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close store: %v", err)
+	}
+	st2, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	t.Cleanup(func() { _ = st2.Close() })
+	eng2 := NewEngine(st2)
+	eng2.SetDataDir(dataDir)
+
+	callUpdateVars := func(sid, patchJSON string) (string, string) {
+		out, _, next := eng2.executeToolInner(ctx, sid, pc.Summary.ID, pc, nil, 0, `{"stat_data":{"mood":"calm"}}`, "", "Player", toolCall{
+			ID: "uv_check",
+			Function: struct {
+				Name      string `json:"name"`
+				Arguments string `json:"arguments"`
+			}{Name: "update_vars", Arguments: patchJSON},
+		})
+		return out, next
+	}
+
+	// Old session, its fork, and promoted ephemeral session STILL reject coins and allow gems after restart.
+	for _, sid := range []string{"s1", forkS1.ID, promoted.ID} {
+		out, next := callUpdateVars(sid, `{"patch":{"stat_data":{"items":{"coins":999}}}}`)
+		if !strings.Contains(out, "工具调用被拒绝") || !strings.Contains(out, "stat_data.items.coins") || next != "" {
+			t.Fatalf("session %s must still reject coins after sidecar update & restart: out=%q next=%q", sid, out, next)
+		}
+		okOut, okNext := callUpdateVars(sid, `{"patch":{"stat_data":{"items":{"gems":7}}}}`)
+		if strings.Contains(okOut, "工具调用被拒绝") || !strings.Contains(okNext, `"gems":7`) {
+			t.Fatalf("session %s should allow unowned gems: out=%q next=%q", sid, okOut, okNext)
+		}
+	}
+
+	// New session rejects gems and allows coins after restart.
+	if out, next := callUpdateVars("s2_new", `{"patch":{"stat_data":{"items":{"gems":999}}}}`); !strings.Contains(out, "工具调用被拒绝") || !strings.Contains(out, "stat_data.items.gems") || next != "" {
+		t.Fatalf("new session s2_new must reject gems: out=%q next=%q", out, next)
+	}
+	if okOut, okNext := callUpdateVars("s2_new", `{"patch":{"stat_data":{"items":{"coins":123}}}}`); strings.Contains(okOut, "工具调用被拒绝") || !strings.Contains(okNext, `"coins":123`) {
+		t.Fatalf("new session s2_new should allow unowned coins: out=%q next=%q", okOut, okNext)
+	}
 }
 
 func TestSameCardCrossSessionNoMemoryLeakAcrossToolsHooksDirectAndPiRPC(t *testing.T) {
@@ -401,15 +475,22 @@ func TestSameCardCrossSessionNoMemoryLeakAcrossToolsHooksDirectAndPiRPC(t *testi
 	// Plant a historical already-exported memory snapshot (or same-named user files) on disk
 	// AND verify that a repeated static export preserves them byte-for-byte while keeping them
 	// completely invisible across list, read, search, Hooks, Direct HTTP, and Pi RPC.
-	if err := os.MkdirAll(filepath.Join(expRes.WorkspaceDir, "memories"), 0o755); err != nil {
+	if filepath.IsAbs(expRes.WorkspaceDir) || strings.Contains(expRes.WorkspaceDir, dataDir) {
+		t.Fatalf("expected sanitized relative WorkspaceDir, got %q", expRes.WorkspaceDir)
+	}
+	wsRoot, err := card.WorkspaceDir(dataDir, cardID)
+	if err != nil {
+		t.Fatalf("WorkspaceDir: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(wsRoot, "memories"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	plantedSnapshotMD := []byte("# Snapshot\n- " + markerA + "\n")
 	plantedSnapshotJSON := []byte(`[{"content":"` + markerA + `"}]`)
-	if err := os.WriteFile(filepath.Join(expRes.WorkspaceDir, "memories", "snapshot.md"), plantedSnapshotMD, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(wsRoot, "memories", "snapshot.md"), plantedSnapshotMD, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(expRes.WorkspaceDir, "memories", "snapshot.json"), plantedSnapshotJSON, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(wsRoot, "memories", "snapshot.json"), plantedSnapshotJSON, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := card.ExportCardToWorkspace(card.ExportWorkspaceOptions{
@@ -420,10 +501,10 @@ func TestSameCardCrossSessionNoMemoryLeakAcrossToolsHooksDirectAndPiRPC(t *testi
 	}); err != nil {
 		t.Fatalf("repeated ExportCardToWorkspace: %v", err)
 	}
-	if got, err := os.ReadFile(filepath.Join(expRes.WorkspaceDir, "memories", "snapshot.md")); err != nil || string(got) != string(plantedSnapshotMD) {
+	if got, err := os.ReadFile(filepath.Join(wsRoot, "memories", "snapshot.md")); err != nil || string(got) != string(plantedSnapshotMD) {
 		t.Fatalf("repeated ExportCardToWorkspace must preserve memories/snapshot.md byte-for-byte, err=%v got=%q", err, got)
 	}
-	if got, err := os.ReadFile(filepath.Join(expRes.WorkspaceDir, "memories", "snapshot.json")); err != nil || string(got) != string(plantedSnapshotJSON) {
+	if got, err := os.ReadFile(filepath.Join(wsRoot, "memories", "snapshot.json")); err != nil || string(got) != string(plantedSnapshotJSON) {
 		t.Fatalf("repeated ExportCardToWorkspace must preserve memories/snapshot.json byte-for-byte, err=%v got=%q", err, got)
 	}
 	// A hooks.json attempting to inject memories/snapshot.md must be rejected at parse time.
@@ -434,7 +515,7 @@ func TestSameCardCrossSessionNoMemoryLeakAcrossToolsHooksDirectAndPiRPC(t *testi
 			"injectTailLines": [{"path": "memories/snapshot.md", "lines": 10}]
 		}
 	}`
-	if err := os.WriteFile(filepath.Join(expRes.WorkspaceDir, "hooks.json"), []byte(maliciousHooksJSON), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(wsRoot, "hooks.json"), []byte(maliciousHooksJSON), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, cfgBad, badErr := loadCardWorkspaceHooks(dataDir, cardID); badErr == nil || cfgBad != nil {
@@ -447,7 +528,7 @@ func TestSameCardCrossSessionNoMemoryLeakAcrossToolsHooksDirectAndPiRPC(t *testi
 			"injectFiles": ["world/001-Silver_Citadel.md"]
 		}
 	}`
-	if err := os.WriteFile(filepath.Join(expRes.WorkspaceDir, "hooks.json"), []byte(validHooksJSON), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(wsRoot, "hooks.json"), []byte(validHooksJSON), 0o644); err != nil {
 		t.Fatal(err)
 	}
 

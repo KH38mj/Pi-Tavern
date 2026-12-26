@@ -31,7 +31,7 @@ class HttpApiCheckerTests(unittest.TestCase):
 
     def test_real_spec_and_doc_pass(self):
         self.assertEqual(self.parse_issues, [])
-        self.assertEqual(len(self.go_routes), 71)
+        self.assertEqual(len(self.go_routes), 76)
         self.assertEqual(checker.validate_spec(self.spec, self.go_routes, self.doc), [])
 
     def _message_state_route(self):
@@ -215,6 +215,70 @@ class HttpApiCheckerTests(unittest.TestCase):
         self.assertIn("scriptSourceVersion", route["success"]["fields"])
         self.assertIn("仅作版本标识，不是授权凭证", self.doc)
         self.assertIn("scriptSourceVersion", self.doc)
+
+    def _find_route(self, method: str, path: str):
+        route = next(
+            (r for r in self.spec["routes"] if r["method"] == method and r["path"] == path),
+            None,
+        )
+        self.assertIsNotNone(route, f"{method} {path} 未登记")
+        return route
+
+    def test_card_sidecar_and_workspace_routes_contract(self):
+        # GET /api/cards/sidecar
+        r = self._find_route("GET", "/api/cards/sidecar")
+        self.assertEqual(r["group"], "健康与卡片")
+        self.assertFalse(r["mutating"])
+        self.assertEqual(set(r["success"]["fields"]), {"cardId", "manifest", "exists"})
+        self.assertIn(("query", "id"), {(p["in"], p["name"]) for p in r["params"]})
+        self.assertIn("`GET /api/cards/sidecar`", self.doc)
+        for err in r["errors"]:
+            self.assertNotIn("<err.Error()>", err["error"])
+
+        # PUT /api/cards/sidecar
+        r = self._find_route("PUT", "/api/cards/sidecar")
+        self.assertEqual(r["group"], "健康与卡片")
+        self.assertTrue(r["mutating"])
+        self.assertEqual(set(r["success"]["fields"]), {"ok", "cardId", "manifest"})
+        self.assertEqual({(p["in"], p["name"]) for p in r["params"]}, {("body", "cardId"), ("body", "manifest")})
+        self.assertIn("`PUT /api/cards/sidecar`", self.doc)
+        self.assertIn("world_spec_json", self.doc)
+        for err in r["errors"]:
+            self.assertNotIn("<err.Error()>", err["error"])
+
+        # GET /api/cards/workspace
+        r = self._find_route("GET", "/api/cards/workspace")
+        self.assertEqual(r["group"], "健康与卡片")
+        self.assertFalse(r["mutating"])
+        self.assertEqual(set(r["success"]["fields"]), {"cardId", "mode", "available", "readOnly", "files"})
+        self.assertIn(("query", "id"), {(p["in"], p["name"]) for p in r["params"]})
+        self.assertIn("`GET /api/cards/workspace`", self.doc)
+        for err in r["errors"]:
+            self.assertNotIn("<err.Error()>", err["error"])
+
+        # PUT /api/cards/workspace/mode
+        r = self._find_route("PUT", "/api/cards/workspace/mode")
+        self.assertEqual(r["group"], "健康与卡片")
+        self.assertTrue(r["mutating"])
+        self.assertEqual(set(r["success"]["fields"]), {"ok", "cardId", "mode", "available", "readOnly"})
+        self.assertEqual({(p["in"], p["name"]) for p in r["params"]}, {("body", "cardId"), ("body", "mode")})
+        self.assertIn("`PUT /api/cards/workspace/mode`", self.doc)
+        for err in r["errors"]:
+            self.assertNotIn("<err.Error()>", err["error"])
+
+        # POST /api/cards/workspace/export
+        r = self._find_route("POST", "/api/cards/workspace/export")
+        self.assertEqual(r["group"], "健康与卡片")
+        self.assertTrue(r["mutating"])
+        self.assertEqual(set(r["success"]["fields"]), {"ok", "cardId", "readOnly", "export"})
+        self.assertEqual({(p["in"], p["name"]) for p in r["params"]}, {("body", "cardId"), ("body", "includeMemories")})
+        errors = {(e["status"], e["error"]) for e in r["errors"]}
+        self.assertIn((409, "workspace_export_conflict"), errors)
+        for err in r["errors"]:
+            self.assertNotIn("<err.Error()>", err["error"])
+        self.assertIn("`POST /api/cards/workspace/export`", self.doc)
+        self.assertIn("workspace_export_conflict", self.doc)
+        self.assertIn("export.workspaceDir", self.doc)
 
     def test_missing_route_is_rejected(self):
         broken = copy.deepcopy(self.spec)

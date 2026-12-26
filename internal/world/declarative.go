@@ -304,3 +304,87 @@ func SaveSidecarManifest(dataDir, cardID string, raw []byte) (*DeclarativeManife
 	}
 	return m, nil, nil
 }
+
+// MergeDeclarativeManifest converts a validated DeclarativeManifest's stat_data mirrors
+// into world.Spec bindings/ownedPaths and merges them with an optional base card world.Spec.
+// The returned Spec is validated before returning so callers can pin it on session creation.
+func MergeDeclarativeManifest(base *Spec, m *DeclarativeManifest) (*Spec, error) {
+	if m == nil || len(m.Mirrors) == 0 {
+		return base, nil
+	}
+	out := &Spec{Version: SpecVersion}
+	if base != nil {
+		if err := base.Validate(); err != nil {
+			return nil, err
+		}
+		if len(base.Rules) > 0 {
+			out.Rules = make(map[string]RuleSpec, len(base.Rules))
+			for k, v := range base.Rules {
+				out.Rules[k] = v
+			}
+		}
+		if len(base.Bindings) > 0 {
+			out.Bindings = append(out.Bindings, base.Bindings...)
+		}
+		if len(base.OwnedPaths) > 0 {
+			out.OwnedPaths = append(out.OwnedPaths, base.OwnedPaths...)
+		}
+	}
+
+	hasBinding := func(cand StatDataBinding) bool {
+		for _, b := range out.Bindings {
+			if b.Path == cand.Path && b.Source == cand.Source && b.Subject == cand.Subject {
+				return true
+			}
+		}
+		return false
+	}
+	hasOwned := func(p string) bool {
+		for _, existing := range out.OwnedPaths {
+			if existing == p {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, mir := range m.Mirrors {
+		var binding *StatDataBinding
+		switch mir.Primitive {
+		case PrimitiveClock:
+			if mir.Field == "minute" {
+				binding = &StatDataBinding{Path: mir.StatPath, Source: "clock.minute"}
+			}
+		case PrimitiveItem:
+			if mir.Field == "count" {
+				binding = &StatDataBinding{Path: mir.StatPath, Source: "item", Subject: mir.Subject}
+			}
+		case PrimitiveTask, PrimitiveLetter:
+			switch mir.Field {
+			case "status":
+				binding = &StatDataBinding{Path: mir.StatPath, Source: "job.status", Subject: mir.Subject}
+			case "dueAt":
+				binding = &StatDataBinding{Path: mir.StatPath, Source: "job.due_at", Subject: mir.Subject}
+			}
+		case PrimitiveKnowledge:
+			if !hasOwned(mir.StatPath) {
+				out.OwnedPaths = append(out.OwnedPaths, mir.StatPath)
+			}
+		default:
+			return nil, fmt.Errorf("%w: unsupported sidecar mirror primitive %q", ErrInvalidSpec, mir.Primitive)
+		}
+		if binding != nil {
+			if !hasBinding(*binding) {
+				out.Bindings = append(out.Bindings, *binding)
+			}
+		} else if mir.Primitive != PrimitiveKnowledge {
+			return nil, fmt.Errorf("%w: unsupported sidecar mirror field %q for primitive %q", ErrInvalidSpec, mir.Field, mir.Primitive)
+		}
+	}
+
+	if err := out.Validate(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+

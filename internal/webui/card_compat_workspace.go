@@ -1,7 +1,6 @@
 package webui
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -13,34 +12,6 @@ import (
 	"github.com/pi-tavern/pi-tavern/internal/store"
 	"github.com/pi-tavern/pi-tavern/internal/world"
 )
-
-func verifyWorldOwnedValue(ctx context.Context, st *store.Store, dataDir, sessionID string, rawVal json.RawMessage) (string, error) {
-	if strings.TrimSpace(dataDir) == "" || strings.TrimSpace(sessionID) == "" || len(rawVal) == 0 {
-		return "", nil
-	}
-	sess, err := st.GetSession(ctx, sessionID)
-	if err != nil || sess == nil || sess.CardID == "" || sess.CardID == store.ScratchCardID {
-		return "", nil
-	}
-	manifest, err := world.LoadSidecarManifest(dataDir, sess.CardID)
-	if err != nil || manifest == nil || len(manifest.Mirrors) == 0 {
-		return "", nil
-	}
-	var candidate map[string]any
-	if err := json.Unmarshal(rawVal, &candidate); err != nil || len(candidate) == 0 {
-		return "", nil
-	}
-	var expectedMirror map[string]any
-	if wv, wErr := st.WorldView(ctx, sessionID); wErr == nil {
-		proj := world.Projection{
-			Minute: wv.Minute,
-			Jobs:   wv.Jobs,
-			Items:  wv.Items,
-		}
-		expectedMirror = manifest.ProjectStatDataMirror(proj, nil, nil)
-	}
-	return manifest.CheckStatDataReplacement(candidate, expectedMirror)
-}
 
 func handleCardSidecarGet(w http.ResponseWriter, r *http.Request, st *store.Store, dataDir string) {
 	id := strings.TrimSpace(r.URL.Query().Get("id"))
@@ -54,7 +25,7 @@ func handleCardSidecarGet(w http.ResponseWriter, r *http.Request, st *store.Stor
 	}
 	manifest, err := world.LoadSidecarManifest(dataDir, id)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to load sidecar manifest"})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -85,14 +56,22 @@ func handleCardSidecarPut(w http.ResponseWriter, r *http.Request, st *store.Stor
 	}
 	saved, fieldErrs, err := world.SaveSidecarManifest(dataDir, id, envelope.Manifest)
 	if err != nil {
-		status := http.StatusBadRequest
-		if !errors.Is(err, world.ErrManifestInvalid) && !errors.Is(err, world.ErrManifestTooBig) {
-			status = http.StatusInternalServerError
+		switch {
+		case errors.Is(err, world.ErrManifestTooBig):
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error":       "declarative manifest exceeds size limit",
+				"fieldErrors": fieldErrs,
+			})
+		case errors.Is(err, world.ErrManifestInvalid):
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error":       "invalid declarative manifest",
+				"fieldErrors": fieldErrs,
+			})
+		default:
+			writeJSON(w, http.StatusInternalServerError, map[string]any{
+				"error": "failed to save sidecar manifest",
+			})
 		}
-		writeJSON(w, status, map[string]any{
-			"error":       err.Error(),
-			"fieldErrors": fieldErrs,
-		})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -114,7 +93,7 @@ func handleCardWorkspaceGet(w http.ResponseWriter, r *http.Request, st *store.St
 	}
 	mode, err := st.GetCardWorkspaceMode(r.Context(), id)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to load workspace mode"})
 		return
 	}
 	available := card.HasValidWorkspace(dataDir, id)
@@ -152,7 +131,7 @@ func handleCardWorkspaceModePut(w http.ResponseWriter, r *http.Request, st *stor
 		return
 	}
 	if err := st.SetCardWorkspaceMode(r.Context(), id, req.Mode); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to update workspace mode"})
 		return
 	}
 	available := card.HasValidWorkspace(dataDir, id)
@@ -189,7 +168,7 @@ func handleCardWorkspaceExportPost(w http.ResponseWriter, r *http.Request, st *s
 	}
 	parsed, err := card.ParseFile(filePath)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to parse card file"})
 		return
 	}
 	parsed.Summary.ID = id
@@ -209,7 +188,19 @@ func handleCardWorkspaceExportPost(w http.ResponseWriter, r *http.Request, st *s
 		SidecarRulesJSON: sidecarRaw,
 	})
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		var conflictErr *card.WorkspaceExportConflictError
+		if errors.As(err, &conflictErr) {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":     "workspace_export_conflict",
+				"conflicts": conflictErr.Conflicts,
+			})
+			return
+		}
+		if errors.Is(err, card.ErrWorkspacePathForbidden) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid card workspace path"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to export card workspace"})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

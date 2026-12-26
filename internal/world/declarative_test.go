@@ -163,3 +163,63 @@ func TestStatDataSingleWriterOwnershipAndReadOnlyMirror(t *testing.T) {
 		t.Fatalf("expected non-mutating replacement to pass, got %v", err)
 	}
 }
+
+func TestMergeDeclarativeManifestIntoWorldSpec(t *testing.T) {
+	raw := []byte(`{
+		"version": 1,
+		"rules": [
+			{"id": "clock", "kind": "clock"},
+			{"id": "coins", "kind": "item", "subject": "coins", "initialAmount": 10}
+		],
+		"mirrors": [
+			{"statPath": "stat_data.clock.minute", "primitive": "clock", "field": "minute"},
+			{"statPath": "stat_data.items.coins", "primitive": "item", "subject": "coins", "field": "count"},
+			{"statPath": "stat_data.letters.sealed.status", "primitive": "letter", "subject": "sealed", "field": "status"},
+			{"statPath": "stat_data.knowledge.secret", "primitive": "knowledge", "subject": "secret", "field": "known"}
+		]
+	}`)
+	m, _, err := ParseDeclarativeManifest(raw)
+	if err != nil {
+		t.Fatalf("ParseDeclarativeManifest: %v", err)
+	}
+
+	merged, err := MergeDeclarativeManifest(nil, m)
+	if err != nil {
+		t.Fatalf("MergeDeclarativeManifest: %v", err)
+	}
+	if merged == nil || merged.Version != SpecVersion {
+		t.Fatalf("unexpected merged spec: %+v", merged)
+	}
+	owned := merged.EffectiveOwnedPaths()
+	wantPaths := []string{
+		"stat_data.clock.minute",
+		"stat_data.items.coins",
+		"stat_data.knowledge.secret",
+		"stat_data.letters.sealed.status",
+	}
+	if len(owned) != len(wantPaths) {
+		t.Fatalf("owned paths mismatch: got=%v want=%v", owned, wantPaths)
+	}
+	for i, w := range wantPaths {
+		if owned[i] != w {
+			t.Fatalf("owned[%d]=%q want=%q", i, owned[i], w)
+		}
+	}
+	if err := CheckPatchOwnership(merged, map[string]any{"stat_data": map[string]any{"items": map[string]any{"coins": 999}}}); !errors.Is(err, ErrWorldOwnedPath) {
+		t.Fatalf("expected ErrWorldOwnedPath for coins, got %v", err)
+	}
+	if err := CheckPatchOwnership(merged, map[string]any{"stat_data": map[string]any{"knowledge": map[string]any{"secret": true}}}); !errors.Is(err, ErrWorldOwnedPath) {
+		t.Fatalf("expected ErrWorldOwnedPath for knowledge, got %v", err)
+	}
+
+	// Overlapping base spec binding must fail closed.
+	baseOverlap := &Spec{
+		Version: SpecVersion,
+		Bindings: []StatDataBinding{
+			{Path: "stat_data.items", Source: "items"},
+		},
+	}
+	if _, err := MergeDeclarativeManifest(baseOverlap, m); !errors.Is(err, ErrInvalidSpec) {
+		t.Fatalf("expected ErrInvalidSpec for overlapping base binding, got %v", err)
+	}
+}

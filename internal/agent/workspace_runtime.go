@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
-	"github.com/pi-tavern/pi-tavern/internal/world"
 )
 
 type turnWorkspaceKey struct{}
@@ -116,37 +115,3 @@ func (ws turnWorkspaceState) suppressesLoreEntry(entry card.LoreEntrySummary) bo
 	return false
 }
 
-// checkSidecarStatDataOwnership rejects update_vars patches that attempt to mutate
-// any stat_data.* path owned by a card's W5 declarative sidecar manifest.
-func (e *Engine) checkSidecarStatDataOwnership(cardID string, patch map[string]any) (string, error) {
-	if e == nil || strings.TrimSpace(e.dataDir) == "" || strings.TrimSpace(cardID) == "" || len(patch) == 0 {
-		return "", nil
-	}
-	manifest, err := world.LoadSidecarManifest(e.dataDir, cardID)
-	if err != nil || manifest == nil {
-		return "", nil
-	}
-	return manifest.CheckStatDataPatch(patch)
-}
-
-// projectSidecarWorldMirror overlays the latest committed world state onto a cloned
-// copy of vars for read-only stat_data compatibility display (never mutating vars_json).
-func (e *Engine) projectSidecarWorldMirror(ctx context.Context, cardID, sessionID string, vars map[string]any) map[string]any {
-	if e == nil || e.store == nil || strings.TrimSpace(e.dataDir) == "" || strings.TrimSpace(cardID) == "" || strings.TrimSpace(sessionID) == "" {
-		return vars
-	}
-	manifest, err := world.LoadSidecarManifest(e.dataDir, cardID)
-	if err != nil || manifest == nil || len(manifest.Mirrors) == 0 {
-		return vars
-	}
-	wv, err := e.store.WorldView(ctx, sessionID)
-	if err != nil {
-		return vars
-	}
-	proj := world.Projection{
-		Minute: wv.Minute,
-		Jobs:   wv.Jobs,
-		Items:  wv.Items,
-	}
-	return manifest.ProjectStatDataMirror(proj, nil, vars)
-}

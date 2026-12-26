@@ -495,8 +495,8 @@
         },
         {
           "status": 500,
-          "error": "<err.Error()>",
-          "when": "读取或校验 sidecar 清单失败"
+          "error": "failed to load sidecar manifest",
+          "when": "读取或校验 sidecar 清单失败（不回显本机路径）"
         }
       ],
       "sideEffects": []
@@ -505,7 +505,7 @@
       "method": "PUT",
       "path": "/api/cards/sidecar",
       "group": "健康与卡片",
-      "summary": "校验并保存角色卡的 W5 声明式 sidecar 规则清单（不修改原卡文件）",
+      "summary": "校验并保存角色卡的 W5 声明式 sidecar 规则清单（不修改原卡文件；仅影响后续新建会话的快照固定）",
       "mutating": true,
       "params": [
         {
@@ -535,8 +535,8 @@
       "errors": [
         {
           "status": 400,
-          "error": "missing cardId or manifest",
-          "when": "请求体非法、缺少字段，或 manifest 校验失败（含 fieldErrors）"
+          "error": "invalid declarative manifest",
+          "when": "请求体非法、缺少 cardId/manifest、超限，或 manifest 校验失败（含 fieldErrors，不回显本机路径）"
         },
         {
           "status": 404,
@@ -545,12 +545,12 @@
         },
         {
           "status": 500,
-          "error": "<err.Error()>",
-          "when": "写入托管目录 world_rules.json 失败"
+          "error": "failed to save sidecar manifest",
+          "when": "写入托管目录 world_rules.json 失败（不回显本机路径）"
         }
       ],
       "sideEffects": [
-        "仅写入 <data-dir>/cards/<cardId>/world_rules.json，不修改原卡文件"
+        "仅写入 <data-dir>/cards/<cardId>/world_rules.json，不修改原卡文件；新建会话在创建时解析、校验并固定到会话级 world_spec_json，已有旧档不受后续改写影响"
       ]
     },
     {
@@ -592,8 +592,8 @@
         },
         {
           "status": 500,
-          "error": "<err.Error()>",
-          "when": "读取工作区模式失败"
+          "error": "failed to load workspace mode",
+          "when": "读取工作区模式失败（不回显本机路径）"
         }
       ],
       "sideEffects": []
@@ -644,8 +644,8 @@
         },
         {
           "status": 500,
-          "error": "<err.Error()>",
-          "when": "保存 SQLite card_workspace_settings 失败"
+          "error": "failed to update workspace mode",
+          "when": "保存 SQLite card_workspace_settings 失败（不回显本机路径）"
         }
       ],
       "sideEffects": [
@@ -656,7 +656,7 @@
       "method": "POST",
       "path": "/api/cards/workspace/export",
       "group": "健康与卡片",
-      "summary": "单向无损导出角色卡世界书与 sidecar 规则到只读工作区（禁止导出会话记忆快照）",
+      "summary": "单向无损非破坏导出角色卡世界书与 sidecar 规则到只读工作区（写入前全量冲突检测，禁止导出会话记忆快照）",
       "mutating": true,
       "params": [
         {
@@ -688,7 +688,7 @@
         {
           "status": 400,
           "error": "missing cardId",
-          "when": "缺少 cardId，或传入 includeMemories=true"
+          "when": "缺少 cardId、工作区路径非法，或传入 includeMemories=true"
         },
         {
           "status": 404,
@@ -696,13 +696,18 @@
           "when": "GetCardPath 找不到卡片"
         },
         {
+          "status": 409,
+          "error": "workspace_export_conflict",
+          "when": "任一目标文件（index.md、world/*.md、world/entries.json、sidecar/world_rules.json）已存在且非本工具生成或已被用户修改；返回相对路径 conflicts 列表且不写入任何文件"
+        },
+        {
           "status": 500,
-          "error": "<err.Error()>",
-          "when": "解析卡片或写入工作区文件失败"
+          "error": "failed to export card workspace",
+          "when": "解析卡片或写入工作区文件失败（不回显本机路径）"
         }
       ],
       "sideEffects": [
-        "向 <data-dir>/cards/<cardId>/workspace/ 单向写入 index.md、world/*.md、world/entries.json 等只读文档，原卡文件与 SQLite 记忆权威源均不变（遵循 D03）"
+        "先全量校验所有目标无冲突后，向 <data-dir>/cards/<cardId>/workspace/ 单向写入 index.md、world/*.md、world/entries.json 等只读文档并更新受管导出清单；响应中 export.workspaceDir 仅返回相对逻辑路径 cards/<cardId>/workspace，原卡文件与 SQLite 记忆权威源均不变（遵循 D03）"
       ]
     },
     {

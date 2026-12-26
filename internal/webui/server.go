@@ -1646,7 +1646,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"turn": turn})
 	})
 
-	leases := pageLeaseBook{dataDir: opts.DataDir}
+	var leases pageLeaseBook
 	mux.HandleFunc("POST /api/sessions/message-state", func(w http.ResponseWriter, r *http.Request) { leases.serve(w, r, st, opts.Operator) })
 	mux.HandleFunc("POST /api/sessions/vars", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -1658,13 +1658,6 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid payload"})
 			return
 		}
-		if ownedPath, ownErr := verifyWorldOwnedValue(r.Context(), st, opts.DataDir, req.SessionID, json.RawMessage(req.VarsJSON)); ownErr != nil {
-			writeJSON(w, http.StatusForbidden, map[string]any{
-				"error":     "world_owned_field",
-				"ownedPath": ownedPath,
-			})
-			return
-		}
 		beforeJSON := ""
 		if cur, gErr := st.GetSession(r.Context(), req.SessionID); gErr == nil && cur != nil {
 			beforeJSON = cur.VarsJSON
@@ -1674,7 +1667,11 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 				writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
 				return
 			}
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			if errors.Is(err, store.ErrWorldSpecCorrupt) {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "session world spec corrupt"})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to update session vars"})
 			return
 		}
 		source := strings.TrimSpace(req.Source)

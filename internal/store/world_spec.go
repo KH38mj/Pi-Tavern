@@ -18,32 +18,44 @@ type queryRower interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-// captureCardWorldSpec reads the card's current declaration once at session
-// creation time. Existing sessions never consult card_index again.
-func captureCardWorldSpec(ctx context.Context, q queryRower, cardID string) (*world.Spec, error) {
+// captureCardWorldSpec reads the card's current declaration (embedded WorldSpec
+// plus optional managed sidecar world_rules.json) once at session creation time.
+// Existing sessions never consult card_index or sidecar files again.
+func (s *Store) captureCardWorldSpec(ctx context.Context, q queryRower, cardID string) (*world.Spec, error) {
 	cardID = strings.TrimSpace(cardID)
 	if cardID == "" || cardID == ScratchCardID {
 		return nil, nil
 	}
+	var cardSpec *world.Spec
 	var summaryRaw string
 	err := q.QueryRowContext(ctx, `SELECT summary_json FROM card_index WHERE id = ?`, cardID).Scan(&summaryRaw)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	var sum card.CardSummary
-	if err := json.Unmarshal([]byte(summaryRaw), &sum); err != nil {
-		return nil, fmt.Errorf("%w: card summary: %v", ErrWorldSpecCorrupt, err)
+	if err == nil {
+		var sum card.CardSummary
+		if err := json.Unmarshal([]byte(summaryRaw), &sum); err != nil {
+			return nil, fmt.Errorf("%w: card summary: %v", ErrWorldSpecCorrupt, err)
+		}
+		if sum.WorldSpec != nil {
+			if err := sum.WorldSpec.Validate(); err != nil {
+				return nil, fmt.Errorf("%w: %v", ErrWorldSpecCorrupt, err)
+			}
+			cardSpec = sum.WorldSpec
+		}
 	}
-	if sum.WorldSpec == nil {
-		return nil, nil
+	sidecar, err := world.LoadSidecarManifest(s.dataDir, cardID)
+	if err != nil {
+		return nil, fmt.Errorf("%w: sidecar manifest: %v", ErrWorldSpecCorrupt, err)
 	}
-	if err := sum.WorldSpec.Validate(); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrWorldSpecCorrupt, err)
+	if sidecar == nil {
+		return cardSpec, nil
 	}
-	return sum.WorldSpec, nil
+	merged, err := world.MergeDeclarativeManifest(cardSpec, sidecar)
+	if err != nil {
+		return nil, fmt.Errorf("%w: sidecar merge: %v", ErrWorldSpecCorrupt, err)
+	}
+	return merged, nil
 }
 
 func encodeWorldSpecSnapshot(spec *world.Spec) (string, error) {

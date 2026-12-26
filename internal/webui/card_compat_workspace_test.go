@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"mime/multipart"
@@ -14,7 +15,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pi-tavern/pi-tavern/internal/card"
 	"github.com/pi-tavern/pi-tavern/internal/store"
+	"github.com/pi-tavern/pi-tavern/internal/world"
 )
 
 func TestCardCompatReportCharxAvatarSidecarAndWorkspaceAPIs(t *testing.T) {
@@ -432,5 +435,360 @@ func TestCardWorkspaceExportRejectsMemorySnapshotsAndHidesHistoricalMemories(t *
 	visBAfter, _ := st.SearchMemoriesVisible(ctx, cardID, sessB.ID, "", 50)
 	if len(visAAfter) != 1 || len(visBAfter) != 0 {
 		t.Fatalf("SQLite ledger boundary drifted: A=%d B=%d", len(visAAfter), len(visBAfter))
+	}
+}
+
+func TestSidecarOwnershipPinnedPerSessionAcrossUpdateForkPromoteRestartAndCorrupt(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	dbPath := filepath.Join(dataDir, "test.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	h := NewHandlerWithOptions(st, Options{DataDir: dataDir})
+	ts := httptest.NewServer(h)
+
+	// Upload a card via HTTP.
+	cardJSON := []byte(`{
+		"spec": "chara_card_v2",
+		"spec_version": "2.0",
+		"data": {
+			"name": "PinnedMerchant",
+			"description": "Tests session-pinned sidecar ownership.",
+			"first_mes": "Welcome!"
+		}
+	}`)
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	fw, _ := mw.CreateFormFile("files", "merchant.json")
+	_, _ = fw.Write(cardJSON)
+	_ = mw.Close()
+	upResp, err := http.Post(ts.URL+"/api/cards/upload", mw.FormDataContentType(), &body)
+	if err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	var upRes struct {
+		Imported []struct {
+			ID string `json:"id"`
+		} `json:"imported"`
+	}
+	_ = json.NewDecoder(upResp.Body).Decode(&upRes)
+	_ = upResp.Body.Close()
+	if upResp.StatusCode != http.StatusOK || len(upRes.Imported) != 1 {
+		t.Fatalf("upload failed: status=%d res=%+v", upResp.StatusCode, upRes)
+	}
+	cardID := upRes.Imported[0].ID
+
+	putSidecar := func(baseURL, manifestJSON string) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPut, baseURL+"/api/cards/sidecar", strings.NewReader(`{"cardId":"`+cardID+`","manifest":`+manifestJSON+`}`))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("PUT sidecar: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			b, _ := io.ReadAll(resp.Body)
+			t.Fatalf("PUT sidecar status=%d body=%s", resp.StatusCode, string(b))
+		}
+	}
+	postVars := func(baseURL, sid, varsJSON string) (int, string) {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]string{
+			"sessionId": sid,
+			"varsJson":  varsJSON,
+		})
+		resp, err := http.Post(baseURL+"/api/sessions/vars", "application/json", bytes.NewReader(payload))
+		if err != nil {
+			t.Fatalf("POST /api/sessions/vars: %v", err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, string(b)
+	}
+
+	// 1. PUT sidecar declaring stat_data.items.coins, then create old session S, fork F, and ephemeral session E.
+	putSidecar(ts.URL, `{"version":1,"rules":[{"id":"coins","kind":"item","subject":"coins","initialAmount":50}],"mirrors":[{"statPath":"stat_data.items.coins","primitive":"item","subject":"coins","field":"count"}]}`)
+	sessOld, err := st.CreateSession(ctx, "sess_old", cardID, "Old", "Welcome!", `{}`)
+	if err != nil {
+		t.Fatalf("CreateSession old: %v", err)
+	}
+	sessFork, err := st.ForkSession(ctx, "sess_fork", sessOld.ID, 0)
+	if err != nil {
+		t.Fatalf("ForkSession: %v", err)
+	}
+	sessEph, err := st.CreateEphemeralSession(ctx, store.EphemeralPrefix+"pin", cardID, "PinnedMerchant", "Eph", "Welcome!", `{}`, "")
+	if err != nil {
+		t.Fatalf("CreateEphemeralSession: %v", err)
+	}
+
+	if code, body := postVars(ts.URL, sessOld.ID, `{"stat_data":{"items":{"coins":999}}}`); code != http.StatusForbidden {
+		t.Fatalf("expected 403 for coins on old session, got %d body=%s", code, body)
+	}
+	if code, body := postVars(ts.URL, sessEph.ID, `{"stat_data":{"items":{"coins":999}}}`); code != http.StatusForbidden {
+		t.Fatalf("expected 403 for coins on ephemeral session, got %d body=%s", code, body)
+	}
+
+	// 2. PUT sidecar replacing coins with gems.
+	putSidecar(ts.URL, `{"version":1,"rules":[{"id":"gems","kind":"item","subject":"gems","initialAmount":5}],"mirrors":[{"statPath":"stat_data.items.gems","primitive":"item","subject":"gems","field":"count"}]}`)
+
+	// Promote ephemeral session AFTER sidecar update -> promoted session must retain coins ownership, not gems.
+	sessPromoted, _, err := st.PromoteSession(ctx, sessEph.ID, "sess_promoted", "Promoted")
+	if err != nil {
+		t.Fatalf("PromoteEphemeralSession: %v", err)
+	}
+	// Create new session AFTER sidecar update -> pins gems, not coins.
+	sessNew, err := st.CreateSession(ctx, "sess_new", cardID, "New", "Welcome!", `{}`)
+	if err != nil {
+		t.Fatalf("CreateSession new: %v", err)
+	}
+
+	// 3. Re-send exact same coins=999 write to old session S, fork F, promoted P -> MUST STILL BE 403 and NOT persisted!
+	for _, sid := range []string{sessOld.ID, sessFork.ID, sessPromoted.ID} {
+		if code, body := postVars(ts.URL, sid, `{"stat_data":{"items":{"coins":999}}}`); code != http.StatusForbidden {
+			t.Fatalf("session %s must STILL return 403 for coins after sidecar changed to gems, got %d body=%s", sid, code, body)
+		}
+		got, err := st.GetSession(ctx, sid)
+		if err != nil {
+			t.Fatalf("GetSession(%s): %v", sid, err)
+		}
+		if strings.Contains(got.VarsJSON, "999") {
+			t.Fatalf("session %s must not persist coins=999, got vars=%s", sid, got.VarsJSON)
+		}
+	}
+
+	// 4. Close server + DB and reopen (simulate restart), then verify all sessions retain pinned ownership.
+	ts.Close()
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close store: %v", err)
+	}
+	st2, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	t.Cleanup(func() { _ = st2.Close() })
+	ts2 := httptest.NewServer(NewHandlerWithOptions(st2, Options{DataDir: dataDir}))
+	t.Cleanup(ts2.Close)
+
+	for _, sid := range []string{sessOld.ID, sessFork.ID, sessPromoted.ID} {
+		if code, body := postVars(ts2.URL, sid, `{"stat_data":{"items":{"coins":999}}}`); code != http.StatusForbidden {
+			t.Fatalf("after restart, session %s must still reject coins with 403, got %d body=%s", sid, code, body)
+		}
+		if code, body := postVars(ts2.URL, sid, `{"stat_data":{"items":{"gems":42}}}`); code != http.StatusOK {
+			t.Fatalf("after restart, session %s should allow unowned gems, got %d body=%s", sid, code, body)
+		}
+	}
+	if code, body := postVars(ts2.URL, sessNew.ID, `{"stat_data":{"items":{"gems":999}}}`); code != http.StatusForbidden {
+		t.Fatalf("after restart, new session must reject gems with 403, got %d body=%s", code, body)
+	}
+	if code, body := postVars(ts2.URL, sessNew.ID, `{"stat_data":{"items":{"coins":123}}}`); code != http.StatusOK {
+		t.Fatalf("after restart, new session should allow unowned coins, got %d body=%s", code, body)
+	}
+
+	// 5. Corrupt world_spec_json in SQLite must fail closed (500, NOT 200, and sanitized without host paths).
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = rawDB.Close() })
+	if _, err := rawDB.Exec(`UPDATE sessions SET world_spec_json = ? WHERE id = ?`, `{"version":1,"bindings":[`, sessOld.ID); err != nil {
+		t.Fatalf("corrupt world_spec_json: %v", err)
+	}
+	if code, body := postVars(ts2.URL, sessOld.ID, `{"stat_data":{"mood":"ok"}}`); code != http.StatusInternalServerError {
+		t.Fatalf("corrupt world_spec_json must fail closed with 500, got %d body=%s", code, body)
+	} else if strings.Contains(body, dataDir) {
+		t.Fatalf("error response leaked host path: %s", body)
+	}
+
+	// 6. Corrupt sidecar file on disk must fail closed on new session creation and sanitize GET /api/cards/sidecar error.
+	sidecarPath, err := world.SidecarManifestPath(dataDir, cardID)
+	if err != nil {
+		t.Fatalf("SidecarManifestPath: %v", err)
+	}
+	if err := os.WriteFile(sidecarPath, []byte(`{corrupt-json`), 0o600); err != nil {
+		t.Fatalf("write corrupt sidecar: %v", err)
+	}
+	if _, err := st2.CreateSession(ctx, "sess_corrupt_sidecar", cardID, "Corrupt", "hi", `{}`); err == nil {
+		t.Fatalf("CreateSession must fail closed when sidecar manifest on disk is corrupt")
+	}
+	getSidecarResp, err := http.Get(ts2.URL + "/api/cards/sidecar?id=" + cardID)
+	if err != nil {
+		t.Fatalf("GET corrupt sidecar: %v", err)
+	}
+	getSidecarBody, _ := io.ReadAll(getSidecarResp.Body)
+	_ = getSidecarResp.Body.Close()
+	if getSidecarResp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("expected 500 for corrupt sidecar GET, got %d body=%s", getSidecarResp.StatusCode, string(getSidecarBody))
+	}
+	if strings.Contains(string(getSidecarBody), dataDir) || strings.Contains(string(getSidecarBody), sidecarPath) {
+		t.Fatalf("GET /api/cards/sidecar error leaked host path: %s", string(getSidecarBody))
+	}
+}
+
+func TestWorkspaceExportConflictProtectionAndPathSanitizationHTTP(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	st, err := store.Open(filepath.Join(dataDir, "test.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	ts := httptest.NewServer(NewHandlerWithOptions(st, Options{DataDir: dataDir}))
+	t.Cleanup(ts.Close)
+
+	cardJSON := []byte(`{
+		"spec": "chara_card_v2",
+		"spec_version": "2.0",
+		"data": {
+			"name": "SafeExporter",
+			"description": "Tests non-destructive preflight export and path sanitization.",
+			"first_mes": "Hello!",
+			"character_book": {
+				"entries": [
+					{"uid":1,"comment":"Town Ledger","keys":["town"],"content":"Ledger entry.","constant":true,"enabled":true}
+				]
+			}
+		}
+	}`)
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	fw, _ := mw.CreateFormFile("files", "exporter.json")
+	_, _ = fw.Write(cardJSON)
+	_ = mw.Close()
+	upResp, err := http.Post(ts.URL+"/api/cards/upload", mw.FormDataContentType(), &body)
+	if err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	var upRes struct {
+		Imported []struct {
+			ID string `json:"id"`
+		} `json:"imported"`
+	}
+	_ = json.NewDecoder(upResp.Body).Decode(&upRes)
+	_ = upResp.Body.Close()
+	cardID := upRes.Imported[0].ID
+
+	// Save a valid sidecar so sidecar/world_rules.json is also part of export targets.
+	putReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/cards/sidecar", strings.NewReader(`{"cardId":"`+cardID+`","manifest":{"version":1,"rules":[{"id":"coins","kind":"item","subject":"coins","initialAmount":10}]}}`))
+	putResp, err := http.DefaultClient.Do(putReq)
+	if err != nil {
+		t.Fatalf("PUT sidecar: %v", err)
+	}
+	_ = putResp.Body.Close()
+
+	wsRoot, err := card.WorkspaceDir(dataDir, cardID)
+	if err != nil {
+		t.Fatalf("WorkspaceDir: %v", err)
+	}
+
+	// 1. Pre-populate handwritten index.md before first export -> MUST return 409, preserve index.md byte-for-byte, and write zero other files (no half-export).
+	handwrittenIndex := []byte("# Handwritten Notes\r\nMy own index before first export.\n")
+	if err := os.MkdirAll(wsRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsRoot, "index.md"), handwrittenIndex, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	conflictResp, err := http.Post(ts.URL+"/api/cards/workspace/export", "application/json", strings.NewReader(`{"cardId":"`+cardID+`"}`))
+	if err != nil {
+		t.Fatalf("export with conflict: %v", err)
+	}
+	conflictBody, _ := io.ReadAll(conflictResp.Body)
+	_ = conflictResp.Body.Close()
+	if conflictResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict for pre-existing handwritten index.md, got %d body=%s", conflictResp.StatusCode, string(conflictBody))
+	}
+	if strings.Contains(string(conflictBody), dataDir) {
+		t.Fatalf("409 conflict response leaked host path: %s", string(conflictBody))
+	}
+	var conflictJSON struct {
+		Error     string   `json:"error"`
+		Conflicts []string `json:"conflicts"`
+	}
+	if err := json.Unmarshal(conflictBody, &conflictJSON); err != nil {
+		t.Fatalf("decode conflict response: %v", err)
+	}
+	if conflictJSON.Error != "workspace_export_conflict" || len(conflictJSON.Conflicts) != 1 || conflictJSON.Conflicts[0] != "index.md" {
+		t.Fatalf("unexpected conflict JSON: %+v", conflictJSON)
+	}
+	if got, err := os.ReadFile(filepath.Join(wsRoot, "index.md")); err != nil || !bytes.Equal(got, handwrittenIndex) {
+		t.Fatalf("handwritten index.md was overwritten on conflict: err=%v got=%q", err, got)
+	}
+	if _, err := os.Stat(filepath.Join(wsRoot, "world", "entries.json")); !os.IsNotExist(err) {
+		t.Fatalf("half-export created world/entries.json despite index.md conflict")
+	}
+
+	// 2. Remove handwritten index.md -> first export and repeat export succeed, and workspaceDir is strictly relative (sanitized).
+	if err := os.Remove(filepath.Join(wsRoot, "index.md")); err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 1; attempt <= 2; attempt++ {
+		okResp, err := http.Post(ts.URL+"/api/cards/workspace/export", "application/json", strings.NewReader(`{"cardId":"`+cardID+`"}`))
+		if err != nil {
+			t.Fatalf("attempt %d export: %v", attempt, err)
+		}
+		okBody, _ := io.ReadAll(okResp.Body)
+		_ = okResp.Body.Close()
+		if okResp.StatusCode != http.StatusOK {
+			t.Fatalf("attempt %d expected 200, got %d body=%s", attempt, okResp.StatusCode, string(okBody))
+		}
+		if strings.Contains(string(okBody), dataDir) {
+			t.Fatalf("attempt %d success response leaked host dataDir: %s", attempt, string(okBody))
+		}
+		var okJSON struct {
+			Export struct {
+				WorkspaceDir string `json:"workspaceDir"`
+			} `json:"export"`
+		}
+		if err := json.Unmarshal(okBody, &okJSON); err != nil {
+			t.Fatalf("decode export ok response: %v", err)
+		}
+		if filepath.IsAbs(okJSON.Export.WorkspaceDir) || okJSON.Export.WorkspaceDir != "cards/"+cardID+"/workspace" {
+			t.Fatalf("attempt %d expected relative workspaceDir, got %q", attempt, okJSON.Export.WorkspaceDir)
+		}
+	}
+
+	// 3. User modifies exported world/entries.json -> subsequent export returns 409 and preserves user edit byte-for-byte.
+	userEntries := []byte(`[{"note":"user edited entries"}]`)
+	if err := os.WriteFile(filepath.Join(wsRoot, "world", "entries.json"), userEntries, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	modResp, err := http.Post(ts.URL+"/api/cards/workspace/export", "application/json", strings.NewReader(`{"cardId":"`+cardID+`"}`))
+	if err != nil {
+		t.Fatalf("export after user edit: %v", err)
+	}
+	modBody, _ := io.ReadAll(modResp.Body)
+	_ = modResp.Body.Close()
+	if modResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 after user edited world/entries.json, got %d body=%s", modResp.StatusCode, string(modBody))
+	}
+	if strings.Contains(string(modBody), dataDir) {
+		t.Fatalf("409 response leaked host path: %s", string(modBody))
+	}
+	if got, err := os.ReadFile(filepath.Join(wsRoot, "world", "entries.json")); err != nil || !bytes.Equal(got, userEntries) {
+		t.Fatalf("user-edited world/entries.json was overwritten: err=%v got=%q", err, got)
+	}
+
+	// 4. Error path sanitization: remove source card file on disk -> export returns 500 without leaking host filePath/dataDir.
+	cardPath, err := st.GetCardPath(ctx, cardID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(cardPath); err != nil {
+		t.Fatal(err)
+	}
+	errResp, err := http.Post(ts.URL+"/api/cards/workspace/export", "application/json", strings.NewReader(`{"cardId":"`+cardID+`"}`))
+	if err != nil {
+		t.Fatalf("export missing card file: %v", err)
+	}
+	errBody, _ := io.ReadAll(errResp.Body)
+	_ = errResp.Body.Close()
+	if errResp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("expected 500 for missing source card file, got %d body=%s", errResp.StatusCode, string(errBody))
+	}
+	if strings.Contains(string(errBody), dataDir) || strings.Contains(string(errBody), cardPath) {
+		t.Fatalf("500 error response leaked host path: %s", string(errBody))
 	}
 }

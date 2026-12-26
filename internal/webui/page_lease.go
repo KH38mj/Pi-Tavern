@@ -20,7 +20,6 @@ var errPageLeaseUnavailable = errors.New("denied")
 // handles and target metadata; message bodies and receipts are never stored.
 type pageLeaseBook struct {
 	mu           sync.Mutex
-	dataDir      string
 	grantEpoch   int64
 	frameEpoch   int64
 	lease        *pageGrant

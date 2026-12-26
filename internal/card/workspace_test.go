@@ -146,8 +146,13 @@ func TestWorkspaceExportLosslessAndReadOnlyContainment(t *testing.T) {
 		t.Fatalf("source card file was mutated during workspace export")
 	}
 
+	// Verify WorkspaceDir is a sanitized relative logical path, never an absolute host path.
+	if filepath.IsAbs(res.WorkspaceDir) || strings.Contains(res.WorkspaceDir, dataDir) || res.WorkspaceDir != "cards/"+cardID+"/workspace" {
+		t.Fatalf("expected sanitized relative WorkspaceDir, got %q", res.WorkspaceDir)
+	}
+
 	// Verify lossless entries.json round-trip
-	entriesRaw, err := WorkspaceRead(res.WorkspaceDir, "world/entries.json", 0)
+	entriesRaw, err := WorkspaceRead(wsRoot, "world/entries.json", 0)
 	if err != nil {
 		t.Fatalf("WorkspaceRead entries.json: %v", err)
 	}
@@ -160,24 +165,24 @@ func TestWorkspaceExportLosslessAndReadOnlyContainment(t *testing.T) {
 	}
 
 	// Verify WorkspaceList and WorkspaceSearch
-	files, err := WorkspaceList(res.WorkspaceDir, "world")
+	files, err := WorkspaceList(wsRoot, "world")
 	if err != nil || len(files) < 3 {
 		t.Fatalf("WorkspaceList(world) failed: err=%v files=%+v", err, files)
 	}
-	hits, err := WorkspaceSearch(res.WorkspaceDir, "northern sea", 5)
+	hits, err := WorkspaceSearch(wsRoot, "northern sea", 5)
 	if err != nil || len(hits) == 0 || !strings.Contains(hits[0].Snippet, "Silver Citadel") {
 		t.Fatalf("WorkspaceSearch failed: err=%v hits=%+v", err, hits)
 	}
 
 	// Security: reject path traversal and symlink escapes
-	if _, err := WorkspaceRead(res.WorkspaceDir, "../world_rules.json", 0); !errors.Is(err, ErrWorkspacePathForbidden) {
+	if _, err := WorkspaceRead(wsRoot, "../world_rules.json", 0); !errors.Is(err, ErrWorkspacePathForbidden) {
 		t.Fatalf("expected ErrWorkspacePathForbidden for .. traversal, got %v", err)
 	}
 	outsideFile := filepath.Join(t.TempDir(), "secret.txt")
 	_ = os.WriteFile(outsideFile, []byte("top-secret"), 0o600)
-	symlinkPath := filepath.Join(res.WorkspaceDir, "escape.md")
+	symlinkPath := filepath.Join(wsRoot, "escape.md")
 	if err := os.Symlink(outsideFile, symlinkPath); err == nil {
-		if _, err := WorkspaceRead(res.WorkspaceDir, "escape.md", 0); !errors.Is(err, ErrWorkspacePathForbidden) {
+		if _, err := WorkspaceRead(wsRoot, "escape.md", 0); !errors.Is(err, ErrWorkspacePathForbidden) {
 			t.Fatalf("expected ErrWorkspacePathForbidden for symlink escape, got %v", err)
 		}
 	}
@@ -301,3 +306,174 @@ func TestWorkspaceExportPreservesExistingUserNotesByteForByte(t *testing.T) {
 		t.Fatalf("source card file was mutated during repeated workspace exports")
 	}
 }
+
+func TestWorkspaceExportPreflightProtectsAllTargetsAndUserModifications(t *testing.T) {
+	rawCard := []byte(`{
+		"spec": "chara_card_v2",
+		"spec_version": "2.0",
+		"data": {
+			"name": "PreflightGuard",
+			"description": "Tests preflight conflict detection across all export targets.",
+			"first_mes": "Hello.",
+			"character_book": {
+				"entries": [
+					{"uid": 1, "comment": "Market Rules", "keys": ["market"], "content": "Silver only.", "constant": true, "enabled": true}
+				]
+			}
+		}
+	}`)
+	sidecarV1 := []byte(`{"version":1,"rules":[{"id":"coins","kind":"item","subject":"coins","initialAmount":10}]}`)
+	sidecarV2 := []byte(`{"version":1,"rules":[{"id":"coins","kind":"item","subject":"coins","initialAmount":25}]}`)
+
+	// 1. Pre-existing non-generated file at ANY target (index.md, world/*.md, world/entries.json, sidecar/world_rules.json)
+	// must abort before writing a single file (no half-export) and preserve the user file byte-for-byte.
+	targets := []struct {
+		rel     string
+		content []byte
+	}{
+		{"index.md", []byte("# My handwritten index\r\nDo NOT overwrite!\n")},
+		{"world/001-Market_Rules.md", []byte("# Handwritten Market Rules\nKeep my lore!\n")},
+		{"world/entries.json", []byte(`[{"custom":"user-json"}]`)},
+		{"sidecar/world_rules.json", []byte(`{"custom":"user-sidecar"}`)},
+	}
+
+	for _, tc := range targets {
+		t.Run("preexisting_"+strings.ReplaceAll(tc.rel, "/", "_"), func(t *testing.T) {
+			dataDir := t.TempDir()
+			srcPath := filepath.Join(t.TempDir(), "card.json")
+			if err := os.WriteFile(srcPath, rawCard, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			pc, err := ParseFile(srcPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cardID := "card_preflight_1"
+			pc.Summary.ID = cardID
+			wsRoot, err := WorkspaceDir(dataDir, cardID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dst := filepath.Join(wsRoot, filepath.FromSlash(tc.rel))
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(dst, tc.content, 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			_, err = ExportCardToWorkspace(ExportWorkspaceOptions{
+				DataDir:          dataDir,
+				CardID:           cardID,
+				ParsedCard:       pc,
+				SourceCardPath:   srcPath,
+				SidecarRulesJSON: sidecarV1,
+			})
+			var conflictErr *WorkspaceExportConflictError
+			if !errors.As(err, &conflictErr) || !errors.Is(err, ErrWorkspaceExportConflict) {
+				t.Fatalf("expected WorkspaceExportConflictError for %s, got %v", tc.rel, err)
+			}
+			if len(conflictErr.Conflicts) != 1 || conflictErr.Conflicts[0] != tc.rel {
+				t.Fatalf("expected conflict [%s], got %v", tc.rel, conflictErr.Conflicts)
+			}
+			// Byte-for-byte preservation of pre-existing file.
+			got, readErr := os.ReadFile(dst)
+			if readErr != nil || !bytes.Equal(got, tc.content) {
+				t.Fatalf("pre-existing %s was altered: err=%v got=%q want=%q", tc.rel, readErr, got, tc.content)
+			}
+			// No half-export: none of the other targets may have been created.
+			for _, other := range targets {
+				if other.rel == tc.rel {
+					continue
+				}
+				if _, statErr := os.Stat(filepath.Join(wsRoot, filepath.FromSlash(other.rel))); !os.IsNotExist(statErr) {
+					t.Fatalf("half-export occurred: %s should not exist when %s conflicted", other.rel, tc.rel)
+				}
+			}
+		})
+	}
+
+	// 2. Clean first export + clean repeat export succeed; modifying ANY generated target blocks subsequent export with zero writes.
+	for _, tc := range targets {
+		t.Run("modified_after_export_"+strings.ReplaceAll(tc.rel, "/", "_"), func(t *testing.T) {
+			dataDir := t.TempDir()
+			srcPath := filepath.Join(t.TempDir(), "card.json")
+			if err := os.WriteFile(srcPath, rawCard, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			pc, err := ParseFile(srcPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cardID := "card_preflight_2"
+			pc.Summary.ID = cardID
+			wsRoot, err := WorkspaceDir(dataDir, cardID)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// First export succeeds.
+			res1, err := ExportCardToWorkspace(ExportWorkspaceOptions{
+				DataDir:          dataDir,
+				CardID:           cardID,
+				ParsedCard:       pc,
+				SourceCardPath:   srcPath,
+				SidecarRulesJSON: sidecarV1,
+			})
+			if err != nil {
+				t.Fatalf("first export: %v", err)
+			}
+			if filepath.IsAbs(res1.WorkspaceDir) || res1.WorkspaceDir != "cards/"+cardID+"/workspace" {
+				t.Fatalf("expected relative WorkspaceDir, got %q", res1.WorkspaceDir)
+			}
+
+			// Repeat export without user edits succeeds and updates sidecar cleanly.
+			if _, err := ExportCardToWorkspace(ExportWorkspaceOptions{
+				DataDir:          dataDir,
+				CardID:           cardID,
+				ParsedCard:       pc,
+				SourceCardPath:   srcPath,
+				SidecarRulesJSON: sidecarV2,
+			}); err != nil {
+				t.Fatalf("repeat export without user edits: %v", err)
+			}
+
+			// Snapshot all generated files before user edit, then user edits tc.rel.
+			userEdited := append([]byte(nil), tc.content...)
+			if err := os.WriteFile(filepath.Join(wsRoot, filepath.FromSlash(tc.rel)), userEdited, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			beforeAll := make(map[string][]byte, len(targets))
+			for _, item := range targets {
+				raw, err := os.ReadFile(filepath.Join(wsRoot, filepath.FromSlash(item.rel)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				beforeAll[item.rel] = raw
+			}
+
+			// Next export with updated sidecar must fail with conflict and leave EVERY file byte-for-byte untouched.
+			_, err = ExportCardToWorkspace(ExportWorkspaceOptions{
+				DataDir:          dataDir,
+				CardID:           cardID,
+				ParsedCard:       pc,
+				SourceCardPath:   srcPath,
+				SidecarRulesJSON: sidecarV1,
+			})
+			var conflictErr *WorkspaceExportConflictError
+			if !errors.As(err, &conflictErr) || !errors.Is(err, ErrWorkspaceExportConflict) {
+				t.Fatalf("expected conflict after modifying %s, got %v", tc.rel, err)
+			}
+			if len(conflictErr.Conflicts) != 1 || conflictErr.Conflicts[0] != tc.rel {
+				t.Fatalf("expected conflict [%s], got %v", tc.rel, conflictErr.Conflicts)
+			}
+			for _, item := range targets {
+				got, err := os.ReadFile(filepath.Join(wsRoot, filepath.FromSlash(item.rel)))
+				if err != nil || !bytes.Equal(got, beforeAll[item.rel]) {
+					t.Fatalf("file %s mutated despite preflight conflict on %s", item.rel, tc.rel)
+				}
+			}
+		})
+	}
+}
+
