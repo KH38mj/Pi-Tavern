@@ -108,15 +108,48 @@ type cachedRuntime struct {
 	source      PiSource
 }
 
+type validationFlight struct {
+	done chan struct{}
+	src  PiSource
+	err  error
+}
+
+type nodeVersionCacheKey struct {
+	bin         string
+	manifestSHA string
+	nodeSHA     string
+	wantVersion string
+}
+
+type nodeVersionFlight struct {
+	done chan struct{}
+	err  error
+}
+
 // Model discovery and the first message may arrive together after the window
-// opens. Only one cold scan should read the runtime tree at a time.
-var runtimeValidationMu sync.Mutex
+// opens. Deduplicate concurrent cold scans per (root, manifestSHA) without
+// holding a global lock across disk I/O.
 var runtimeValidationCache sync.Map // absolute root -> cachedRuntime (successful validations only)
+
+var (
+	runtimeValidationFlightMu sync.Mutex
+	runtimeValidationFlights  = map[string]*validationFlight{}
+)
+
+var (
+	nodeVersionCache    sync.Map // nodeVersionCacheKey -> struct{} (successful checks only)
+	nodeVersionFlightMu sync.Mutex
+	nodeVersionFlights  = map[nodeVersionCacheKey]*nodeVersionFlight{}
+)
 
 // ResetRuntimeValidationCache is for tests that intentionally mutate a runtime.
 func ResetRuntimeValidationCache() {
 	runtimeValidationCache.Range(func(k, _ any) bool {
 		runtimeValidationCache.Delete(k)
+		return true
+	})
+	nodeVersionCache.Range(func(k, _ any) bool {
+		nodeVersionCache.Delete(k)
 		return true
 	})
 }
@@ -289,8 +322,6 @@ func ExpectedPiRuntime(policy SourcePolicy) bool {
 }
 
 func resolveBundledSource(root string) (PiSource, error) {
-	runtimeValidationMu.Lock()
-	defer runtimeValidationMu.Unlock()
 	absRoot, err := filepath.Abs(filepath.Clean(root))
 	if err != nil {
 		return PiSource{}, fmt.Errorf("内置 Pi 运行时路径无效: %w", err)
@@ -306,12 +337,30 @@ func resolveBundledSource(root string) (PiSource, error) {
 			return c.source, nil
 		}
 	}
-	src, err := validateBundledRuntime(absRoot, raw, manifestSHA)
-	if err != nil {
-		return PiSource{}, err
+
+	flightKey := absRoot + "\x00" + manifestSHA
+	runtimeValidationFlightMu.Lock()
+	if f, ok := runtimeValidationFlights[flightKey]; ok {
+		runtimeValidationFlightMu.Unlock()
+		<-f.done
+		return f.src, f.err
 	}
-	runtimeValidationCache.Store(absRoot, cachedRuntime{manifestSHA: manifestSHA, source: src})
-	return src, nil
+	f := &validationFlight{done: make(chan struct{})}
+	runtimeValidationFlights[flightKey] = f
+	runtimeValidationFlightMu.Unlock()
+
+	src, err := validateBundledRuntime(absRoot, raw, manifestSHA)
+	if err == nil {
+		runtimeValidationCache.Store(absRoot, cachedRuntime{manifestSHA: manifestSHA, source: src})
+	}
+	f.src = src
+	f.err = err
+	close(f.done)
+
+	runtimeValidationFlightMu.Lock()
+	delete(runtimeValidationFlights, flightKey)
+	runtimeValidationFlightMu.Unlock()
+	return src, err
 }
 
 // ValidateBundledRuntimeFresh validates a bundled runtime without using the
@@ -600,6 +649,50 @@ func verifyNodeVersion(ctx context.Context, src PiSource) error {
 	if src.NodeVersion == "" {
 		return errors.New("内置 Pi 运行时缺少 Node 版本")
 	}
+	wantVer := strings.TrimPrefix(src.NodeVersion, "v")
+	cacheable := src.manifestSHA != "" || src.manifest.Node.SHA256 != ""
+	key := nodeVersionCacheKey{
+		bin:         src.Bin,
+		manifestSHA: src.manifestSHA,
+		nodeSHA:     src.manifest.Node.SHA256,
+		wantVersion: wantVer,
+	}
+	if cacheable {
+		if _, ok := nodeVersionCache.Load(key); ok {
+			return nil
+		}
+		nodeVersionFlightMu.Lock()
+		if f, ok := nodeVersionFlights[key]; ok {
+			nodeVersionFlightMu.Unlock()
+			select {
+			case <-f.done:
+				return f.err
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		f := &nodeVersionFlight{done: make(chan struct{})}
+		nodeVersionFlights[key] = f
+		nodeVersionFlightMu.Unlock()
+
+		// Run the check with a background-derived 5s timeout so one caller's
+		// cancellation does not poison other deduplicated waiters.
+		err := runVerifyNodeVersion(context.Background(), src, wantVer)
+		if err == nil {
+			nodeVersionCache.Store(key, struct{}{})
+		}
+		f.err = err
+		close(f.done)
+
+		nodeVersionFlightMu.Lock()
+		delete(nodeVersionFlights, key)
+		nodeVersionFlightMu.Unlock()
+		return err
+	}
+	return runVerifyNodeVersion(ctx, src, wantVer)
+}
+
+func runVerifyNodeVersion(ctx context.Context, src PiSource, wantVer string) error {
 	c, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(c, src.Bin, "--version")
@@ -610,7 +703,7 @@ func verifyNodeVersion(ctx context.Context, src PiSource) error {
 		return fmt.Errorf("内置 Node 版本检查失败: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	got := strings.TrimPrefix(strings.TrimSpace(string(out)), "v")
-	if got != strings.TrimPrefix(src.NodeVersion, "v") {
+	if got != wantVer {
 		return fmt.Errorf("内置 Node 版本不匹配: got=%q want=%q", got, src.NodeVersion)
 	}
 	return nil

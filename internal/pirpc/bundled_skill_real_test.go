@@ -70,7 +70,16 @@ func TestBundledRuntimeLoadsApprovedSkillOnDemand(t *testing.T) {
 	defer cli.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	res, err := cli.RunTurn(ctx, TurnRequest{Model: "qa/qa-model", SystemPrompt: "CARD SYSTEM", UserMessage: "settle the shop"})
+	// Use the same per-turn approval path as Engine, not ambient skill access.
+	scope := ResourceScope{CardID: "shop", CardVersion: "1", SessionID: "shop-run"}
+	approval, err := cli.CaptureResourceApprovalForScope(scope)
+	if err != nil || approval == nil {
+		t.Fatalf("capture shop approval: %v", err)
+	}
+	if _, err := (*ResourceApproval)(nil).ReadApprovedSkill("settlement", "", 0); err == nil {
+		t.Fatal("skill accessible without approval")
+	}
+	res, err := cli.RunTurn(ctx, TurnRequest{CardID: scope.CardID, CardVersion: scope.CardVersion, SessionID: scope.SessionID, ResourceApproval: approval, Model: "qa/qa-model", SystemPrompt: "CARD SYSTEM", UserMessage: "settle the shop"})
 	if err != nil {
 		t.Fatalf("RunTurn: %v", err)
 	}

@@ -139,19 +139,36 @@ func (a *ResourceApproval) Revoked() error {
 		return nil
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.revoked {
-		return errors.New(a.revokedReason)
-	}
-	if reason := a.checkLocked(); reason != "" {
-		a.revoked = true
-		a.revokedReason = reason
+		reason := a.revokedReason
+		a.mu.Unlock()
 		return errors.New(reason)
 	}
-	return nil
+	a.mu.Unlock()
+
+	reason := a.check()
+	if reason == "" {
+		// Another caller may have recorded revocation while this check ran
+		// without the lock; the snapshot stays sticky.
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.revoked {
+			return errors.New(a.revokedReason)
+		}
+		return nil
+	}
+
+	a.mu.Lock()
+	if !a.revoked {
+		a.revoked = true
+		a.revokedReason = reason
+	}
+	stickyReason := a.revokedReason
+	a.mu.Unlock()
+	return errors.New(stickyReason)
 }
 
-func (a *ResourceApproval) checkLocked() string {
+func (a *ResourceApproval) check() string {
 	now := time.Now()
 	if a.nowFn != nil {
 		now = a.nowFn()
@@ -205,6 +222,9 @@ func requireApprovedPaths(label string, approved, current []string) string {
 	return ""
 }
 
+// approvalPathDigest always hashes the approved bytes. Size, mode and mtime are
+// writer-controlled metadata and must never stand in for the content check that
+// gates tool execution.
 func approvalPathDigest(path string) string {
 	h := sha256.New()
 	info, err := os.Stat(path)
