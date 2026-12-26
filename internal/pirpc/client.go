@@ -18,6 +18,7 @@ import (
 
 	"github.com/pi-tavern/pi-tavern/internal/contextbudget"
 	"github.com/pi-tavern/pi-tavern/internal/meter"
+	"github.com/pi-tavern/pi-tavern/internal/toolcontract"
 	"github.com/pi-tavern/pi-tavern/internal/workspace"
 )
 
@@ -191,9 +192,10 @@ type TurnContext struct {
 	HasRecall         bool            `json:"hasRecall"`
 	HasPresetTools    bool            `json:"hasPresetTools"`
 	ProviderParams    *ProviderParams `json:"providerParams,omitempty"`
-	SingleBatchInput  int             `json:"singleBatchInput,omitempty"`
-	StrictView        bool            `json:"strictView,omitempty"`
-	ViewID            string          `json:"viewId,omitempty"`
+	SingleBatchInput   int      `json:"singleBatchInput,omitempty"`
+	StrictView         bool     `json:"strictView,omitempty"`
+	ViewID             string   `json:"viewId,omitempty"`
+	StrictAllowedTools []string `json:"strictAllowedTools,omitempty"`
 }
 
 type ToolHandlers struct {
@@ -263,6 +265,9 @@ type StreamCallbacks struct {
 	OnThinkingDelta func(delta string)
 	OnToolStart     func(callID, name string, args map[string]any)
 	OnToolEnd       func(callID, name, resultText string, isErr bool)
+	// OnBeforeRequest runs before Pi dispatches a provider request in strict
+	// view so the host can re-verify the world anchor mid-turn.
+	OnBeforeRequest func() error
 	// OnBeforeTool runs after the bridge's existing resource approval checks
 	// pass and before Pi executes any tool. It is invoked without holding client
 	// mutexes. Returning an error blocks execution with a sanitized reason;
@@ -351,13 +356,14 @@ type TurnRequest struct {
 	HasRecall        bool
 	HasPresetTools   bool
 	ProviderParams   *ProviderParams
-	SingleBatchInput int
-	StrictView       bool   `json:"strictView,omitempty"`
-	ViewID           string `json:"viewId,omitempty"`
-	CardID           string
-	CardVersion      string
-	SessionID        string
-	ResourceApproval *ResourceApproval
+	SingleBatchInput   int
+	StrictView         bool     `json:"strictView,omitempty"`
+	ViewID             string   `json:"viewId,omitempty"`
+	StrictAllowedTools []string `json:"strictAllowedTools,omitempty"`
+	CardID             string
+	CardVersion        string
+	SessionID          string
+	ResourceApproval   *ResourceApproval
 	Handlers         ToolHandlers
 	Callbacks        StreamCallbacks
 }
@@ -703,6 +709,11 @@ func (c *Client) startBridgeHTTP() error {
 	mux.HandleFunc("/budget", authWrap(func(t rpcBridgeRef, w http.ResponseWriter, r *http.Request) {
 		t.handleBudget(w, r)
 	}))
+	// Strict-view anchor re-verification before every provider request.
+	mux.HandleFunc("/strict-verify", authWrap(func(t rpcBridgeRef, w http.ResponseWriter, r *http.Request) {
+		t.handleStrictVerify(w, r)
+	}))
+
 	// Pre-execution approval gate for every Pi tool call (native MCP, skills,
 	// host tools and proxy tools). Revocation is sticky for the turn snapshot.
 	mux.HandleFunc("/tool/approval", authWrap(func(t rpcBridgeRef, w http.ResponseWriter, r *http.Request) {
@@ -1506,8 +1517,31 @@ func buildActiveTurn(req TurnRequest, isolated bool, providerParams *ProviderPar
 		tc.HasPresetTools = false
 		tc.StrictView = true
 		tc.ViewID = req.ViewID
-		approval = nil
-		tools = ToolHandlers{}
+		allowed := toolcontract.FilterStrictViewAllowedTools(req.StrictAllowedTools)
+		tc.StrictAllowedTools = allowed
+		if len(allowed) == 0 {
+			approval = nil
+			tools = ToolHandlers{}
+		} else {
+			allowedSet := make(map[string]bool, len(allowed))
+			for _, name := range allowed {
+				allowedSet[name] = true
+			}
+			filtered := ToolHandlers{}
+			if allowedSet[toolcontract.ToolCardLore] {
+				filtered.OnCardLore = req.Handlers.OnCardLore
+				filtered.OnCardLoreCall = req.Handlers.OnCardLoreCall
+			}
+			if allowedSet[toolcontract.ToolRecallHistory] {
+				filtered.OnRecallHistory = req.Handlers.OnRecallHistory
+				filtered.OnRecallHistoryCall = req.Handlers.OnRecallHistoryCall
+			}
+			if allowedSet[toolcontract.ToolMemoryStore] {
+				filtered.OnMemoryStore = req.Handlers.OnMemoryStore
+				filtered.OnMemoryStoreCall = req.Handlers.OnMemoryStoreCall
+			}
+			tools = filtered
+		}
 	}
 	return tc, approval, tools
 }

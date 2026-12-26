@@ -22,6 +22,7 @@ interface BridgeTurnContext {
 	hasPresetTools: boolean;
 	strictView?: boolean;
 	viewId?: string;
+	strictAllowedTools?: string[];
 	providerParams?: {
 		reasoningEffort?: string;
 		thinkingConfig?: Record<string, unknown>;
@@ -37,6 +38,10 @@ interface BridgeTurnContext {
 }
 
 const TAVERN_TOOL_SPECS: any[] = __TAVERN_TOOL_SPECS_JSON__;
+const TAVERN_STRICT_TOOL_SPECS: any[] = __TAVERN_STRICT_TOOL_SPECS_JSON__;
+const TAVERN_STRICT_SPEC_MAP = new Map<string, any>(
+	TAVERN_STRICT_TOOL_SPECS.map((s: any) => [String(s?.name ?? ""), s]),
+);
 
 const BRIDGE_URL = process.env.PI_TAVERN_BRIDGE_URL || "";
 const BRIDGE_TOKEN = process.env.PI_TAVERN_BRIDGE_TOKEN || "";
@@ -96,6 +101,111 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 		return lines.join("\n");
 	}
 
+	function strictAllowedSet(ctx: BridgeTurnContext | null): Set<string> {
+		const out = new Set<string>();
+		if (Array.isArray(ctx?.strictAllowedTools)) {
+			for (const name of ctx.strictAllowedTools) {
+				if (typeof name === "string" && name.length > 0 && TAVERN_STRICT_SPEC_MAP.has(name)) {
+					out.add(name);
+				}
+			}
+		}
+		return out;
+	}
+
+	function filterStrictToolsOnTarget(target: any, allowedSet: Set<string>): boolean {
+		if (!target || typeof target !== "object") return true;
+		if (Array.isArray(target.tools)) {
+			const kept: any[] = [];
+			for (const item of target.tools) {
+				if (!item || typeof item !== "object") continue;
+				if (item.type === "function" && item.function && typeof item.function.name === "string") {
+					const name = item.function.name;
+					if (!allowedSet.has(name)) continue;
+					const spec = TAVERN_STRICT_SPEC_MAP.get(name);
+					if (spec) {
+						item.function = {
+							...item.function,
+							description: spec.description,
+							parameters: spec.parameters,
+						};
+					}
+					kept.push(item);
+				} else if (item.type === "function" && typeof item.name === "string") {
+					const name = item.name;
+					if (!allowedSet.has(name)) continue;
+					const spec = TAVERN_STRICT_SPEC_MAP.get(name);
+					if (spec) {
+						item.description = spec.description;
+						item.parameters = spec.parameters;
+					}
+					kept.push(item);
+				} else if (Array.isArray(item.functionDeclarations)) {
+					const decls: any[] = [];
+					for (const decl of item.functionDeclarations) {
+						if (!decl || typeof decl !== "object" || typeof decl.name !== "string") continue;
+						if (!allowedSet.has(decl.name)) continue;
+						const spec = TAVERN_STRICT_SPEC_MAP.get(decl.name);
+						decls.push(spec ? { ...decl, description: spec.description, parameters: spec.parameters } : decl);
+					}
+					if (decls.length > 0) {
+						kept.push({ ...item, functionDeclarations: decls });
+					}
+				}
+			}
+			if (kept.length > 0) {
+				target.tools = kept;
+			} else {
+				delete target.tools;
+			}
+		}
+		if (Array.isArray(target.functionDeclarations)) {
+			const decls: any[] = [];
+			for (const decl of target.functionDeclarations) {
+				if (!decl || typeof decl !== "object" || typeof decl.name !== "string") continue;
+				if (!allowedSet.has(decl.name)) continue;
+				const spec = TAVERN_STRICT_SPEC_MAP.get(decl.name);
+				decls.push(spec ? { ...decl, description: spec.description, parameters: spec.parameters } : decl);
+			}
+			if (decls.length > 0) {
+				target.functionDeclarations = decls;
+			} else {
+				delete target.functionDeclarations;
+			}
+		}
+		if (target.toolConfig && typeof target.toolConfig === "object") {
+			const fc = target.toolConfig.functionCallingConfig;
+			if (fc && Array.isArray(fc.allowedFunctionNames)) {
+				fc.allowedFunctionNames = fc.allowedFunctionNames.filter((n: any) => typeof n === "string" && allowedSet.has(n));
+			}
+			if (!target.tools && !target.functionDeclarations) {
+				delete target.toolConfig;
+			}
+		}
+		// Verify no disallowed tools remain on target.
+		if (Array.isArray(target.tools)) {
+			for (const item of target.tools) {
+				if (item?.type === "function" && item?.function?.name) {
+					if (!allowedSet.has(item.function.name)) return false;
+				} else if (item?.type === "function" && item?.name) {
+					if (!allowedSet.has(item.name)) return false;
+				} else if (Array.isArray(item?.functionDeclarations)) {
+					for (const decl of item.functionDeclarations) {
+						if (!allowedSet.has(decl?.name)) return false;
+					}
+				} else {
+					return false;
+				}
+			}
+		}
+		if (Array.isArray(target.functionDeclarations)) {
+			for (const decl of target.functionDeclarations) {
+				if (!allowedSet.has(decl?.name)) return false;
+			}
+		}
+		return true;
+	}
+
 	// Host-brokered on-demand reader for skills explicitly approved by Go host.
 	// The model only selects a skill name/id; Go verifies active grants,
 	// normalizes paths, checks symlinks/junctions, and enforces size caps.
@@ -150,7 +260,7 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 			}
 			if (ctx.strictView === true) {
 				approvedSkillIds.clear();
-				pi.setActiveTools([]);
+				pi.setActiveTools(Array.from(strictAllowedSet(ctx)));
 				return { systemPrompt: typeof ctx.systemPrompt === "string" ? ctx.systemPrompt : "" };
 			}
 			const singleBatch = (ctx.singleBatchInput ?? 0) > 0;
@@ -197,7 +307,14 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 	// revocation is sticky for this turn. Tool results stay path-free.
 	pi.on("tool_call", async (event: any) => {
 		if (cachedTurnCtx?.strictView === true) {
-			return { block: true, reason: "严格视角模式禁用所有工具", terminate: true };
+			const allowedSet = strictAllowedSet(cachedTurnCtx);
+			const toolName = String(event?.toolName ?? "");
+			if (allowedSet.size === 0) {
+				return { block: true, reason: "严格视角模式禁用所有工具", terminate: true };
+			}
+			if (!allowedSet.has(toolName)) {
+				return { block: true, reason: "严格视角仅允许白名单只读检索工具: " + toolName, terminate: true };
+			}
 		}
 		if (turnContextFailed) {
 			return { block: true, reason: "回合上下文不可用，工具调用已拒绝", terminate: true };
@@ -210,6 +327,7 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 			decision = await callBridge<{ allowed?: boolean; reason?: string }>("/tool/approval", {
 				toolName: String(event?.toolName ?? ""),
 				toolCallId: String(event?.toolCallId ?? ""),
+				viewId: typeof cachedTurnCtx?.viewId === "string" ? cachedTurnCtx.viewId : "",
 				input: event?.input,
 			});
 		} catch (_err) {
@@ -250,19 +368,39 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 				return payload;
 			}
 			try {
-				for (const target of [payload, payload.config, payload.generationConfig]) {
-					if (target && typeof target === "object") {
-						delete target.tools;
-						delete target.toolConfig;
-						delete target.functionDeclarations;
-					}
-				}
-				const hasTools = payload.tools !== undefined || payload.toolConfig !== undefined ||
-					payload.config?.tools !== undefined || payload.config?.toolConfig !== undefined ||
-					payload.generationConfig?.tools !== undefined || payload.generationConfig?.toolConfig !== undefined;
-				if (hasTools) {
+				const verifyRes = await callBridge<{ allow?: boolean }>("/strict-verify", { viewId });
+				if (!verifyRes || verifyRes.allow !== true) {
 					extensionCtx.abort();
 					return payload;
+				}
+			} catch (_err) {
+				extensionCtx.abort();
+				return payload;
+			}
+			const allowedSet = strictAllowedSet(ctx);
+			try {
+				if (allowedSet.size === 0) {
+					for (const target of [payload, payload.config, payload.generationConfig]) {
+						if (target && typeof target === "object") {
+							delete target.tools;
+							delete target.toolConfig;
+							delete target.functionDeclarations;
+						}
+					}
+					const hasTools = payload.tools !== undefined || payload.toolConfig !== undefined ||
+						payload.config?.tools !== undefined || payload.config?.toolConfig !== undefined ||
+						payload.generationConfig?.tools !== undefined || payload.generationConfig?.toolConfig !== undefined;
+					if (hasTools) {
+						extensionCtx.abort();
+						return payload;
+					}
+				} else {
+					for (const target of [payload, payload.config, payload.generationConfig]) {
+						if (!filterStrictToolsOnTarget(target, allowedSet)) {
+							extensionCtx.abort();
+							return payload;
+						}
+					}
 				}
 			} catch (_err) {
 				extensionCtx.abort();
@@ -364,7 +502,65 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 					turnUser.content = [...turnUser.content, { type: "text", text: "\n\n" + ctx.tailContext }];
 				}
 			}
-			return { messages: [turnUser] };
+			const out: any[] = [turnUser];
+			const allowedSet = strictAllowedSet(ctx);
+			if (allowedSet.size > 0) {
+				const allowedCallIds = new Set<string>();
+				for (let i = userIdx + 1; i < msgs.length; i++) {
+					const m = msgs[i];
+					if (!m || typeof m !== "object") continue;
+					if (m.role === "assistant") {
+						let kept = false;
+						const nextMsg: any = { ...m };
+						if (Array.isArray(m.content)) {
+							const filteredBlocks = m.content.filter((b: any) => {
+								if (!b || typeof b !== "object") return false;
+								if (b.type === "toolCall" || b.type === "tool_use") {
+									const bName = typeof b.name === "string" ? b.name : "";
+									if (bName && allowedSet.has(bName)) {
+										if (typeof b.id === "string" && b.id) allowedCallIds.add(b.id);
+										return true;
+									}
+									return false;
+								}
+								return true;
+							});
+							if (filteredBlocks.some((b: any) => b && (b.type === "toolCall" || b.type === "tool_use"))) {
+								nextMsg.content = filteredBlocks;
+								kept = true;
+							}
+						}
+						if (Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+							const filteredCalls = m.tool_calls.filter((tc: any) => {
+								const fnName = typeof tc?.function?.name === "string" ? tc.function.name : (typeof tc?.name === "string" ? tc.name : "");
+								if (fnName && allowedSet.has(fnName)) {
+									if (typeof tc?.id === "string" && tc.id) allowedCallIds.add(tc.id);
+									return true;
+								}
+								return false;
+							});
+							if (filteredCalls.length > 0) {
+								nextMsg.tool_calls = filteredCalls;
+								kept = true;
+							} else {
+								delete nextMsg.tool_calls;
+							}
+						}
+						if (kept) {
+							out.push(nextMsg);
+						}
+					} else if (m.role === "toolResult" || m.role === "tool") {
+						const tName = typeof m.toolName === "string" ? m.toolName : (typeof m.name === "string" ? m.name : "");
+						const callId = typeof m.toolCallId === "string" ? m.toolCallId : (typeof m.tool_call_id === "string" ? m.tool_call_id : "");
+						if (tName && allowedSet.has(tName)) {
+							out.push(m);
+						} else if (!tName && callId && allowedCallIds.has(callId)) {
+							out.push(m);
+						}
+					}
+				}
+			}
+			return { messages: out };
 		}
 		const currentMsgs = Array.isArray(event.messages) ? [...event.messages] : [];
 		if (ctx.tailContext && currentMsgs.length > 0 && currentMsgs[0]?.role === "user") {
@@ -411,4 +607,7 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 // BridgeExtensionTS is materialized to <dataDir>/tavern-rpc-bridge.ts and loaded
 // into the isolated Pi runtime. It never modifies any file inside ~/.pi/agent.
 // The model-facing tool specs are generated from internal/toolcontract.
-var BridgeExtensionTS = strings.Replace(bridgeExtensionTemplate, "__TAVERN_TOOL_SPECS_JSON__", toolcontract.BridgeSpecsJSON(), 1)
+var BridgeExtensionTS = strings.Replace(
+	strings.Replace(bridgeExtensionTemplate, "__TAVERN_TOOL_SPECS_JSON__", toolcontract.BridgeSpecsJSON(), 1),
+	"__TAVERN_STRICT_TOOL_SPECS_JSON__", toolcontract.StrictBridgeSpecsJSON(), 1,
+)

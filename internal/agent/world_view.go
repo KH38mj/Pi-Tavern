@@ -3,21 +3,28 @@ package agent
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 
+	"github.com/pi-tavern/pi-tavern/internal/card"
 	"github.com/pi-tavern/pi-tavern/internal/store"
+	"github.com/pi-tavern/pi-tavern/internal/toolcontract"
 	"github.com/pi-tavern/pi-tavern/internal/world"
 )
 
 // TurnView binds one turn to an audience. Strict=false keeps legacy full-context
 // assembly; Strict=true derives every model-facing surface from one frozen view.
+// Tools remain disabled by default under Strict=true unless AllowRetrieval is
+// explicitly opted in.
 type TurnView struct {
-	Present []string
-	Strict  bool
+	Present        []string
+	Strict         bool
+	AllowRetrieval bool
 }
 
 type turnViewKey struct{}
@@ -35,9 +42,12 @@ func turnViewFromContext(ctx context.Context) TurnView {
 
 // strictTurnView is the trusted host snapshot verified again before any send.
 type strictTurnView struct {
-	viewID string
-	anchor store.WorldAnchor
-	block  string
+	viewID       string
+	anchor       store.WorldAnchor
+	present      []string
+	knowledge    world.Knowledge
+	allowedTools []string
+	block        string
 }
 
 type strictTurnViewKey struct{}
@@ -70,11 +80,25 @@ func prepareStrictTurnView(ctx context.Context, st *store.Store, sessionID strin
 	if err != nil {
 		return nil, fmt.Errorf("严格视角读取知情范围失败: %w", err)
 	}
+	var allowedTools []string
+	if view.AllowRetrieval {
+		allowedTools = toolcontract.StrictViewToolNames()
+	}
 	return &strictTurnView{
-		viewID: viewID,
-		anchor: anchor,
-		block:  formatWorldViewBlock(viewID, worldView, knowledge),
+		viewID:       viewID,
+		anchor:       anchor,
+		present:      append([]string(nil), view.Present...),
+		knowledge:    knowledge,
+		allowedTools: allowedTools,
+		block:        formatWorldViewBlock(viewID, worldView, knowledge),
 	}, nil
+}
+
+func (v *strictTurnView) systemPrompt() string {
+	if v != nil && len(v.allowedTools) > 0 {
+		return strictViewRetrievalSystemPrompt
+	}
+	return strictViewSystemPrompt
 }
 
 // verify aborts a turn whose world anchor moved after assembly (stale view).
@@ -92,10 +116,15 @@ func (v *strictTurnView) verify(ctx context.Context, st *store.Store, sessionID 
 	return nil
 }
 
-// strictViewSystemPrompt is the only host instruction for a strict turn.
-// Card lore, presets, history and regex scripts never enter it.
+// strictViewSystemPrompt is the default host instruction for a strict turn
+// (tools disabled). Card lore, presets, history and regex scripts never enter it.
 const strictViewSystemPrompt = "[PI_TAVERN_STRICT_VIEW]\n" +
-	"你正在严格视角模式下回应。请只依据本回合 <world_view> 中的公开状态与当前用户消息作答，不要假设或引用本回合未提供的信息。"
+	"你正在严格视角模式下回应。只有本回合 <world_view> 里的状态、事实与台词具有权威性；请只依据这些信息与当前用户消息作答，不要假设或引用本回合未提供的信息。"
+
+// strictViewRetrievalSystemPrompt is used only when a strict turn explicitly
+// opts into host-enforced read-only retrieval tools.
+const strictViewRetrievalSystemPrompt = "[PI_TAVERN_STRICT_VIEW]\n" +
+	"你正在严格视角模式下回应。只有本回合 <world_view> 与宿主机白名单允许的只读检索工具（card_lore、recall_history、只读 memory_store）返回的内容具有权威性；请只依据这些信息与当前用户消息作答，不要假设或引用本回合未提供的信息。"
 
 // formatWorldViewBlock renders only public state plus facts and speech visible
 // to every present participant. Sealed letter bodies never enter Job projection;
@@ -138,4 +167,276 @@ func wvEscape(s string) string {
 	var buf bytes.Buffer
 	_ = xml.EscapeText(&buf, []byte(s))
 	return buf.String()
+}
+
+func activeOpenAIToolDefs(ctx context.Context, extraTools []map[string]any) []map[string]any {
+	if sv := strictTurnViewFromContext(ctx); sv != nil {
+		if len(sv.allowedTools) == 0 {
+			return nil
+		}
+		return toolcontract.StrictViewOpenAIToolDefs()
+	}
+	return append(openAIToolDefs(), extraTools...)
+}
+
+var reLegacyIdentityMacro = regexp.MustCompile(`(?i)<(?:user|bot|char|group|charifnotgroup)>`)
+
+// hasUnprojectedTemplateSyntax reports whether text contains dynamic EJS or
+// macro syntax whose referenced inputs (userName, charName, vars, history,
+// nested getwi entries) cannot be proven authorized for a strict view.
+func hasUnprojectedTemplateSyntax(s string) bool {
+	return strings.Contains(s, "<%") || strings.Contains(s, "{{") || reLegacyIdentityMacro.MatchString(s)
+}
+
+// executeStrictRetrievalTool is the independent, fail-closed execution path for
+// opt-in strict-view read-only retrieval. It never receives unprojected userName,
+// charName, session vars, raw turns, or nested EJS/macro evaluation context.
+func (e *Engine) executeStrictRetrievalTool(
+	ctx context.Context,
+	sessionID, cardID string,
+	pc *card.ParsedCard,
+	view *strictTurnView,
+	tc toolCall,
+) (string, TraceRecord) {
+	name := tc.Function.Name
+	if view == nil {
+		reason := "严格视角上下文缺失"
+		return "工具调用被拒绝: " + reason, TraceRecord{ToolName: name, Title: "工具调用被拒绝 · " + name, Detail: reason}
+	}
+	switch name {
+	case toolcontract.ToolRecallHistory:
+		var args struct {
+			StartFloor int    `json:"start_floor"`
+			EndFloor   int    `json:"end_floor"`
+			Query      string `json:"query"`
+		}
+		_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
+		return executeStrictRecallHistoryTool(view, args.StartFloor, args.EndFloor, args.Query)
+
+	case toolcontract.ToolCardLore:
+		var args struct {
+			Query string `json:"query"`
+		}
+		_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
+		if pc == nil {
+			return "未命中相关世界书词条。", TraceRecord{
+				ToolName: "card_lore",
+				Title:    fmt.Sprintf("严格视角查阅世界书 · %s（0 命中）", args.Query),
+				Detail:   "当前会话无角色卡世界书",
+			}
+		}
+		q := strings.ToLower(strings.TrimSpace(args.Query))
+		terms := strings.FieldsFunc(q, func(r rune) bool {
+			return r == ' ' || r == ',' || r == '，' || r == '、' || r == '/'
+		})
+		if len(terms) == 0 && q != "" {
+			terms = []string{q}
+		}
+		type scored struct {
+			e     card.LoreEntrySummary
+			score int
+		}
+		var hits []scored
+		for _, entry := range pc.LoreEntries {
+			if !entry.Enabled {
+				continue
+			}
+			// Fail closed on missing or unauthorized provenance.
+			if entry.Audience == nil || !entry.Audience.VisibleTo(view.present) {
+				continue
+			}
+			sc := 0
+			titleLow := strings.ToLower(entry.Comment)
+			contentLow := strings.ToLower(entry.Content)
+			for _, t := range terms {
+				if t == "" {
+					continue
+				}
+				if strings.Contains(titleLow, t) {
+					sc += 5
+				}
+				for _, k := range entry.Keys {
+					if strings.Contains(strings.ToLower(k), t) || strings.Contains(t, strings.ToLower(k)) {
+						sc += 6
+					}
+				}
+				if strings.Contains(contentLow, t) {
+					sc += 2
+				}
+			}
+			if sc > 0 {
+				hits = append(hits, scored{e: entry, score: sc})
+			}
+		}
+		sort.SliceStable(hits, func(i, j int) bool { return hits[i].score > hits[j].score })
+		if len(hits) > 5 {
+			hits = hits[:5]
+		}
+		if len(hits) == 0 {
+			return "未命中相关世界书词条。", TraceRecord{
+				ToolName: "card_lore",
+				Title:    fmt.Sprintf("严格视角查阅世界书 · %s（0 命中）", args.Query),
+				Detail:   "未检索到匹配词条",
+			}
+		}
+		var sb strings.Builder
+		var names []string
+		rejectedDynamic := 0
+		for _, h := range hits {
+			// Fail closed: visible entry metadata does not authorize dynamic
+			// EJS/macro templates (userName, charName, vars, history, getwi).
+			// Never evaluate lorevm or fall back to entry.Preview.
+			if hasUnprojectedTemplateSyntax(h.e.Comment) || hasUnprojectedTemplateSyntax(h.e.Content) {
+				rejectedDynamic++
+				continue
+			}
+			body := strings.TrimSpace(h.e.Content)
+			if body == "" {
+				continue
+			}
+			title := h.e.Comment
+			if title == "" {
+				title = fmt.Sprintf("#%v", h.e.UID)
+			}
+			names = append(names, title)
+			runes := []rune(body)
+			if len(runes) > 2800 {
+				body = string(runes[:2800]) + "…"
+			}
+			fmt.Fprintf(&sb, "【%s】\n%s\n\n", title, body)
+		}
+		if len(names) == 0 {
+			if rejectedDynamic > 0 {
+				reason := "严格视角拒绝渲染含未投影模板或宏的世界书词条。"
+				return reason, TraceRecord{
+					ToolName: "card_lore",
+					Title:    fmt.Sprintf("严格视角查阅世界书 · %s（已拒绝 %d 条动态模板）", args.Query, rejectedDynamic),
+					Detail:   reason,
+				}
+			}
+			return "未命中相关世界书词条。", TraceRecord{
+				ToolName: "card_lore",
+				Title:    fmt.Sprintf("严格视角查阅世界书 · %s（0 命中）", args.Query),
+				Detail:   "未检索到匹配词条",
+			}
+		}
+		res := strings.TrimSpace(sb.String())
+		return res, TraceRecord{
+			ToolName: "card_lore",
+			Title:    fmt.Sprintf("严格视角查阅世界书 · %s（命中 %d 条：%s）", args.Query, len(names), strings.Join(names, "、")),
+			Detail:   res,
+		}
+
+	case toolcontract.ToolMemoryStore:
+		var args struct {
+			Action string `json:"action"`
+			Query  string `json:"query"`
+		}
+		_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
+		if !strings.EqualFold(strings.TrimSpace(args.Action), "search") {
+			reason := "严格视角仅允许 memory_store 的只读 search 操作"
+			return "工具调用被拒绝: " + reason, TraceRecord{ToolName: "memory_store", Title: "工具调用被拒绝 · memory_store", Detail: reason}
+		}
+		rawItems, searchErr := e.store.SearchMemoriesVisible(ctx, cardID, sessionID, args.Query, 32)
+		if searchErr != nil {
+			return "检索长期记忆失败: " + searchErr.Error(), TraceRecord{ToolName: "memory_store", Title: "检索长期记忆失败", Detail: searchErr.Error()}
+		}
+		items := make([]store.MemoryItem, 0, 8)
+		for _, m := range rawItems {
+			// Fail closed on missing or unauthorized provenance.
+			if m.Audience == nil || !m.Audience.VisibleTo(view.present) {
+				continue
+			}
+			if hasUnprojectedTemplateSyntax(m.Category) || hasUnprojectedTemplateSyntax(m.Content) {
+				continue
+			}
+			items = append(items, m)
+			if len(items) >= 8 {
+				break
+			}
+		}
+		if len(items) == 0 {
+			return "暂无匹配的长期记忆。", TraceRecord{
+				ToolName: "memory_store",
+				Title:    "严格视角检索长期记忆（0 条）",
+				Detail:   args.Query,
+			}
+		}
+		var sb strings.Builder
+		for _, m := range items {
+			fmt.Fprintf(&sb, "- [#%d %s] %s\n", m.ID, m.Category, m.Content)
+		}
+		res := strings.TrimSpace(sb.String())
+		return res, TraceRecord{
+			ToolName: "memory_store",
+			Title:    fmt.Sprintf("严格视角检索长期记忆（命中 %d 条）", len(items)),
+			Detail:   res,
+		}
+
+	default:
+		reason := fmt.Sprintf("严格视角仅允许白名单只读检索工具，已拒绝 %s", name)
+		return "工具调用被拒绝: " + reason, TraceRecord{ToolName: name, Title: "工具调用被拒绝 · " + name, Detail: reason}
+	}
+}
+
+// executeStrictRecallHistoryTool searches only speech lines proven visible to
+// the frozen strict-view audience on the active candidate path. Raw untagged
+// turns are never inspected.
+func executeStrictRecallHistoryTool(view *strictTurnView, startFloor, endFloor int, query string) (string, TraceRecord) {
+	if view == nil || len(view.knowledge.Speech) == 0 {
+		return "当前视角下暂无可检索的历史对话记录。", TraceRecord{
+			ToolName: "recall_history",
+			Title:    "严格视角回溯历史（0 条可见）",
+			Detail:   "当前视角无可见对话记录",
+		}
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	terms := strings.FieldsFunc(q, func(r rune) bool {
+		return r == ' ' || r == ',' || r == '，' || r == '、' || r == '/'
+	})
+	if len(terms) == 0 && q != "" {
+		terms = []string{q}
+	}
+	var sb strings.Builder
+	matched := 0
+	for i, line := range view.knowledge.Speech {
+		floor := i + 1
+		if startFloor > 0 && floor < startFloor {
+			continue
+		}
+		if endFloor > 0 && floor > endFloor {
+			continue
+		}
+		if len(terms) > 0 {
+			hay := strings.ToLower(line.Speaker + " " + line.Text)
+			hit := false
+			for _, t := range terms {
+				if t != "" && strings.Contains(hay, t) {
+					hit = true
+					break
+				}
+			}
+			if !hit {
+				continue
+			}
+		}
+		matched++
+		fmt.Fprintf(&sb, "[#%d minute=%d] %s: %s\n", floor, line.Minute, line.Speaker, line.Text)
+		if matched >= 20 {
+			break
+		}
+	}
+	if matched == 0 {
+		return "当前视角下未检索到匹配的历史对话记录。", TraceRecord{
+			ToolName: "recall_history",
+			Title:    fmt.Sprintf("严格视角回溯历史 · %s（0 命中）", strings.TrimSpace(query)),
+			Detail:   "当前视角无匹配记录",
+		}
+	}
+	res := strings.TrimSpace(sb.String())
+	return res, TraceRecord{
+		ToolName: "recall_history",
+		Title:    fmt.Sprintf("严格视角回溯历史（命中 %d 条）", matched),
+		Detail:   res,
+	}
 }

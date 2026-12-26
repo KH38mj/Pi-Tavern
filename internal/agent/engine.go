@@ -629,7 +629,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	var sysPrompt string
 	if strictView != nil {
 		// Strict turns derive every model-facing surface from the frozen view.
-		sysPrompt = strictViewSystemPrompt
+		sysPrompt = strictView.systemPrompt()
 	} else if isScratch {
 		sysPrompt = buildScratchSystemPrompt(parsedCard, sess.ScratchPrompt, cfg, wiRes, macroEnv, evalCtx)
 	} else {
@@ -652,7 +652,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		finalBuilder strings.Builder
 		currVarsJSON = preVarsJSON
 		varsDirty    = false
-		useTools     = strictView == nil && (!isScratch || coldCutIdx > 0 || len(parsedCard.LoreEntries) > 0)
+		useTools     = !isScratch || coldCutIdx > 0 || len(parsedCard.LoreEntries) > 0
 	)
 	var presetToolRuntimes []*presetToolRuntime
 	if strictView == nil && activePreset != nil && len(activePreset.Scripts.ToolBindings) > 0 {
@@ -666,14 +666,20 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	}
 	extraToolDefs := presetToolDefs(presetToolRuntimes)
 	extraToolRuntime := presetToolRuntimeMap(presetToolRuntimes)
-	if len(extraToolDefs) > 0 {
+	allowedTools := turnTxAllowedTools(presetToolRuntimes)
+	if strictView != nil {
+		allowedTools = append([]string(nil), strictView.allowedTools...)
+		useTools = len(allowedTools) > 0
+		extraToolDefs = nil
+		extraToolRuntime = nil
+	} else if len(extraToolDefs) > 0 {
 		useTools = true
 	}
 	txKind := "send"
 	if regenerate {
 		txKind = "regenerate"
 	}
-	turnTx, txErr := e.store.BeginTurnTransaction(ctx, sessionID, txKind, turnTxAllowedTools(presetToolRuntimes))
+	turnTx, txErr := e.store.BeginTurnTransaction(ctx, sessionID, txKind, allowedTools)
 	if txErr != nil {
 		return fmt.Errorf("创建回合事务失败: %w", txErr)
 	}
@@ -1262,7 +1268,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			if callErr != nil {
 				return callErr
 			}
-			if strictView != nil && len(calls) > 0 {
+			if strictView != nil && len(strictView.allowedTools) == 0 && len(calls) > 0 {
 				return errors.New("严格视角模式禁止工具调用")
 			}
 
@@ -1311,6 +1317,11 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 				ToolCalls: calls,
 			})
 			for _, tc := range calls {
+				if strictView != nil {
+					if err := strictView.verify(txCtx, e.store, sessionID); err != nil {
+						return err
+					}
+				}
 				resText, trace, nextVars := e.executeTool(txCtx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, currVarsJSON, lastUserMsg, cfg.UserName, tc, extraToolRuntime)
 				if nextVars != "" && nextVars != currVarsJSON {
 					currVarsJSON = nextVars
@@ -2074,6 +2085,10 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 
 func (e *Engine) executeToolInner(ctx context.Context, sessionID, cardID string, pc *card.ParsedCard, allTurns []store.Turn, coldCutIdx int, currVarsJSON, lastUserMsg, userName string, tc toolCall, extraTools ...map[string]*presetToolRuntime) (string, TraceRecord, string) {
 	name := tc.Function.Name
+	if strictTurnViewFromContext(ctx) != nil {
+		reason := "严格视角禁止进入通用工具路径"
+		return "工具调用被拒绝: " + reason, TraceRecord{ToolName: name, Title: "工具调用被拒绝 · " + name, Detail: reason}, ""
+	}
 	if len(extraTools) > 0 && extraTools[0] != nil {
 		if rt, ok := extraTools[0][name]; ok {
 			out, err := rt.invoke(ctx, tc.Function.Arguments)
@@ -2476,7 +2491,7 @@ func (e *Engine) streamOpenAIOnce(
 		"stream_options": map[string]any{"include_usage": true},
 	}
 	if useTools {
-		payload["tools"] = append(openAIToolDefs(), extraTools...)
+		payload["tools"] = activeOpenAIToolDefs(ctx, extraTools)
 	}
 	applyPresetSamplingOpenAI(payload, cfg.Sampling, false)
 	if effort := thinking.Effort(model, cfg.ThinkingLevel); effort != "" {
@@ -2824,7 +2839,7 @@ func (e *Engine) streamGeminiOnce(
 		}
 	}
 	if useTools {
-		allTools := append(openAIToolDefs(), extraTools...)
+		allTools := activeOpenAIToolDefs(ctx, extraTools)
 		decls := make([]map[string]any, 0, len(allTools))
 		for _, td := range allTools {
 			fn := td["function"].(map[string]any)
@@ -3047,7 +3062,7 @@ func (e *Engine) streamOpenAIResponsesOnce(
 		payload["instructions"] = instructions
 	}
 	if useTools {
-		allTools := append(openAIToolDefs(), extraTools...)
+		allTools := activeOpenAIToolDefs(ctx, extraTools)
 		rTools := make([]map[string]any, 0, len(allTools))
 		for _, td := range allTools {
 			fn := td["function"].(map[string]any)

@@ -21,6 +21,7 @@ import (
 
 	"github.com/pi-tavern/pi-tavern/internal/contextbudget"
 	"github.com/pi-tavern/pi-tavern/internal/meter"
+	"github.com/pi-tavern/pi-tavern/internal/toolcontract"
 	"github.com/pi-tavern/pi-tavern/internal/workspace"
 )
 
@@ -704,10 +705,35 @@ func (r rpcBridgeRef) handleBudget(w http.ResponseWriter, req *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]bool{"allow": allow})
 }
 
+func (r rpcBridgeRef) handleStrictVerify(w http.ResponseWriter, req *http.Request) {
+	var body struct {
+		ViewID string `json:"viewId"`
+	}
+	_ = json.NewDecoder(req.Body).Decode(&body)
+	r.turnMu.RLock()
+	active := r.activeTurn.Active
+	strictView := r.activeTurn.StrictView
+	activeViewID := strings.TrimSpace(r.activeTurn.ViewID)
+	beforeReq := r.streamCB.OnBeforeRequest
+	r.turnMu.RUnlock()
+	if !active || !strictView || activeViewID == "" || strings.TrimSpace(body.ViewID) != activeViewID {
+		_ = json.NewEncoder(w).Encode(map[string]any{"allow": false, "reason": "严格视角标识无效或已过期"})
+		return
+	}
+	if beforeReq != nil {
+		if err := beforeReq(); err != nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"allow": false, "reason": err.Error()})
+			return
+		}
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"allow": true})
+}
+
 func (r rpcBridgeRef) handleToolApproval(w http.ResponseWriter, req *http.Request) {
 	var body struct {
 		ToolName   string          `json:"toolName"`
 		ToolCallID string          `json:"toolCallId"`
+		ViewID     string          `json:"viewId"`
 		Input      json.RawMessage `json:"input"`
 	}
 	decodeErr := json.NewDecoder(req.Body).Decode(&body)
@@ -716,13 +742,25 @@ func (r rpcBridgeRef) handleToolApproval(w http.ResponseWriter, req *http.Reques
 	active := r.activeTurn.Active
 	singleBatch := r.activeTurn.SingleBatchInput > 0
 	strictView := r.activeTurn.StrictView
+	activeViewID := strings.TrimSpace(r.activeTurn.ViewID)
+	strictAllowed := append([]string(nil), r.activeTurn.StrictAllowedTools...)
 	beforeTool := r.streamCB.OnBeforeTool
 	r.turnMu.RUnlock()
 	allowed := true
 	reason := ""
 	if strictView {
-		allowed = false
-		reason = "严格视角模式禁用所有工具"
+		if !active || activeViewID == "" || strings.TrimSpace(body.ViewID) != activeViewID {
+			allowed = false
+			reason = "严格视角标识无效或已过期"
+		} else if err := toolcontract.ValidateStrictViewToolCall(body.ToolName, body.Input, strictAllowed); err != nil {
+			allowed = false
+			reason = err.Error()
+		} else if approval != nil {
+			if err := approval.Revoked(); err != nil {
+				allowed = false
+				reason = err.Error()
+			}
+		}
 	} else if singleBatch {
 		allowed = false
 		reason = "单批请求不允许工具调用"
@@ -759,8 +797,16 @@ func (r rpcBridgeRef) handleToolCardLore(w http.ResponseWriter, req *http.Reques
 	}
 	_ = json.NewDecoder(req.Body).Decode(&body)
 	r.turnMu.RLock()
+	strictView := r.activeTurn.StrictView
+	strictAllowed := append([]string(nil), r.activeTurn.StrictAllowedTools...)
 	fn, fnCall := r.activeTools.OnCardLore, r.activeTools.OnCardLoreCall
 	r.turnMu.RUnlock()
+	if strictView {
+		if err := toolcontract.ValidateStrictViewToolCall(toolcontract.ToolCardLore, nil, strictAllowed); err != nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: " + err.Error(), "isError": true})
+			return
+		}
+	}
 	if fn == nil && fnCall == nil {
 		_ = json.NewEncoder(w).Encode(map[string]any{"result": "(当前会话未绑定角色卡世界书)"})
 		return
@@ -843,8 +889,16 @@ func (r rpcBridgeRef) handleToolRecallHistory(w http.ResponseWriter, req *http.R
 	}
 	_ = json.NewDecoder(req.Body).Decode(&body)
 	r.turnMu.RLock()
+	strictView := r.activeTurn.StrictView
+	strictAllowed := append([]string(nil), r.activeTurn.StrictAllowedTools...)
 	fn, fnCall := r.activeTools.OnRecallHistory, r.activeTools.OnRecallHistoryCall
 	r.turnMu.RUnlock()
+	if strictView {
+		if err := toolcontract.ValidateStrictViewToolCall(toolcontract.ToolRecallHistory, nil, strictAllowed); err != nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: " + err.Error(), "isError": true})
+			return
+		}
+	}
 	if fn == nil && fnCall == nil {
 		_ = json.NewEncoder(w).Encode(map[string]any{"result": "(无已归档章节楼层)"})
 		return
@@ -876,8 +930,17 @@ func (r rpcBridgeRef) handleToolMemoryStore(w http.ResponseWriter, req *http.Req
 	}
 	_ = json.NewDecoder(req.Body).Decode(&body)
 	r.turnMu.RLock()
+	strictView := r.activeTurn.StrictView
+	strictAllowed := append([]string(nil), r.activeTurn.StrictAllowedTools...)
 	fn, fnCall := r.activeTools.OnMemoryStore, r.activeTools.OnMemoryStoreCall
 	r.turnMu.RUnlock()
+	if strictView {
+		rawAction, _ := json.Marshal(map[string]string{"action": body.Action})
+		if err := toolcontract.ValidateStrictViewToolCall(toolcontract.ToolMemoryStore, rawAction, strictAllowed); err != nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "Error: " + err.Error(), "isError": true})
+			return
+		}
+	}
 	if fn == nil && fnCall == nil {
 		_ = json.NewEncoder(w).Encode(map[string]any{"result": "长期记忆工具未绑定"})
 		return
