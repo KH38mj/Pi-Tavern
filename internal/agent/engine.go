@@ -55,9 +55,9 @@ type TraceRecord = store.ToolTrace
 type Engine struct {
 	prefixes   prefixMonitor
 	store      *store.Store
+	dataDir    string
 	httpClient *http.Client
 	piClient   pirpc.Runtime
-	dataDir    string
 
 	allowLoopback atomic.Bool
 	lookupIP      func(ctx context.Context, network, host string) ([]netip.Addr, error)
@@ -107,7 +107,8 @@ func (e *Engine) SetPiClient(c *pirpc.Client) {
 }
 
 // SetDataDir configures the isolated Tavern data directory used to resolve
-// per-card read-only workspaces (data/cards/<cardId>/workspace/).
+// per-card read-only workspaces and declarative hooks.json
+// (data/cards/<cardId>/workspace/).
 func (e *Engine) SetDataDir(dir string) {
 	e.dataDir = strings.TrimSpace(dir)
 }
@@ -117,7 +118,12 @@ func (e *Engine) effectiveDataDir() string {
 		return strings.TrimSpace(e.dataDir)
 	}
 	if cli := e.PiClient(); cli != nil {
-		return strings.TrimSpace(cli.DataDir())
+		if dir := strings.TrimSpace(cli.DataDir()); dir != "" {
+			return dir
+		}
+	}
+	if e.store != nil {
+		return strings.TrimSpace(e.store.DataDir())
 	}
 	return ""
 }
@@ -717,6 +723,76 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		traces = append(traces, tr)
 		emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
 	}
+
+	// Host-evaluated declarative hooks.json (card workspace + preset-embedded).
+	// Evaluated once in Go before the Direct vs. Pi RPC split; never mutates msgs[0].
+	var (
+		wsHooksCfg     *card.HooksConfig
+		presetHooksCfg *card.HooksConfig
+		hookEvalIn     hookEvalInput
+		hookRes        hookEvalResult
+	)
+	if strictView == nil && recovery == nil && !isScratch {
+		runtimeMode := "direct"
+		if usePi {
+			runtimeMode = "pi_rpc"
+		}
+		wsDir, loadedWS, wsErr := loadCardWorkspaceHooks(e.effectiveDataDir(), sess.CardID)
+		if wsErr != nil {
+			tr := TraceRecord{
+				ToolName: "declarative_hooks",
+				Title:    "声明式钩子校验失败 · 已拒绝加载工作区 hooks.json",
+				Detail:   wsErr.Error(),
+			}
+			traces = append(traces, tr)
+			emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+		} else {
+			wsHooksCfg = loadedWS
+		}
+		if activePreset != nil {
+			if activePreset.Scripts.DeclarativeHooks != nil {
+				presetHooksCfg = activePreset.Scripts.DeclarativeHooks
+			} else if len(activePreset.Compatibility.DeclarativeHooksWarnings) > 0 {
+				tr := TraceRecord{
+					ToolName: "declarative_hooks",
+					Title:    "声明式钩子校验失败 · 已拒绝加载预设 hooks.json",
+					Detail:   strings.Join(activePreset.Compatibility.DeclarativeHooksWarnings, "；"),
+				}
+				traces = append(traces, tr)
+				emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+			}
+		}
+		hookEvalIn = hookEvalInput{
+			SessionID:    sessionID,
+			CardID:       sess.CardID,
+			WorkspaceDir: wsDir,
+			RuntimeMode:  runtimeMode,
+			TurnDepth:    len(promptTurns),
+			LastUserMsg:  lastUserMsg,
+			Vars:         varsMap,
+			MacroEnv:     macroEnv,
+			PriorTurns:   promptTurns,
+			Ephemeral:    store.IsEphemeralSession(sessionID),
+			Scratch:      isScratch,
+			StrictView:   strictView != nil,
+			SingleBatch:  recovery != nil,
+		}
+		hookRes = evaluatePreSendHooks(hookEvalIn, wsHooksCfg, presetHooksCfg)
+		if len(hookRes.TailRequired) > 0 {
+			reqBlock := strings.Join(hookRes.TailRequired, "\n\n")
+			if strings.TrimSpace(dynamicContextBlock) != "" {
+				dynamicContextBlock += "\n\n" + reqBlock
+			} else {
+				dynamicContextBlock = reqBlock
+			}
+		}
+		applyHookSamplingOverrides(&cfg, hookRes)
+		if hookRes.hasActivity() {
+			tr := hookRes.buildTrace("pre_send")
+			traces = append(traces, tr)
+			emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+		}
+	}
 	tail := optionalTail{required: dynamicContextBlock, encoded: cfg.EnableZhuyinCodec}
 	if coldCutIdx > 0 {
 		flashQuery := lastUserMsg
@@ -784,6 +860,17 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 				traces = append(traces, tr)
 				emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
 			}
+		}
+	}
+	if len(hookRes.TailOptional) > 0 {
+		optBlock := strings.Join(hookRes.TailOptional, "\n\n")
+		if dynamicContextBlock != tail.required {
+			tail.noOptHooks = dynamicContextBlock
+		}
+		if strings.TrimSpace(dynamicContextBlock) != "" {
+			dynamicContextBlock += "\n\n" + optBlock
+		} else {
+			dynamicContextBlock = optBlock
 		}
 	}
 	if evalCtx.VarsChanged || macroEnv.VarsChanged {
@@ -923,6 +1010,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 					}
 					dynamicContextBlock = ""
 					tail.full = ""
+					hookRes.dropOptionalAppliedRules()
 				}
 				msgs = nextMsgs
 				tr := TraceRecord{ToolName: "preset_request_script", Title: "请求改写脚本已执行 · 已更新本次请求"}
@@ -988,11 +1076,14 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			return false
 		}
 		local := errors.Is(failure, contextbudget.ErrLocal)
-		keptAll := local && tail.noFlash != ""
+		keptAll := local && (tail.noOptHooks != "" || tail.noFlash != "")
 		target, title := tail.next(local)
 		smaller, required, ok := tail.shrink(msgs, target)
 		if !ok {
 			return false
+		}
+		if target != tail.full {
+			hookRes.dropOptionalAppliedRules()
 		}
 		msgs, dynamicContextBlock = smaller, required
 		if ledger != nil {
@@ -1045,6 +1136,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 						ledger.recalls = nil
 					}
 					tail.full = ""
+					hookRes.dropOptionalAppliedRules()
 				}
 				msgs = nextMsgs
 				if cfg.Sampling == nil {
@@ -1250,6 +1342,11 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	if finalText == "" {
 		return errors.New("上游返回了空响应（未生成正文）")
 	}
+	afterTraces, afterAppliedRules := evaluateAfterResponseHooks(hookEvalIn, wsHooksCfg, presetHooksCfg, finalText)
+	for _, tr := range afterTraces {
+		traces = append(traces, tr)
+		emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+	}
 
 	// Auto-settle legacy MVU <UpdateVariable> blocks if emitted by card instructions
 	if strictView == nil && strings.Contains(strings.ToLower(finalText), "<updatevariable") {
@@ -1302,12 +1399,18 @@ skipMVUSettle:
 	}
 	stateJSON := ""
 	if !regenerate {
+		var appliedHookRules []string
+		if !isScratch && !store.IsEphemeralSession(sessionID) {
+			appliedHookRules = append(appliedHookRules, hookRes.AppliedRules...)
+			appliedHookRules = append(appliedHookRules, afterAppliedRules...)
+		}
 		stateBytes, _ := json.Marshal(store.TurnState{
-			Traces:          tracesRaw,
-			PreVarsJSON:     preVarsJSON,
-			PreWIStateJSON:  preWIStateJSON,
-			PostVarsJSON:    currVarsJSON,
-			PostWIStateJSON: nextWIStateJSON,
+			Traces:           tracesRaw,
+			PreVarsJSON:      preVarsJSON,
+			PreWIStateJSON:   preWIStateJSON,
+			PostVarsJSON:     currVarsJSON,
+			PostWIStateJSON:  nextWIStateJSON,
+			AppliedHookRules: appliedHookRules,
 		})
 		stateJSON = string(stateBytes)
 	}
