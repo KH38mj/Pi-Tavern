@@ -794,7 +794,10 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		}
 	}
 	tail := optionalTail{required: dynamicContextBlock, encoded: cfg.EnableZhuyinCodec}
-	if coldCutIdx > 0 {
+	// After a catch-up batch commits, retry with the chapter summaries, not
+	// raw excerpts from the history this send just paid to archive. Ordinary
+	// turns (including the first budget probe) still use normal flashbacks.
+	if coldCutIdx > 0 && (recovery == nil || !recovery.afterArchive) {
 		flashQuery := lastUserMsg
 		if lastCharMsg != "" {
 			runes := []rune(lastCharMsg)
