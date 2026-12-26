@@ -62,6 +62,7 @@ export function setupCatchup({ send, current, notice } = {}) {
   const enabled = typeof send === 'function';
   const byId = id => (typeof document !== 'undefined' ? document.getElementById(id) : null);
   const panel = byId('catchupPanel');
+  const webNotice = byId('catchupWebNotice');
   const grantBtn = byId('btnCatchupGrant');
   const revokeBtn = byId('btnCatchupRevoke');
   const checkBtn = byId('btnCatchupCheck');
@@ -105,6 +106,7 @@ export function setupCatchup({ send, current, notice } = {}) {
 
   function render() {
     if (panel) panel.hidden = !enabled;
+    if (webNotice) webNotice.hidden = enabled;
     const s = session();
     const hasSession = !!s && enabled;
     const same = hasSession && state.session === s;
