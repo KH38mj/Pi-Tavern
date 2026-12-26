@@ -14,6 +14,7 @@ import (
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
 	"github.com/pi-tavern/pi-tavern/internal/store"
+	"github.com/pi-tavern/pi-tavern/internal/world"
 )
 
 // The single script host runs the enabled scripts as one principal. An iframe
@@ -190,6 +191,8 @@ func (b *pageLeaseBook) serve(w http.ResponseWriter, r *http.Request, st *store.
 		}
 	}
 	switch {
+	case errors.Is(err, world.ErrWorldOwnedPath):
+		fail(403, "world_owned_path")
 	case errors.Is(err, store.ErrMessageDenied):
 		fail(403, "denied")
 	case errors.Is(err, store.ErrMessageShape):

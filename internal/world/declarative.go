@@ -122,7 +122,7 @@ func validateStatPath(p string) ([]string, string) {
 	return segs, ""
 }
 
-func pathsOverlap(a, b string) bool {
+func statDataPathsOverlap(a, b string) bool {
 	if a == b {
 		return true
 	}
@@ -217,7 +217,7 @@ func ParseDeclarativeManifest(raw []byte) (*DeclarativeManifest, []FieldError, e
 			addErr(prefix+".statPath", "invalid_path", msg)
 		} else {
 			for _, prev := range owned {
-				if pathsOverlap(prev, mir.StatPath) {
+				if statDataPathsOverlap(prev, mir.StatPath) {
 					addErr(prefix+".statPath", "overlapping_ownership", fmt.Sprintf("statPath %q overlaps with %q", mir.StatPath, prev))
 					break
 				}

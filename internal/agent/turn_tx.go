@@ -13,6 +13,19 @@ import (
 
 type turnApprovalCheckKey struct{}
 type turnResourceApprovalKey struct{}
+type turnContextWindowKey struct{}
+
+func withTurnContextWindow(ctx context.Context, window int) context.Context {
+	if window <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, turnContextWindowKey{}, window)
+}
+
+func turnContextWindowFromContext(ctx context.Context) int {
+	w, _ := ctx.Value(turnContextWindowKey{}).(int)
+	return w
+}
 
 // withTurnResourceApproval attaches the turn's resource approval snapshot so
 // the bundled Pi bridge can re-check it before executing any tool.
@@ -155,7 +168,7 @@ func (e *Engine) searchMemoriesForTurn(ctx context.Context, tx *store.TurnTransa
 }
 
 func turnTxAllowedTools(presetTools []*presetToolRuntime) []string {
-	return turnTxAllowedToolsWithWorkspace(presetTools, false)
+	return turnTxAllowedToolsWithWorkspace(presetTools, true)
 }
 
 func turnTxAllowedToolsWithWorkspace(presetTools []*presetToolRuntime, includeWorkspace bool) []string {

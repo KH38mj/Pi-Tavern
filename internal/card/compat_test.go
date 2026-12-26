@@ -5,27 +5,41 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"hash/crc32"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 )
 
-func buildTestCharx(t *testing.T, files map[string][]byte) string {
+func buildCompatTestCharx(t *testing.T, files map[string][]byte) string {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), "test.charx")
 	f, err := os.Create(p)
 	if err != nil {
 		t.Fatalf("create charx: %v", err)
 	}
+	// Make the asset-limit fixture independent of map iteration: the card
+	// manifest is inside the inspection budget, followed by sorted assets.
+	names := make([]string, 0, len(files))
+	for name := range files {
+		if name != "card.json" {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	if _, ok := files["card.json"]; ok {
+		names = append([]string{"card.json"}, names...)
+	}
 	zw := zip.NewWriter(f)
-	for name, content := range files {
+	for _, name := range names {
 		w, err := zw.Create(name)
 		if err != nil {
 			t.Fatalf("zip create %s: %v", name, err)
 		}
-		if _, err := w.Write(content); err != nil {
+		if _, err := w.Write(files[name]); err != nil {
 			t.Fatalf("zip write %s: %v", name, err)
 		}
 	}
@@ -115,7 +129,7 @@ func TestParseCharxCompatibilityReportAndAvatarExtraction(t *testing.T) {
 		}
 	}`)
 
-	charxPath := buildTestCharx(t, map[string][]byte{
+	charxPath := buildCompatTestCharx(t, map[string][]byte{
 		"card.json":                   cardJSON,
 		"assets/icon/images/main.png": avatarBytes,
 		"assets/audio/theme.mp3":      []byte("mp3-data"),
@@ -168,11 +182,16 @@ func TestParseCharxCompatibilityReportAndAvatarExtraction(t *testing.T) {
 		switch sd.Source {
 		case "card_tavern_helper":
 			sawTH = true
-			if sd.PiRPCStatus != "skipped_pi_rpc" || sd.DirectStatus != "partial_noop_apis" {
+			// Card TavernHelper scripts run in the browser sandbox iframe on both
+			// paths; window.TavernHelper there is bridged, not a no-op stub.
+			if sd.DirectStatus != "executed" || sd.PiRPCStatus != "executed" {
 				t.Fatalf("unexpected card_tavern_helper status: %+v", sd)
 			}
-			if !strings.Contains(strings.Join(sd.StubbedAPIs, ","), "setVariables") {
-				t.Fatalf("expected setVariables in stubbedApis: %+v", sd.StubbedAPIs)
+			if len(sd.StubbedAPIs) != 0 {
+				t.Fatalf("card scripts must not be reported as stubbed: %+v", sd.StubbedAPIs)
+			}
+			if !strings.Contains(strings.Join(sd.Warnings, " "), "CHAT_COMPLETION_SETTINGS_READY") {
+				t.Fatalf("expected warning about unemitted request hook: %+v", sd.Warnings)
 			}
 		case "card_little_white_box":
 			sawLWB = true
@@ -181,7 +200,8 @@ func TestParseCharxCompatibilityReportAndAvatarExtraction(t *testing.T) {
 			}
 		case "preset_final_request_processing":
 			sawFRP = true
-			if sd.DirectStatus != "fallback_on_error" || sd.PiRPCStatus != "fallback_on_error" {
+			// Direct HTTP executes FinalRequestProcessing in goja; Pi RPC never runs it.
+			if sd.DirectStatus != "fallback_on_error" || sd.PiRPCStatus != "skipped_pi_rpc" {
 				t.Fatalf("unexpected FinalRequestProcessing status: %+v", sd)
 			}
 			if !strings.Contains(strings.Join(sd.StubbedAPIs, ","), "TavernHelper(empty_object)") {
@@ -246,7 +266,7 @@ func TestCharxEntryLimitProtection(t *testing.T) {
 	for i := 0; i < MaxCharxEntries+5; i++ {
 		files["assets/extra/"+strings.Repeat("a", 3)+string(rune('0'+i%10))+"_"+string(rune('a'+(i/10)%26))+"_"+string(rune('a'+(i/260)%26))+".txt"] = []byte("x")
 	}
-	p := buildTestCharx(t, files)
+	p := buildCompatTestCharx(t, files)
 	pc, err := ParseFile(p)
 	if err != nil {
 		t.Fatalf("ParseFile with many entries: %v", err)
@@ -257,7 +277,188 @@ func TestCharxEntryLimitProtection(t *testing.T) {
 			skipped++
 		}
 	}
-	if skipped == 0 {
-		t.Fatalf("expected entries over MaxCharxEntries to be marked skipped_limit")
+	if skipped != maxCharxSkippedRecords || len(pc.Compatibility.CharxAssets)-skipped != MaxCharxEntries-1 {
+		t.Fatalf("assets within limit=%d, reported overflow=%d; want %d and %d", len(pc.Compatibility.CharxAssets)-skipped, skipped, MaxCharxEntries-1, maxCharxSkippedRecords)
+	}
+}
+
+func TestPresetScriptDiagnosticsSeparateDirectAndPiRPC(t *testing.T) {
+	raw, err := json.Marshal(map[string]any{
+		"prompts": []map[string]any{
+			{"identifier": "chatHistory", "marker": true},
+			{"identifier": "style", "role": "system", "content": "文风"},
+		},
+		"extensions": map[string]any{
+			"SPreset": map[string]any{
+				"FinalRequestProcessing": map[string]any{
+					"enabled": true,
+					"script":  "({request}) => { TavernHelper.getVariables(); return request; }",
+				},
+			},
+			"tavern_helper": map[string]any{
+				"scripts": []map[string]any{
+					{
+						"id":      "th1",
+						"name":    "SettingsHook",
+						"enabled": true,
+						"content": "eventOn(tavern_events.CHAT_COMPLETION_SETTINGS_READY, () => { getVariables(); });",
+					},
+					{
+						"id":      "th2",
+						"name":    "UiOnly",
+						"enabled": true,
+						"content": "document.querySelector('#send_textarea').addEventListener('input', () => {});",
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal preset: %v", err)
+	}
+	preset, err := ParsePresetBytes(raw, "diag-preset.json")
+	if err != nil {
+		t.Fatalf("ParsePresetBytes: %v", err)
+	}
+	var sawFRP, sawHook, sawUI bool
+	for _, sd := range preset.Compatibility.ScriptDiagnostics {
+		switch {
+		case sd.Source == "preset_final_request_processing":
+			sawFRP = true
+			if sd.DirectStatus != "fallback_on_error" || sd.PiRPCStatus != "skipped_pi_rpc" {
+				t.Fatalf("FinalRequestProcessing must be direct-only, got %+v", sd)
+			}
+		case sd.Source == "preset_tavern_helper" && sd.Name == "SettingsHook":
+			sawHook = true
+			if sd.DirectStatus != "partial_noop_apis" || sd.PiRPCStatus != "skipped_pi_rpc" {
+				t.Fatalf("SettingsHook status invalid: %+v", sd)
+			}
+			if !strings.Contains(strings.Join(sd.StubbedAPIs, ","), "getVariables") {
+				t.Fatalf("expected getVariables no-op stub: %+v", sd.StubbedAPIs)
+			}
+		case sd.Source == "preset_tavern_helper" && sd.Name == "UiOnly":
+			sawUI = true
+			if sd.DirectStatus != "skipped_browser_only" || sd.PiRPCStatus != "skipped_browser_only" {
+				t.Fatalf("UiOnly status invalid: %+v", sd)
+			}
+		}
+	}
+	if !sawFRP || !sawHook || !sawUI {
+		t.Fatalf("missing preset diagnostics: frp=%v hook=%v ui=%v (%+v)", sawFRP, sawHook, sawUI, preset.Compatibility.ScriptDiagnostics)
+	}
+}
+
+func TestCharxInspectionBoundedAndSafe(t *testing.T) {
+	// Duplicate card.json entries fail closed.
+	dupCard := filepath.Join(t.TempDir(), "dup-card.charx")
+	{
+		f, err := os.Create(dupCard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zw := zip.NewWriter(f)
+		first, _ := zw.Create("card.json")
+		_, _ = first.Write([]byte(`{"spec":"chara_card_v3","spec_version":"3.0","data":{"name":"First","first_mes":"hi"}}`))
+		second, _ := zw.Create("./card.json")
+		_, _ = second.Write([]byte(`{"spec":"chara_card_v3","spec_version":"3.0","data":{"name":"Second","first_mes":"hi"}}`))
+		_ = zw.Close()
+		_ = f.Close()
+	}
+	if _, err := ParseFile(dupCard); err == nil {
+		t.Fatal("expected duplicate card.json archive to fail closed")
+	}
+	if _, _, _, err := ExtractCharxAvatar(dupCard); err == nil {
+		t.Fatal("expected ExtractCharxAvatar to reject duplicate card.json archive")
+	}
+
+	avatarBytes := append([]byte{}, pngMagic...)
+	avatarBytes = append(avatarBytes, []byte("first-avatar")...)
+	cardJSON := []byte(`{"spec":"chara_card_v3","spec_version":"3.0","data":{"name":"SafeHero","first_mes":"hi","assets":[{"type":"icon","uri":"embeded://assets/icon/main.png","name":"main"}]}}`)
+
+	// Build archive with duplicate entry paths, traversal entry, and unsafe SVG avatar candidate.
+	safePath := filepath.Join(t.TempDir(), "safe.charx")
+	{
+		f, err := os.Create(safePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zw := zip.NewWriter(f)
+		write := func(name string, data []byte) {
+			w, wErr := zw.Create(name)
+			if wErr != nil {
+				t.Fatalf("zip create %s: %v", name, wErr)
+			}
+			if _, wErr := w.Write(data); wErr != nil {
+				t.Fatalf("zip write %s: %v", name, wErr)
+			}
+		}
+		write("card.json", cardJSON)
+		write("assets/icon/main.png", avatarBytes)
+		write("assets/icon/main.png", []byte("second-should-be-ignored"))
+		write("../escape.txt", []byte("escape"))
+		write("assets/icon/main.svg", []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`))
+		_ = zw.Close()
+		_ = f.Close()
+	}
+	pc, err := ParseFile(safePath)
+	if err != nil {
+		t.Fatalf("ParseFile(safe.charx): %v", err)
+	}
+	if !pc.Compatibility.HasEmbeddedAvatar || pc.Compatibility.AvatarAssetPath != "assets/icon/main.png" {
+		t.Fatalf("unexpected avatar selection: %+v", pc.Compatibility)
+	}
+	if len(pc.CharxEntries) == 0 {
+		t.Fatal("expected workspace virtual charx entries to be preserved")
+	}
+	seen := map[string]int{}
+	for _, e := range pc.CharxEntries {
+		seen[e.Path]++
+		if strings.Contains(e.Path, "..") || strings.Contains(e.Path, "escape") {
+			t.Fatalf("unsafe entry leaked into workspace virtual entries: %+v", e)
+		}
+	}
+	for p, n := range seen {
+		if n > 1 {
+			t.Fatalf("duplicate entry %q indexed %d times", p, n)
+		}
+	}
+	for _, a := range pc.Compatibility.CharxAssets {
+		if strings.Contains(a.Path, "..") || strings.Contains(a.Path, "escape") {
+			t.Fatalf("unsafe entry leaked into compatibility assets: %+v", a)
+		}
+	}
+	gotAvatar, ct, entryPath, err := ExtractCharxAvatar(safePath)
+	if err != nil {
+		t.Fatalf("ExtractCharxAvatar(safe.charx): %v", err)
+	}
+	if ct != "image/png" || entryPath != "assets/icon/main.png" || !bytes.Equal(gotAvatar, avatarBytes) {
+		t.Fatalf("unexpected avatar payload: ct=%q path=%q len=%d", ct, entryPath, len(gotAvatar))
+	}
+}
+
+func TestCharxAvatarRejectsSVGAndSpoofedBytes(t *testing.T) {
+	svgCard := []byte(`{"spec":"chara_card_v3","spec_version":"3.0","data":{"name":"SvgOnly","first_mes":"hi","assets":[{"type":"icon","uri":"embeded://assets/icon/main.svg","name":"main"}]}}`)
+	svgPath := buildCompatTestCharx(t, map[string][]byte{
+		"card.json":            svgCard,
+		"assets/icon/main.svg": []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`),
+	})
+	pc, err := ParseFile(svgPath)
+	if err != nil {
+		t.Fatalf("ParseFile(svg charx): %v", err)
+	}
+	if pc.Compatibility.HasEmbeddedAvatar || pc.Compatibility.AvatarAssetPath != "" {
+		t.Fatalf("SVG must not be selected as embedded avatar: %+v", pc.Compatibility)
+	}
+	if _, _, _, err := ExtractCharxAvatar(svgPath); err == nil {
+		t.Fatal("expected SVG-only charx avatar extraction to fail closed")
+	}
+
+	spoofCardJSON := []byte(`{"spec":"chara_card_v3","spec_version":"3.0","data":{"name":"Spoof","first_mes":"hi","assets":[{"type":"icon","uri":"embeded://assets/icon/main.png","name":"main"}]}}`)
+	spoofPath := buildCompatTestCharx(t, map[string][]byte{
+		"card.json":            spoofCardJSON,
+		"assets/icon/main.png": []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`),
+	})
+	if _, _, _, err := ExtractCharxAvatar(spoofPath); err == nil {
+		t.Fatal("expected spoofed .png avatar bytes to fail closed")
 	}
 }

@@ -77,10 +77,10 @@ func TestWorkspaceModeLegacyRegressionAndFallback(t *testing.T) {
 	if strings.Contains(promptLegacy, "workspace_read") {
 		t.Fatalf("legacy prompt must not mention workspace tools")
 	}
-	for _, td := range openAIToolDefs() {
+	for _, td := range toolcontract.OpenAIToolDefsForMode(false) {
 		fn := td["function"].(map[string]any)
 		if toolcontract.IsWorkspaceToolName(fn["name"].(string)) {
-			t.Fatalf("legacy openAIToolDefs must not include workspace tool %v", fn["name"])
+			t.Fatalf("legacy OpenAIToolDefsForMode(false) must not include workspace tool %v", fn["name"])
 		}
 	}
 
@@ -267,6 +267,9 @@ func TestUpdateVarsRejectsWorldOwnedStatDataField(t *testing.T) {
 	}`)
 	if _, _, err := world.SaveSidecarManifest(dataDir, pc.Summary.ID, manifestJSON); err != nil {
 		t.Fatalf("SaveSidecarManifest: %v", err)
+	}
+	if _, err := st.CreateSession(ctx, "s1", pc.Summary.ID, "OwnTest", "hi", `{"stat_data":{"mood":"calm"}}`); err != nil {
+		t.Fatalf("CreateSession: %v", err)
 	}
 
 	// Attempt to mutate owned path via update_vars -> deterministic rejection

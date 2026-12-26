@@ -1,12 +1,8 @@
 package card
 
 import (
-	"archive/zip"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
-	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -60,32 +56,22 @@ type CardCompatibilityReport struct {
 	Warnings          []string           `json:"warnings,omitempty"`
 }
 
-// charxInspection holds bounded parse-time findings from a .charx archive.
-type charxInspection struct {
-	CardJSON    []byte
-	AvatarPath  string
-	Assets      []CharxAssetEntry
-	Dropped     []CharxAssetEntry
-	LimitWarned bool
-	Warnings    []string
-}
-
 var (
 	knownCardExtensions = map[string]bool{
-		"world":                                true,
-		"extra_worlds":                         true,
-		"depth_prompt":                         true,
-		"regex_scripts":                        true,
-		"tavern_helper":                        true,
-		"TavernHelper_scripts":                 true,
+		"world":                                 true,
+		"extra_worlds":                          true,
+		"depth_prompt":                          true,
+		"regex_scripts":                         true,
+		"tavern_helper":                         true,
+		"TavernHelper_scripts":                  true,
 		"TavernHelper_characterScriptVariables": true,
-		"fav":                                  true,
-		"talkativeness":                        true,
-		"chub":                                 true,
-		"SPreset":                              true,
-		"LittleWhiteBox":                       true,
-		"little_white_box":                     true,
-		"xiaobaix":                             true,
+		"fav":                                   true,
+		"talkativeness":                         true,
+		"chub":                                  true,
+		"SPreset":                               true,
+		"LittleWhiteBox":                        true,
+		"little_white_box":                      true,
+		"xiaobaix":                              true,
 	}
 
 	stubbedTavernHelperAPIs = []string{
@@ -104,263 +90,6 @@ var (
 
 	statDataPathRe = regexp.MustCompile(`\bstat_data\.([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)*)`)
 )
-
-func normalizeZipEntryPath(name string) string {
-	clean := strings.ReplaceAll(strings.TrimSpace(name), "\\", "/")
-	clean = strings.TrimPrefix(clean, "./")
-	clean = strings.TrimPrefix(clean, "/")
-	return path.Clean(clean)
-}
-
-func classifyMediaCategory(entryPath string) string {
-	ext := strings.ToLower(path.Ext(entryPath))
-	switch ext {
-	case ".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".bmp", ".svg":
-		return "image"
-	case ".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".opus":
-		return "audio"
-	case ".js", ".mjs", ".cjs", ".ts", ".lua", ".py":
-		return "script"
-	case ".json", ".yaml", ".yml", ".toml", ".xml", ".csv":
-		return "data"
-	case ".md", ".txt", ".html", ".htm", ".css":
-		return "document"
-	default:
-		return "other"
-	}
-}
-
-func imageContentTypeForPath(entryPath string) string {
-	switch strings.ToLower(path.Ext(entryPath)) {
-	case ".png":
-		return "image/png"
-	case ".jpg", ".jpeg":
-		return "image/jpeg"
-	case ".webp":
-		return "image/webp"
-	case ".gif":
-		return "image/gif"
-	case ".avif":
-		return "image/avif"
-	case ".svg":
-		return "image/svg+xml"
-	default:
-		return "application/octet-stream"
-	}
-}
-
-func readBoundedZipFile(f *zip.File, limit int64) ([]byte, error) {
-	rc, err := f.Open()
-	if err != nil {
-		return nil, err
-	}
-	defer rc.Close()
-	data, err := io.ReadAll(io.LimitReader(rc, limit+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("zip entry %q exceeds %d byte limit", f.Name, limit)
-	}
-	return data, nil
-}
-
-// resolveDeclaredCharxAvatar inspects card.json CCv3 data.assets for an embedded icon/main asset path.
-func resolveDeclaredCharxAvatar(cardJSON []byte) string {
-	var root struct {
-		Data struct {
-			Assets []struct {
-				Type string `json:"type"`
-				URI  string `json:"uri"`
-				Name string `json:"name"`
-			} `json:"assets"`
-		} `json:"data"`
-	}
-	if json.Unmarshal(cardJSON, &root) != nil {
-		return ""
-	}
-	var fallback string
-	for _, a := range root.Data.Assets {
-		uri := strings.TrimSpace(a.URI)
-		if uri == "" {
-			continue
-		}
-		var rel string
-		switch {
-		case strings.HasPrefix(uri, "embeded://"):
-			rel = strings.TrimPrefix(uri, "embeded://")
-		case strings.HasPrefix(uri, "embedded://"):
-			rel = strings.TrimPrefix(uri, "embedded://")
-		default:
-			continue
-		}
-		rel = normalizeZipEntryPath(rel)
-		if rel == "" || rel == "." || strings.HasPrefix(rel, "..") {
-			continue
-		}
-		if strings.EqualFold(a.Type, "icon") && (strings.EqualFold(a.Name, "main") || a.Name == "") {
-			return rel
-		}
-		if strings.EqualFold(a.Type, "icon") && fallback == "" {
-			fallback = rel
-		}
-	}
-	return fallback
-}
-
-func pickCharxAvatarCandidate(declared string, imagePaths []string) string {
-	if declared != "" {
-		for _, p := range imagePaths {
-			if strings.EqualFold(p, declared) {
-				return p
-			}
-		}
-	}
-	// Common CCv3 / RisuAI .charx avatar locations
-	preferred := []string{
-		"assets/icon/images/main.png",
-		"assets/icon/images/main.webp",
-		"assets/icon/images/main.jpg",
-		"assets/icon/main.png",
-		"avatar.png",
-		"icon.png",
-	}
-	for _, pref := range preferred {
-		for _, p := range imagePaths {
-			if strings.EqualFold(p, pref) {
-				return p
-			}
-		}
-	}
-	for _, p := range imagePaths {
-		lower := strings.ToLower(p)
-		if strings.HasPrefix(lower, "assets/icon/") {
-			return p
-		}
-	}
-	return ""
-}
-
-// inspectCharxArchive parses card.json and inventories all entries inside a .charx archive
-// within strict entry-count and uncompressed-byte bounds.
-func inspectCharxArchive(path string) (*charxInspection, error) {
-	zr, err := zip.OpenReader(path)
-	if err != nil {
-		return nil, err
-	}
-	defer zr.Close()
-
-	res := &charxInspection{}
-	var (
-		totalDeclared int64
-		inspected     int
-		imagePaths    []string
-		rawEntries    []CharxAssetEntry
-	)
-
-	for _, f := range zr.File {
-		if f.FileInfo().IsDir() {
-			continue
-		}
-		norm := normalizeZipEntryPath(f.Name)
-		if norm == "card.json" {
-			data, err := readBoundedZipFile(f, MaxCharxCardJSONBytes)
-			if err != nil {
-				return nil, fmt.Errorf("read card.json from .charx: %w", err)
-			}
-			res.CardJSON = data
-			continue
-		}
-		inspected++
-		size := int64(f.UncompressedSize64)
-		if size < 0 {
-			size = 0
-		}
-		totalDeclared += size
-		cat := classifyMediaCategory(norm)
-
-		if inspected > MaxCharxEntries || totalDeclared > MaxCharxTotalUncompressedBytes {
-			if !res.LimitWarned {
-				res.LimitWarned = true
-				res.Warnings = append(res.Warnings, fmt.Sprintf(".charx 归档超出安全检查上限（最多 %d 个条目 / %d MiB 未压缩体积），超出部分已跳过", MaxCharxEntries, MaxCharxTotalUncompressedBytes>>20))
-			}
-			entry := CharxAssetEntry{
-				Path:          norm,
-				Size:          size,
-				MediaCategory: cat,
-				Disposition:   "skipped_limit",
-				Reason:        "超出 .charx 归档安全检查上限",
-			}
-			rawEntries = append(rawEntries, entry)
-			continue
-		}
-
-		if cat == "image" {
-			imagePaths = append(imagePaths, norm)
-		}
-		rawEntries = append(rawEntries, CharxAssetEntry{
-			Path:          norm,
-			Size:          size,
-			MediaCategory: cat,
-			Disposition:   "dropped_unsupported",
-			Reason:        "Pi-Tavern 当前仅解析 card.json 与嵌入头像，其余 .charx 资源未载入运行时",
-		})
-	}
-
-	if len(res.CardJSON) == 0 {
-		return nil, errors.New("card.json not found in .charx archive")
-	}
-
-	declaredAvatar := resolveDeclaredCharxAvatar(res.CardJSON)
-	avatarPath := pickCharxAvatarCandidate(declaredAvatar, imagePaths)
-	res.AvatarPath = avatarPath
-
-	for i := range rawEntries {
-		if avatarPath != "" && strings.EqualFold(rawEntries[i].Path, avatarPath) && rawEntries[i].Disposition != "skipped_limit" {
-			rawEntries[i].Disposition = "used_avatar"
-			rawEntries[i].Reason = "已识别为角色卡嵌入头像（可通过 /api/cards/avatar 提供）"
-		}
-		res.Assets = append(res.Assets, rawEntries[i])
-		if rawEntries[i].Disposition != "used_avatar" {
-			res.Dropped = append(res.Dropped, rawEntries[i])
-		}
-	}
-
-	if len(res.Dropped) > 0 {
-		res.Warnings = append(res.Warnings, fmt.Sprintf(".charx 包含 %d 个未载入运行时的附加资源文件（原文件保持只读不变）", len(res.Dropped)))
-	}
-	return res, nil
-}
-
-// ExtractCharxAvatar extracts the embedded avatar image bytes from a .charx archive
-// with strict uncompressed size limits.
-func ExtractCharxAvatar(archivePath string) ([]byte, string, string, error) {
-	insp, err := inspectCharxArchive(archivePath)
-	if err != nil {
-		return nil, "", "", err
-	}
-	if insp.AvatarPath == "" {
-		return nil, "", "", errors.New("no embedded avatar found in .charx archive")
-	}
-	zr, err := zip.OpenReader(archivePath)
-	if err != nil {
-		return nil, "", "", err
-	}
-	defer zr.Close()
-	for _, f := range zr.File {
-		if f.FileInfo().IsDir() {
-			continue
-		}
-		if strings.EqualFold(normalizeZipEntryPath(f.Name), insp.AvatarPath) {
-			data, err := readBoundedZipFile(f, MaxCharxAvatarBytes)
-			if err != nil {
-				return nil, "", "", err
-			}
-			return data, imageContentTypeForPath(insp.AvatarPath), insp.AvatarPath, nil
-		}
-	}
-	return nil, "", "", errors.New("avatar entry missing in .charx archive")
-}
 
 func detectStubbedTavernHelperAPIs(code string) []string {
 	var hit []string
@@ -398,8 +127,11 @@ func DiagnosePresetScripts(exts map[string]json.RawMessage) []ScriptDiagnostic {
 			Enabled: true,
 		}
 		if frp.Executable {
+			// Direct HTTP runs FinalRequestProcessing through goja; the Pi RPC path
+			// returns before the request-rewrite step, so it never runs there.
 			d.DirectStatus = "fallback_on_error"
-			d.PiRPCStatus = "fallback_on_error"
+			d.PiRPCStatus = "skipped_pi_rpc"
+			d.Warnings = append(d.Warnings, "Pi RPC 路径不执行 FinalRequestProcessing 请求改写脚本（仅直连 HTTP 路径在 goja 中执行）")
 			scriptBody := extractSPresetFinalRequestScript(exts)
 			if strings.Contains(scriptBody, "TavernHelper") {
 				d.StubbedAPIs = append(d.StubbedAPIs, "TavernHelper(empty_object)")
@@ -642,23 +374,14 @@ func buildCardCompatibilityReport(pc *ParsedCard, filePath string, extMap map[st
 			rep.ScriptDiagnostics = append(rep.ScriptDiagnostics, d)
 			continue
 		}
-		stubbed := detectStubbedTavernHelperAPIs(s.Content)
-		d.StubbedAPIs = stubbed
+		// Card TavernHelper scripts only run in the browser sandbox iframe, where
+		// window.TavernHelper is provided by the sandbox bridge. Neither Direct
+		// HTTP nor Pi RPC executes card scripts in a backend goja sandbox.
+		d.DirectStatus = "executed"
+		d.PiRPCStatus = "executed"
+		d.Warnings = append(d.Warnings, "卡片 TavernHelper 脚本运行在浏览器沙箱 iframe 中（window.TavernHelper 由沙箱桥接提供），直连与 Pi RPC 路径行为一致，不会转为宿主 Node 扩展")
 		if strings.Contains(s.Content, "CHAT_COMPLETION_SETTINGS_READY") || strings.Contains(s.Content, "chat_completion_settings_ready") {
-			if len(stubbed) > 0 {
-				d.DirectStatus = "partial_noop_apis"
-			} else {
-				d.DirectStatus = "executed"
-			}
-			d.PiRPCStatus = "skipped_pi_rpc"
-			d.Warnings = append(d.Warnings, "卡片脚本监听请求钩子：Pi RPC 路径不执行 TavernHelper 请求钩子")
-		} else {
-			d.DirectStatus = "skipped_browser_only"
-			d.PiRPCStatus = "skipped_browser_only"
-			d.Warnings = append(d.Warnings, "卡片 TavernHelper 脚本运行在浏览器沙箱 iframe 中，不会转为宿主 Node 扩展")
-		}
-		if len(stubbed) > 0 {
-			d.Warnings = append(d.Warnings, fmt.Sprintf("无 DOM 后端沙箱中以下 API 为空操作 no-op：%s", strings.Join(stubbed, ", ")))
+			d.Warnings = append(d.Warnings, "脚本监听 CHAT_COMPLETION_SETTINGS_READY 请求钩子：当前宿主（直连与 Pi RPC）均不向浏览器沙箱发射该事件，请求钩子不会触发")
 		}
 		rep.ScriptDiagnostics = append(rep.ScriptDiagnostics, d)
 	}
@@ -677,16 +400,14 @@ func buildCardCompatibilityReport(pc *ParsedCard, filePath string, extMap map[st
 		}
 	}
 
-	// 5. MVU stat_data paths & migration hints
+	// 5. MVU stat_data paths & migration hints (read-only report only: this build
+	// never rewrites the source card or migrates stat_data automatically)
 	rep.MVUStatPaths = extractMVUStatPaths(pc)
 	if len(rep.MVUStatPaths) > 0 || pc.Summary.HasMVU {
-		rep.MigrationHints = append(rep.MigrationHints, "检测到 MVU stat_data 状态字段：可通过受控 sidecar 声明式规则清单（world_rules.json）将时钟、物品、任务或信件迁移至世界账本，原卡文件保持不变")
-	}
-	if len(pc.LoreEntries) > 0 {
-		rep.MigrationHints = append(rep.MigrationHints, "可使用只读工作区单向导出助手将世界书词条导出到 data/cards/<cardId>/workspace/（默认仍保持 legacy 模式，零额外工具跳数）")
+		rep.MigrationHints = append(rep.MigrationHints, "检测到 MVU stat_data 状态字段：当前仅做只读报告，不改写原卡；跨回合可变状态仍由 update_vars / memory_store 账本管理")
 	}
 	if len(rep.DroppedAssets) > 0 {
-		rep.MigrationHints = append(rep.MigrationHints, "存在未载入的 .charx 附加资源：静态设定文档可放入受控只读工作区目录供 hybrid / workspace_first 模式按需查阅")
+		rep.MigrationHints = append(rep.MigrationHints, "存在未载入运行时的 .charx 附加资源：当前仅解析 card.json 与嵌入头像，原文件保持只读不变")
 	}
 
 	return rep

@@ -9,6 +9,8 @@ import (
 	"maps"
 	"strings"
 	"time"
+
+	"github.com/pi-tavern/pi-tavern/internal/world"
 )
 
 // CommitTurnTransaction atomically applies all staged memory/variable/turn facts.
@@ -42,6 +44,10 @@ func (s *Store) CommitTurnTransaction(ctx context.Context, tx *TurnTransaction, 
 	var curRevision int64
 	var cardID string
 	err = sqlTx.QueryRowContext(ctx, `SELECT COALESCE(vars_json,'{}'), COALESCE(wi_state_json,'{}'), COALESCE(state_revision,0), card_id FROM sessions WHERE id=?`, tx.SessionID).Scan(&curVars, &curWI, &curRevision, &cardID)
+	if err != nil {
+		return nil, err
+	}
+	spec, err := loadSessionWorldSpecTx(ctx, sqlTx, tx.SessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -180,6 +186,11 @@ func (s *Store) CommitTurnTransaction(ctx context.Context, tx *TurnTransaction, 
 	finalVars := payload.VarsJSON
 	if finalVars == "" {
 		finalVars = curVars
+	}
+	if finalVars != curVars && spec != nil {
+		if err := world.CheckVarsMutation(spec, curVars, finalVars); err != nil {
+			return nil, err
+		}
 	}
 	finalWI := payload.WIStateJSON
 	if finalWI == "" {
@@ -375,6 +386,7 @@ func (s *Store) commitEphemeralTurnTransaction(ctx context.Context, tx *TurnTran
 	if !ok {
 		return nil, sql.ErrNoRows
 	}
+	spec := entry.worldSpec
 	st, ok := entry.turnTxs[tx.RunID]
 	if !ok || st.tx.Status != "staging" {
 		return nil, ErrTurnRevoked
@@ -450,7 +462,7 @@ func (s *Store) commitEphemeralTurnTransaction(ctx context.Context, tx *TurnTran
 	}
 	entry.syncPages(*saved, "append", payload.Message.Initial)
 	if len(payload.WorldCommands) > 0 {
-		if err := entry.commitWorldRAM(ctx, tx.RunID, saved.ID, payload.WorldCommands); err != nil {
+		if err := entry.commitWorldRAM(ctx, tx.RunID, saved.ID, payload.WorldCommands, world.ProfileFromSpec(spec)); err != nil {
 			if len(entry.turns) > len(live.turns) {
 				delete(s.ephTurnToSess, saved.ID)
 			}
@@ -460,6 +472,14 @@ func (s *Store) commitEphemeralTurnTransaction(ctx context.Context, tx *TurnTran
 	finalVars := payload.VarsJSON
 	if finalVars == "" {
 		finalVars = entry.session.VarsJSON
+	}
+	if finalVars != entry.session.VarsJSON && spec != nil {
+		if err := world.CheckVarsMutation(spec, entry.session.VarsJSON, finalVars); err != nil {
+			if len(entry.turns) > len(live.turns) {
+				delete(s.ephTurnToSess, saved.ID)
+			}
+			return nil, err
+		}
 	}
 	finalWI := payload.WIStateJSON
 	if finalWI == "" {

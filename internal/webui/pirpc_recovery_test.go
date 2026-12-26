@@ -34,6 +34,9 @@ func (f *truncatedRecoveryFakeRuntime) SelectModel(context.Context, string) (str
 func (f *truncatedRecoveryFakeRuntime) CaptureResourceApproval() (*pirpc.ResourceApproval, error) {
 	return nil, nil
 }
+func (f *truncatedRecoveryFakeRuntime) CaptureResourceApprovalForScope(_ pirpc.ResourceScope) (*pirpc.ResourceApproval, error) {
+	return nil, nil
+}
 func (f *truncatedRecoveryFakeRuntime) Close()                      {}
 func (f *truncatedRecoveryFakeRuntime) Abort(context.Context) error { return nil }
 func (f *truncatedRecoveryFakeRuntime) RunTurn(ctx context.Context, req pirpc.TurnRequest) (pirpc.TurnResult, error) {
@@ -88,7 +91,7 @@ func TestChatStreamPiRecoveryResetsFailedFragmentAndCommitsOnlySuccess(t *testin
 		t.Fatal(err)
 	}
 	fake := &truncatedRecoveryFakeRuntime{}
-	srv := httptest.NewServer(NewHandlerWithOptions(st, Options{PiRuntime: fake}))
+	srv := httptest.NewServer(NewHandlerWithOptions(st, Options{PiRuntime: fake, AllowLoopbackUpstream: true}))
 	defer srv.Close()
 
 	body, _ := json.Marshal(map[string]any{"sessionId": sess.ID, "content": "测试截断补救", "model": "qa/qa-model"})

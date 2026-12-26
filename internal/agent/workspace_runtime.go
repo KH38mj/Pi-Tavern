@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
-	"github.com/pi-tavern/pi-tavern/internal/toolcontract"
 	"github.com/pi-tavern/pi-tavern/internal/world"
 )
 
@@ -115,105 +114,6 @@ func (ws turnWorkspaceState) suppressesLoreEntry(entry card.LoreEntrySummary) bo
 		return true
 	}
 	return false
-}
-
-func workspaceOpenAIToolDefs() []map[string]any {
-	specs := toolcontract.WorkspaceSpecs()
-	defs := make([]map[string]any, 0, len(specs))
-	for _, spec := range specs {
-		defs = append(defs, map[string]any{
-			"type": "function",
-			"function": map[string]any{
-				"name":        spec.Name,
-				"description": spec.Description,
-				"parameters":  spec.Parameters,
-			},
-		})
-	}
-	return defs
-}
-
-func (e *Engine) executeWorkspaceTool(ctx context.Context, cardID string, tc toolCall) (string, TraceRecord, string) {
-	name := tc.Function.Name
-	ws := turnWorkspaceStateFromContext(ctx)
-	if !ws.Active || ws.Root == "" {
-		// Also support direct unit calls where ctx didn't carry turnWorkspaceState
-		ws = e.resolveCardWorkspace(ctx, cardID)
-	}
-	if !ws.Active || ws.Root == "" {
-		msg := "当前角色卡未启用只读工作区（legacy 模式或工作区为空），请改用 card_lore 查阅设定。"
-		return msg, TraceRecord{ToolName: name, Title: "只读工作区不可用", Detail: msg}, ""
-	}
-
-	switch name {
-	case toolcontract.ToolWorkspaceList:
-		var args struct {
-			Path string `json:"path"`
-		}
-		_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
-		items, err := card.WorkspaceList(ws.Root, args.Path)
-		if err != nil {
-			return "列出工作区失败: " + err.Error(), TraceRecord{ToolName: name, Title: "浏览只读工作区失败", Detail: err.Error()}, ""
-		}
-		if len(items) == 0 {
-			return "工作区目录为空。", TraceRecord{ToolName: name, Title: "浏览只读工作区（空）", Detail: args.Path}, ""
-		}
-		var sb strings.Builder
-		for _, it := range items {
-			kind := "file"
-			if it.IsDir {
-				kind = "dir"
-			}
-			fmt.Fprintf(&sb, "- [%s] %s (%d bytes)\n", kind, it.Path, it.Size)
-		}
-		out := strings.TrimSpace(sb.String())
-		return out, TraceRecord{
-			ToolName: name,
-			Title:    fmt.Sprintf("浏览只读工作区 · %d 项", len(items)),
-			Detail:   out,
-		}, ""
-
-	case toolcontract.ToolWorkspaceRead:
-		var args struct {
-			Path string `json:"path"`
-		}
-		_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
-		content, err := card.WorkspaceRead(ws.Root, args.Path, card.MaxWorkspaceReadBytes)
-		if err != nil {
-			return "读取工作区文档失败: " + err.Error(), TraceRecord{ToolName: name, Title: "读取只读工作区失败", Detail: err.Error()}, ""
-		}
-		return content, TraceRecord{
-			ToolName: name,
-			Title:    fmt.Sprintf("读取只读工作区 · %s", args.Path),
-			Detail:   content,
-		}, ""
-
-	case toolcontract.ToolWorkspaceSearch:
-		var args struct {
-			Query string `json:"query"`
-			Limit int    `json:"limit"`
-		}
-		_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
-		hits, err := card.WorkspaceSearch(ws.Root, args.Query, args.Limit)
-		if err != nil {
-			return "检索工作区失败: " + err.Error(), TraceRecord{ToolName: name, Title: "检索只读工作区失败", Detail: err.Error()}, ""
-		}
-		if len(hits) == 0 {
-			return "工作区中未检索到匹配内容。", TraceRecord{ToolName: name, Title: fmt.Sprintf("检索只读工作区 · %s（0 命中）", args.Query)}, ""
-		}
-		var sb strings.Builder
-		for _, h := range hits {
-			fmt.Fprintf(&sb, "- %s:%d: %s\n", h.Path, h.Line, h.Snippet)
-		}
-		out := strings.TrimSpace(sb.String())
-		return out, TraceRecord{
-			ToolName: name,
-			Title:    fmt.Sprintf("检索只读工作区 · %s（命中 %d 处）", args.Query, len(hits)),
-			Detail:   out,
-		}, ""
-	}
-
-	return "未知工作区工具: " + name, TraceRecord{ToolName: name, Title: "未知工作区工具"}, ""
 }
 
 // checkSidecarStatDataOwnership rejects update_vars patches that attempt to mutate

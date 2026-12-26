@@ -65,6 +65,8 @@ type ManagedMemory struct {
 	History  []MemoryVersion `json:"history"`
 }
 
+const managedMemoryRevisionBatchSize = 500
+
 // Version history is deliberately absent from MemoryItem (tool payloads).
 func (s *Store) ManagedMemories(ctx context.Context, card, sid, q string, limit int, includeHidden bool) ([]ManagedMemory, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -77,44 +79,90 @@ func (s *Store) ManagedMemories(ctx context.Context, card, sid, q string, limit 
 		return nil, err
 	}
 	out := make([]ManagedMemory, len(items))
+	if len(items) == 0 {
+		return out, nil
+	}
+	indexByID := make(map[int64]int, len(items))
 	for i, item := range items {
-		v := &out[i]
-		v.MemoryItem = item
-		rows, err := tx.QueryContext(ctx, `SELECT revision,action,content,reason,anchor,previous,since_turn,locked,hidden,created_at FROM memory_changes WHERE session_id=? AND memory_id=? ORDER BY revision`, sid, item.ID)
+		out[i].MemoryItem = item
+		indexByID[item.ID] = i
+	}
+
+	finalize := func(memID int64, base string) {
+		v := &out[indexByID[memID]]
+		if len(v.History) == 0 {
+			return
+		}
+		v.History[0].Content = base
+		start := v.SourceTurnID
+		for k := range v.History {
+			v.History[k].FromTurnID = start
+			start = v.History[k].ToTurnID
+		}
+	}
+
+	for start := 0; start < len(items); start += managedMemoryRevisionBatchSize {
+		end := start + managedMemoryRevisionBatchSize
+		if end > len(items) {
+			end = len(items)
+		}
+		chunk := items[start:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]any, 0, 1+len(chunk))
+		args = append(args, sid)
+		for i, item := range chunk {
+			placeholders[i] = "?"
+			args = append(args, item.ID)
+		}
+		query := `SELECT c.memory_id,m.content,c.revision,c.action,c.content,c.reason,c.anchor,c.previous,c.since_turn,c.locked,c.hidden,c.created_at FROM memory_changes c JOIN memories m ON m.id=c.memory_id WHERE c.session_id=? AND c.memory_id IN (` + strings.Join(placeholders, ",") + `) ORDER BY c.memory_id,c.revision`
+		rows, err := tx.QueryContext(ctx, query, args...)
 		if err != nil {
 			return nil, err
 		}
-		var last string
-		var since int64
+		var (
+			hasCur bool
+			curID  int64
+			last   string
+			base   string
+		)
 		for rows.Next() {
-			var op, next, reason string
-			var anchor, now int64
-			var prev int
-			if err = rows.Scan(&v.Revision, &op, &next, &reason, &anchor, &prev, &since, &v.Locked, &v.Hidden, &now); err != nil {
+			var (
+				memID, anchor, since, now int64
+				baseContent, op, next     string
+				reason                    string
+				rev, prev                 int
+				locked, hidden            bool
+			)
+			if err = rows.Scan(&memID, &baseContent, &rev, &op, &next, &reason, &anchor, &prev, &since, &locked, &hidden, &now); err != nil {
 				rows.Close()
 				return nil, err
 			}
+			if !hasCur || memID != curID {
+				if hasCur {
+					finalize(curID, base)
+				}
+				hasCur = true
+				curID = memID
+				last = ""
+				base = baseContent
+			}
+			v := &out[indexByID[memID]]
+			v.Revision = rev
+			v.Locked = locked
+			v.Hidden = hidden
 			if op == "replace" || op == "undo" && reason != "" {
-				v.History = append(v.History, MemoryVersion{Revision: v.Revision, Content: last, Reason: reason, ToTurnID: anchor, CreatedAt: now})
+				v.History = append(v.History, MemoryVersion{Revision: rev, Content: last, Reason: reason, ToTurnID: anchor, CreatedAt: now})
 			}
 			last = next
 			v.CanUndo = v.Hidden || prev >= 0
 		}
-		rows.Close()
 		if err = rows.Err(); err != nil {
+			rows.Close()
 			return nil, err
 		}
-		if len(v.History) > 0 {
-			var base string
-			if err = tx.QueryRowContext(ctx, `SELECT content FROM memories WHERE id=?`, item.ID).Scan(&base); err != nil {
-				return nil, err
-			}
-			v.History[0].Content = base
-			start := item.SourceTurnID
-			for k := range v.History {
-				v.History[k].FromTurnID = start
-				start = v.History[k].ToTurnID
-			}
+		rows.Close()
+		if hasCur {
+			finalize(curID, base)
 		}
 	}
 	return out, nil

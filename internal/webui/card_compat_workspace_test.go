@@ -1,7 +1,6 @@
 package webui
 
 import (
-	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -17,25 +16,6 @@ import (
 
 	"github.com/pi-tavern/pi-tavern/internal/store"
 )
-
-func buildTestCharxBytes(t *testing.T, files map[string][]byte) []byte {
-	t.Helper()
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
-	for name, content := range files {
-		w, err := zw.Create(name)
-		if err != nil {
-			t.Fatalf("zip create %s: %v", name, err)
-		}
-		if _, err := w.Write(content); err != nil {
-			t.Fatalf("zip write %s: %v", name, err)
-		}
-	}
-	if err := zw.Close(); err != nil {
-		t.Fatalf("zip close: %v", err)
-	}
-	return buf.Bytes()
-}
 
 func TestCardCompatReportCharxAvatarSidecarAndWorkspaceAPIs(t *testing.T) {
 	dataDir := t.TempDir()
@@ -121,7 +101,10 @@ func TestCardCompatReportCharxAvatarSidecarAndWorkspaceAPIs(t *testing.T) {
 		t.Fatalf("expected 1 structured rejection, got %+v", uploadRes.Rejected)
 	}
 	cardID := uploadRes.Imported[0].ID
-	cardFilePath := uploadRes.Imported[0].FilePath
+	cardFilePath, err := st.GetCardPath(context.Background(), cardID)
+	if err != nil {
+		t.Fatalf("GetCardPath: %v", err)
+	}
 	origBytes, err := os.ReadFile(cardFilePath)
 	if err != nil {
 		t.Fatalf("read uploaded card file: %v", err)
@@ -156,10 +139,13 @@ func TestCardCompatReportCharxAvatarSidecarAndWorkspaceAPIs(t *testing.T) {
 		t.Fatalf("unexpected detail response: %+v", detRes)
 	}
 
-	// 4. POST /api/cards/scan returns reports for a scanned directory
+	// 4. POST /api/cards/scan returns reports for an approved watched directory
 	scanDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(scanDir, "scanned.charx"), charxBytes, 0o644); err != nil {
 		t.Fatalf("write scanned.charx: %v", err)
+	}
+	if err := st.UpsertWatchedDir(context.Background(), scanDir, 0); err != nil {
+		t.Fatalf("UpsertWatchedDir: %v", err)
 	}
 	scanBody := `{"dir":` + mustJSONString(scanDir) + `}`
 	scanResp, err := http.Post(ts.URL+"/api/cards/scan", "application/json", strings.NewReader(scanBody))
@@ -258,9 +244,4 @@ func TestCardCompatReportCharxAvatarSidecarAndWorkspaceAPIs(t *testing.T) {
 	if sha256.Sum256(afterBytes) != origHash {
 		t.Fatalf("source .charx card file checksum changed!")
 	}
-}
-
-func mustJSONString(s string) string {
-	b, _ := json.Marshal(s)
-	return string(b)
 }

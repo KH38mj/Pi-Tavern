@@ -12,9 +12,27 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/pi-tavern/pi-tavern/internal/world"
 )
 
 var pngMagic = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
+
+// maxCardDataBytes caps metadata chunks, decompressed card payloads, and JSON card files.
+const maxCardDataBytes int64 = 16 << 20 // 16 MiB
+
+var errCardDataTooLarge = errors.New("card data exceeds maximum allowed size")
+
+func readLimited(r io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, errCardDataTooLarge
+	}
+	return data, nil
+}
 
 // FileKind distinguishes character cards from standalone worldbooks and presets.
 type FileKind string
@@ -28,26 +46,27 @@ const (
 
 // CardSummary holds fast-indexed metadata and capability flags for shelf display & routing.
 type CardSummary struct {
-	ID              string   `json:"id"`
-	FilePath        string   `json:"filePath"`
-	FileSize        int64    `json:"fileSize"`
-	ModTimeUnixNano int64    `json:"modTimeUnixNano"`
-	Kind            FileKind `json:"kind"`
-	Spec            string   `json:"spec"`
-	Name            string   `json:"name"`
-	Creator         string   `json:"creator,omitempty"`
-	Version         string   `json:"version,omitempty"`
-	Tags            []string `json:"tags,omitempty"`
-	ExternalWorld   string   `json:"externalWorld,omitempty"`
-	GreetingCount   int      `json:"greetingCount"`
-	LoreEntryCount  int      `json:"loreEntryCount"`
-	RegexCount      int      `json:"regexCount"`
-	HasWorldbook    bool     `json:"hasWorldbook"`
-	HasEJS          bool     `json:"hasEjs"`
-	HasMVU          bool     `json:"hasMvu"`
+	ID              string                   `json:"id"`
+	FilePath        string                   `json:"filePath"`
+	FileSize        int64                    `json:"fileSize"`
+	ModTimeUnixNano int64                    `json:"modTimeUnixNano"`
+	Kind            FileKind                 `json:"kind"`
+	Spec            string                   `json:"spec"`
+	Name            string                   `json:"name"`
+	Creator         string                   `json:"creator,omitempty"`
+	Version         string                   `json:"version,omitempty"`
+	Tags            []string                 `json:"tags,omitempty"`
+	ExternalWorld   string                   `json:"externalWorld,omitempty"`
+	GreetingCount   int                      `json:"greetingCount"`
+	LoreEntryCount  int                      `json:"loreEntryCount"`
+	RegexCount      int                      `json:"regexCount"`
+	HasWorldbook    bool                     `json:"hasWorldbook"`
+	HasEJS          bool                     `json:"hasEjs"`
+	HasMVU          bool                     `json:"hasMvu"`
 	HasRegexHTML    bool                     `json:"hasRegexHtml"`
 	HasTavernHelper bool                     `json:"hasTavernHelper"`
 	Compatibility   *CardCompatibilityReport `json:"compatibility,omitempty"`
+	WorldSpec       *world.Spec              `json:"worldSpec,omitempty"`
 }
 
 // RegexRule represents a card-embedded SillyTavern regex_script item (1:1 with extensions/regex/engine.js).
@@ -94,68 +113,71 @@ type DepthPrompt struct {
 
 // LoreEntrySummary represents a normalized worldbook entry with full SillyTavern world-info.js fields.
 type LoreEntrySummary struct {
-	UID                       any      `json:"uid,omitempty"`
-	World                     string   `json:"world,omitempty"`
-	Comment                   string   `json:"comment"`
-	Keys                      []string `json:"keys,omitempty"`
-	SecondaryKeys             []string `json:"secondaryKeys,omitempty"`
-	Selective                 bool     `json:"selective,omitempty"`
-	SelectiveLogic            int      `json:"selectiveLogic,omitempty"`
-	Constant                  bool     `json:"constant"`
-	Enabled                   bool     `json:"enabled"`
-	Order                     int      `json:"order,omitempty"`
-	Position                  int      `json:"position,omitempty"`
-	Depth                     int      `json:"depth,omitempty"`
-	Role                      int      `json:"role,omitempty"`
-	Probability               int      `json:"probability,omitempty"`
-	UseProbability            bool     `json:"useProbability,omitempty"`
-	ExcludeRecursion          bool     `json:"excludeRecursion,omitempty"`
-	PreventRecursion          bool     `json:"preventRecursion,omitempty"`
-	DelayUntilRecursion       int      `json:"delayUntilRecursion,omitempty"`
-	ScanDepth                 *int     `json:"scanDepth,omitempty"`
-	CaseSensitive             *bool    `json:"caseSensitive,omitempty"`
-	MatchWholeWords           *bool    `json:"matchWholeWords,omitempty"`
-	Sticky                    int      `json:"sticky,omitempty"`
-	Cooldown                  int      `json:"cooldown,omitempty"`
-	Delay                     int      `json:"delay,omitempty"`
-	Group                     string   `json:"group,omitempty"`
-	GroupOverride             bool     `json:"groupOverride,omitempty"`
-	GroupWeight               int      `json:"groupWeight,omitempty"`
-	UseGroupScoring           *bool    `json:"useGroupScoring,omitempty"`
-	IgnoreBudget              bool     `json:"ignoreBudget,omitempty"`
-	OutletName                string   `json:"outletName,omitempty"`
-	Triggers                  []string `json:"triggers,omitempty"`
-	MatchPersonaDescription   bool     `json:"matchPersonaDescription,omitempty"`
-	MatchCharacterDescription bool     `json:"matchCharacterDescription,omitempty"`
-	MatchCharacterPersonality bool     `json:"matchCharacterPersonality,omitempty"`
-	MatchCharacterDepthPrompt bool     `json:"matchCharacterDepthPrompt,omitempty"`
-	MatchScenario             bool     `json:"matchScenario,omitempty"`
-	MatchCreatorNotes         bool     `json:"matchCreatorNotes,omitempty"`
-	CharLength                int      `json:"charLength"`
-	Preview                   string   `json:"preview,omitempty"`
-	Content                   string   `json:"content,omitempty"`
+	UID                       any             `json:"uid,omitempty"`
+	World                     string          `json:"world,omitempty"`
+	Comment                   string          `json:"comment"`
+	Keys                      []string        `json:"keys,omitempty"`
+	SecondaryKeys             []string        `json:"secondaryKeys,omitempty"`
+	Selective                 bool            `json:"selective,omitempty"`
+	SelectiveLogic            int             `json:"selectiveLogic,omitempty"`
+	Constant                  bool            `json:"constant"`
+	Enabled                   bool            `json:"enabled"`
+	Order                     int             `json:"order,omitempty"`
+	Position                  int             `json:"position,omitempty"`
+	Depth                     int             `json:"depth,omitempty"`
+	Role                      int             `json:"role,omitempty"`
+	Probability               int             `json:"probability,omitempty"`
+	UseProbability            bool            `json:"useProbability,omitempty"`
+	ExcludeRecursion          bool            `json:"excludeRecursion,omitempty"`
+	PreventRecursion          bool            `json:"preventRecursion,omitempty"`
+	DelayUntilRecursion       int             `json:"delayUntilRecursion,omitempty"`
+	ScanDepth                 *int            `json:"scanDepth,omitempty"`
+	CaseSensitive             *bool           `json:"caseSensitive,omitempty"`
+	MatchWholeWords           *bool           `json:"matchWholeWords,omitempty"`
+	Sticky                    int             `json:"sticky,omitempty"`
+	Cooldown                  int             `json:"cooldown,omitempty"`
+	Delay                     int             `json:"delay,omitempty"`
+	Group                     string          `json:"group,omitempty"`
+	GroupOverride             bool            `json:"groupOverride,omitempty"`
+	GroupWeight               int             `json:"groupWeight,omitempty"`
+	UseGroupScoring           *bool           `json:"useGroupScoring,omitempty"`
+	IgnoreBudget              bool            `json:"ignoreBudget,omitempty"`
+	OutletName                string          `json:"outletName,omitempty"`
+	Triggers                  []string        `json:"triggers,omitempty"`
+	MatchPersonaDescription   bool            `json:"matchPersonaDescription,omitempty"`
+	MatchCharacterDescription bool            `json:"matchCharacterDescription,omitempty"`
+	MatchCharacterPersonality bool            `json:"matchCharacterPersonality,omitempty"`
+	MatchCharacterDepthPrompt bool            `json:"matchCharacterDepthPrompt,omitempty"`
+	MatchScenario             bool            `json:"matchScenario,omitempty"`
+	MatchCreatorNotes         bool            `json:"matchCreatorNotes,omitempty"`
+	CharLength                int             `json:"charLength"`
+	Preview                   string          `json:"preview,omitempty"`
+	Content                   string          `json:"content,omitempty"`
+	Audience                  *world.Audience `json:"audience,omitempty"`
 }
 
 // ParsedCard contains both fast summary metadata and full normalized CCv1/V2/V3 payload.
 type ParsedCard struct {
-	Summary          CardSummary        `json:"summary"`
-	Description      string             `json:"description"`
-	Personality      string             `json:"personality"`
-	Scenario         string             `json:"scenario"`
-	CreatorNotes     string             `json:"creatorNotes,omitempty"`
-	FirstMessage     string             `json:"firstMessage"`
-	AltGreetings     []string           `json:"altGreetings,omitempty"`
-	MesExample       string             `json:"mesExample,omitempty"`
-	SystemPrompt     string             `json:"systemPrompt,omitempty"`
-	PostHistoryInstr string             `json:"postHistoryInstructions,omitempty"`
-	DepthPrompt      *DepthPrompt       `json:"depthPrompt,omitempty"`
-	RegexScripts     []RegexRule        `json:"regexScripts,omitempty"`
-	LoreEntries      []LoreEntrySummary `json:"loreEntries,omitempty"`
-	TavernScripts    []TavernScript     `json:"tavernScripts,omitempty"`
+	Summary          CardSummary              `json:"summary"`
+	Description      string                   `json:"description"`
+	Personality      string                   `json:"personality"`
+	Scenario         string                   `json:"scenario"`
+	CreatorNotes     string                   `json:"creatorNotes,omitempty"`
+	FirstMessage     string                   `json:"firstMessage"`
+	AltGreetings     []string                 `json:"altGreetings,omitempty"`
+	MesExample       string                   `json:"mesExample,omitempty"`
+	SystemPrompt     string                   `json:"systemPrompt,omitempty"`
+	PostHistoryInstr string                   `json:"postHistoryInstructions,omitempty"`
+	DepthPrompt      *DepthPrompt             `json:"depthPrompt,omitempty"`
+	RegexScripts     []RegexRule              `json:"regexScripts,omitempty"`
+	LoreEntries      []LoreEntrySummary       `json:"loreEntries,omitempty"`
+	TavernScripts    []TavernScript           `json:"tavernScripts,omitempty"`
 	TavernScriptVars map[string]any           `json:"tavernScriptVars,omitempty"`
 	ExtraWorlds      []string                 `json:"extraWorlds,omitempty"`
+	CharxEntries     []CharxEntry             `json:"charxEntries,omitempty"`
 	Compatibility    *CardCompatibilityReport `json:"compatibility,omitempty"`
 	RawJSON          json.RawMessage          `json:"rawJson,omitempty"`
+	WorldSpec        *world.Spec              `json:"worldSpec,omitempty"`
 }
 
 // ParseFile parses a .png (tEXt/zTXt/iTXt chara/ccv3), .json, or .charx file.
@@ -175,12 +197,20 @@ func ParseFile(path string) (*ParsedCard, error) {
 			return nil, err
 		}
 	case ".json":
-		rawJSON, err = os.ReadFile(path)
+		if info.Size() > maxCardDataBytes {
+			return nil, errCardDataTooLarge
+		}
+		f, openErr := os.Open(path)
+		if openErr != nil {
+			return nil, openErr
+		}
+		rawJSON, err = readLimited(f, maxCardDataBytes)
+		_ = f.Close()
 		if err != nil {
 			return nil, err
 		}
 	case ".charx":
-		charx, err = inspectCharxArchive(path)
+		charx, err = inspectCharxArchive(path, false)
 		if err != nil {
 			return nil, err
 		}
@@ -201,6 +231,12 @@ func ExtractPNGCardJSON(path string) ([]byte, error) {
 	}
 	defer f.Close()
 
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	fileSize := info.Size()
+
 	var magic [8]byte
 	if _, err := io.ReadFull(f, magic[:]); err != nil {
 		return nil, err
@@ -211,11 +247,13 @@ func ExtractPNGCardJSON(path string) ([]byte, error) {
 
 	var ccv3Raw, charaRaw []byte
 	var hdr [8]byte
+	offset := int64(len(magic))
 
 	for {
 		if _, err := io.ReadFull(f, hdr[:]); err != nil {
 			break
 		}
+		offset += int64(len(hdr))
 		length := binary.BigEndian.Uint32(hdr[0:4])
 		chunkType := string(hdr[4:8])
 
@@ -223,23 +261,43 @@ func ExtractPNGCardJSON(path string) ([]byte, error) {
 			break
 		}
 
+		chunkLen := int64(length)
+		remaining := fileSize - offset
+
 		// Skip pixel & unrelated chunks via Seek without allocating memory!
 		if chunkType != "tEXt" && chunkType != "zTXt" && chunkType != "iTXt" {
-			if _, err := f.Seek(int64(length)+4, io.SeekCurrent); err != nil {
+			if remaining < 4 || chunkLen > remaining-4 {
 				break
 			}
+			if _, err := f.Seek(chunkLen+4, io.SeekCurrent); err != nil {
+				break
+			}
+			offset += chunkLen + 4
 			continue
+		}
+
+		if chunkLen > maxCardDataBytes {
+			return nil, fmt.Errorf("png %s chunk length %d exceeds limit %d: %w", chunkType, length, maxCardDataBytes, errCardDataTooLarge)
+		}
+		if remaining < 4 || chunkLen > remaining-4 {
+			return nil, fmt.Errorf("png %s chunk length %d exceeds remaining file size", chunkType, length)
 		}
 
 		data := make([]byte, length)
 		if _, err := io.ReadFull(f, data); err != nil {
-			break
+			return nil, err
 		}
 		// Skip 4-byte CRC
-		_, _ = f.Seek(4, io.SeekCurrent)
+		if _, err := f.Seek(4, io.SeekCurrent); err != nil {
+			return nil, err
+		}
+		offset += chunkLen + 4
 
-		key, val, ok := decodePNGTextChunk(chunkType, data)
-		if !ok {
+		key, val, decErr := decodePNGTextChunk(chunkType, data)
+		if decErr != nil {
+			if errors.Is(decErr, errCardDataTooLarge) {
+				return nil, decErr
+			}
 			continue
 		}
 		switch strings.ToLower(key) {
@@ -274,34 +332,34 @@ func ExtractPNGCardJSON(path string) ([]byte, error) {
 	return decoded[:n], nil
 }
 
-func decodePNGTextChunk(chunkType string, data []byte) (string, []byte, bool) {
+func decodePNGTextChunk(chunkType string, data []byte) (string, []byte, error) {
 	nul := bytes.IndexByte(data, 0)
 	if nul <= 0 {
-		return "", nil, false
+		return "", nil, errors.New("invalid png text chunk header")
 	}
 	key := string(data[:nul])
 	rest := data[nul+1:]
 
 	switch chunkType {
 	case "tEXt":
-		return key, rest, true
+		return key, rest, nil
 	case "zTXt":
 		if len(rest) < 2 {
-			return "", nil, false
+			return "", nil, errors.New("truncated zTXt chunk")
 		}
 		zr, err := zlib.NewReader(bytes.NewReader(rest[1:]))
 		if err != nil {
-			return "", nil, false
+			return "", nil, err
 		}
 		defer zr.Close()
-		out, err := io.ReadAll(zr)
+		out, err := readLimited(zr, maxCardDataBytes)
 		if err != nil {
-			return "", nil, false
+			return "", nil, err
 		}
-		return key, out, true
+		return key, out, nil
 	case "iTXt":
 		if len(rest) < 2 {
-			return "", nil, false
+			return "", nil, errors.New("truncated iTXt chunk")
 		}
 		compFlag := rest[0]
 		rem := rest[2:]
@@ -309,33 +367,25 @@ func decodePNGTextChunk(chunkType string, data []byte) (string, []byte, bool) {
 		for i := 0; i < 2; i++ {
 			idx := bytes.IndexByte(rem, 0)
 			if idx < 0 {
-				return "", nil, false
+				return "", nil, errors.New("malformed iTXt chunk")
 			}
 			rem = rem[idx+1:]
 		}
 		if compFlag == 1 {
 			zr, err := zlib.NewReader(bytes.NewReader(rem))
 			if err != nil {
-				return "", nil, false
+				return "", nil, err
 			}
 			defer zr.Close()
-			out, err := io.ReadAll(zr)
+			out, err := readLimited(zr, maxCardDataBytes)
 			if err != nil {
-				return "", nil, false
+				return "", nil, err
 			}
-			return key, out, true
+			return key, out, nil
 		}
-		return key, rem, true
+		return key, rem, nil
 	}
-	return "", nil, false
-}
-
-func extractCharxJSON(path string) ([]byte, error) {
-	insp, err := inspectCharxArchive(path)
-	if err != nil {
-		return nil, err
-	}
-	return insp.CardJSON, nil
+	return "", nil, errors.New("unsupported png text chunk")
 }
 
 // ParseCardBytes normalizes V1 legacy, CCv2, CCv3, standalone worldbooks, and presets.
@@ -394,11 +444,39 @@ func parseCardBytesWithCharx(rawJSON []byte, filePath string, fileSize int64, mt
 	}
 
 	dataMap := top
-	if rawData, ok := top["data"]; ok && len(rawData) > 0 && rawData[0] == '{' {
-		var inner map[string]json.RawMessage
-		if err := json.Unmarshal(rawData, &inner); err == nil {
-			dataMap = inner
+	hasDataObj := false
+	if rawData, ok := top["data"]; ok {
+		trimmedData := bytes.TrimSpace(rawData)
+		if len(trimmedData) > 0 && trimmedData[0] == '{' {
+			var inner map[string]json.RawMessage
+			if err := json.Unmarshal(trimmedData, &inner); err == nil {
+				dataMap = inner
+				hasDataObj = true
+			}
 		}
+	}
+
+	hasCardField := spec != "" || hasDataObj
+	if !hasCardField {
+		for _, field := range []string{
+			"first_mes",
+			"description",
+			"personality",
+			"scenario",
+			"mes_example",
+			"character_book",
+			"alternate_greetings",
+			"system_prompt",
+			"post_history_instructions",
+		} {
+			if _, ok := dataMap[field]; ok {
+				hasCardField = true
+				break
+			}
+		}
+	}
+	if !hasCardField {
+		return &ParsedCard{Summary: sum}, nil
 	}
 
 	var pc ParsedCard
@@ -491,6 +569,14 @@ func parseCardBytesWithCharx(rawJSON []byte, filePath string, fileSize int64, mt
 					pc.TavernScriptVars = v
 				}
 			}
+			if rawWorld, ok := extMap["pi_tavern_world"]; ok && len(bytes.TrimSpace(rawWorld)) > 0 {
+				spec, err := world.ParseSpecJSON(rawWorld)
+				if err != nil {
+					return nil, fmt.Errorf("invalid extensions.pi_tavern_world: %w", err)
+				}
+				pc.WorldSpec = spec
+				sum.WorldSpec = spec
+			}
 		}
 	}
 
@@ -522,6 +608,9 @@ func parseCardBytesWithCharx(rawJSON []byte, filePath string, fileSize int64, mt
 				pc.Summary.LoreEntryCount = len(pc.LoreEntries)
 			}
 		}
+	}
+	if charx != nil {
+		pc.CharxEntries = charx.Entries
 	}
 	pc.Compatibility = buildCardCompatibilityReport(&pc, filePath, extMap, charx)
 	pc.Summary.Compatibility = pc.Compatibility
@@ -776,79 +865,81 @@ func inspectWorldbook(rawBook json.RawMessage, sum *CardSummary, fallbackWorld s
 			break
 		}
 		var item struct {
-			UID                       any      `json:"uid"`
-			ID                        any      `json:"id"`
-			Comment                   string   `json:"comment"`
-			Name                      string   `json:"name"`
-			Keys                      []string `json:"keys"`
-			Key                       []string `json:"key"`
-			SecondaryKeys             []string `json:"secondary_keys"`
-			KeySecondary              []string `json:"keysecondary"`
-			Selective                 *bool    `json:"selective"`
-			SelectiveLogic            *int     `json:"selectiveLogic"`
-			Constant                  bool     `json:"constant"`
-			Enabled                   *bool    `json:"enabled"`
-			Disable                   bool     `json:"disable"`
-			Order                     *int     `json:"order"`
-			InsertionOrder            *int     `json:"insertion_order"`
-			Position                  any      `json:"position"`
-			Depth                     *int     `json:"depth"`
-			Role                      *int     `json:"role"`
-			Probability               *int     `json:"probability"`
-			UseProbability            *bool    `json:"useProbability"`
-			ExcludeRecursion          *bool    `json:"excludeRecursion"`
-			PreventRecursion          *bool    `json:"preventRecursion"`
-			DelayUntilRecursion       any      `json:"delayUntilRecursion"`
-			ScanDepth                 *int     `json:"scanDepth"`
-			CaseSensitive             *bool    `json:"caseSensitive"`
-			CaseSensitiveSnake        *bool    `json:"case_sensitive"`
-			MatchWholeWords           *bool    `json:"matchWholeWords"`
-			Sticky                    *int     `json:"sticky"`
-			Cooldown                  *int     `json:"cooldown"`
-			Delay                     *int     `json:"delay"`
-			Group                     string   `json:"group"`
-			GroupOverride             *bool    `json:"groupOverride"`
-			GroupWeight               *int     `json:"groupWeight"`
-			UseGroupScoring           *bool    `json:"useGroupScoring"`
-			IgnoreBudget              *bool    `json:"ignoreBudget"`
-			OutletName                string   `json:"outletName"`
-			Triggers                  []string `json:"triggers"`
-			MatchPersonaDescription   bool     `json:"matchPersonaDescription"`
-			MatchCharacterDescription bool     `json:"matchCharacterDescription"`
-			MatchCharacterPersonality bool     `json:"matchCharacterPersonality"`
-			MatchCharacterDepthPrompt bool     `json:"matchCharacterDepthPrompt"`
-			MatchScenario             bool     `json:"matchScenario"`
-			MatchCreatorNotes         bool     `json:"matchCreatorNotes"`
-			Content                   string   `json:"content"`
+			UID                       any             `json:"uid"`
+			ID                        any             `json:"id"`
+			Comment                   string          `json:"comment"`
+			Name                      string          `json:"name"`
+			Keys                      []string        `json:"keys"`
+			Key                       []string        `json:"key"`
+			SecondaryKeys             []string        `json:"secondary_keys"`
+			KeySecondary              []string        `json:"keysecondary"`
+			Selective                 *bool           `json:"selective"`
+			SelectiveLogic            *int            `json:"selectiveLogic"`
+			Constant                  bool            `json:"constant"`
+			Enabled                   *bool           `json:"enabled"`
+			Disable                   bool            `json:"disable"`
+			Order                     *int            `json:"order"`
+			InsertionOrder            *int            `json:"insertion_order"`
+			Position                  any             `json:"position"`
+			Depth                     *int            `json:"depth"`
+			Role                      *int            `json:"role"`
+			Probability               *int            `json:"probability"`
+			UseProbability            *bool           `json:"useProbability"`
+			ExcludeRecursion          *bool           `json:"excludeRecursion"`
+			PreventRecursion          *bool           `json:"preventRecursion"`
+			DelayUntilRecursion       any             `json:"delayUntilRecursion"`
+			ScanDepth                 *int            `json:"scanDepth"`
+			CaseSensitive             *bool           `json:"caseSensitive"`
+			CaseSensitiveSnake        *bool           `json:"case_sensitive"`
+			MatchWholeWords           *bool           `json:"matchWholeWords"`
+			Sticky                    *int            `json:"sticky"`
+			Cooldown                  *int            `json:"cooldown"`
+			Delay                     *int            `json:"delay"`
+			Group                     string          `json:"group"`
+			GroupOverride             *bool           `json:"groupOverride"`
+			GroupWeight               *int            `json:"groupWeight"`
+			UseGroupScoring           *bool           `json:"useGroupScoring"`
+			IgnoreBudget              *bool           `json:"ignoreBudget"`
+			OutletName                string          `json:"outletName"`
+			Triggers                  []string        `json:"triggers"`
+			MatchPersonaDescription   bool            `json:"matchPersonaDescription"`
+			MatchCharacterDescription bool            `json:"matchCharacterDescription"`
+			MatchCharacterPersonality bool            `json:"matchCharacterPersonality"`
+			MatchCharacterDepthPrompt bool            `json:"matchCharacterDepthPrompt"`
+			MatchScenario             bool            `json:"matchScenario"`
+			MatchCreatorNotes         bool            `json:"matchCreatorNotes"`
+			Content                   string          `json:"content"`
+			Audience                  *world.Audience `json:"audience"`
 			Extensions                struct {
-				Position                  any      `json:"position"`
-				Depth                     *int     `json:"depth"`
-				Role                      *int     `json:"role"`
-				SelectiveLogic            *int     `json:"selectiveLogic"`
-				Probability               *int     `json:"probability"`
-				UseProbability            *bool    `json:"useProbability"`
-				ExcludeRecursion          *bool    `json:"exclude_recursion"`
-				PreventRecursion          *bool    `json:"prevent_recursion"`
-				DelayUntilRecursion       any      `json:"delay_until_recursion"`
-				ScanDepth                 *int     `json:"scan_depth"`
-				CaseSensitive             *bool    `json:"case_sensitive"`
-				MatchWholeWords           *bool    `json:"match_whole_words"`
-				Sticky                    *int     `json:"sticky"`
-				Cooldown                  *int     `json:"cooldown"`
-				Delay                     *int     `json:"delay"`
-				Group                     string   `json:"group"`
-				GroupOverride             *bool    `json:"group_override"`
-				GroupWeight               *int     `json:"group_weight"`
-				UseGroupScoring           *bool    `json:"use_group_scoring"`
-				IgnoreBudget              *bool    `json:"ignore_budget"`
-				OutletName                string   `json:"outlet_name"`
-				Triggers                  []string `json:"triggers"`
-				MatchPersonaDescription   bool     `json:"match_persona_description"`
-				MatchCharacterDescription bool     `json:"match_character_description"`
-				MatchCharacterPersonality bool     `json:"match_character_personality"`
-				MatchCharacterDepthPrompt bool     `json:"match_character_depth_prompt"`
-				MatchScenario             bool     `json:"match_scenario"`
-				MatchCreatorNotes         bool     `json:"match_creator_notes"`
+				Position                  any             `json:"position"`
+				Depth                     *int            `json:"depth"`
+				Role                      *int            `json:"role"`
+				SelectiveLogic            *int            `json:"selectiveLogic"`
+				Probability               *int            `json:"probability"`
+				UseProbability            *bool           `json:"useProbability"`
+				ExcludeRecursion          *bool           `json:"exclude_recursion"`
+				PreventRecursion          *bool           `json:"prevent_recursion"`
+				DelayUntilRecursion       any             `json:"delay_until_recursion"`
+				ScanDepth                 *int            `json:"scan_depth"`
+				CaseSensitive             *bool           `json:"case_sensitive"`
+				MatchWholeWords           *bool           `json:"match_whole_words"`
+				Sticky                    *int            `json:"sticky"`
+				Cooldown                  *int            `json:"cooldown"`
+				Delay                     *int            `json:"delay"`
+				Group                     string          `json:"group"`
+				GroupOverride             *bool           `json:"group_override"`
+				GroupWeight               *int            `json:"group_weight"`
+				UseGroupScoring           *bool           `json:"use_group_scoring"`
+				IgnoreBudget              *bool           `json:"ignore_budget"`
+				OutletName                string          `json:"outlet_name"`
+				Triggers                  []string        `json:"triggers"`
+				MatchPersonaDescription   bool            `json:"match_persona_description"`
+				MatchCharacterDescription bool            `json:"match_character_description"`
+				MatchCharacterPersonality bool            `json:"match_character_personality"`
+				MatchCharacterDepthPrompt bool            `json:"match_character_depth_prompt"`
+				MatchScenario             bool            `json:"match_scenario"`
+				MatchCreatorNotes         bool            `json:"match_creator_notes"`
+				PiTavernAudience          *world.Audience `json:"pi_tavern_audience"`
 			} `json:"extensions"`
 		}
 		if json.Unmarshal(raw, &item) != nil {
@@ -1010,6 +1101,16 @@ func inspectWorldbook(rawBook json.RawMessage, sum *CardSummary, fallbackWorld s
 		if len(runes) > 180 {
 			preview = string(runes[:180]) + "…"
 		}
+		var aud *world.Audience
+		if item.Audience != nil && item.Audience.Valid() {
+			cp := *item.Audience
+			cp.Readers = append([]string(nil), item.Audience.Readers...)
+			aud = &cp
+		} else if item.Extensions.PiTavernAudience != nil && item.Extensions.PiTavernAudience.Valid() {
+			cp := *item.Extensions.PiTavernAudience
+			cp.Readers = append([]string(nil), item.Extensions.PiTavernAudience.Readers...)
+			aud = &cp
+		}
 		out = append(out, LoreEntrySummary{
 			UID:                       uid,
 			World:                     worldName,
@@ -1051,6 +1152,7 @@ func inspectWorldbook(rawBook json.RawMessage, sum *CardSummary, fallbackWorld s
 			CharLength:                len(runes),
 			Preview:                   preview,
 			Content:                   strings.Trim(item.Content, "\r\n"),
+			Audience:                  aud,
 		})
 	}
 	return out
@@ -1169,5 +1271,3 @@ func ParseWorldbookBytes(rawJSON []byte, fallbackName string) (string, []LoreEnt
 	}
 	return wbName, entries, nil
 }
-
-

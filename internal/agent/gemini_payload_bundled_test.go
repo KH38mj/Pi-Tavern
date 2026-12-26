@@ -108,7 +108,7 @@ func TestBundledPiGeminiPresetSamplingPayload(t *testing.T) {
 	if _, err := st.SaveSettings(ctx, settings); err != nil {
 		t.Fatalf("SaveSettings direct: %v", err)
 	}
-	eng := NewEngine(st)
+	eng := newLoopbackTestEngine(st)
 	makeSession := func(id string) *store.Session {
 		s, err := st.CreateSession(ctx, id, summaries[0].ID, "双子载荷对照", "你好", `{}`)
 		if err != nil {

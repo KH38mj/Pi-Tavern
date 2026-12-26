@@ -16,12 +16,14 @@ import (
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
 	"github.com/pi-tavern/pi-tavern/internal/thinking"
+	"github.com/pi-tavern/pi-tavern/internal/world"
 	_ "modernc.org/sqlite"
 )
 
 // Store manages Pi-Tavern's physically isolated SQLite (WAL) database:
 // card shelf index, isolated chat sessions/turns, session variable trees, and long-term memories.
 type Store struct {
+	dataDir       string
 	messages      *messageNamespace
 	closeOnce     sync.Once
 	db            *sql.DB
@@ -29,6 +31,14 @@ type Store struct {
 	ephSessions   map[string]*ephemeralEntry
 	ephTurnToSess map[int64]string
 	ephNextTurnID int64
+}
+
+// DataDir returns the isolated data directory associated with the store, if any.
+func (s *Store) DataDir() string {
+	if s == nil {
+		return ""
+	}
+	return s.dataDir
 }
 
 type Session struct {
@@ -72,7 +82,11 @@ func Open(dbPath string) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1)
 
-	s := &Store{db: db}
+	dataDir := ""
+	if dbPath != ":memory:" {
+		dataDir = filepath.Dir(dbPath)
+	}
+	s := &Store{db: db, dataDir: dataDir}
 	if err := s.migrate(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -228,6 +242,7 @@ func (s *Store) migrate() error {
 		created_at INTEGER NOT NULL,
 		updated_at INTEGER NOT NULL
 	);
+	CREATE INDEX IF NOT EXISTS idx_worldbooks_global_updated ON worldbooks(global_enabled, updated_at);
 
 	CREATE TABLE IF NOT EXISTS turn_transactions (
 		run_id TEXT PRIMARY KEY,
@@ -292,6 +307,7 @@ func (s *Store) migrate() error {
 	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN lore_overrides_json TEXT NOT NULL DEFAULT '{}'`)
 	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN persona_id TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN worldbook_ids_json TEXT NOT NULL DEFAULT '[]'`)
+	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN world_spec_json TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN state_revision INTEGER NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE presets ADD COLUMN entries_json TEXT NOT NULL DEFAULT '[]'`)
 	_, _ = s.db.Exec(`ALTER TABLE presets ADD COLUMN regex_json TEXT NOT NULL DEFAULT '[]'`)
@@ -307,6 +323,10 @@ func (s *Store) migrate() error {
 	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN confidence REAL NOT NULL DEFAULT 0.8`)
 	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN source_swipe_index INTEGER NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN active INTEGER NOT NULL DEFAULT 1`)
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_memories_source_turn ON memories(source_session_id, source_turn_id)`); err != nil {
+		return err
+	}
+	_, _ = s.db.Exec(`ALTER TABLE memories ADD COLUMN audience_json TEXT NOT NULL DEFAULT ''`)
 	if _, err := s.db.Exec(revisionSchema); err != nil {
 		return err
 	}
@@ -464,11 +484,20 @@ func (s *Store) CreateSessionWithSwipes(ctx context.Context, id, cardID, title s
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	spec, err := captureCardWorldSpec(ctx, tx, cardID)
+	if err != nil {
+		return nil, err
+	}
+	specJSON, err := encodeWorldSpecSnapshot(spec)
+	if err != nil {
+		return nil, err
+	}
+	initialVarsJSON = stripRestoredOwnedVars(spec, initialVarsJSON)
 
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO sessions (id, card_id, title, vars_json, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?)
-	`, id, cardID, title, initialVarsJSON, now, now); err != nil {
+		INSERT INTO sessions (id, card_id, title, vars_json, world_spec_json, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+	`, id, cardID, title, initialVarsJSON, specJSON, now, now); err != nil {
 		return nil, err
 	}
 	if openingText != "" {
@@ -580,8 +609,21 @@ func (s *Store) UpdateSessionVars(ctx context.Context, sessionID, varsJSON strin
 	if IsEphemeralSession(sessionID) {
 		return s.updateEphemeralVars(sessionID, varsJSON)
 	}
+	spec, err := s.SessionWorldSpec(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	if spec != nil {
+		var curVars string
+		if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(vars_json, '{}') FROM sessions WHERE id = ?`, sessionID).Scan(&curVars); err != nil {
+			return err
+		}
+		if err := world.CheckVarsMutation(spec, curVars, varsJSON); err != nil {
+			return err
+		}
+	}
 	now := time.Now().UnixMilli()
-	_, err := s.db.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, varsJSON, now, sessionID)
+	_, err = s.db.ExecContext(ctx, `UPDATE sessions SET vars_json = ?, updated_at = ?, state_revision = COALESCE(state_revision,0)+1 WHERE id = ?`, varsJSON, now, sessionID)
 	return err
 }
 
@@ -940,20 +982,46 @@ func (s *Store) SaveSettings(ctx context.Context, next AppSettings) (AppSettings
 }
 
 type MemoryItem struct {
-	SourceChapterID int64   `json:"sourceChapterId,omitempty"`
-	NeedsReview     bool    `json:"needsReview,omitempty"`
-	ID              int64   `json:"id"`
-	CardID          string  `json:"cardId"`
-	Category        string  `json:"category"`
-	Content         string  `json:"content"`
-	SourceSessionID string  `json:"sourceSessionId,omitempty"`
-	SourceTurnID    int64   `json:"sourceTurnId,omitempty"`
-	SourceSwipeIdx  int     `json:"sourceSwipeIndex,omitempty"`
-	Importance      int     `json:"importance,omitempty"`
-	Confidence      float64 `json:"confidence,omitempty"`
-	MatchReason     string  `json:"matchReason,omitempty"`
-	CreatedAt       int64   `json:"createdAt"`
-	UpdatedAt       int64   `json:"updatedAt,omitempty"`
+	SourceChapterID int64           `json:"sourceChapterId,omitempty"`
+	NeedsReview     bool            `json:"needsReview,omitempty"`
+	ID              int64           `json:"id"`
+	CardID          string          `json:"cardId"`
+	Category        string          `json:"category"`
+	Content         string          `json:"content"`
+	SourceSessionID string          `json:"sourceSessionId,omitempty"`
+	SourceTurnID    int64           `json:"sourceTurnId,omitempty"`
+	SourceSwipeIdx  int             `json:"sourceSwipeIndex,omitempty"`
+	Importance      int             `json:"importance,omitempty"`
+	Confidence      float64         `json:"confidence,omitempty"`
+	MatchReason     string          `json:"matchReason,omitempty"`
+	Audience        *world.Audience `json:"audience,omitempty"`
+	CreatedAt       int64           `json:"createdAt"`
+	UpdatedAt       int64           `json:"updatedAt,omitempty"`
+}
+
+// SetMemoryAudience records the trusted visibility audience for an existing memory.
+func (s *Store) SetMemoryAudience(ctx context.Context, memoryID int64, aud world.Audience) error {
+	if !aud.Valid() {
+		return world.ErrInvalidCommand
+	}
+	raw, err := json.Marshal(aud)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `UPDATE memories SET audience_json = ? WHERE id = ?`, string(raw), memoryID)
+	return err
+}
+
+func parseMemoryAudienceJSON(raw string) *world.Audience {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var aud world.Audience
+	if json.Unmarshal([]byte(raw), &aud) != nil || !aud.Valid() {
+		return nil
+	}
+	return &aud
 }
 
 // AddMemory preserves the original card-scoped API while routing through the
@@ -1103,7 +1171,7 @@ func searchMemoryRows(ctx context.Context, db interface {
 	args = append(args, forgetArgs...)
 	if query == "" {
 		rows, err := db.QueryContext(ctx, `
-			SELECT m.id, m.card_id, m.category, COALESCE(h.content,m.content), m.source_session_id, m.source_turn_id, COALESCE(m.source_swipe_index,0), m.importance, m.confidence, m.created_at, m.updated_at, COALESCE(o.chapter_id,0), o.memory_id IS NULL AND m.source_turn_id>0
+			SELECT m.id, m.card_id, m.category, COALESCE(h.content,m.content), m.source_session_id, m.source_turn_id, COALESCE(m.source_swipe_index,0), m.importance, m.confidence, m.created_at, m.updated_at, COALESCE(o.chapter_id,0), o.memory_id IS NULL AND m.source_turn_id>0, COALESCE(m.audience_json,'')
 			FROM memories m LEFT JOIN memory_heads h ON h.session_id=? AND h.memory_id=m.id LEFT JOIN memory_origins o ON o.memory_id=m.id WHERE `+where+` ORDER BY m.id DESC LIMIT ?
 		`, append(args, limit)...)
 		if err != nil {
@@ -1113,9 +1181,11 @@ func searchMemoryRows(ctx context.Context, db interface {
 		out := make([]MemoryItem, 0, limit)
 		for rows.Next() {
 			var m MemoryItem
-			if err := rows.Scan(&m.ID, &m.CardID, &m.Category, &m.Content, &m.SourceSessionID, &m.SourceTurnID, &m.SourceSwipeIdx, &m.Importance, &m.Confidence, &m.CreatedAt, &m.UpdatedAt, &m.SourceChapterID, &m.NeedsReview); err != nil {
+			var audRaw string
+			if err := rows.Scan(&m.ID, &m.CardID, &m.Category, &m.Content, &m.SourceSessionID, &m.SourceTurnID, &m.SourceSwipeIdx, &m.Importance, &m.Confidence, &m.CreatedAt, &m.UpdatedAt, &m.SourceChapterID, &m.NeedsReview, &audRaw); err != nil {
 				return nil, err
 			}
+			m.Audience = parseMemoryAudienceJSON(audRaw)
 			out = append(out, m)
 		}
 		return out, rows.Err()
@@ -1123,7 +1193,7 @@ func searchMemoryRows(ctx context.Context, db interface {
 	// Relevance-scored retrieval in Go: exact phrase > term hits > CJK bigram overlap.
 	// This keeps Chinese multi-keyword recall working without requiring an FTS tokenizer.
 	rows, err := db.QueryContext(ctx, `
-		SELECT m.id, m.card_id, m.category, COALESCE(h.content,m.content), m.source_session_id, m.source_turn_id, COALESCE(m.source_swipe_index,0), m.importance, m.confidence, m.created_at, m.updated_at, COALESCE(o.chapter_id,0), o.memory_id IS NULL AND m.source_turn_id>0
+		SELECT m.id, m.card_id, m.category, COALESCE(h.content,m.content), m.source_session_id, m.source_turn_id, COALESCE(m.source_swipe_index,0), m.importance, m.confidence, m.created_at, m.updated_at, COALESCE(o.chapter_id,0), o.memory_id IS NULL AND m.source_turn_id>0, COALESCE(m.audience_json,'')
 		FROM memories m LEFT JOIN memory_heads h ON h.session_id=? AND h.memory_id=m.id LEFT JOIN memory_origins o ON o.memory_id=m.id WHERE `+where+` ORDER BY m.id DESC
 	`, args...)
 	if err != nil {
@@ -1133,9 +1203,11 @@ func searchMemoryRows(ctx context.Context, db interface {
 	var all []MemoryItem
 	for rows.Next() {
 		var m MemoryItem
-		if err := rows.Scan(&m.ID, &m.CardID, &m.Category, &m.Content, &m.SourceSessionID, &m.SourceTurnID, &m.SourceSwipeIdx, &m.Importance, &m.Confidence, &m.CreatedAt, &m.UpdatedAt, &m.SourceChapterID, &m.NeedsReview); err != nil {
+		var audRaw string
+		if err := rows.Scan(&m.ID, &m.CardID, &m.Category, &m.Content, &m.SourceSessionID, &m.SourceTurnID, &m.SourceSwipeIdx, &m.Importance, &m.Confidence, &m.CreatedAt, &m.UpdatedAt, &m.SourceChapterID, &m.NeedsReview, &audRaw); err != nil {
 			return nil, err
 		}
+		m.Audience = parseMemoryAudienceJSON(audRaw)
 		all = append(all, m)
 	}
 	if err := rows.Err(); err != nil {
@@ -1292,10 +1364,11 @@ type TurnState struct {
 	Traces          json.RawMessage   `json:"traces,omitempty"`
 	Swipes          []SwipeCandidate  `json:"swipes,omitempty"`
 	SwipeIndex      int               `json:"swipeIndex"`
-	PreVarsJSON     string            `json:"preVarsJson,omitempty"`
-	PreWIStateJSON  string            `json:"preWiStateJson,omitempty"`
-	PostVarsJSON    string            `json:"postVarsJson,omitempty"`
-	PostWIStateJSON string            `json:"postWiStateJson,omitempty"`
+	PreVarsJSON      string            `json:"preVarsJson,omitempty"`
+	PreWIStateJSON   string            `json:"preWiStateJson,omitempty"`
+	PostVarsJSON     string            `json:"postVarsJson,omitempty"`
+	PostWIStateJSON  string            `json:"postWiStateJson,omitempty"`
+	AppliedHookRules []string          `json:"appliedHookRules,omitempty"`
 }
 
 func (s *Store) GetTurn(ctx context.Context, turnID int64) (*Turn, error) {
@@ -1420,6 +1493,10 @@ func (s *Store) DeleteTurn(ctx context.Context, turnID int64, truncateAfter bool
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(vars_json, '{}'), COALESCE(wi_state_json, '{}'), COALESCE(state_revision,0) FROM sessions WHERE id = ?`, t.SessionID).Scan(&currentVars, &currentWI, &currentRevision); err != nil {
 		return err
 	}
+	spec, err := loadSessionWorldSpecTx(ctx, tx, t.SessionID)
+	if err != nil {
+		return err
+	}
 	nextVars, nextWI, varsSet, wiSet := rollbackSnapshotTarget(remaining, removed, currentVars, currentWI)
 	if varsSet && strings.TrimSpace(nextVars) == "" {
 		nextVars = "{}"
@@ -1427,6 +1504,7 @@ func (s *Store) DeleteTurn(ctx context.Context, turnID int64, truncateAfter bool
 	if wiSet && strings.TrimSpace(nextWI) == "" {
 		nextWI = "{}"
 	}
+	nextVars = stripRestoredOwnedVars(spec, nextVars)
 
 	var delRes sql.Result
 	if truncateAfter {
@@ -1486,6 +1564,11 @@ func (s *Store) CommitAssistantTurnState(ctx context.Context, sessionID, content
 	defer func() { _ = tx.Rollback() }()
 
 	now := time.Now().UnixMilli()
+	spec, err := loadSessionWorldSpecTx(ctx, tx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	varsJSON = stripRestoredOwnedVars(spec, varsJSON)
 	res, err := tx.ExecContext(ctx, `
 		INSERT INTO turns (session_id, role, content, state_json, created_at) VALUES (?, 'assistant', ?, ?, ?)
 	`, sessionID, content, stateJSON, now)
@@ -1534,6 +1617,12 @@ func (s *Store) AppendTurnSwipeWithState(ctx context.Context, sessionID, content
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	spec, err := loadSessionWorldSpecTx(ctx, tx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	preVars = stripRestoredOwnedVars(spec, preVars)
+	postVars = stripRestoredOwnedVars(spec, postVars)
 
 	var last Turn
 	err = tx.QueryRowContext(ctx, `
@@ -1557,7 +1646,7 @@ func (s *Store) AppendTurnSwipeWithState(ctx context.Context, sessionID, content
 		_ = json.Unmarshal([]byte(last.StateJSON), &st)
 	}
 	if len(st.Swipes) == 0 {
-		origPostVars := st.PostVarsJSON
+		origPostVars := stripRestoredOwnedVars(spec, st.PostVarsJSON)
 		origPostWI := st.PostWIStateJSON
 		origPreVars := st.PreVarsJSON
 		if origPreVars == "" {
@@ -1744,6 +1833,16 @@ func (s *Store) SwitchTurnSwipeWithSession(ctx context.Context, turnID int64, ta
 		sess, gErr := s.GetSession(ctx, t.SessionID)
 		return &t, sess, gErr
 	}
+	spec, err := loadSessionWorldSpecTx(ctx, tx, t.SessionID)
+	if err != nil {
+		return nil, nil, err
+	}
+	for i := range st.Swipes {
+		st.Swipes[i].PreVarsJSON = stripRestoredOwnedVars(spec, st.Swipes[i].PreVarsJSON)
+		st.Swipes[i].PostVarsJSON = stripRestoredOwnedVars(spec, st.Swipes[i].PostVarsJSON)
+	}
+	st.PreVarsJSON = stripRestoredOwnedVars(spec, st.PreVarsJSON)
+	st.PostVarsJSON = stripRestoredOwnedVars(spec, st.PostVarsJSON)
 	n := len(st.Swipes)
 	idx := ((targetIdx % n) + n) % n
 	// Re-selecting the already-active candidate is a pure no-op, including on
@@ -1841,6 +1940,10 @@ func (s *Store) ReplaceTurnSwipes(ctx context.Context, turnID int64, swipes []st
 	if err := guardWorldEventsAtOrAfterTx(ctx, tx, t.SessionID, t.ID); err != nil {
 		return nil, nil, err
 	}
+	spec, err := loadSessionWorldSpecTx(ctx, tx, t.SessionID)
+	if err != nil {
+		return nil, nil, err
+	}
 	now := time.Now().UnixMilli()
 	n := len(swipes)
 	idx := ((swipeIndex % n) + n) % n
@@ -1852,6 +1955,8 @@ func (s *Store) ReplaceTurnSwipes(ctx context.Context, turnID int64, swipes []st
 			cands[i] = SwipeCandidate{CreatedAt: now}
 		}
 		cands[i].Content = content
+		cands[i].PreVarsJSON = stripRestoredOwnedVars(spec, cands[i].PreVarsJSON)
+		cands[i].PostVarsJSON = stripRestoredOwnedVars(spec, cands[i].PostVarsJSON)
 	}
 	if err := guardHistoricalSwipeTx(ctx, tx, t.ID, t.SessionID, &st, cands); err != nil {
 		return nil, nil, err
@@ -1998,10 +2103,19 @@ func (s *Store) ForkSession(ctx context.Context, newID, srcSessionID string, upT
 	if len(src.WorldbookIDs) == 0 {
 		wbJSON = "[]"
 	}
+	srcSpec, err := loadSessionWorldSpecTx(ctx, tx, srcSessionID)
+	if err != nil {
+		return nil, err
+	}
+	forkVars = stripRestoredOwnedVars(srcSpec, forkVars)
+	srcSpecJSON, err := encodeWorldSpecSnapshot(srcSpec)
+	if err != nil {
+		return nil, err
+	}
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO sessions (id, card_id, title, vars_json, wi_state_json, scratch_prompt, lore_overrides_json, persona_id, worldbook_ids_json, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, newID, src.CardID, title, forkVars, forkWI, src.ScratchPrompt, loreOverrides, src.PersonaID, wbJSON, now, now)
+		INSERT INTO sessions (id, card_id, title, vars_json, wi_state_json, scratch_prompt, lore_overrides_json, persona_id, worldbook_ids_json, world_spec_json, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, newID, src.CardID, title, forkVars, forkWI, src.ScratchPrompt, loreOverrides, src.PersonaID, wbJSON, srcSpecJSON, now, now)
 	if err != nil {
 		return nil, err
 	}

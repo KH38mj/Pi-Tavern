@@ -9,12 +9,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	neturl "net/url"
 	"os"
 	"regexp"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
@@ -25,6 +27,7 @@ import (
 	"github.com/pi-tavern/pi-tavern/internal/pirpc"
 	"github.com/pi-tavern/pi-tavern/internal/store"
 	"github.com/pi-tavern/pi-tavern/internal/thinking"
+	"github.com/pi-tavern/pi-tavern/internal/world"
 	"github.com/pi-tavern/pi-tavern/internal/worldinfo"
 )
 
@@ -56,6 +59,9 @@ type Engine struct {
 	piClient   pirpc.Runtime
 	dataDir    string
 
+	allowLoopback atomic.Bool
+	lookupIP      func(ctx context.Context, network, host string) ([]netip.Addr, error)
+
 	uiMu      sync.Mutex
 	uiPending map[string]pendingExtensionUI
 }
@@ -66,7 +72,12 @@ type pendingExtensionUI struct {
 }
 
 func NewEngine(st *store.Store) *Engine {
+	e := &Engine{
+		store:     st,
+		uiPending: map[string]pendingExtensionUI{},
+	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.DialContext = e.safeDialContext
 	tr.Proxy = func(req *http.Request) (*neturl.URL, error) {
 		h := req.URL.Hostname()
 		if h == "127.0.0.1" || h == "localhost" || h == "::1" {
@@ -74,26 +85,48 @@ func NewEngine(st *store.Store) *Engine {
 		}
 		return http.ProxyFromEnvironment(req)
 	}
-	return &Engine{
-		store: st,
-		httpClient: &http.Client{
-			Timeout:   240 * time.Second,
-			Transport: tr,
+	e.httpClient = &http.Client{
+		Timeout:   240 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return ErrOutboundRedirectBlocked
 		},
-		uiPending: map[string]pendingExtensionUI{},
 	}
+	return e
+}
+
+// SetAllowLoopbackUpstream enables or disables outbound LLM requests to loopback
+// addresses (127.0.0.0/8, ::1) for local servers such as Ollama or LM Studio.
+// Private LAN, link-local, unspecified, and multicast addresses remain blocked.
+func (e *Engine) SetAllowLoopbackUpstream(allow bool) {
+	e.allowLoopback.Store(allow)
 }
 
 func (e *Engine) SetPiClient(c *pirpc.Client) {
 	e.piClient = c
 }
 
-// SetDataDir configures the managed app data directory used for per-card read-only
-// workspace overlays (<dataDir>/cards/<cardId>/workspace/) and W5 sidecar manifests.
+// SetDataDir configures the isolated Tavern data directory used to resolve
+// per-card read-only workspaces, declarative hooks.json, and W5 sidecar manifests
+// (<dataDir>/cards/<cardId>/workspace/).
 func (e *Engine) SetDataDir(dir string) {
 	e.dataDir = strings.TrimSpace(dir)
 }
 
+func (e *Engine) effectiveDataDir() string {
+	if strings.TrimSpace(e.dataDir) != "" {
+		return strings.TrimSpace(e.dataDir)
+	}
+	if cli := e.PiClient(); cli != nil {
+		if dir := strings.TrimSpace(cli.DataDir()); dir != "" {
+			return dir
+		}
+	}
+	if e.store != nil {
+		return strings.TrimSpace(e.store.DataDir())
+	}
+	return ""
+}
 // SetRuntime injects a Runtime adapter (used by tests and future SDK backend).
 func (e *Engine) SetRuntime(r pirpc.Runtime) {
 	e.piClient = r
@@ -314,6 +347,10 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	if err != nil {
 		return fmt.Errorf("加载会话失败: %w", err)
 	}
+	worldSpec, err := e.store.SessionWorldSpec(ctx, sessionID)
+	if err != nil {
+		return fmt.Errorf("加载会话世界声明失败: %w", err)
+	}
 	var strictView *strictTurnView
 	if view := turnViewFromContext(ctx); view.Strict {
 		strictView, err = prepareStrictTurnView(ctx, e.store, sessionID, view)
@@ -410,6 +447,9 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	if !usePi && strings.TrimSpace(cfg.BaseURL) == "" {
 		return errors.New("尚未配置模型接口地址，请点击左下角「设置」选择预设或填入接口")
 	}
+	if err := e.validateRuntimeOutboundURL(cfg.BaseURL, usePi); err != nil {
+		return err
+	}
 
 	turns, err := e.store.ListTurns(ctx, sessionID)
 	if err != nil {
@@ -490,10 +530,15 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		}
 	}
 
+	readVarsJSON := preVarsJSON
+	if strictView == nil && worldSpec != nil {
+		readVarsJSON = e.store.ProjectSessionVars(ctx, sessionID, preVarsJSON)
+	}
 	var varsMap map[string]any
-	if err := json.Unmarshal([]byte(preVarsJSON), &varsMap); err != nil || varsMap == nil {
+	if err := json.Unmarshal([]byte(readVarsJSON), &varsMap); err != nil || varsMap == nil {
 		varsMap = make(map[string]any)
 	}
+	projectedVarsBefore := world.CloneVarsMap(varsMap)
 	var wiTimed worldinfo.TimedState
 	_ = json.Unmarshal([]byte(preWIStateJSON), &wiTimed)
 
@@ -611,7 +656,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	var presetToolRuntimes []*presetToolRuntime
 	if strictView == nil && activePreset != nil && len(activePreset.Scripts.ToolBindings) > 0 {
 		var warnings []string
-		presetToolRuntimes, warnings = compilePresetToolRuntimes(activePreset.Scripts.ToolBindings)
+		presetToolRuntimes, warnings = compilePresetToolRuntimes(ctx, activePreset.Scripts.ToolBindings)
 		for _, warning := range warnings {
 			tr := TraceRecord{ToolName: "preset_tool_binding", Title: "预设工具绑定未装载 · 已跳过", Detail: warning}
 			traces = append(traces, tr)
@@ -621,7 +666,6 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	extraToolDefs := presetToolDefs(presetToolRuntimes)
 	extraToolRuntime := presetToolRuntimeMap(presetToolRuntimes)
 	if strictView == nil && wsState.Active {
-		extraToolDefs = append(extraToolDefs, workspaceOpenAIToolDefs()...)
 		useTools = true
 	}
 	if len(extraToolDefs) > 0 {
@@ -631,7 +675,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	if regenerate {
 		txKind = "regenerate"
 	}
-	turnTx, txErr := e.store.BeginTurnTransaction(ctx, sessionID, txKind, turnTxAllowedToolsWithWorkspace(presetToolRuntimes, strictView == nil && wsState.Active))
+	turnTx, txErr := e.store.BeginTurnTransaction(ctx, sessionID, txKind, turnTxAllowedTools(presetToolRuntimes))
 	if txErr != nil {
 		return fmt.Errorf("创建回合事务失败: %w", txErr)
 	}
@@ -645,6 +689,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		emit(StreamEvent{Type: "run_started", RunID: turnTx.RunID})
 	}
 	txCtx := store.WithTurnTransaction(ctx, turnTx)
+	txCtx = withTurnContextWindow(txCtx, cfg.ContextWindow)
 	if wsState.Active {
 		txCtx = withTurnWorkspaceState(txCtx, wsState)
 	}
@@ -653,7 +698,15 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	}
 	ledger := account(txCtx)
 	if usePi && e.piClient != nil {
-		approval, approvalErr := e.piClient.CaptureResourceApproval()
+		cardVersion := ""
+		if parsedCard != nil {
+			cardVersion = parsedCard.Summary.Version
+		}
+		approval, approvalErr := e.piClient.CaptureResourceApprovalForScope(pirpc.ResourceScope{
+			CardID:      sess.CardID,
+			CardVersion: cardVersion,
+			SessionID:   sess.ID,
+		})
 		if approvalErr != nil {
 			return fmt.Errorf("读取运行时资源批准状态失败: %w", approvalErr)
 		}
@@ -680,8 +733,81 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		traces = append(traces, tr)
 		emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
 	}
+
+	// Host-evaluated declarative hooks.json (card workspace + preset-embedded).
+	// Evaluated once in Go before the Direct vs. Pi RPC split; never mutates msgs[0].
+	var (
+		wsHooksCfg     *card.HooksConfig
+		presetHooksCfg *card.HooksConfig
+		hookEvalIn     hookEvalInput
+		hookRes        hookEvalResult
+	)
+	if strictView == nil && recovery == nil && !isScratch {
+		runtimeMode := "direct"
+		if usePi {
+			runtimeMode = "pi_rpc"
+		}
+		wsDir, loadedWS, wsErr := loadCardWorkspaceHooks(e.effectiveDataDir(), sess.CardID)
+		if wsErr != nil {
+			tr := TraceRecord{
+				ToolName: "declarative_hooks",
+				Title:    "声明式钩子校验失败 · 已拒绝加载工作区 hooks.json",
+				Detail:   wsErr.Error(),
+			}
+			traces = append(traces, tr)
+			emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+		} else {
+			wsHooksCfg = loadedWS
+		}
+		if activePreset != nil {
+			if activePreset.Scripts.DeclarativeHooks != nil {
+				presetHooksCfg = activePreset.Scripts.DeclarativeHooks
+			} else if len(activePreset.Compatibility.DeclarativeHooksWarnings) > 0 {
+				tr := TraceRecord{
+					ToolName: "declarative_hooks",
+					Title:    "声明式钩子校验失败 · 已拒绝加载预设 hooks.json",
+					Detail:   strings.Join(activePreset.Compatibility.DeclarativeHooksWarnings, "；"),
+				}
+				traces = append(traces, tr)
+				emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+			}
+		}
+		hookEvalIn = hookEvalInput{
+			SessionID:    sessionID,
+			CardID:       sess.CardID,
+			WorkspaceDir: wsDir,
+			RuntimeMode:  runtimeMode,
+			TurnDepth:    len(promptTurns),
+			LastUserMsg:  lastUserMsg,
+			Vars:         varsMap,
+			MacroEnv:     macroEnv,
+			PriorTurns:   promptTurns,
+			Ephemeral:    store.IsEphemeralSession(sessionID),
+			Scratch:      isScratch,
+			StrictView:   strictView != nil,
+			SingleBatch:  recovery != nil,
+		}
+		hookRes = evaluatePreSendHooks(hookEvalIn, wsHooksCfg, presetHooksCfg)
+		if len(hookRes.TailRequired) > 0 {
+			reqBlock := strings.Join(hookRes.TailRequired, "\n\n")
+			if strings.TrimSpace(dynamicContextBlock) != "" {
+				dynamicContextBlock += "\n\n" + reqBlock
+			} else {
+				dynamicContextBlock = reqBlock
+			}
+		}
+		applyHookSamplingOverrides(&cfg, hookRes)
+		if hookRes.hasActivity() {
+			tr := hookRes.buildTrace("pre_send")
+			traces = append(traces, tr)
+			emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+		}
+	}
 	tail := optionalTail{required: dynamicContextBlock, encoded: cfg.EnableZhuyinCodec}
-	if coldCutIdx > 0 {
+	// After a catch-up batch commits, retry with the chapter summaries, not
+	// raw excerpts from the history this send just paid to archive. Ordinary
+	// turns (including the first budget probe) still use normal flashbacks.
+	if coldCutIdx > 0 && (recovery == nil || !recovery.afterArchive) {
 		flashQuery := lastUserMsg
 		if lastCharMsg != "" {
 			runes := []rune(lastCharMsg)
@@ -749,8 +875,25 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			}
 		}
 	}
+	if len(hookRes.TailOptional) > 0 {
+		optBlock := strings.Join(hookRes.TailOptional, "\n\n")
+		if dynamicContextBlock != tail.required {
+			tail.noOptHooks = dynamicContextBlock
+		}
+		if strings.TrimSpace(dynamicContextBlock) != "" {
+			dynamicContextBlock += "\n\n" + optBlock
+		} else {
+			dynamicContextBlock = optBlock
+		}
+	}
 	if evalCtx.VarsChanged || macroEnv.VarsChanged {
-		if nb, err := json.Marshal(varsMap); err == nil {
+		if worldSpec != nil {
+			nextJSON := world.PersistableVarsAfterChange(worldSpec, currVarsJSON, projectedVarsBefore, varsMap)
+			if nextJSON != currVarsJSON {
+				currVarsJSON = nextJSON
+				varsDirty = true
+			}
+		} else if nb, err := json.Marshal(varsMap); err == nil {
 			currVarsJSON = string(nb)
 			varsDirty = true
 		}
@@ -858,7 +1001,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		tail.post = strings.TrimPrefix(dynamicContextBlock, strings.TrimSpace(tail.full))
 	}
 	if strictView == nil && activePreset != nil && strings.TrimSpace(activePreset.Scripts.FinalRequestProcessing) != "" {
-		reqProc, reqErr := newPresetRequestProcessor(activePreset.Scripts.FinalRequestProcessing)
+		reqProc, reqErr := newPresetRequestProcessor(txCtx, activePreset.Scripts.FinalRequestProcessing)
 		if reqErr != nil {
 			tr := TraceRecord{ToolName: "preset_request_script", Title: "请求改写脚本编译失败 · 已回退原请求", Detail: reqErr.Error()}
 			traces = append(traces, tr)
@@ -868,7 +1011,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			if useTools {
 				tools = append(openAIToolDefs(), extraToolDefs...)
 			}
-			nextMsgs, changed, pErr := reqProc.Process(msgs, model, cfg.UserName, parsedCard.Summary.Name, sessionID, tools)
+			nextMsgs, changed, pErr := reqProc.Process(txCtx, msgs, model, cfg.UserName, parsedCard.Summary.Name, sessionID, tools)
 			if pErr != nil {
 				tr := TraceRecord{ToolName: "preset_request_script", Title: "请求改写脚本执行失败 · 已回退原请求", Detail: pErr.Error()}
 				traces = append(traces, tr)
@@ -880,6 +1023,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 					}
 					dynamicContextBlock = ""
 					tail.full = ""
+					hookRes.dropOptionalAppliedRules()
 				}
 				msgs = nextMsgs
 				tr := TraceRecord{ToolName: "preset_request_script", Title: "请求改写脚本已执行 · 已更新本次请求"}
@@ -912,7 +1056,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	var callFormatter *presetToolCallFormatter
 	consumeCalls := false
 	if strictView == nil && activePreset != nil && strings.TrimSpace(activePreset.Scripts.OutputToolCallFormatter) != "" {
-		if cf, cfErr := newPresetToolCallFormatter(activePreset.Scripts.OutputToolCallFormatter); cfErr != nil {
+		if cf, cfErr := newPresetToolCallFormatter(txCtx, activePreset.Scripts.OutputToolCallFormatter); cfErr != nil {
 			tr := TraceRecord{ToolName: "preset_tool_formatter", Title: "工具调用格式化脚本编译失败 · 已回退原工具调用", Detail: cfErr.Error()}
 			traces = append(traces, tr)
 			emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
@@ -945,11 +1089,14 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			return false
 		}
 		local := errors.Is(failure, contextbudget.ErrLocal)
-		keptAll := local && tail.noFlash != ""
+		keptAll := local && (tail.noOptHooks != "" || tail.noFlash != "")
 		target, title := tail.next(local)
 		smaller, required, ok := tail.shrink(msgs, target)
 		if !ok {
 			return false
+		}
+		if target != tail.full {
+			hookRes.dropOptionalAppliedRules()
 		}
 		msgs, dynamicContextBlock = smaller, required
 		if ledger != nil {
@@ -1002,6 +1149,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 						ledger.recalls = nil
 					}
 					tail.full = ""
+					hookRes.dropOptionalAppliedRules()
 				}
 				msgs = nextMsgs
 				if cfg.Sampling == nil {
@@ -1031,7 +1179,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			}
 			var outProc *presetOutputProcessor
 			if strictView == nil && strings.TrimSpace(outputScript) != "" {
-				if proc, pErr := newPresetOutputProcessor(outputScript); pErr != nil {
+				if proc, pErr := newPresetOutputProcessor(txCtx, outputScript); pErr != nil {
 					tr := TraceRecord{ToolName: "preset_output_script", Title: "预输出脚本编译失败 · 已回退原文", Detail: pErr.Error()}
 					traces = append(traces, tr)
 					emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
@@ -1050,7 +1198,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 					chunk = decoder.Push(rawDelta)
 				}
 				if outProc != nil && chunk != "" {
-					chunk = outProc.Feed(chunk, false)
+					chunk = outProc.Feed(txCtx, chunk, false)
 				}
 				if chunk != "" {
 					stepBuilder.WriteString(chunk)
@@ -1109,7 +1257,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 				}
 			}
 			if outProc != nil {
-				if tail := outProc.Feed("", true); tail != "" {
+				if tail := outProc.Feed(txCtx, "", true); tail != "" {
 					stepBuilder.WriteString(tail)
 					finalBuilder.WriteString(tail)
 					emit(StreamEvent{Type: "delta", Delta: tail})
@@ -1137,7 +1285,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			}
 
 			if len(calls) > 0 && callFormatter != nil {
-				formatted, fErr := callFormatter.Format(calls, stepBuilder.String())
+				formatted, fErr := callFormatter.Format(txCtx, calls, stepBuilder.String())
 				if fErr != nil {
 					tr := TraceRecord{ToolName: "preset_tool_formatter", Title: "工具调用格式化失败 · 已回退原工具调用", Detail: fErr.Error()}
 					traces = append(traces, tr)
@@ -1207,9 +1355,14 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	if finalText == "" {
 		return errors.New("上游返回了空响应（未生成正文）")
 	}
+	afterTraces, afterAppliedRules := evaluateAfterResponseHooks(hookEvalIn, wsHooksCfg, presetHooksCfg, finalText)
+	for _, tr := range afterTraces {
+		traces = append(traces, tr)
+		emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+	}
 
 	// Auto-settle legacy MVU <UpdateVariable> blocks if emitted by card instructions
-	if strings.Contains(strings.ToLower(finalText), "<updatevariable") {
+	if strictView == nil && strings.Contains(strings.ToLower(finalText), "<updatevariable") {
 		var currMap map[string]any
 		_ = json.Unmarshal([]byte(currVarsJSON), &currMap)
 		cleanedText, nextMap, changed := lorevm.ApplyUpdateVariables(finalText, currMap)
@@ -1218,6 +1371,18 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		}
 		if changed {
 			if nextBytes, err := json.Marshal(nextMap); err == nil {
+				if worldSpec != nil {
+					if ownErr := world.CheckVarsMutation(worldSpec, currVarsJSON, string(nextBytes)); ownErr != nil {
+						tr := TraceRecord{
+							ToolName: "mvu_settle",
+							Title:    "MVU 脚本变量结算被拒绝（世界状态归属保护）",
+							Detail:   ownErr.Error(),
+						}
+						traces = append(traces, tr)
+						emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+						goto skipMVUSettle
+					}
+				}
 				currVarsJSON = string(nextBytes)
 				varsDirty = true
 				pretty, _ := json.MarshalIndent(nextMap, "", "  ")
@@ -1231,6 +1396,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			}
 		}
 	}
+skipMVUSettle:
 
 	var tracesRaw json.RawMessage
 	if len(traces) > 0 {
@@ -1246,12 +1412,18 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	}
 	stateJSON := ""
 	if !regenerate {
+		var appliedHookRules []string
+		if !isScratch && !store.IsEphemeralSession(sessionID) {
+			appliedHookRules = append(appliedHookRules, hookRes.AppliedRules...)
+			appliedHookRules = append(appliedHookRules, afterAppliedRules...)
+		}
 		stateBytes, _ := json.Marshal(store.TurnState{
-			Traces:          tracesRaw,
-			PreVarsJSON:     preVarsJSON,
-			PreWIStateJSON:  preWIStateJSON,
-			PostVarsJSON:    currVarsJSON,
-			PostWIStateJSON: nextWIStateJSON,
+			Traces:           tracesRaw,
+			PreVarsJSON:      preVarsJSON,
+			PreWIStateJSON:   preWIStateJSON,
+			PostVarsJSON:     currVarsJSON,
+			PostWIStateJSON:  nextWIStateJSON,
+			AppliedHookRules: appliedHookRules,
 		})
 		stateJSON = string(stateBytes)
 	}
@@ -1323,8 +1495,8 @@ func inferVariableChangeSource(traces []TraceRecord) string {
 
 // FetchModels queries /models (OpenAI) or /v1beta/models (Gemini) so users never have to hand-type model IDs.
 func (e *Engine) FetchModels(ctx context.Context, cfg store.AppSettings) ([]string, error) {
-	if strings.TrimSpace(cfg.BaseURL) == "" {
-		return nil, errors.New("接口地址为空")
+	if _, err := e.validateOutboundURL(cfg.BaseURL); err != nil {
+		return nil, err
 	}
 	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
 	if strings.EqualFold(cfg.ProviderType, "gemini") {
@@ -1333,12 +1505,9 @@ func (e *Engine) FetchModels(ctx context.Context, cfg store.AppSettings) ([]stri
 			url += "/v1beta"
 		}
 		url += "/models"
-		if cfg.APIKey != "" {
-			url += "?key=" + cfg.APIKey
-		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
-			return nil, err
+			return nil, sanitizeOutboundError(err, cfg.APIKey)
 		}
 		if cfg.APIKey != "" {
 			req.Header.Set("x-goog-api-key", cfg.APIKey)
@@ -1346,12 +1515,12 @@ func (e *Engine) FetchModels(ctx context.Context, cfg store.AppSettings) ([]stri
 		}
 		resp, err := e.httpClient.Do(req)
 		if err != nil {
-			return nil, err
+			return nil, sanitizeOutboundError(err, cfg.APIKey)
 		}
 		defer resp.Body.Close()
-		if resp.StatusCode >= 400 {
-			b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-			return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		if resp.StatusCode >= 300 {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			return nil, fmt.Errorf("上游返回 HTTP %d (%s)", resp.StatusCode, http.StatusText(resp.StatusCode))
 		}
 		var body struct {
 			Models []struct {
@@ -1359,7 +1528,7 @@ func (e *Engine) FetchModels(ctx context.Context, cfg store.AppSettings) ([]stri
 			} `json:"models"`
 		}
 		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-			return nil, err
+			return nil, errors.New("上游返回了无效的模型列表响应")
 		}
 		out := make([]string, 0, len(body.Models))
 		for _, m := range body.Models {
@@ -1375,19 +1544,19 @@ func (e *Engine) FetchModels(ctx context.Context, cfg store.AppSettings) ([]stri
 	url := base + "/models"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, err
+		return nil, sanitizeOutboundError(err, cfg.APIKey)
 	}
 	if cfg.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
 	}
 	resp, err := e.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, sanitizeOutboundError(err, cfg.APIKey)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	if resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("上游返回 HTTP %d (%s)", resp.StatusCode, http.StatusText(resp.StatusCode))
 	}
 	var body struct {
 		Data []struct {
@@ -1395,7 +1564,7 @@ func (e *Engine) FetchModels(ctx context.Context, cfg store.AppSettings) ([]stri
 		} `json:"data"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		return nil, err
+		return nil, errors.New("上游返回了无效的模型列表响应")
 	}
 	out := make([]string, 0, len(body.Data))
 	for _, m := range body.Data {
@@ -1784,6 +1953,9 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 	if !usePi && strings.TrimSpace(cfg.BaseURL) == "" {
 		return "", errors.New("尚未配置模型接口地址")
 	}
+	if err := e.validateRuntimeOutboundURL(cfg.BaseURL, usePi); err != nil {
+		return "", err
+	}
 	if req.Temperature != nil && *req.Temperature >= 0 {
 		cfg.Temperature = *req.Temperature
 	}
@@ -1908,7 +2080,7 @@ func (e *Engine) executeToolInner(ctx context.Context, sessionID, cardID string,
 	name := tc.Function.Name
 	if len(extraTools) > 0 && extraTools[0] != nil {
 		if rt, ok := extraTools[0][name]; ok {
-			out, err := rt.invoke(tc.Function.Arguments)
+			out, err := rt.invoke(ctx, tc.Function.Arguments)
 			if err != nil {
 				return "预设工具执行失败: " + err.Error(), TraceRecord{ToolName: name, Title: "调用预设工具失败 · " + name, Detail: err.Error()}, ""
 			}
@@ -1925,6 +2097,9 @@ func (e *Engine) executeToolInner(ctx context.Context, sessionID, cardID string,
 		_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
 		res, tr := executeRecallHistoryTool(allTurns, coldCutIdx, args.StartFloor, args.EndFloor, args.Query)
 		return res, tr, ""
+
+	case toolWorkspaceList, toolWorkspaceRead, toolWorkspaceSearch:
+		return e.executeWorkspaceTool(ctx, cardID, pc, tc)
 
 	case "card_lore":
 		var args struct {
@@ -1986,8 +2161,12 @@ func (e *Engine) executeToolInner(ctx context.Context, sessionID, cardID string,
 				Detail:   "未检索到匹配词条",
 			}, ""
 		}
+		loreVarsJSON := currVarsJSON
+		if spec, specErr := e.store.SessionWorldSpec(ctx, sessionID); specErr == nil && spec != nil {
+			loreVarsJSON = e.store.ProjectSessionVars(ctx, sessionID, currVarsJSON)
+		}
 		var varsMap map[string]any
-		_ = json.Unmarshal([]byte(currVarsJSON), &varsMap)
+		_ = json.Unmarshal([]byte(loreVarsJSON), &varsMap)
 		evalCtx := &lorevm.EvalContext{
 			Vars:            varsMap,
 			Entries:         pc.LoreEntries,
@@ -2041,6 +2220,25 @@ func (e *Engine) executeToolInner(ctx context.Context, sessionID, cardID string,
 				Title:    fmt.Sprintf("拒绝写入世界独占字段 · %s", ownedPath),
 				Detail:   ownErr.Error(),
 			}, ""
+		}
+		spec, specErr := e.store.SessionWorldSpec(ctx, sessionID)
+		if specErr != nil {
+			out := "工具调用被拒绝: 会话世界声明读取失败"
+			return out, TraceRecord{
+				ToolName: "update_vars",
+				Title:    "更新状态变量被拒绝（会话世界声明缺损）",
+				Detail:   specErr.Error(),
+			}, ""
+		}
+		if spec != nil {
+			if err := world.CheckPatchOwnership(spec, args.Patch); err != nil {
+				out := "工具调用被拒绝: " + err.Error()
+				return out, TraceRecord{
+					ToolName: "update_vars",
+					Title:    "更新状态变量被拒绝（世界状态归属保护）",
+					Detail:   err.Error(),
+				}, ""
+			}
 		}
 		var base map[string]any
 		if err := json.Unmarshal([]byte(currVarsJSON), &base); err != nil || base == nil {
@@ -2181,8 +2379,6 @@ func (e *Engine) executeToolInner(ctx context.Context, sessionID, cardID string,
 			Title:    fmt.Sprintf("检索长期记忆 · 命中 %d 条", len(items)),
 			Detail:   out,
 		}, ""
-	case "workspace_list", "workspace_read", "workspace_search":
-		return e.executeWorkspaceTool(ctx, cardID, tc)
 	}
 
 	return "未知工具: " + name, TraceRecord{ToolName: name, Title: "调用工具 · " + name, Detail: tc.Function.Arguments}, ""
@@ -2284,6 +2480,9 @@ func (e *Engine) streamOpenAIOnce(
 	onDelta func(string),
 	extraTools []map[string]any,
 ) (resultCalls []toolCall, usedInput, usedRead int, sendErr error) {
+	if _, err := e.validateOutboundURL(cfg.BaseURL); err != nil {
+		return nil, 0, 0, err
+	}
 	url := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/") + "/chat/completions"
 	payload := map[string]any{
 		"model":          model,
@@ -2324,7 +2523,7 @@ func (e *Engine) streamOpenAIOnce(
 	defer ledger.direct(ctx, "chat", &sendErr, &usedInput, &usedRead)()
 	resp, err := e.httpClient.Do(req)
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, sanitizeOutboundError(err, cfg.APIKey)
 	}
 	defer resp.Body.Close()
 
@@ -2543,6 +2742,9 @@ func (e *Engine) streamGeminiOnce(
 	onDelta func(string),
 	extraTools []map[string]any,
 ) (resultCalls []toolCall, usedInput, usedRead int, sendErr error) {
+	if _, err := e.validateOutboundURL(cfg.BaseURL); err != nil {
+		return nil, 0, 0, err
+	}
 	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
 	if !strings.Contains(base, "/v1beta") {
 		base += "/v1beta"
@@ -2671,7 +2873,7 @@ func (e *Engine) streamGeminiOnce(
 	defer ledger.direct(ctx, "gemini", &sendErr, &usedInput, &usedRead)()
 	resp, err := e.httpClient.Do(req)
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, sanitizeOutboundError(err, cfg.APIKey)
 	}
 	defer resp.Body.Close()
 
@@ -2804,6 +3006,9 @@ func (e *Engine) streamOpenAIResponsesOnce(
 	onDelta func(string),
 	extraTools []map[string]any,
 ) (resultCalls []toolCall, usedInput, usedRead int, sendErr error) {
+	if _, err := e.validateOutboundURL(cfg.BaseURL); err != nil {
+		return nil, 0, 0, err
+	}
 	url := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/") + "/responses"
 	var instructions string
 	input := make([]map[string]any, 0, len(msgs))
@@ -2897,7 +3102,7 @@ func (e *Engine) streamOpenAIResponsesOnce(
 	defer ledger.direct(ctx, "responses", &sendErr, &usedInput, &usedRead)()
 	resp, err := e.httpClient.Do(req)
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, sanitizeOutboundError(err, cfg.APIKey)
 	}
 	defer resp.Body.Close()
 

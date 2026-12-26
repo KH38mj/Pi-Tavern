@@ -78,7 +78,7 @@ func TestPiParallelUpdateVarsCommitsIndependentFields(t *testing.T) {
 		}
 		return pirpc.TurnResult{FinalText: "并行字段已提交", ActiveModel: "mock-pi"}, nil
 	}
-	eng := NewEngine(st)
+	eng := newLoopbackTestEngine(st)
 	eng.SetRuntime(fake)
 	if err := eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {}); err != nil {
 		t.Fatalf("RunTurn: %v", err)

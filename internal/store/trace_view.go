@@ -22,6 +22,7 @@ var traceLabels = map[string]string{
 	"mvu_settle": "MVU 脚本变量自动结算", "context_prefix": "宿主前缀变化", "context_reduce": "缩减可选上下文",
 	"preset_tool_binding": "预设工具绑定未装载 · 已跳过", "preset_chat_squash": "预设历史压缩", "preset_message_injections": "预设消息注入",
 	"preset_request_script": "预设请求改写", "preset_tool_formatter": "预设工具调用格式化", "preset_tavern_helper": "TavernHelper 请求事件钩子", "preset_output_script": "预输出脚本",
+	"declarative_hooks": "声明式钩子",
 	"pi_skill_read": "Pi 技能读取", "pi_preset_tool": "Pi 预设工具", "pi_mcp": "Pi MCP 工具", "pi_external": "Pi 扩展工具", "other": "其他工具",
 }
 
@@ -30,7 +31,8 @@ var safeTraceTitles = map[string]*regexp.Regexp{
 	"preset_tavern_helper":  regexp.MustCompile(`^TavernHelper 请求事件钩子已执行 · [0-9]{1,6} 个脚本，[0-9]{1,6} 个跳过$`),
 	"preset_chat_squash":    regexp.MustCompile(`^ChatSquash (对话压缩已执行 · 合并 [0-9]{1,6} 条历史|执行失败 · 已保留原历史|已跳过 · 历史含图片以保留多模态附件)$`),
 	"preset_request_script": regexp.MustCompile(`^请求改写脚本(已执行 · 已更新本次请求|(编译|执行)失败 · 已回退原请求)$`),
-	"context_reduce":        regexp.MustCompile(`^(本地预算不足，(保留前 [0-9]{1,6} 条召回|先移除可选闪回，保留自动召回|移除剩余可选内容)|上游超窗，按授权移除可选闪回和自动召回后重试一次)$`),
+	"context_reduce":        regexp.MustCompile(`^(本地预算不足，(保留前 [0-9]{1,6} 条召回|先移除可选声明式钩子上下文|先移除可选闪回，保留自动召回|移除剩余可选内容)|上游超窗，按授权移除可选闪回和自动召回后重试一次)$`),
+	"declarative_hooks":     regexp.MustCompile(`^(声明式钩子（(pre_send|after_response)） · (文件 [0-9]{1,4} 个|规则 [0-9]{1,4} 条|[0-9]{1,7} 字节|跳过 [0-9]{1,4}|拒绝 [0-9]{1,4}|命中 [0-9]{1,4} 条规则)(，(文件 [0-9]{1,4} 个|规则 [0-9]{1,4} 条|[0-9]{1,7} 字节|跳过 [0-9]{1,4}|拒绝 [0-9]{1,4})){0,5}|声明式钩子校验失败 · 已拒绝加载(工作区|预设) hooks\.json)$`),
 }
 var safePrefixDetail = regexp.MustCompile(`^(模型或路径|工具声明|系统段（含宏、设定与章节）|既有历史或附件)(、(模型或路径|工具声明|系统段（含宏、设定与章节）|既有历史或附件)){0,3}。保留本轮实际值；不代表上游缓存命中情况。$`)
 

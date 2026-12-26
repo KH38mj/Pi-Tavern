@@ -138,7 +138,7 @@ func TestRollupSessionChapterFillsEarliestGapWithoutOverlappingNextChapter(t *te
 	env.appendChapter(1, 1, 4, true, "前四楼摘要")
 	env.appendChapter(2, 9, 12, true, "后段已有章节摘要")
 
-	ch, err := NewEngine(env.st).RollupSessionChapter(ctx, env.sessID, true)
+	ch, err := newLoopbackTestEngine(env.st).RollupSessionChapter(ctx, env.sessID, true)
 	if err != nil || ch == nil {
 		t.Fatalf("RollupSessionChapter: ch=%+v err=%v", ch, err)
 	}
@@ -174,7 +174,7 @@ func TestRollupSessionChapterGapFillSkipsDisabledChapter(t *testing.T) {
 	env.appendChapter(2, 5, 8, false, "停用章摘要")
 	env.appendChapter(3, 13, 18, true, "后段摘要")
 
-	out, err := NewEngine(env.st).RollupSessionChapter(ctx, env.sessID, true)
+	out, err := newLoopbackTestEngine(env.st).RollupSessionChapter(ctx, env.sessID, true)
 	if err != nil || out == nil {
 		t.Fatalf("RollupSessionChapter: ch=%+v err=%v", out, err)
 	}
@@ -206,7 +206,7 @@ func TestRollupSessionChapterAutoRequiresHotPlusChunkBeforeFillingGap(t *testing
 		env := newRollupGapEnv(t, 12, 6, 4)
 		env.appendChapter(1, 1, 4, true, "前四楼摘要")
 		env.appendChapter(2, 9, 12, true, "后段摘要")
-		ch, err := NewEngine(env.st).RollupSessionChapter(ctx, env.sessID, false)
+		ch, err := newLoopbackTestEngine(env.st).RollupSessionChapter(ctx, env.sessID, false)
 		if err != nil || ch != nil {
 			t.Fatalf("expected no auto rollup below hot+chunk threshold, got ch=%+v err=%v", ch, err)
 		}
@@ -219,7 +219,7 @@ func TestRollupSessionChapterAutoRequiresHotPlusChunkBeforeFillingGap(t *testing
 		env := newRollupGapEnv(t, 18, 6, 4)
 		env.appendChapter(1, 1, 4, true, "前四楼摘要")
 		env.appendChapter(2, 9, 12, true, "中段摘要")
-		ch, err := NewEngine(env.st).RollupSessionChapter(ctx, env.sessID, false)
+		ch, err := newLoopbackTestEngine(env.st).RollupSessionChapter(ctx, env.sessID, false)
 		if err != nil || ch == nil {
 			t.Fatalf("expected auto gap rollup at threshold, ch=%+v err=%v", ch, err)
 		}
@@ -252,7 +252,7 @@ func TestRollupSessionChapterGapFillRejectsLateChapterChange(t *testing.T) {
 		}
 		e.appendChapter(3, 9, 10, true, "迟到插入章节")
 	}
-	ch, err := NewEngine(env.st).RollupSessionChapter(ctx, env.sessID, true)
+	ch, err := newLoopbackTestEngine(env.st).RollupSessionChapter(ctx, env.sessID, true)
 	if !errors.Is(err, store.ErrChapterRollupConflict) || ch != nil {
 		t.Fatalf("expected ErrChapterRollupConflict and nil chapter, got ch=%+v err=%v", ch, err)
 	}
@@ -270,7 +270,7 @@ func TestRollupSessionChapterRejectsOverlappingOrMisalignedChapters(t *testing.T
 		env := newRollupGapEnv(t, 12, 6, 4)
 		env.appendChapter(1, 1, 6, true, "覆盖一到六楼")
 		env.appendChapter(2, 5, 10, true, "与第一章重叠")
-		ch, err := NewEngine(env.st).RollupSessionChapter(ctx, env.sessID, true)
+		ch, err := newLoopbackTestEngine(env.st).RollupSessionChapter(ctx, env.sessID, true)
 		if err == nil || ch != nil {
 			t.Fatalf("expected overlap rejection, got ch=%+v err=%v", ch, err)
 		}
@@ -287,7 +287,7 @@ func TestRollupSessionChapterRejectsOverlappingOrMisalignedChapters(t *testing.T
 		if _, err := env.st.AppendSessionChapter(ctx, bad); err != nil {
 			t.Fatalf("AppendSessionChapter: %v", err)
 		}
-		ch, err := NewEngine(env.st).RollupSessionChapter(ctx, env.sessID, true)
+		ch, err := newLoopbackTestEngine(env.st).RollupSessionChapter(ctx, env.sessID, true)
 		if err == nil || ch != nil {
 			t.Fatalf("expected misalignment rejection, got ch=%+v err=%v", ch, err)
 		}
@@ -305,7 +305,7 @@ func TestRollupSessionChapterRejectsOverlappingOrMisalignedChapters(t *testing.T
 		if _, err := env.st.AppendSessionChapter(ctx, ghost); err != nil {
 			t.Fatalf("AppendSessionChapter: %v", err)
 		}
-		ch, err := NewEngine(env.st).RollupSessionChapter(ctx, env.sessID, true)
+		ch, err := newLoopbackTestEngine(env.st).RollupSessionChapter(ctx, env.sessID, true)
 		if err == nil || ch != nil {
 			t.Fatalf("expected out-of-range rejection, got ch=%+v err=%v", ch, err)
 		}
@@ -322,7 +322,7 @@ func TestRollupSessionChapterManualSmallGap(t *testing.T) {
 		env := newRollupGapEnv(t, 25, 6, 4)
 		env.appendChapter(1, 1, 10, true, "一到十楼")
 		env.appendChapter(2, 12, 23, true, "十二到二十三楼")
-		ch, err := NewEngine(env.st).RollupSessionChapter(ctx, env.sessID, true)
+		ch, err := newLoopbackTestEngine(env.st).RollupSessionChapter(ctx, env.sessID, true)
 		if err != nil || ch == nil {
 			t.Fatalf("manual rollup should fill small gap, ch=%+v err=%v", ch, err)
 		}
@@ -344,7 +344,7 @@ func TestRollupSessionChapterManualSmallGap(t *testing.T) {
 		env := newRollupGapEnv(t, 25, 6, 4)
 		env.appendChapter(1, 1, 10, true, "一到十楼")
 		env.appendChapter(2, 11, 23, true, "十一到二十三楼")
-		ch, err := NewEngine(env.st).RollupSessionChapter(ctx, env.sessID, true)
+		ch, err := newLoopbackTestEngine(env.st).RollupSessionChapter(ctx, env.sessID, true)
 		if err == nil || ch != nil {
 			t.Fatalf("manual rollup must refuse when only two unarchived hot floors remain, got ch=%+v err=%v", ch, err)
 		}

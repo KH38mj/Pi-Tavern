@@ -7,51 +7,12 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
 	"github.com/pi-tavern/pi-tavern/internal/store"
 	"github.com/pi-tavern/pi-tavern/internal/world"
 )
-
-// uploadRejection reports a structured reason why an uploaded file was not imported.
-type uploadRejection struct {
-	Filename string `json:"filename"`
-	Code     string `json:"code"`
-	Reason   string `json:"reason"`
-}
-
-// scanCardReport summarizes parse-time compatibility diagnostics returned by POST /api/cards/scan.
-type scanCardReport struct {
-	ID            string                        `json:"id"`
-	Name          string                        `json:"name"`
-	Compatibility *card.CardCompatibilityReport `json:"compatibility,omitempty"`
-}
-
-func parseSingleSummaryWithReason(filePath string) (card.CardSummary, string, string, bool) {
-	info, err := os.Stat(filePath)
-	if err != nil || info.IsDir() {
-		return card.CardSummary{}, "unreadable", "无法读取已上传的文件", false
-	}
-	parsed, err := card.ParseFile(filePath)
-	if err != nil {
-		return card.CardSummary{}, "parse_error", err.Error(), false
-	}
-	if parsed.Summary.Kind != card.KindCharacterCard {
-		return card.CardSummary{}, "not_character_card", "文件解析为 " + string(parsed.Summary.Kind) + " 而非角色卡", false
-	}
-	abs, err := filepath.Abs(filePath)
-	if err != nil {
-		abs = filePath
-	}
-	sum := parsed.Summary
-	sum.ID = cardStableID(abs)
-	sum.FilePath = abs
-	sum.FileSize = info.Size()
-	sum.ModTimeUnixNano = info.ModTime().UnixNano()
-	return sum, "", "", true
-}
 
 func verifyWorldOwnedValue(ctx context.Context, st *store.Store, dataDir, sessionID string, rawVal json.RawMessage) (string, error) {
 	if strings.TrimSpace(dataDir) == "" || strings.TrimSpace(sessionID) == "" || len(rawVal) == 0 {
