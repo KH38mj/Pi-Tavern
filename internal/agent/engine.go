@@ -54,6 +54,7 @@ type Engine struct {
 	store      *store.Store
 	httpClient *http.Client
 	piClient   pirpc.Runtime
+	dataDir    string
 
 	uiMu      sync.Mutex
 	uiPending map[string]pendingExtensionUI
@@ -85,6 +86,22 @@ func NewEngine(st *store.Store) *Engine {
 
 func (e *Engine) SetPiClient(c *pirpc.Client) {
 	e.piClient = c
+}
+
+// SetDataDir configures the isolated Tavern data directory used to resolve
+// per-card read-only workspaces (data/cards/<cardId>/workspace/).
+func (e *Engine) SetDataDir(dir string) {
+	e.dataDir = strings.TrimSpace(dir)
+}
+
+func (e *Engine) effectiveDataDir() string {
+	if strings.TrimSpace(e.dataDir) != "" {
+		return strings.TrimSpace(e.dataDir)
+	}
+	if cli := e.PiClient(); cli != nil {
+		return strings.TrimSpace(cli.DataDir())
+	}
+	return ""
 }
 
 // SetRuntime injects a Runtime adapter (used by tests and future SDK backend).
@@ -629,12 +646,21 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		emit(StreamEvent{Type: "run_started", RunID: turnTx.RunID})
 	}
 	txCtx := store.WithTurnTransaction(ctx, turnTx)
+	txCtx = withTurnContextWindow(txCtx, cfg.ContextWindow)
 	if !isScratch {
 		txCtx = withAccounting(txCtx, e.store, sessionID, turnTx.RunID, "main")
 	}
 	ledger := account(txCtx)
 	if usePi && e.piClient != nil {
-		approval, approvalErr := e.piClient.CaptureResourceApproval()
+		cardVersion := ""
+		if parsedCard != nil {
+			cardVersion = parsedCard.Summary.Version
+		}
+		approval, approvalErr := e.piClient.CaptureResourceApprovalForScope(pirpc.ResourceScope{
+			CardID:      sess.CardID,
+			CardVersion: cardVersion,
+			SessionID:   sess.ID,
+		})
 		if approvalErr != nil {
 			return fmt.Errorf("读取运行时资源批准状态失败: %w", approvalErr)
 		}
@@ -1891,6 +1917,9 @@ func (e *Engine) executeToolInner(ctx context.Context, sessionID, cardID string,
 		_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
 		res, tr := executeRecallHistoryTool(allTurns, coldCutIdx, args.StartFloor, args.EndFloor, args.Query)
 		return res, tr, ""
+
+	case toolWorkspaceList, toolWorkspaceRead, toolWorkspaceSearch:
+		return e.executeWorkspaceTool(ctx, cardID, pc, tc)
 
 	case "card_lore":
 		var args struct {

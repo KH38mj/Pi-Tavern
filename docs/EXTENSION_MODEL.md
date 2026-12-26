@@ -25,6 +25,8 @@
 - `card_lore`：只查当前卡与允许的覆盖；`recall_history`：只能查本局可见历史，遵守楼层上限。
 - `update_vars`：直连 `patch` 与 RPC `updates` 在桥中映射，保留增量更新与 `null` 删除语义，验证版本与类型，兼容无 schema 老卡。工具、MVU、脚本的写入有来源且不重复应用。
 - `memory_store`：`search/save/forget`，核对来源、重要度、置信度、去重与无痕限制。基线 `ToolHandlers.OnMemoryStore` 不含重要度与置信度，不能凭同名声明算等价。
+- `workspace_list` / `workspace_read` / `workspace_search`：由 Go 宿主统一实现的只读工作空间检索工具，双路径（直连与 Pi RPC）共享同一策略与路径隔离（`internal/workspace`），覆盖逐卡目录（`scope=workspace`）、`.charx` 附带文本资料（`scope=card`，不落盘解压）及已批准 Skill 目录引用文件（`scope=skill`）；强制扩展名白名单、不可削弱的拒绝模式（`**/.env`、`**/.git/**`、`private/**`）、行数/字节上限与 `context_budget` 约束，并在严格视角或单批模式下默认关闭。
+- `skill_read`：系统提示仅暴露 Skill 名称、用途与不敏感标识（`skill:<name>`），不泄露宿主绝对路径；调用统一经由 Go 桥接端点 `/tool/skill_read` 校验按卡/版本/过期时间绑定的授权快照与符号链接隔离，不再在 Node 扩展中直接 `fs.readFileSync`。
 - `preset_tool`：获准的预设函数能真正执行且结果回到模型；未启用、未知名、错误参数、超时均不得产生副作用。
 
 ## 最小玩法样本（验收用，不是要求内置经营游戏）

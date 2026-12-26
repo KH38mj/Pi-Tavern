@@ -8,11 +8,14 @@ import (
 )
 
 const (
-	ToolCardLore      = "card_lore"
-	ToolUpdateVars    = "update_vars"
-	ToolMemoryStore   = "memory_store"
-	ToolRecallHistory = "recall_history"
-	ToolPresetTool    = "preset_tool"
+	ToolCardLore        = "card_lore"
+	ToolUpdateVars      = "update_vars"
+	ToolMemoryStore     = "memory_store"
+	ToolRecallHistory   = "recall_history"
+	ToolWorkspaceList   = "workspace_list"
+	ToolWorkspaceRead   = "workspace_read"
+	ToolWorkspaceSearch = "workspace_search"
+	ToolPresetTool      = "preset_tool"
 )
 
 type Spec struct {
@@ -25,8 +28,8 @@ type Spec struct {
 func CanonicalSpecs() []Spec {
 	return []Spec{
 		{
-			Name:  ToolCardLore,
-			Label: "Card Lore",
+			Name:        ToolCardLore,
+			Label:       "Card Lore",
 			Description: "按关键词检索当前角色卡的世界书（设定、地点、人物、技能、势力、规则）。",
 			Parameters: map[string]any{
 				"type": "object",
@@ -37,8 +40,8 @@ func CanonicalSpecs() []Spec {
 			},
 		},
 		{
-			Name:  ToolUpdateVars,
-			Label: "Update Variables",
+			Name:        ToolUpdateVars,
+			Label:       "Update Variables",
 			Description: "结构化增量更新当前会话的状态栏变量（如好感度、金钱、生命值、位置、物品清单），无需在正文手写变量代码。",
 			Parameters: map[string]any{
 				"type": "object",
@@ -49,8 +52,8 @@ func CanonicalSpecs() []Spec {
 			},
 		},
 		{
-			Name:  ToolMemoryStore,
-			Label: "Memory Store",
+			Name:        ToolMemoryStore,
+			Label:       "Memory Store",
 			Description: "检索、保存或遗忘跨回合的重要剧情记忆与事实约定；相同事实不会重复堆积。",
 			Parameters: map[string]any{
 				"type": "object",
@@ -67,8 +70,8 @@ func CanonicalSpecs() []Spec {
 			},
 		},
 		{
-			Name:  ToolRecallHistory,
-			Label: "Recall History",
+			Name:        ToolRecallHistory,
+			Label:       "Recall History",
 			Description: "当早先对话已折叠进章节归档时，按楼层区间或关键词翻阅原始逐字对话记录（如核对百楼前的约定台词或细节）。",
 			Parameters: map[string]any{
 				"type": "object",
@@ -80,13 +83,62 @@ func CanonicalSpecs() []Spec {
 			},
 		},
 		{
-			Name:  ToolPresetTool,
-			Label: "Preset Tool",
+			Name:        ToolWorkspaceList,
+			Label:       "Workspace List",
+			Description: "只读列出当前角色卡工作区（scope=workspace）、.charx 附带文本资料（scope=card）或已批准技能资料（scope=skill）中的允许文件与目录。",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"scope":     map[string]any{"type": "string", "enum": []string{"workspace", "card", "skill"}, "description": "逻辑作用域：workspace（默认，当前卡只读工作区）、card（.charx 附带文本资源）或 skill（已批准技能目录）"},
+					"subdir":    map[string]any{"type": "string", "description": "可选：相对子目录或路径前缀"},
+					"prefix":    map[string]any{"type": "string", "description": "可选：路径前缀过滤（subdir 别名）"},
+					"max_depth": map[string]any{"type": "integer", "description": "可选：最大遍历深度（1-3，默认 3）"},
+					"skill":     map[string]any{"type": "string", "description": "可选：scope=skill 时指定技能名称或标识"},
+				},
+			},
+		},
+		{
+			Name:        ToolWorkspaceRead,
+			Label:       "Workspace Read",
+			Description: "只读分页读取当前角色卡工作区、.charx 附带文本资料或已批准技能引用文件的 UTF-8 文本内容（受行数与字节上限约束）。",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"scope":      map[string]any{"type": "string", "enum": []string{"workspace", "card", "skill"}, "description": "逻辑作用域：workspace（默认）、card 或 skill"},
+					"path":       map[string]any{"type": "string", "description": "作用域内的相对文件路径（禁止绝对路径或 ..）"},
+					"start_line": map[string]any{"type": "integer", "description": "可选：起始行号（从 1 开始）"},
+					"max_lines":  map[string]any{"type": "integer", "description": "可选：最多返回行数（上限 400）"},
+					"offset":     map[string]any{"type": "integer", "description": "可选：起始行偏移（start_line 别名）"},
+					"limit":      map[string]any{"type": "integer", "description": "可选：最大行数限制（max_lines 别名）"},
+					"skill":      map[string]any{"type": "string", "description": "可选：scope=skill 时指定技能名称或标识"},
+				},
+				"required": []string{"path"},
+			},
+		},
+		{
+			Name:        ToolWorkspaceSearch,
+			Label:       "Workspace Search",
+			Description: "在当前角色卡只读工作区、.charx 附带文本资料或已批准技能资料中按关键词检索匹配的相对路径、行号与片段。",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query":       map[string]any{"type": "string", "description": "检索关键词（不区分大小写）"},
+					"scope":       map[string]any{"type": "string", "enum": []string{"workspace", "card", "skill"}, "description": "逻辑作用域：workspace（默认）、card 或 skill"},
+					"dir":         map[string]any{"type": "string", "description": "可选：限定搜索的相对子目录"},
+					"max_matches": map[string]any{"type": "integer", "description": "可选：最多返回匹配条数（上限 50）"},
+					"skill":       map[string]any{"type": "string", "description": "可选：scope=skill 时指定技能名称或标识"},
+				},
+				"required": []string{"query"},
+			},
+		},
+		{
+			Name:        ToolPresetTool,
+			Label:       "Preset Tool",
 			Description: "Invoke a preset-defined custom tool by name. Only use names listed under <available_preset_tools> in the system prompt, and pass their arguments object as the arguments field.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"name": map[string]any{"type": "string", "description": "Preset tool name from <available_preset_tools>"},
+					"name":      map[string]any{"type": "string", "description": "Preset tool name from <available_preset_tools>"},
 					"arguments": map[string]any{"type": "object", "description": "Arguments object matching the preset tool parameters"},
 				},
 				"required": []string{"name"},
@@ -95,7 +147,7 @@ func CanonicalSpecs() []Spec {
 	}
 }
 
-// HostSpecs returns only the four canonical Tavern host tools (no Pi proxy).
+// HostSpecs returns the canonical Tavern host tools (excluding the Pi preset proxy).
 func HostSpecs() []Spec {
 	specs := CanonicalSpecs()
 	out := make([]Spec, 0, len(specs))
@@ -110,7 +162,8 @@ func HostSpecs() []Spec {
 
 func IsHostToolName(name string) bool {
 	switch name {
-	case ToolCardLore, ToolUpdateVars, ToolMemoryStore, ToolRecallHistory:
+	case ToolCardLore, ToolUpdateVars, ToolMemoryStore, ToolRecallHistory,
+		ToolWorkspaceList, ToolWorkspaceRead, ToolWorkspaceSearch:
 		return true
 	default:
 		return false

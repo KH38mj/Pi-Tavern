@@ -21,6 +21,7 @@ type Runtime interface {
 	SelectModel(ctx context.Context, spec string) (string, error)
 	RunTurn(ctx context.Context, req TurnRequest) (TurnResult, error)
 	CaptureResourceApproval() (*ResourceApproval, error)
+	CaptureResourceApprovalForScope(scope ResourceScope) (*ResourceApproval, error)
 	Abort(ctx context.Context) error
 	Close()
 }

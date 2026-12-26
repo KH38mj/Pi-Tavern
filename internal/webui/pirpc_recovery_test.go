@@ -34,6 +34,9 @@ func (f *truncatedRecoveryFakeRuntime) SelectModel(context.Context, string) (str
 func (f *truncatedRecoveryFakeRuntime) CaptureResourceApproval() (*pirpc.ResourceApproval, error) {
 	return nil, nil
 }
+func (f *truncatedRecoveryFakeRuntime) CaptureResourceApprovalForScope(_ pirpc.ResourceScope) (*pirpc.ResourceApproval, error) {
+	return nil, nil
+}
 func (f *truncatedRecoveryFakeRuntime) Close()                      {}
 func (f *truncatedRecoveryFakeRuntime) Abort(context.Context) error { return nil }
 func (f *truncatedRecoveryFakeRuntime) RunTurn(ctx context.Context, req pirpc.TurnRequest) (pirpc.TurnResult, error) {

@@ -1,7 +1,6 @@
 package card
 
 import (
-	"archive/zip"
 	"bytes"
 	"compress/zlib"
 	"encoding/base64"
@@ -170,6 +169,7 @@ type ParsedCard struct {
 	TavernScripts    []TavernScript     `json:"tavernScripts,omitempty"`
 	TavernScriptVars map[string]any     `json:"tavernScriptVars,omitempty"`
 	ExtraWorlds      []string           `json:"extraWorlds,omitempty"`
+	CharxEntries     []CharxEntry       `json:"charxEntries,omitempty"`
 	RawJSON          json.RawMessage    `json:"rawJson,omitempty"`
 }
 
@@ -181,6 +181,7 @@ func ParseFile(path string) (*ParsedCard, error) {
 	}
 	ext := strings.ToLower(filepath.Ext(path))
 	var rawJSON []byte
+	var charxEntries []CharxEntry
 
 	switch ext {
 	case ".png":
@@ -202,7 +203,7 @@ func ParseFile(path string) (*ParsedCard, error) {
 			return nil, err
 		}
 	case ".charx":
-		rawJSON, err = extractCharxJSON(path)
+		rawJSON, charxEntries, err = extractCharxJSONAndEntries(path)
 		if err != nil {
 			return nil, err
 		}
@@ -210,7 +211,14 @@ func ParseFile(path string) (*ParsedCard, error) {
 		return nil, fmt.Errorf("unsupported file extension: %s", ext)
 	}
 
-	return ParseCardBytes(rawJSON, path, info.Size(), info.ModTime().UnixNano())
+	pc, err := ParseCardBytes(rawJSON, path, info.Size(), info.ModTime().UnixNano())
+	if err != nil {
+		return nil, err
+	}
+	if len(charxEntries) > 0 {
+		pc.CharxEntries = charxEntries
+	}
+	return pc, nil
 }
 
 // ExtractPNGCardJSON reads only PNG metadata chunks (skipping IDAT pixel decompression!)
@@ -377,28 +385,6 @@ func decodePNGTextChunk(chunkType string, data []byte) (string, []byte, error) {
 		return key, rem, nil
 	}
 	return "", nil, errors.New("unsupported png text chunk")
-}
-
-func extractCharxJSON(path string) ([]byte, error) {
-	zr, err := zip.OpenReader(path)
-	if err != nil {
-		return nil, err
-	}
-	defer zr.Close()
-	for _, f := range zr.File {
-		if f.Name == "card.json" {
-			if f.UncompressedSize64 > uint64(maxCardDataBytes) {
-				return nil, errCardDataTooLarge
-			}
-			rc, err := f.Open()
-			if err != nil {
-				return nil, err
-			}
-			defer rc.Close()
-			return readLimited(rc, maxCardDataBytes)
-		}
-	}
-	return nil, errors.New("card.json not found in .charx archive")
 }
 
 // ParseCardBytes normalizes V1 legacy, CCv2, CCv3, standalone worldbooks, and presets.
@@ -1254,5 +1240,3 @@ func ParseWorldbookBytes(rawJSON []byte, fallbackName string) (string, []LoreEnt
 	}
 	return wbName, entries, nil
 }
-
-

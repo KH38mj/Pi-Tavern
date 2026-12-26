@@ -283,6 +283,9 @@ func NewHandler(st *store.Store) http.Handler {
 // NewHandlerWithOptions wires embedded static UI + JSON API endpoints + native OS dialogs & drag-drop import.
 func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 	eng := agent.NewEngine(st)
+	if opts.DataDir != "" {
+		eng.SetDataDir(opts.DataDir)
+	}
 	if opts.PiRuntime != nil {
 		eng.SetRuntime(opts.PiRuntime)
 	}
