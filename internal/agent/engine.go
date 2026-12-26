@@ -62,8 +62,9 @@ type Engine struct {
 	allowLoopback atomic.Bool
 	lookupIP      func(ctx context.Context, network, host string) ([]netip.Addr, error)
 
-	uiMu      sync.Mutex
-	uiPending map[string]pendingExtensionUI
+	uiMu       sync.Mutex
+	uiPending  map[string]pendingExtensionUI
+	idleRollup *idleRollupScheduler
 }
 
 type pendingExtensionUI struct {
@@ -73,8 +74,9 @@ type pendingExtensionUI struct {
 
 func NewEngine(st *store.Store) *Engine {
 	e := &Engine{
-		store:     st,
-		uiPending: map[string]pendingExtensionUI{},
+		store:      st,
+		uiPending:  map[string]pendingExtensionUI{},
+		idleRollup: newIdleRollupScheduler(),
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.DialContext = e.safeDialContext
@@ -443,6 +445,10 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		}
 	}
 	usePi := e.UsePiRPC(cfg)
+	if usePi {
+		endPiTurn := e.beginInteractiveTurn(sessionID, true)
+		defer endPiTurn()
+	}
 	model := resolveRequestedModel(cfg, modelOverride, usePi)
 	scopeBudget(&cfg, model, usePi)
 	if !usePi && strings.TrimSpace(cfg.BaseURL) == "" {
@@ -456,9 +462,6 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	if err != nil {
 		return err
 	}
-	// Prefix-cache guard: defer chapter rollup until the conversation has been
-	// idle longer than the cache TTL. The pending newest user turn is excluded
-	// from the rollup source so it can still be answered in this turn.
 	if recovery != nil {
 		if err := recovery.pin(turns); err != nil {
 			return err
@@ -470,13 +473,15 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			return store.ErrCatchupDenied
 		}
 	}
-	if recovery == nil && !regenerate && strictView == nil && cfg.MagicContextEnabled && cfg.CacheTTLSeconds > 0 {
+	// When background idle rollup is OFF (default), preserve main's deferred
+	// synchronous rollup on the next interactive turn after CacheTTLSeconds.
+	if recovery == nil && !regenerate && strictView == nil && cfg.MagicContextEnabled && !cfg.IdleRollupEnabled && cfg.CacheTTLSeconds > 0 {
 		if lastAssistant := lastAssistantTurnTime(turns); lastAssistant > 0 && time.Now().UnixMilli()-lastAssistant >= int64(cfg.CacheTTLSeconds)*1000 {
 			limitTurns := len(turns)
 			if limitTurns > 0 && turns[limitTurns-1].Role == "user" {
 				limitTurns--
 			}
-			if rolled, rErr := e.rollupSessionChapterLimited(ctx, sessionID, false, limitTurns); rErr == nil && rolled != nil {
+			if rolled, rErr := e.rollupSessionChapterLimited(ctx, sessionID, false, limitTurns, false); rErr == nil && rolled != nil {
 				emit(StreamEvent{Type: "chapter_rollup", Chapter: rolled})
 				if refreshed, lErr := e.store.ListTurns(ctx, sessionID); lErr == nil {
 					turns = refreshed
@@ -1443,6 +1448,9 @@ skipMVUSettle:
 		return err
 	}
 	txActive = false
+	if !regenerate && strictView == nil && cfg.MagicContextEnabled && cfg.IdleRollupEnabled && cfg.CacheTTLSeconds > 0 {
+		e.scheduleIdleRollup(sessionID, time.Duration(cfg.CacheTTLSeconds)*time.Second)
+	}
 	if commitVars != "" {
 		emit(StreamEvent{Type: "vars_updated", VarsJSON: currVarsJSON})
 	}
@@ -1934,7 +1942,7 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 	if req.Temperature != nil && *req.Temperature >= 0 {
 		cfg.Temperature = *req.Temperature
 	}
-	if req.SessionID != "" && !store.IsEphemeralSession(req.SessionID) {
+	if account(ctx) == nil && req.SessionID != "" && !store.IsEphemeralSession(req.SessionID) {
 		if sess, se := e.store.GetSession(ctx, req.SessionID); se == nil && sess.CardID != store.ScratchCardID {
 			purpose := "raw"
 			if ctx.Value(rollupKey{}) != nil {
@@ -1946,6 +1954,12 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 	}
 	model := resolveRequestedModel(cfg, req.Model, usePi)
 	scopeBudget(&cfg, model, usePi)
+	charge, hasCharge := ctx.Value(archiveChargeKey{}).(store.CatchupCharge)
+	if hasCharge {
+		outCap := charge.Output
+		cfg.Sampling = &card.PresetSampling{MaxTokens: &outCap}
+		cfg.EnableZhuyinCodec = false
+	}
 
 	var msgs []chatMsg
 	if strings.TrimSpace(req.SystemPrompt) != "" {
@@ -2016,7 +2030,7 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 		if userText == "" {
 			userText = "请按指令直接输出结果。"
 		}
-		res, pErr := e.piClient.RunTurn(ctx, pirpc.TurnRequest{
+		piReq := pirpc.TurnRequest{
 			OnEstimate: account(ctx).setEstimate, Callbacks: pirpc.StreamCallbacks{OnMeter: account(ctx).piEvent},
 			ContextWindow:   cfg.ContextWindow,
 			Model:           model,
@@ -2024,7 +2038,14 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 			UserMessage:     userText,
 			SystemPrompt:    sysText,
 			HistoryMessages: hist,
-		})
+		}
+		if hasCharge {
+			outCap := charge.Output
+			piReq.SingleBatchInput = charge.Input
+			piReq.ProviderParams = &pirpc.ProviderParams{MaxTokens: &outCap}
+			piReq.Callbacks.ReserveBatch = func() error { return e.reserveArchive(ctx) }
+		}
+		res, pErr := e.piClient.RunTurn(ctx, piReq)
 		account(ctx).piFinish(ctx, pErr)
 		if pErr != nil {
 			return "", pErr

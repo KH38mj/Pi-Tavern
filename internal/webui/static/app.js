@@ -2266,9 +2266,10 @@ import {
         return;
       }
       const contextRetry = !!$('memContextRetryInput')?.checked;
+      const idleRollupEnabled = !!$('memIdleRollupInput')?.checked;
       await persistMagicSettings(
-        { hotWindowTurns, rollupChunkTurns, summaryModel, contextWindow: contextWindow.value, contextRetry },
-        `已保存策略：热窗口参考 ${hotWindowTurns} 楼，每满 ${rollupChunkTurns} 楼冰封；窗口 ${contextWindow.value === 0 ? '未知' : contextWindow.value + ' tokens'}，超窗重试${contextRetry ? '已授权一次' : '关闭'}`
+        { idleRollupEnabled, hotWindowTurns, rollupChunkTurns, summaryModel, contextWindow: contextWindow.value, contextRetry },
+        `已保存策略：热窗口参考 ${hotWindowTurns} 楼，每满 ${rollupChunkTurns} 楼冰封；空闲后台归档${idleRollupEnabled ? '已开启' : '关闭'}；窗口 ${contextWindow.value === 0 ? '未知' : contextWindow.value + ' tokens'}，超窗重试${contextRetry ? '已授权一次' : '关闭'}`
       );
     }
 
@@ -2866,6 +2867,7 @@ import {
       if ($('memChunkTurnsInput') && document.activeElement !== $('memChunkTurnsInput')) $('memChunkTurnsInput').value = chunkWin;
       if ($('memContextWindowInput') && document.activeElement !== $('memContextWindowInput')) $('memContextWindowInput').value = contextWindow;
       if ($('memContextRetryInput')) $('memContextRetryInput').checked = settings?.contextRetry === true;
+      if ($('memIdleRollupInput')) $('memIdleRollupInput').checked = settings?.idleRollupEnabled === true;
       if ($('memSummaryModelInput') && document.activeElement !== $('memSummaryModelInput')) $('memSummaryModelInput').value = settings?.summaryModel || '';
 
       const countBadge = $('tabMemoryCount');
@@ -3707,6 +3709,7 @@ import {
         enableZhuyinCodec: $('cfgZhuyinCodec').checked,
         cardScriptPolicy: $('cfgCardScriptPolicy')?.value === 'trusted' ? 'trusted' : 'sandboxed',
         magicContextEnabled: settings?.magicContextEnabled ?? true,
+        idleRollupEnabled: settings?.idleRollupEnabled === true,
         hotWindowTurns: settings?.hotWindowTurns || 30,
         rollupChunkTurns: settings?.rollupChunkTurns || 20,
         summaryModel: settings?.summaryModel || '',

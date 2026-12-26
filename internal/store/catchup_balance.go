@@ -63,6 +63,33 @@ func (s *Store) CatchupBalance(ctx context.Context, g CatchupGrant) (remainingCa
 	return row.Calls - row.CallsUsed, row.TotalInput - row.InputUsed, nil
 }
 
+// ActiveCatchupGrant returns the latest non-revoked CatchupGrant for sessionID
+// matching scope (including grants whose quota is exhausted or expired, so
+// callers enforce quota via CatchupBalance and never bypass it). Returns
+// (zero, false, nil) when the session is ephemeral or has no non-revoked grant
+// for the given scope.
+func (s *Store) ActiveCatchupGrant(ctx context.Context, sessionID, scope string) (CatchupGrant, bool, error) {
+	if IsEphemeralSession(sessionID) || sessionID == "" || scope == "" {
+		return CatchupGrant{}, false, nil
+	}
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, session_id, scope, epoch, expires_at, calls, total_input, batch_input, batch_output
+		FROM catchup_grants
+		WHERE session_id = ? AND scope = ? AND revoked = 0
+		ORDER BY created_at DESC, rowid DESC
+		LIMIT 1
+	`, sessionID, scope)
+	var g CatchupGrant
+	err := row.Scan(&g.ID, &g.SessionID, &g.Scope, &g.Epoch, &g.ExpiresAt, &g.Calls, &g.TotalInput, &g.BatchInput, &g.BatchOutput)
+	if errors.Is(err, sql.ErrNoRows) {
+		return CatchupGrant{}, false, nil
+	}
+	if err != nil {
+		return CatchupGrant{}, false, err
+	}
+	return g, true, nil
+}
+
 // checkCatchupCommitTx is the commit-time recheck for a reserved catchup batch
 // inside the caller's transaction. It requires the grant to still be active
 // and bound to the charge's session, scope and epoch, the reserved charge row
