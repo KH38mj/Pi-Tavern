@@ -59,6 +59,10 @@ func (s *sseStream) done() {
 	s.writeFrame("data: [DONE]\n\n")
 }
 
+func turnReuseVersion(t store.Turn) string {
+	return agent.TurnReuseVersion(t)
+}
+
 func (s *sseStream) writeFrame(frame string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1112,15 +1116,17 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 	// Real-time SSE Agent Streaming + Tool Execution Loop (card_lore / update_vars / memory_store + Multimodal Images)
 	mux.HandleFunc("POST /api/chat/stream", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			SessionID     string   `json:"sessionId"`
-			Content       string   `json:"content"`
-			Model         string   `json:"model"`
-			Regenerate    bool     `json:"regenerate"`
-			CatchupScope  string   `json:"catchupScope"`
-			StrictView    bool     `json:"strictView"`
-			Present       []string `json:"present"`
-			ThinkingLevel *string  `json:"thinkingLevel"`
-			Images        []struct {
+			SessionID        string   `json:"sessionId"`
+			Content          string   `json:"content"`
+			Model            string   `json:"model"`
+			Regenerate       bool     `json:"regenerate"`
+			ReuseTurnID      int64    `json:"reuseTurnId"`
+			ReuseTurnVersion string   `json:"reuseTurnVersion"`
+			CatchupScope     string   `json:"catchupScope"`
+			StrictView       bool     `json:"strictView"`
+			Present          []string `json:"present"`
+			ThinkingLevel    *string  `json:"thinkingLevel"`
+			Images           []struct {
 				DataURL  string `json:"dataUrl"`
 				Data     string `json:"data"`
 				MimeType string `json:"mimeType"`
@@ -1145,7 +1151,8 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		}
 		if req.CatchupScope != "" {
 			a, ok := catchups.lookup(req.SessionID, req.CatchupScope)
-			if !ok || req.Regenerate || !opts.Operator.Allows(r) || strings.TrimSpace(req.Content) == "" && len(req.Images) == 0 {
+			hasUserPayload := strings.TrimSpace(req.Content) != "" || len(req.Images) > 0
+			if !ok || req.Regenerate || !opts.Operator.Allows(r) || (!hasUserPayload && req.ReuseTurnID <= 0) {
 				writeJSON(w, 403, map[string]string{"error": "denied"})
 				return
 			}
@@ -1153,6 +1160,18 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		}
 		if req.ThinkingLevel != nil && !thinking.Valid(*req.ThinkingLevel) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "未知的思考强度"})
+			return
+		}
+		if req.ReuseTurnID < 0 || (req.ReuseTurnID == 0 && strings.TrimSpace(req.ReuseTurnVersion) != "") {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid reuseTurnId"})
+			return
+		}
+		if req.ReuseTurnID > 0 && strings.TrimSpace(req.ReuseTurnVersion) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "reuseTurnVersion is required when reuseTurnId is set"})
+			return
+		}
+		if req.ReuseTurnID > 0 && (req.Regenerate || strings.TrimSpace(req.Content) != "" || len(req.Images) > 0) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "reuseTurnId cannot be combined with regenerate, content, or images"})
 			return
 		}
 		var parsedImgs []store.MediaAttachment
@@ -1181,7 +1200,26 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		}
 
 		var userTurn *store.Turn
-		if !req.Regenerate && (strings.TrimSpace(req.Content) != "" || len(parsedImgs) > 0) {
+		if req.ReuseTurnID > 0 {
+			reuseTarget := agent.TurnReuseTarget{
+				SessionID: req.SessionID,
+				TurnID:    req.ReuseTurnID,
+				Version:   strings.TrimSpace(req.ReuseTurnVersion),
+			}
+			turns, err := st.ListTurns(r.Context(), req.SessionID)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			if err := agent.ValidateTurnReuseSnapshot(req.SessionID, turns, reuseTarget); err != nil {
+				writeJSON(w, http.StatusConflict, map[string]any{
+					"error": err.Error(),
+					"code":  "retry_turn_stale",
+				})
+				return
+			}
+			turnCtx = agent.WithTurnReuse(turnCtx, reuseTarget)
+		} else if !req.Regenerate && (strings.TrimSpace(req.Content) != "" || len(parsedImgs) > 0) {
 			stateStr := ""
 			if len(parsedImgs) > 0 {
 				if sb, sErr := json.Marshal(store.TurnState{Images: parsedImgs}); sErr == nil {
@@ -1215,7 +1253,11 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			stream.send(ev)
 		})
 		if err != nil {
-			stream.send(agent.StreamEvent{Type: "error", Error: err.Error()})
+			ev := agent.StreamEvent{Type: "error", Error: err.Error()}
+			if errors.Is(err, agent.ErrReuseTurnStale) {
+				ev.Code = "retry_turn_stale"
+			}
+			stream.send(ev)
 		}
 		stream.done()
 	})

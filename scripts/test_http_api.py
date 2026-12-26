@@ -207,6 +207,26 @@ class HttpApiCheckerTests(unittest.TestCase):
         self.assertIn("catchupScope", self.doc)
         self.assertIn("旧 API 不变", self.doc)
 
+    def test_chat_stream_reuse_turn_contract(self):
+        route = next(r for r in self.spec["routes"]
+                     if r["method"] == "POST" and r["path"] == "/api/chat/stream")
+        params = {(p["in"], p["name"]): p for p in route["params"]}
+        reuse_id = params.get(("body", "reuseTurnId"))
+        self.assertIsNotNone(reuse_id, "chat/stream 缺少可选 reuseTurnId 参数")
+        self.assertFalse(reuse_id["required"])
+        self.assertEqual(reuse_id["type"], "integer")
+        reuse_ver = params.get(("body", "reuseTurnVersion"))
+        self.assertIsNotNone(reuse_ver, "chat/stream 缺少可选 reuseTurnVersion 参数")
+        self.assertFalse(reuse_ver["required"])
+        self.assertEqual(reuse_ver["type"], "string")
+        errors = {(e["status"], e["error"]) for e in route["errors"]}
+        self.assertIn((400, "reuseTurnVersion is required when reuseTurnId is set"), errors)
+        self.assertIn((409, "retry_turn_stale"), errors)
+        self.assertIn("reuseTurnId", self.doc)
+        self.assertIn("reuseTurnVersion", self.doc)
+        self.assertIn("reuseTurnVersion is required when reuseTurnId is set", self.doc)
+        self.assertIn("retry_turn_stale", self.doc)
+
     def test_cards_detail_script_source_version_is_not_authorization(self):
         route = next(r for r in self.spec["routes"]
                      if r["method"] == "GET" and r["path"] == "/api/cards/detail")

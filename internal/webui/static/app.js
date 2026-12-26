@@ -7,7 +7,12 @@ import { setupMessageAccess } from './message-access.js';
 import { setupReading } from './reading.js';
 import { setupPalettes } from './palettes.js';
 import { setupUIHost } from './ui-host.js';
-import { createModalDialog } from './modal-dialog.js';
+import { createModalDialog, createPromptDialog } from './modal-dialog.js';
+import {
+  cloneImmutableImages, buildRetrySnapshot, resolveRetryExecution,
+  computeTurnVersion, captureTailState, reconcileUnknownRetrySnapshot,
+  createSidecarEditorStore
+} from './retry-sidecar-state.js';
 import { initTablist } from './aria-tabs.js';
 import { createWorkspaceUI } from './ui-actions.js';
 import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
@@ -90,6 +95,82 @@ import {
     let settingsDraftModelsSource = '', settingsFetchSeq = 0, chatSelectSnapshot = null;
     let personas = [], editingPersonaId = '', editingPersonaAvatar = '', effectivePersona = null;
     let worldbooks = [], externalEntries = [], pendingImages = [];
+    const MAX_DECLARATIVE_MANIFEST_BYTES = 65536;
+    const sidecarCache = new Map();
+    const workspaceCache = new Map();
+    const detectedOwnedPathsBySession = new Map();
+    let ephemeralStreamError = null;
+    let compatExportState = null;
+    const sidecarEditorStore = createSidecarEditorStore();
+    const promptDialog = createPromptDialog($('appPromptDialog'));
+
+    class ApiError extends Error {
+      constructor(message, { status = 0, route = '', code = '', conflicts = [], fieldErrors = [], data = null } = {}) {
+        super(message || '请求失败');
+        this.name = 'ApiError';
+        this.status = status;
+        this.route = route;
+        this.code = code;
+        this.conflicts = Array.isArray(conflicts) ? conflicts : [];
+        this.fieldErrors = Array.isArray(fieldErrors) ? fieldErrors : [];
+        this.data = data;
+      }
+    }
+
+    async function parseApiError(res, route = '') {
+      const status = Number(res?.status) || 0;
+      let data = null;
+      let rawText = '';
+      try {
+        rawText = await res.text();
+        if (rawText) {
+          try { data = JSON.parse(rawText); } catch { data = null; }
+        }
+      } catch {
+        rawText = '';
+      }
+      if (status === 409 && (route === 'turns/swipe' || route === 'turns/swipes')) {
+        return new ApiError('该楼之后还有剧情，请先从该楼分支后再切换或替换候选', { status, route, code: 'swipe_conflict', data });
+      }
+      const serverErr = typeof data?.error === 'string' ? data.error.trim() : '';
+      const code = typeof data?.code === 'string' && data.code.trim()
+        ? data.code.trim()
+        : (serverErr === 'workspace_export_conflict' ? 'workspace_export_conflict' : '');
+      const conflicts = Array.isArray(data?.conflicts) ? data.conflicts.map(String) : [];
+      const fieldErrors = Array.isArray(data?.fieldErrors)
+        ? data.fieldErrors.filter(e => e && typeof e === 'object').map(e => ({
+          field: String(e.field || ''),
+          code: String(e.code || ''),
+          message: String(e.message || '')
+        }))
+        : [];
+      let message = serverErr;
+      if (serverErr === 'workspace_export_conflict') {
+        message = conflicts.length
+          ? `工作区导出冲突（${conflicts.length} 个文件已被手动修改，未覆盖任何文件）`
+          : '工作区导出冲突，未覆盖任何文件';
+      } else if (!message) {
+        const plain = rawText.trim().slice(0, 180);
+        message = plain && !plain.startsWith('<') ? plain : `请求失败 (HTTP ${status || '网络错误'})`;
+      }
+      return new ApiError(message, { status, route, code, conflicts, fieldErrors, data });
+    }
+
+    function formatErrorToast(err) {
+      if (!err) return '操作失败';
+      const base = String(err.message || err).trim() || '操作失败';
+      if (err instanceof ApiError) {
+        if (err.conflicts.length) {
+          return `${base}：${err.conflicts.slice(0, 3).join('、')}${err.conflicts.length > 3 ? ` 等 ${err.conflicts.length} 项` : ''}`;
+        }
+        if (err.fieldErrors.length) {
+          const first = err.fieldErrors[0];
+          const detailStr = [first.field, first.message || first.code].filter(Boolean).join(': ');
+          return detailStr ? `${base}（${detailStr}${err.fieldErrors.length > 1 ? ` 等 ${err.fieldErrors.length} 项` : ''}）` : base;
+        }
+      }
+      return base;
+    }
 
     function activeUserName() {
       return effectivePersona?.name || settings?.userName || 'Player';
@@ -98,20 +179,98 @@ import {
       return effectivePersona?.avatar || '';
     }
 
-    function showToast(msg) {
+    function showToast(msg, opts = {}) {
       const bar = $('toastBar');
       if (!bar || !msg) return;
+      const tone = opts.tone || 'info';
       bar.textContent = msg;
+      bar.classList.toggle('is-error', tone === 'error');
+      bar.classList.toggle('is-warn', tone === 'warn');
+      bar.setAttribute('role', tone === 'error' ? 'alert' : 'status');
       bar.hidden = false;
       clearTimeout(toastTimer);
-      toastTimer = setTimeout(() => { bar.hidden = true; }, 3200);
+      const duration = opts.duration || (tone === 'error' ? 5200 : 3200);
+      toastTimer = setTimeout(() => { bar.hidden = true; }, duration);
+    }
+
+    function clearInlineAlert(el) {
+      if (!el) return;
+      el.replaceChildren();
+      el.hidden = true;
+    }
+
+    function renderInlineAlert(el, err, opts = {}) {
+      if (!el) return;
+      if (!err) {
+        clearInlineAlert(el);
+        return;
+      }
+      const message = typeof err === 'string' ? err : (err.message || '操作失败');
+      const code = typeof err === 'object' ? err.code : '';
+      const conflicts = typeof err === 'object' && Array.isArray(err.conflicts) ? err.conflicts : [];
+      const fieldErrors = typeof err === 'object' && Array.isArray(err.fieldErrors) ? err.fieldErrors : [];
+      const title = opts.title || '';
+      const note = opts.note || '';
+
+      el.replaceChildren();
+      const head = node('div', 'inline-alert-head');
+      const textWrap = node('div', 'inline-alert-body');
+      if (title) textWrap.append(node('strong', 'inline-alert-title', title));
+      const msgLine = node('p', 'inline-alert-msg', message);
+      textWrap.append(msgLine);
+      if (code && code !== message) {
+        textWrap.append(node('span', 'inline-alert-code', code));
+      }
+      if (note) {
+        textWrap.append(node('p', 'inline-alert-note', note));
+      }
+      const closeBtn = node('button', 'inline-alert-dismiss', '×');
+      closeBtn.type = 'button';
+      closeBtn.setAttribute('aria-label', '关闭提示');
+      closeBtn.addEventListener('click', () => clearInlineAlert(el));
+      head.append(textWrap, closeBtn);
+      el.append(head);
+
+      if (conflicts.length) {
+        const ul = node('ul', 'inline-alert-list');
+        for (const p of conflicts) {
+          ul.append(node('li', 'inline-alert-mono', p));
+        }
+        el.append(ul);
+      }
+      if (fieldErrors.length) {
+        const ul = node('ul', 'inline-alert-list');
+        for (const fe of fieldErrors) {
+          const li = node('li');
+          if (fe.field) li.append(node('code', 'inline-alert-field', fe.field), ' ');
+          if (fe.code) li.append(node('span', 'inline-alert-code', fe.code), ' ');
+          li.append(document.createTextNode(fe.message || '校验失败'));
+          ul.append(li);
+        }
+        el.append(ul);
+      }
+      el.hidden = false;
+    }
+
+    function reportError(err, opts = {}) {
+      const toastMsg = formatErrorToast(err);
+      showToast(toastMsg, { tone: 'error', duration: opts.duration || 5600 });
+      if (opts.bannerEl) {
+        renderInlineAlert(opts.bannerEl, err, opts);
+      } else if (modal.open && $('scanStatusText')) {
+        $('scanStatusText').textContent = toastMsg;
+      } else if (settingsModal?.open && $('settingsStatusText')) {
+        $('settingsStatusText').textContent = toastMsg;
+      } else if (!shell.classList.contains('right-collapsed') && activeRightTab() === 'memory' && opts.scope === 'memory') {
+        renderInlineAlert($('memoryErrorBanner'), err, { title: '记忆操作失败' });
+      }
     }
 
     function reportStatus(message) {
       const badge = $('cacheStatusBadge');
-      badge.textContent = message;
+      if (badge) badge.textContent = message;
       // Reading layouts can hide just the toolbar, even with an active story.
-      if (!badge.getClientRects().length && !modal.open && !settingsModal.open) showToast(message);
+      if (badge && !badge.getClientRects().length && !modal.open && !settingsModal.open) showToast(message);
     }
 
     let fieldSeq = 0;
@@ -162,10 +321,9 @@ import {
         }
       }
     }
-    function run(fn) {
+    function run(fn, opts = {}) {
       Promise.resolve().then(fn).catch(err => {
-        reportStatus(`错误：${err.message}`);
-        if (modal.open) $('scanStatusText').textContent = err.message;
+        reportError(err, opts);
       });
     }
     function on(id, event, fn) {
@@ -262,10 +420,7 @@ import {
         return api(path, body, method, true);
       }
       if (!res.ok) {
-        if (res.status === 409 && (route === 'turns/swipe' || route === 'turns/swipes')) {
-          throw new Error('该楼之后还有剧情，请先从该楼分支后再切换或替换候选');
-        }
-        throw new Error(`${route}：HTTP ${res.status}`);
+        throw await parseApiError(res, route);
       }
       return res.json();
     }
@@ -331,7 +486,14 @@ import {
       $('tapeShelfHint').textContent = term ? '没有匹配的会话' : '还没有保存的会话';
     }
     async function remove(s) {
-      if (!window.confirm(`删除「${s.title || s.cardName}」？`)) return;
+      const { confirmed } = await promptDialog.confirm({
+        title: '删除会话',
+        message: `确定删除「${s.title || s.cardName}」？此操作不可撤销。`,
+        confirmLabel: '删除',
+        cancelLabel: '取消',
+        danger: true
+      });
+      if (!confirmed) return;
       await api(`sessions${query(s.id)}`, undefined, 'DELETE');
       sessions = sessions.filter(item => item.id !== s.id);
       greetingIndices.delete(s.id);
@@ -433,16 +595,87 @@ import {
         bar.append(button('dir-chip dir-chip-detected', `+ 一键挂载酒馆目录：${cand}`, () => mountDir(cand)));
       }
     }
+    function renderImportDiagnostics({ source = 'upload', importedCount = 0, rejected = [], warningsByCard = [] } = {}) {
+      const box = $('cardImportDiagnostics');
+      if (!box) return;
+      const rejList = Array.isArray(rejected) ? rejected : [];
+      const warnList = Array.isArray(warningsByCard) ? warningsByCard.filter(w => w?.warnings?.length) : [];
+      if (!rejList.length && !warnList.length && importedCount <= 0) {
+        box.replaceChildren();
+        box.hidden = true;
+        return;
+      }
+      box.replaceChildren();
+      box.classList.toggle('has-errors', rejList.length > 0);
+      box.classList.toggle('has-warnings', rejList.length === 0 && warnList.length > 0);
+
+      const head = node('div', 'import-diag-head');
+      const summaryParts = [];
+      summaryParts.push(source === 'scan' ? `扫描完成：已索引 ${importedCount} 张角色卡` : `导入完成：成功 ${importedCount} 张`);
+      if (rejList.length) summaryParts.push(`${rejList.length} 个文件被拒绝`);
+      const totalWarnCount = warnList.reduce((acc, item) => acc + item.warnings.length, 0);
+      if (totalWarnCount) summaryParts.push(`${totalWarnCount} 条兼容警告`);
+
+      head.append(node('strong', 'import-diag-title', summaryParts.join(' · ')));
+      const closeBtn = node('button', 'import-diag-dismiss', '×');
+      closeBtn.type = 'button';
+      closeBtn.setAttribute('aria-label', '关闭导入诊断');
+      closeBtn.addEventListener('click', () => {
+        box.replaceChildren();
+        box.hidden = true;
+      });
+      head.append(closeBtn);
+      box.append(head);
+
+      if (rejList.length) {
+        const sec = node('div', 'import-diag-section');
+        sec.append(node('div', 'import-diag-subtitle', '已拒绝的文件'));
+        const ul = node('ul', 'import-diag-list');
+        for (const r of rejList) {
+          const li = node('li', 'import-diag-item is-rejected');
+          li.append(node('code', 'import-diag-file', r.filename || '未知文件'));
+          if (r.code) li.append(node('span', 'import-diag-code', r.code));
+          li.append(node('span', 'import-diag-reason', r.reason || '解析失败'));
+          ul.append(li);
+        }
+        sec.append(ul);
+        box.append(sec);
+      }
+
+      if (warnList.length) {
+        const sec = node('div', 'import-diag-section');
+        sec.append(node('div', 'import-diag-subtitle', '兼容性警告'));
+        const ul = node('ul', 'import-diag-list');
+        for (const item of warnList) {
+          for (const w of item.warnings) {
+            const li = node('li', 'import-diag-item is-warning');
+            li.append(node('strong', 'import-diag-card-name', item.name || item.id || '角色卡'));
+            li.append(node('span', 'import-diag-reason', w));
+            ul.append(li);
+          }
+        }
+        sec.append(ul);
+        box.append(sec);
+      }
+
+      box.hidden = false;
+    }
     async function mountDir(target) {
       if (scanBusy) return;
       scanBusy = true;
       $('scanStatusText').textContent = '正在扫描文件夹…';
       try {
         const payload = typeof target === 'string' ? { dir: target } : target;
-        const { stats, indexed } = await api('cards/scan', payload);
+        const { stats, indexed, reports = [] } = await api('cards/scan', payload);
         await Promise.all([refreshCards(), loadDirs()]);
         $('scanStatusText').textContent = `已挂载 ${indexed} 张卡 · ${stats.elapsedMs} ms`;
-        reportStatus(`已导入 ${indexed} 张卡`);
+        showToast(`已导入 ${indexed} 张卡`);
+        const warningsByCard = (reports || [])
+          .filter(r => r?.compatibility?.warnings?.length)
+          .map(r => ({ id: r.id, name: r.name, warnings: r.compatibility.warnings }));
+        if (warningsByCard.length || modal.open) {
+          renderImportDiagnostics({ source: 'scan', importedCount: indexed || 0, rejected: [], warningsByCard });
+        }
       } finally { scanBusy = false; }
     }
     async function pickFolder() {
@@ -459,7 +692,13 @@ import {
         await Promise.all([refreshCards(), loadDirs()]);
         const msg = `已挂载 ${res.indexed} 张卡 · ${res.stats?.elapsedMs ?? 0} ms`;
         $('scanStatusText').textContent = msg;
-        reportStatus(msg);
+        showToast(msg);
+        const warningsByCard = (res.reports || [])
+          .filter(r => r?.compatibility?.warnings?.length)
+          .map(r => ({ id: r.id, name: r.name, warnings: r.compatibility.warnings }));
+        if (warningsByCard.length) {
+          renderImportDiagnostics({ source: 'scan', importedCount: res.indexed || 0, rejected: [], warningsByCard });
+        }
       } finally { scanBusy = false; }
     }
     async function pickFiles() {
@@ -468,42 +707,63 @@ import {
         $('fallbackFileInput').click();
         return;
       }
-      if (res.canceled || !res.imported?.length) return;
+      if (res.canceled || (!res.imported?.length && !res.rejected?.length)) return;
       await refreshCards();
       $('scanStatusText').textContent = `已导入 ${res.count} 张角色卡`;
-      reportStatus(`已导入 ${res.count} 张卡`);
-      if (res.imported.length === 1) await create(res.imported[0].id);
+      showToast(`已导入 ${res.count} 张卡`);
+      const warningsByCard = (res.imported || [])
+        .filter(c => c?.compatibility?.warnings?.length)
+        .map(c => ({ id: c.id, name: c.name, warnings: c.compatibility.warnings }));
+      if ((res.rejected?.length) || warningsByCard.length) {
+        renderImportDiagnostics({ source: 'upload', importedCount: res.count || 0, rejected: res.rejected || [], warningsByCard });
+      }
+      if (res.imported?.length === 1 && !(res.rejected?.length)) await create(res.imported[0].id);
     }
     async function uploadFileList(fileList) {
       const arr = [...(fileList || [])];
       const jsonls = arr.filter(f => /\.jsonl$/i.test(f.name));
-      const imgsOnly = arr.filter(f => /^image\//i.test(f.type) && !/\.(png|charx)$/i.test(f.name));
+      const imgsOnly = (!modal.open && active)
+        ? arr.filter(f => /^image\//i.test(f.type) && !/\.(png|charx)$/i.test(f.name))
+        : [];
       if (jsonls.length) {
         await uploadJsonlFiles(jsonls);
       }
       if (imgsOnly.length && active) {
         await addComposerImageFiles(imgsOnly);
       }
-      const valid = arr.filter(f => /\.(png|json|charx)$/i.test(f.name));
-      if (!valid.length) return;
-      reportStatus(`正在导入 ${valid.length} 个文件…`);
+      const handled = new Set([...jsonls, ...imgsOnly]);
+      const candidates = modal.open
+        ? arr.filter(f => !handled.has(f))
+        : arr.filter(f => !handled.has(f) && /\.(png|json|charx)$/i.test(f.name));
+      if (!candidates.length) return;
+      if ($('scanStatusText')) $('scanStatusText').textContent = `正在导入 ${candidates.length} 个文件…`;
       const fd = new FormData();
-      for (const f of valid) fd.append('files', f, f.name);
-      const r = await fetch('/api/cards/upload', { method: 'POST', body: fd });
+      for (const f of candidates) fd.append('files', f, f.name);
+      const r = await fetch('/api/cards/upload', { method: 'POST', credentials: 'same-origin', body: fd });
       if (!r.ok) {
         // Check if the dropped .json is actually a standalone worldbook!
-        if (valid.length && valid.every(f => /\.json$/i.test(f.name))) {
-          await uploadWorldbooks(valid);
+        if (candidates.length && candidates.every(f => /\.json$/i.test(f.name))) {
+          await uploadWorldbooks(candidates);
           return;
         }
-        throw new Error(`上传失败：HTTP ${r.status}`);
+        throw await parseApiError(r, 'cards/upload');
       }
       const data = await r.json();
       await refreshCards();
-      const msg = `已导入 ${data.count} 张角色卡`;
-      $('scanStatusText').textContent = msg;
-      reportStatus(msg);
-      if (data.imported?.length === 1) await create(data.imported[0].id);
+      const imported = Array.isArray(data.imported) ? data.imported : [];
+      const rejected = Array.isArray(data.rejected) ? data.rejected : [];
+      const warningsByCard = imported
+        .filter(c => c?.compatibility?.warnings?.length)
+        .map(c => ({ id: c.id, name: c.name, warnings: c.compatibility.warnings }));
+      const msg = rejected.length
+        ? `已导入 ${data.count || 0} 张角色卡，拒绝 ${rejected.length} 个文件`
+        : `已导入 ${data.count || 0} 张角色卡`;
+      if ($('scanStatusText')) $('scanStatusText').textContent = msg;
+      showToast(msg, { tone: rejected.length ? 'warn' : 'info' });
+      renderImportDiagnostics({ source: 'upload', importedCount: data.count || 0, rejected, warningsByCard });
+      if (imported.length === 1 && !rejected.length && !warningsByCard.length) {
+        await create(imported[0].id);
+      }
     }
 
     // =========================================================================
@@ -880,6 +1140,9 @@ import {
           panelDirty.diff = false;
           loadVarsLedger();
         }
+        ensureSidecarLoaded(active.cardId).then(() => renderVarsOwnedPaths());
+      } else if (curTab === 'inspector' && inspectorSubTab === 'meta') {
+        ensureWorkspaceLoaded(active.cardId);
       }
     }
     function tab(name) {
@@ -1257,6 +1520,7 @@ import {
       const seq = ++swipeSeq;
       const res = await api('turns/swipe', { id: turnId, index: nextIdx });
       if (!res?.turn || !active || active.id !== reqSessionId || seq !== swipeSeq || token !== generation) return;
+      clearStreamErrorNotice();
       const idx = turns.findIndex(x => x.id === turnId);
       if (idx !== -1) turns[idx] = res.turn;
       if (res.session) {
@@ -1281,8 +1545,10 @@ import {
     async function deleteTurnItem(turnId) {
       if (!active) return;
       const id = active.id, token = generation;
-      const res = await fetch(`/api/turns?id=${encodeURIComponent(turnId)}`, { method: 'DELETE' });
-      if (!res.ok || active?.id !== id || generation !== token) return;
+      const res = await fetch(`/api/turns?id=${encodeURIComponent(turnId)}`, { method: 'DELETE', credentials: 'same-origin' });
+      if (!res.ok) throw await parseApiError(res, 'turns');
+      if (active?.id !== id || generation !== token) return;
+      clearStreamErrorNotice();
       await select(id);
     }
     function startEditTurn(row, proseEl, t) {
@@ -1296,10 +1562,15 @@ import {
           const id = active?.id, token = generation;
           const res = await fetch('/api/turns', {
             method: 'PUT',
+            credentials: 'same-origin',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ id: t.id, content: area.value })
           });
-          if (res.ok && active?.id === id && generation === token) await select(id);
+          if (!res.ok) throw await parseApiError(res, 'turns');
+          if (active?.id === id && generation === token) {
+            clearStreamErrorNotice();
+            await select(id);
+          }
         }),
         button('', '取消', () => { field.remove(); bar.remove(); proseEl.hidden = false; })
       );
@@ -1842,6 +2113,53 @@ import {
       if (!obj || Array.isArray(obj) || typeof obj !== 'object') throw new Error('变量必须是 JSON 对象');
       return obj;
     }
+    function getWorldOwnedPaths() {
+      const paths = new Set();
+      const specBindings = detail?.worldSpec?.bindings;
+      if (Array.isArray(specBindings)) {
+        for (const b of specBindings) {
+          if (b?.path) paths.add(String(b.path));
+        }
+      }
+      const cardId = active?.cardId;
+      if (cardId && cardId !== '__scratch__') {
+        const sc = sidecarCache.get(cardId);
+        if (Array.isArray(sc?.manifest?.mirrors)) {
+          for (const m of sc.manifest.mirrors) {
+            if (m?.statPath) paths.add(String(m.statPath));
+          }
+        }
+      }
+      if (active?.id) {
+        const extra = detectedOwnedPathsBySession.get(active.id);
+        if (extra) {
+          for (const p of extra) paths.add(p);
+        }
+      }
+      return [...paths].sort();
+    }
+    function extractWorldOwnedPath(errMsg) {
+      const m = String(errMsg || '').match(/owned by world state:\s*([^\s,;]+)/i);
+      return m ? m[1] : '';
+    }
+    function renderVarsOwnedPaths() {
+      const box = $('varsOwnedNotice');
+      if (!box) return;
+      const owned = getWorldOwnedPaths();
+      if (!active || !owned.length) {
+        box.replaceChildren();
+        box.hidden = true;
+        return;
+      }
+      box.replaceChildren();
+      box.append(node('strong', 'panel-info-title', '只读世界状态路径（由世界规则托管，手动修改将被拒绝）'));
+      const chips = node('div', 'owned-path-chips');
+      for (const p of owned) {
+        chips.append(node('code', 'owned-path-chip', p));
+      }
+      box.append(chips);
+      box.hidden = false;
+    }
     function diff() {
       const frag = document.createDocumentFragment();
       const visit = (a, b, path) => {
@@ -1861,6 +2179,7 @@ import {
       if (!frag.childNodes.length) frag.append(node('div', 'diff-line diff-mod', '无变更'));
       $('varsDiffView').replaceChildren(frag);
       $('varsEditor').value = JSON.stringify(currVars, null, 2);
+      renderVarsOwnedPaths();
       syncCanvasVars();
       publish('variables.changed');
     }
@@ -1893,10 +2212,39 @@ import {
     }
     async function saveVars() {
       if (!active || varsBusy) return;
-      const next = objectJSON($('varsEditor').value);
+      const errBanner = $('varsErrorBanner');
+      clearInlineAlert(errBanner);
+      let next;
+      try {
+        next = objectJSON($('varsEditor').value);
+      } catch (err) {
+        reportError(err, { bannerEl: errBanner, title: '变量 JSON 格式错误' });
+        return;
+      }
       varsBusy = $('btnApplyVars').disabled = true;
-      try { await persistVariables(next, 'manual'); }
-      finally { varsBusy = $('btnApplyVars').disabled = false; }
+      try {
+        await persistVariables(next, 'manual');
+        clearInlineAlert(errBanner);
+        showToast('已应用会话变量');
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 403) {
+          const ownedPath = extractWorldOwnedPath(err.message);
+          if (ownedPath && active?.id) {
+            if (!detectedOwnedPathsBySession.has(active.id)) detectedOwnedPathsBySession.set(active.id, new Set());
+            detectedOwnedPathsBySession.get(active.id).add(ownedPath);
+            renderVarsOwnedPaths();
+          }
+          reportError(err, {
+            bannerEl: errBanner,
+            title: ownedPath ? `受保护的世界状态路径（403）：${ownedPath}` : '拒绝修改受保护的世界状态路径（403）',
+            note: '你的草稿已保留，请移除对该只读路径的修改后再应用。'
+          });
+        } else {
+          reportError(err, { bannerEl: errBanner, title: '应用变量失败' });
+        }
+      } finally {
+        varsBusy = $('btnApplyVars').disabled = false;
+      }
     }
     function loreEntryKey(idx, e) {
       const u = e?.uid;
@@ -1992,6 +2340,9 @@ import {
       if ($('inspSubPrompts')) $('inspSubPrompts').hidden = inspectorSubTab !== 'prompts';
       if ($('inspSubMeta')) $('inspSubMeta').hidden = inspectorSubTab !== 'meta';
       inspectorSubtabs?.sync();
+      if (inspectorSubTab === 'meta' && active?.cardId && active.cardId !== '__scratch__') {
+        ensureWorkspaceLoaded(active.cardId);
+      }
     }
     function formatPosChip(e) {
       if (e.position === 0) return '前文';
@@ -2179,6 +2530,469 @@ import {
         list.append(cardEl);
       }
     }
+    async function ensureWorkspaceLoaded(cardId, force = false) {
+      if (!cardId || cardId === '__scratch__') return null;
+      const existing = workspaceCache.get(cardId);
+      if (existing?.loaded && !force) return existing;
+      if (existing?.loading) return existing.loading;
+      const promise = api(`cards/workspace${query(cardId)}`).then(res => {
+        const entry = {
+          loaded: true,
+          mode: res.mode || 'legacy',
+          available: !!res.available,
+          files: Array.isArray(res.files) ? res.files : []
+        };
+        workspaceCache.set(cardId, entry);
+        if (loadedCardDetail?.cardId === cardId && loadedCardDetail.result) {
+          loadedCardDetail.result.workspaceMode = entry.mode;
+          loadedCardDetail.result.workspaceAvailable = entry.available;
+        }
+        if (active?.cardId === cardId) renderCompatWorkspace();
+        return entry;
+      }).catch(() => {
+        const entry = { loaded: true, mode: loadedCardDetail?.result?.workspaceMode || 'legacy', available: !!loadedCardDetail?.result?.workspaceAvailable, files: [] };
+        workspaceCache.set(cardId, entry);
+        return entry;
+      });
+      workspaceCache.set(cardId, { ...(existing || {}), loading: promise });
+      return promise;
+    }
+
+    async function ensureSidecarLoaded(cardId, force = false) {
+      if (!cardId || cardId === '__scratch__') return null;
+      const existing = sidecarCache.get(cardId);
+      if (existing?.loaded && !force) return existing;
+      if (existing?.loading && !force) return existing.loading;
+      const loadSeq = sidecarEditorStore.beginLoad(cardId);
+      const promise = api(`cards/sidecar${query(cardId)}`).then(res => {
+        const entry = {
+          loaded: true,
+          exists: !!res.exists,
+          manifest: res.manifest || null
+        };
+        sidecarCache.set(cardId, entry);
+        const applied = sidecarEditorStore.applyLoaded(cardId, entry, loadSeq);
+        if (active?.cardId === cardId) {
+          renderVarsOwnedPaths();
+          if (sidecarEditorStore.get(cardId).open && !applied.stale) {
+            renderCompatWorkspace();
+          }
+        }
+        return entry;
+      }).catch(() => {
+        const entry = { loaded: true, exists: false, manifest: null };
+        sidecarCache.set(cardId, entry);
+        const applied = sidecarEditorStore.applyLoaded(cardId, entry, loadSeq);
+        if (active?.cardId === cardId && sidecarEditorStore.get(cardId).open && !applied.stale) {
+          renderCompatWorkspace();
+        }
+        return entry;
+      });
+      sidecarCache.set(cardId, { ...(existing || {}), loading: promise });
+      return promise;
+    }
+
+    function formatBytes(n) {
+      const v = Number(n) || 0;
+      if (v >= 1024) return `${(v / 1024).toFixed(1)} KiB`;
+      return `${v} B`;
+    }
+
+    function renderCompatWorkspace() {
+      const host = $('inspectorCompatWorkspace');
+      if (!host) return;
+      const cardId = active?.cardId || '';
+      const res = loadedCardDetail?.cardId === cardId ? loadedCardDetail.result : null;
+      if (!active || !cardId || cardId === '__scratch__' || res?.isScratch) {
+        host.replaceChildren();
+        host.hidden = true;
+        return;
+      }
+
+      const compat = res?.compatibility || detail?.compatibility || null;
+      const wsEntry = workspaceCache.get(cardId);
+      const wsMode = wsEntry?.loaded ? wsEntry.mode : (res?.workspaceMode || 'legacy');
+      const wsAvail = wsEntry?.loaded ? wsEntry.available : !!res?.workspaceAvailable;
+      const wsFiles = Array.isArray(wsEntry?.files) ? wsEntry.files : [];
+      const scEntry = sidecarCache.get(cardId);
+      const prevEditor = document.activeElement?.id === 'sidecarRulesEditor' ? document.activeElement : null;
+      const prevEditorFocus = prevEditor && host.contains(prevEditor)
+        ? { start: prevEditor.selectionStart, end: prevEditor.selectionEnd, scrollTop: prevEditor.scrollTop }
+        : null;
+
+      host.replaceChildren();
+      host.hidden = false;
+
+      const head = node('div', 'compat-ws-head');
+      head.append(node('h3', 'compat-ws-title', '兼容与工作区'));
+      host.append(head);
+
+      // 1. Compatibility diagnostics
+      const diagSec = node('div', 'compat-ws-section');
+      diagSec.append(node('div', 'compat-ws-label', '兼容性诊断'));
+
+      const warnings = Array.isArray(compat?.warnings) ? compat.warnings : [];
+      const droppedAssets = Array.isArray(compat?.droppedAssets) ? compat.droppedAssets : [];
+      const unknownExts = Array.isArray(compat?.unknownExtensions) ? compat.unknownExtensions : [];
+      const migrationHints = Array.isArray(compat?.migrationHints) ? compat.migrationHints : [];
+      const scriptDiags = Array.isArray(compat?.scriptDiagnostics) ? compat.scriptDiagnostics : [];
+
+      const badgeRow = node('div', 'compat-badge-row');
+      const fmt = String(compat?.format || 'unknown').toUpperCase();
+      badgeRow.append(node('span', 'compat-chip', `格式 ${fmt}`));
+      badgeRow.append(node('span', 'compat-chip', compat?.hasEmbeddedAvatar ? '内嵌头像' : '无内嵌头像'));
+      badgeRow.append(node('span', `compat-chip ${warnings.length ? 'is-warn' : 'is-ok'}`, warnings.length ? `${warnings.length} 条警告` : '无警告'));
+      if (scriptDiags.length) {
+        badgeRow.append(node('span', 'compat-chip', `${scriptDiags.length} 个脚本`));
+      }
+      diagSec.append(badgeRow);
+
+      if (warnings.length) {
+        const callout = node('div', 'compat-warn-callout', warnings[0]);
+        if (warnings.length > 1) {
+          callout.append(node('span', 'compat-warn-more', `（另有 ${warnings.length - 1} 条警告）`));
+        }
+        diagSec.append(callout);
+      }
+
+      const hasExtraDiag = warnings.length > 0 || droppedAssets.length > 0 || unknownExts.length > 0 || migrationHints.length > 0 || scriptDiags.length > 0;
+      if (hasExtraDiag) {
+        const det = node('details', 'compat-details');
+        const sum = node('summary', '', '脚本与扩展详情');
+        const body = node('div', 'compat-details-body');
+
+        if (warnings.length) {
+          body.append(node('div', 'compat-detail-heading', `警告 (${warnings.length})`));
+          const ul = node('ul', 'compat-detail-list');
+          for (const w of warnings) ul.append(node('li', '', w));
+          body.append(ul);
+        }
+        if (droppedAssets.length) {
+          body.append(node('div', 'compat-detail-heading', `已跳过/丢弃资源 (${droppedAssets.length})`));
+          const ul = node('ul', 'compat-detail-list');
+          for (const a of droppedAssets) {
+            const parts = [a.path || '未知路径', a.mediaCategory, a.disposition, a.reason].filter(Boolean);
+            ul.append(node('li', 'compat-mono-item', parts.join(' · ')));
+          }
+          body.append(ul);
+        }
+        if (unknownExts.length) {
+          body.append(node('div', 'compat-detail-heading', `未识别扩展 (${unknownExts.length})`));
+          const chips = node('div', 'compat-badge-row');
+          for (const ext of unknownExts) chips.append(node('code', 'compat-chip', ext));
+          body.append(chips);
+        }
+        if (migrationHints.length) {
+          body.append(node('div', 'compat-detail-heading', `迁移提示 (${migrationHints.length})`));
+          const ul = node('ul', 'compat-detail-list');
+          for (const h of migrationHints) ul.append(node('li', '', h));
+          body.append(ul);
+        }
+        if (scriptDiags.length) {
+          body.append(node('div', 'compat-detail-heading', `脚本运行时诊断 (${scriptDiags.length})`));
+          const stack = node('div', 'compat-script-list');
+          for (const sd of scriptDiags) {
+            const item = node('div', 'compat-script-item');
+            const titleLine = node('div', 'compat-script-title');
+            titleLine.append(
+              node('strong', '', sd.name || sd.source || '脚本'),
+              node('span', 'compat-chip', sd.enabled === false ? '禁用' : '启用')
+            );
+            item.append(titleLine);
+            const metaLine = node('div', 'compat-script-meta', `直连: ${sd.directStatus || '—'} · Pi RPC: ${sd.piRpcStatus || '—'}`);
+            item.append(metaLine);
+            if (Array.isArray(sd.stubbedApis) && sd.stubbedApis.length) {
+              const apiRow = node('div', 'compat-badge-row');
+              for (const apiName of sd.stubbedApis) apiRow.append(node('code', 'compat-chip is-warn', apiName));
+              item.append(apiRow);
+            }
+            stack.append(item);
+          }
+          body.append(stack);
+        }
+        det.append(sum, body);
+        diagSec.append(det);
+      }
+      host.append(diagSec);
+
+      // 2. Workspace mode switcher + read-only file list
+      const modeSec = node('div', 'compat-ws-section');
+      modeSec.append(node('div', 'compat-ws-label', '工作区模式'));
+      const seg = node('div', 'compat-mode-seg');
+      seg.setAttribute('role', 'group');
+      seg.setAttribute('aria-label', '工作区模式切换');
+      const modes = [
+        ['legacy', '传统'],
+        ['hybrid', '混合'],
+        ['workspace_first', '工作区优先']
+      ];
+      for (const [val, label] of modes) {
+        const btn = node('button', `compat-mode-btn${wsMode === val ? ' is-active' : ''}`, label);
+        btn.type = 'button';
+        btn.dataset.workspaceMode = val;
+        btn.setAttribute('aria-pressed', String(wsMode === val));
+        btn.addEventListener('click', () => run(async () => {
+          if (wsMode === val) return;
+          btn.disabled = true;
+          try {
+            const out = await api('cards/workspace/mode', { cardId, mode: val }, 'PUT');
+            const prev = workspaceCache.get(cardId) || {};
+            workspaceCache.set(cardId, { ...prev, loaded: true, mode: out.mode || val, available: !!out.available, files: prev.files || [] });
+            if (loadedCardDetail?.cardId === cardId && loadedCardDetail.result) {
+              loadedCardDetail.result.workspaceMode = out.mode || val;
+              loadedCardDetail.result.workspaceAvailable = !!out.available;
+            }
+            renderCompatWorkspace();
+            showToast(`工作区模式已切换为「${label}」`);
+          } finally {
+            btn.disabled = false;
+          }
+        }));
+        seg.append(btn);
+      }
+      modeSec.append(seg);
+
+      const wsStatusText = wsAvail
+        ? `只读工作区已就绪 · ${wsEntry?.loaded ? `${wsFiles.length} 个文件` : '加载文件列表中…'}`
+        : '尚未导出只读工作区';
+      modeSec.append(node('div', 'compat-ws-sub', wsStatusText));
+
+      if (wsAvail) {
+        const filesDet = node('details', 'compat-details');
+        filesDet.append(node('summary', '', `查看只读工作区文件 (${wsFiles.length})`));
+        const filesBody = node('div', 'compat-details-body');
+        if (!wsEntry?.loaded) {
+          filesBody.append(node('div', 'compat-ws-sub', '正在加载文件列表…'));
+          filesDet.addEventListener('toggle', () => {
+            if (filesDet.open) ensureWorkspaceLoaded(cardId, true);
+          });
+        } else if (!wsFiles.length) {
+          filesBody.append(node('div', 'compat-ws-sub', '工作区目录为空'));
+        } else {
+          const ul = node('ul', 'compat-file-list');
+          for (const f of wsFiles) {
+            const li = node('li', 'compat-file-item');
+            li.append(
+              node('code', 'compat-file-path', f.path || f.name || ''),
+              node('span', 'compat-file-size', f.isDir ? '目录' : formatBytes(f.size))
+            );
+            ul.append(li);
+          }
+          filesBody.append(ul);
+        }
+        filesDet.append(filesBody);
+        modeSec.append(filesDet);
+      }
+      host.append(modeSec);
+
+      // 3. Guarded workspace export
+      const exportSec = node('div', 'compat-ws-section');
+      exportSec.append(node('div', 'compat-ws-label', '工作区导出'));
+      const exportRow = node('div', 'compat-export-row');
+      const exportBtn = node('button', 'compat-export-btn', '导出到工作区');
+      exportBtn.type = 'button';
+      exportBtn.id = 'btnExportCardWorkspace';
+      exportRow.append(exportBtn, node('span', 'compat-ws-sub', '仅导出静态世界书与规则'));
+      exportSec.append(exportRow);
+
+      const exportAlert = node('div', 'inline-alert is-error');
+      exportAlert.setAttribute('role', 'alert');
+      exportAlert.hidden = true;
+      const exportOkBox = node('div', 'compat-export-ok');
+      exportOkBox.hidden = true;
+
+      if (compatExportState && compatExportState.cardId === cardId) {
+        if (compatExportState.ok) {
+          exportOkBox.textContent = compatExportState.summary;
+          exportOkBox.hidden = false;
+        } else if (compatExportState.error) {
+          renderInlineAlert(exportAlert, compatExportState.error, {
+            title: '导出冲突（HTTP 409）',
+            note: '以下文件已被手动修改，本次导出已中止，未覆盖任何文件。'
+          });
+        }
+      }
+
+      exportBtn.addEventListener('click', () => run(async () => {
+        exportBtn.disabled = true;
+        clearInlineAlert(exportAlert);
+        exportOkBox.hidden = true;
+        try {
+          const out = await api('cards/workspace/export', { cardId, includeMemories: false }, 'POST');
+          const exp = out.export || {};
+          const writtenCount = Array.isArray(exp.filesWritten) ? exp.filesWritten.length : 0;
+          const loreCount = Number(exp.loreExported) || 0;
+          const sidecarPart = exp.sidecarExported ? '，含 world_rules.json' : '';
+          const summary = `已导出 ${writtenCount} 个文件（${loreCount} 条世界书${sidecarPart}）`;
+          compatExportState = { cardId, ok: true, summary, error: null };
+          await ensureWorkspaceLoaded(cardId, true);
+          showToast(summary);
+          renderCompatWorkspace();
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 409) {
+            compatExportState = { cardId, ok: false, summary: '', error: err };
+            reportError(err, {
+              bannerEl: exportAlert,
+              title: '导出冲突（HTTP 409）',
+              note: '以下文件已被手动修改，本次导出已中止，未覆盖任何文件。'
+            });
+          } else {
+            reportError(err, { bannerEl: exportAlert, title: '工作区导出失败' });
+          }
+        } finally {
+          exportBtn.disabled = false;
+        }
+      }));
+      exportSec.append(exportOkBox, exportAlert);
+      host.append(exportSec);
+
+      // 4. Collapsible world_rules.json sidecar editor (per-card isolated state)
+      const scState = sidecarEditorStore.get(cardId);
+      const sidecarSec = node('div', 'compat-ws-section');
+      const scDet = node('details', 'compat-sidecar-details');
+      scDet.open = scState.open;
+      const scSum = node('summary', 'compat-sidecar-summary');
+      const scMeta = node('div', 'compat-sidecar-meta');
+      const scTitleRow = node('div', 'compat-sidecar-title');
+      scTitleRow.append(document.createTextNode('世界规则 (world_rules.json)'));
+      const dirtyBadge = node('span', 'compat-sidecar-dirty-badge', '未保存');
+      dirtyBadge.hidden = !scState.dirty;
+      scTitleRow.append(dirtyBadge);
+      scMeta.append(scTitleRow);
+      const ruleCount = scEntry?.manifest?.rules?.length || 0;
+      const mirrorCount = scEntry?.manifest?.mirrors?.length || 0;
+      const scSubText = scEntry?.loaded
+        ? (scEntry.exists ? `${ruleCount} 条规则 · ${mirrorCount} 条镜像` : '尚未创建侧车规则')
+        : '点击展开并加载侧车规则';
+      scMeta.append(node('div', 'compat-ws-sub', scSubText));
+      const scEditTag = node('span', 'compat-sidecar-pill', scState.open ? '收起' : '编辑');
+      scSum.append(scMeta, scEditTag);
+      scDet.append(scSum);
+
+      const scBody = node('div', 'compat-sidecar-body');
+      const scTa = node('textarea', 'compat-sidecar-editor');
+      scTa.id = 'sidecarRulesEditor';
+      scTa.rows = 10;
+      scTa.spellcheck = false;
+      scTa.setAttribute('aria-label', '世界规则 world_rules.json');
+      scTa.value = sidecarEditorStore.getDisplayText(cardId, scEntry);
+
+      const sizeLine = node('div', 'compat-sidecar-size');
+      const sizeWarn = node('div', 'inline-alert is-warn');
+      sizeWarn.setAttribute('role', 'alert');
+      sizeWarn.hidden = true;
+      const fieldErrBox = node('div', 'inline-alert is-error');
+      fieldErrBox.id = 'sidecarFieldErrors';
+      fieldErrBox.setAttribute('role', 'alert');
+      fieldErrBox.hidden = true;
+      if (scState.error) {
+        renderInlineAlert(fieldErrBox, scState.error, { title: scState.errorTitle || 'world_rules.json 校验失败' });
+      }
+
+      const saveBar = node('div', 'compat-sidecar-actions');
+      const btnGroup = node('div', 'compat-sidecar-btn-group');
+      const discardBtn = node('button', 'compat-sidecar-discard', '放弃更改');
+      discardBtn.type = 'button';
+      discardBtn.id = 'btnDiscardSidecarDraft';
+      discardBtn.hidden = !scState.dirty;
+      const saveBtn = node('button', 'compat-sidecar-save', '保存 world_rules.json');
+      saveBtn.type = 'button';
+      saveBtn.id = 'btnSaveSidecarRules';
+
+      const updateSizeIndicator = () => {
+        const bytes = new TextEncoder().encode(scTa.value).length;
+        sizeLine.textContent = `大小：${bytes} / ${MAX_DECLARATIVE_MANIFEST_BYTES} 字节 (64 KiB)`;
+        const over = bytes > MAX_DECLARATIVE_MANIFEST_BYTES;
+        sizeLine.classList.toggle('is-over', over);
+        if (over) {
+          renderInlineAlert(sizeWarn, `当前 JSON 大小（${bytes} 字节）超过 64 KiB (${MAX_DECLARATIVE_MANIFEST_BYTES} 字节) 上限，无法保存。`, { title: '超出大小限制' });
+        } else {
+          clearInlineAlert(sizeWarn);
+        }
+        saveBtn.disabled = over;
+      };
+      scTa.addEventListener('input', () => {
+        sidecarEditorStore.updateDraft(cardId, scTa.value, sidecarCache.get(cardId));
+        dirtyBadge.hidden = !scState.dirty;
+        discardBtn.hidden = !scState.dirty;
+        updateSizeIndicator();
+      });
+      updateSizeIndicator();
+
+      discardBtn.addEventListener('click', () => run(async () => {
+        if (!scState.dirty) return;
+        const ans = await promptDialog.confirm({
+          title: '放弃未保存的世界规则更改？',
+          message: '当前 world_rules.json 存在未保存的编辑内容，确认放弃并恢复为已保存内容吗？',
+          confirmLabel: '放弃更改',
+          cancelLabel: '继续编辑',
+          danger: true
+        });
+        if (!ans.confirmed) return;
+        sidecarEditorStore.discardDraft(cardId, sidecarCache.get(cardId));
+        renderCompatWorkspace();
+        showToast('已恢复为已保存的 world_rules.json');
+      }));
+
+      saveBtn.addEventListener('click', () => run(async () => {
+        clearInlineAlert(fieldErrBox);
+        sidecarEditorStore.clearError(cardId);
+        const bytes = new TextEncoder().encode(scTa.value).length;
+        if (bytes > MAX_DECLARATIVE_MANIFEST_BYTES) {
+          updateSizeIndicator();
+          return;
+        }
+        let parsedManifest;
+        try {
+          parsedManifest = JSON.parse(scTa.value);
+        } catch (err) {
+          const parseErr = new Error(`JSON 语法错误：${err.message}`);
+          sidecarEditorStore.recordSaveError(cardId, parseErr, 'world_rules.json 解析失败');
+          reportError(parseErr, { bannerEl: fieldErrBox, title: 'world_rules.json 解析失败' });
+          return;
+        }
+        saveBtn.disabled = true;
+        try {
+          const out = await api('cards/sidecar', { cardId, manifest: parsedManifest }, 'PUT');
+          const savedManifest = out.manifest || parsedManifest;
+          sidecarCache.set(cardId, { loaded: true, exists: true, manifest: savedManifest });
+          sidecarEditorStore.applySaved(cardId, savedManifest);
+          renderVarsOwnedPaths();
+          showToast('已保存 world_rules.json');
+          renderCompatWorkspace();
+        } catch (err) {
+          sidecarEditorStore.recordSaveError(cardId, err, 'world_rules.json 校验失败');
+          reportError(err, { bannerEl: fieldErrBox, title: 'world_rules.json 校验失败' });
+        } finally {
+          saveBtn.disabled = false;
+          updateSizeIndicator();
+        }
+      }));
+
+      btnGroup.append(discardBtn, saveBtn);
+      saveBar.append(sizeLine, btnGroup);
+      scBody.append(scTa, sizeWarn, fieldErrBox, saveBar);
+      scDet.append(scBody);
+
+      scDet.addEventListener('toggle', () => {
+        sidecarEditorStore.setOpen(cardId, scDet.open);
+        scEditTag.textContent = scDet.open ? '收起' : '编辑';
+        if (scDet.open && !sidecarCache.get(cardId)?.loaded) {
+          scTa.placeholder = '正在加载 world_rules.json…';
+          ensureSidecarLoaded(cardId, true);
+        }
+      });
+
+      sidecarSec.append(scDet);
+      host.append(sidecarSec);
+
+      if (prevEditorFocus && scDet.open) {
+        scTa.focus();
+        try { scTa.setSelectionRange(prevEditorFocus.start, prevEditorFocus.end); } catch {}
+        scTa.scrollTop = prevEditorFocus.scrollTop;
+      }
+    }
+
     function inspector() {
       const metaBox = $('inspectorMeta');
       const prompts = $('inspectorPrompts');
@@ -2269,6 +3083,7 @@ import {
           }
         }
       }
+      renderCompatWorkspace();
       setInspectorSubTab(inspectorSubTab);
       lore();
     }
@@ -2377,6 +3192,10 @@ import {
       greetings = turns = [];
       prevVars = currVars = {};
       greeting = 0;
+      clearStreamErrorNotice();
+      clearInlineAlert($('varsErrorBanner'));
+      clearInlineAlert($('memoryErrorBanner'));
+      compatExportState = null;
       resetMessageWindow();
       $('composerInput').value = '';
       if ($('scratchPromptInput')) $('scratchPromptInput').value = '';
@@ -3262,6 +4081,10 @@ import {
       try { currVars = objectJSON(active.varsJson); } catch { currVars = {}; }
       try { loreOverrides = objectJSON(active.loreOverridesJson); } catch { loreOverrides = {}; }
       expandedLoreKeys.clear();
+      clearStreamErrorNotice();
+      clearInlineAlert($('varsErrorBanner'));
+      clearInlineAlert($('memoryErrorBanner'));
+      compatExportState = null;
       prevVars = {};
       artifact = null;
       canvasItems = [];
@@ -4003,15 +4826,138 @@ import {
       return null;
     }
 
-    async function send(content, fromComposer = false, regenerate = false, triggerExisting = false, trustedSubmit = false) {
+    function clearStreamErrorNotice() {
+      ephemeralStreamError = null;
+      const box = $('streamErrorNotice');
+      if (box) {
+        box.replaceChildren();
+        box.hidden = true;
+      }
+    }
+
+    function renderStreamErrorNotice() {
+      const box = $('streamErrorNotice');
+      if (!box) return;
+      if (!ephemeralStreamError || ephemeralStreamError.sessionId !== active?.id) {
+        box.replaceChildren();
+        box.hidden = true;
+        return;
+      }
+      const errState = ephemeralStreamError;
+      box.replaceChildren();
+      const card = node('article', 'msg-row msg-assistant msg-stream-error');
+      card.dataset.ephemeralError = 'true';
+      const meta = node('div', 'msg-meta', `${detail?.summary?.name || '助手'} · 生成失败（未保存）`);
+      const body = node('div', 'msg-stream-error-body', errState.message || '请求失败');
+      const actions = node('div', 'msg-actions');
+      const retryBtn = node('button', 'btn-stream-retry', '重试');
+      retryBtn.type = 'button';
+      retryBtn.addEventListener('click', (e) => run(async () => {
+        if (sending || awaitingReceipt(active?.id)) return;
+        const p = errState.retry;
+        if (!p || !active || active.id !== p.sessionId) {
+          clearStreamErrorNotice();
+          return;
+        }
+        await send(p.content, p.fromComposer, p.regenerate, p.triggerExisting, Boolean(e?.isTrusted), { retrySnapshot: p });
+      }));
+      const dismissBtn = node('button', 'btn-stream-dismiss', '关闭');
+      dismissBtn.type = 'button';
+      dismissBtn.addEventListener('click', () => clearStreamErrorNotice());
+      actions.append(retryBtn, dismissBtn);
+      card.append(meta, body, actions);
+      box.append(card);
+      box.hidden = false;
+      bottom();
+    }
+
+    async function send(content, fromComposer = false, regenerate = false, triggerExisting = false, trustedSubmit = false, opts = null) {
       if (awaitingReceipt(active?.id)) return;
       if (sending) {
         if (!triggerExisting) abortCtrl?.abort();
         return;
       }
-      const text = String(content ?? '').trim();
-      const attachedImages = (fromComposer && !regenerate && !triggerExisting) ? [...pendingImages] : [];
-      if ((!text && !attachedImages.length && !regenerate && !triggerExisting) || !active || activeGeneration !== generation) return;
+      let retrySnap = opts?.retrySnapshot || null;
+      const isRetry = !!retrySnap;
+      let text, attachedImages, effectiveFromComposer, effectiveRegenerate, effectiveTriggerExisting, effectiveModel, effectiveThinkingLevel, effectiveBridgeAuth, resolvedCatchupScope;
+      let effectiveReuseTurnId = 0, effectiveReuseTurnVersion = '', effectivePersistedTurn = null;
+      let effectivePreSendTail = null, effectiveStrictView = false, effectivePresent = undefined;
+      if (isRetry) {
+        if (retrySnap.persistence === 'unknown') {
+          if (!active || active.id !== retrySnap.sessionId) {
+            clearStreamErrorNotice();
+            return;
+          }
+          const checkId = active.id, checkToken = generation;
+          const refreshedBeforeRetry = await api(`sessions/detail?id=${encodeURIComponent(checkId)}`);
+          if (!active || active.id !== checkId || generation !== checkToken) return;
+          if (refreshedBeforeRetry?.turns) turns = refreshedBeforeRetry.turns;
+          if (Array.isArray(refreshedBeforeRetry?.chapters)) sessionChapters = refreshedBeforeRetry.chapters;
+          const rec = reconcileUnknownRetrySnapshot(retrySnap, turns);
+          if (!rec.ok) {
+            clearStreamErrorNotice();
+            resetMessageWindow({ stickToBottom: messageVirtual.stickToBottom, keepMeasurements: true });
+            reportError(new Error('待重试的消息已变更、已删除或已有新楼层，无法继续重试'));
+            return;
+          }
+          retrySnap = rec.snapshot;
+        }
+        const resolved = resolveRetryExecution(retrySnap, {
+          activeSessionId: active?.id || '',
+          turns,
+          policyRevision,
+          settings,
+          eventTrusted: Boolean(trustedSubmit),
+          liveCatchupScope: catchup.scope(),
+          turnView: strictView.resolveTurnView(active?.id || ''),
+          operatorAvailable: isOperatorAvailable()
+        });
+        if (!resolved.ok) {
+          clearStreamErrorNotice();
+          if (resolved.reason === 'bridge_auth_revoked') {
+            reportError(new Error('卡片脚本发送权限已被撤回，无法重试该请求'));
+          } else if (resolved.reason === 'turn_stale') {
+            reportError(new Error('待重试的消息已变更、已删除或已有新楼层，无法继续重试'));
+          } else if (resolved.reason === 'operator_unavailable') {
+            reportError(new Error('桌面操作员权限已失效，严格视角本次未发送'));
+          } else if (resolved.reason === 'strict_view_changed') {
+            reportError(new Error('当前会话视角已变更，本次未发送，请核对后再试'));
+          }
+          return;
+        }
+        text = resolved.content;
+        attachedImages = resolved.images;
+        effectiveReuseTurnId = resolved.reuseTurnId || 0;
+        effectiveReuseTurnVersion = resolved.reuseTurnVersion || '';
+        effectivePersistedTurn = resolved.persistedTurn || null;
+        effectivePreSendTail = resolved.preSendTail || captureTailState(turns);
+        effectiveFromComposer = resolved.fromComposer;
+        effectiveRegenerate = resolved.regenerate;
+        effectiveTriggerExisting = resolved.triggerExisting;
+        effectiveModel = resolved.model;
+        effectiveThinkingLevel = resolved.thinkingLevel;
+        effectiveBridgeAuth = resolved.bridgeAuth;
+        effectiveStrictView = Boolean(resolved.strictView);
+        effectivePresent = resolved.present;
+        resolvedCatchupScope = resolved.catchupScope;
+      } else {
+        effectiveFromComposer = Boolean(fromComposer);
+        effectiveRegenerate = Boolean(regenerate);
+        effectiveTriggerExisting = Boolean(triggerExisting);
+        text = String(content ?? '').trim();
+        attachedImages = (effectiveFromComposer && !effectiveRegenerate && !effectiveTriggerExisting)
+          ? cloneImmutableImages(pendingImages)
+          : cloneImmutableImages([]);
+        effectivePreSendTail = captureTailState(turns);
+        effectiveModel = $('modelSelect').value || settings?.defaultModel || '';
+        effectiveThinkingLevel = thinkingOverride;
+        effectiveBridgeAuth = opts?.bridgeAuth || null;
+        effectiveStrictView = Boolean(opts?.strictView);
+        effectivePresent = Array.isArray(opts?.present) ? opts.present.map(x => String(x)) : undefined;
+        resolvedCatchupScope = (Boolean(trustedSubmit) && effectiveFromComposer && effectiveModel === settings?.defaultModel && catchup.scope()) || '';
+      }
+      if ((!text && !attachedImages.length && !effectiveRegenerate && !effectiveTriggerExisting && !(effectiveReuseTurnId > 0)) || !active || activeGeneration !== generation) return;
+      clearStreamErrorNotice();
 
       const id = active.id;
       const token = generation;
@@ -4030,7 +4976,7 @@ import {
       }
       if (!current()) return;
       prevVars = structuredClone(currVars);
-      const model = $('modelSelect').value || settings?.defaultModel || '';
+      const model = effectiveModel;
       chrome();
       $('cacheStatusBadge').textContent = '思考与生成中…';
 
@@ -4038,14 +4984,18 @@ import {
       // scroll position and floor number are stable while the stream starts.
       let optimisticTurn = null;
       const existingTurnIds = new Set(turns.map(t => t.id));
-      if (!regenerate && !triggerExisting && (text || attachedImages.length)) {
-        optimisticTurn = { id: `pending-${Date.now()}`, role: 'user', content: text, images: attachedImages, __pending: true };
+      let userTurnState = (effectiveRegenerate || effectiveTriggerExisting)
+        ? 'not_needed'
+        : (effectiveReuseTurnId > 0 ? 'persisted' : 'unknown');
+      let persistedUserTurn = effectiveReuseTurnId > 0 ? effectivePersistedTurn : null;
+      if (!effectiveRegenerate && !effectiveTriggerExisting && !(effectiveReuseTurnId > 0) && (text || attachedImages.length)) {
+        optimisticTurn = { id: `pending-${Date.now()}`, role: 'user', content: text, images: attachedImages.map(im => ({ ...im })), __pending: true };
         turns.push(optimisticTurn);
         rebuildMessagePrefix();
         renderMessageWindow(true);
         bottom();
       }
-      if (fromComposer) {
+      if (!isRetry && effectiveFromComposer) {
         if ($('composerInput').value === content) $('composerInput').value = '';
         if (attachedImages.length) {
           pendingImages = [];
@@ -4097,32 +5047,47 @@ import {
       try {
         const canOperateNow = isOperatorAvailable();
         const turnView = strictView.resolveTurnView(id);
-        if (!turnView.ok || !current() || (turnView.strictView && !canOperateNow)) {
+        const useStrictView = Boolean(effectiveStrictView || turnView.strictView);
+        if (!turnView.ok || !current() || (useStrictView && !canOperateNow) || (effectiveStrictView && !turnView.strictView)) {
+          if (userTurnState === 'unknown') userTurnState = 'not_persisted';
+          effectiveStrictView = Boolean(useStrictView || turnView.reason === 'operator_unavailable');
+          effectivePresent = undefined;
           throw new Error(
-            turnView.reason === 'operator_unavailable' || (turnView.strictView && !canOperateNow)
+            turnView.reason === 'operator_unavailable' || (useStrictView && !canOperateNow)
               ? '桌面操作员权限已失效，严格视角本次未发送'
               : '当前会话视角已变更，本次未发送，请核对后再试'
           );
         }
+        const usePresent = useStrictView ? [...turnView.present] : undefined;
+        effectiveStrictView = useStrictView;
+        effectivePresent = usePresent;
         const body = {
             sessionId: id,
-            content: (regenerate || triggerExisting) ? '' : text,
+            content: (effectiveRegenerate || effectiveTriggerExisting || effectiveReuseTurnId > 0) ? '' : text,
             model,
-            thinkingLevel: thinkingOverride,
-            regenerate,
-            images: attachedImages.map(im => ({ dataUrl: im.dataUrl, mimeType: im.mimeType, name: im.name }))
+            thinkingLevel: effectiveThinkingLevel,
+            regenerate: effectiveRegenerate,
+            images: (effectiveReuseTurnId > 0)
+              ? []
+              : attachedImages.map(im => ({ dataUrl: im.dataUrl, mimeType: im.mimeType, name: im.name }))
         };
-        const useStrictView = canOperateNow && turnView.strictView;
+        if (effectiveReuseTurnId > 0) {
+          body.reuseTurnId = effectiveReuseTurnId;
+          if (effectiveReuseTurnVersion) body.reuseTurnVersion = effectiveReuseTurnVersion;
+        }
         if (useStrictView) {
           body.strictView = true;
-          body.present = [...turnView.present];
+          body.present = usePresent;
         }
-        const scope = trustedSubmit && fromComposer && model === settings?.defaultModel && catchup.scope();
-        const useOperatorStream = canOperateNow && (scope || useStrictView);
+        const scope = resolvedCatchupScope;
+        const useOperatorStream = canOperateNow && Boolean(scope || useStrictView);
         const res = useOperatorStream
           ? await archiveChannel.stream(scope ? { ...body, catchupScope: scope } : body, controller.signal)
-          : await fetch('/api/chat/stream', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body), signal:controller.signal});
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          : await fetch('/api/chat/stream', {method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body), signal:controller.signal});
+        if (!res.ok) {
+          if (userTurnState === 'unknown') userTurnState = 'not_persisted';
+          throw await parseApiError(res, 'chat/stream');
+        }
 
         const reader = res.body.getReader();
         const dec = new TextDecoder();
@@ -4147,6 +5112,11 @@ import {
               runId = typeof ev.runId === 'string' ? ev.runId : '';
               if (runId) pendingReceipts.set(id, {runId, owner:controller});
             } else if (ev.type === 'user_turn' && ev.turn) {
+              userTurnState = 'persisted';
+              persistedUserTurn = {
+                id: Number(ev.turn.id) || 0,
+                version: computeTurnVersion(ev.turn)
+              };
               const pendingIdx = turns.findIndex(t => t.__pending);
               if (pendingIdx >= 0) {
                 const pending = turns[pendingIdx];
@@ -4170,31 +5140,61 @@ import {
               } else if (ui.method === 'select' || ui.method === 'confirm' || ui.method === 'input' || ui.method === 'editor') {
                 (async () => {
                   const body = { id: ui.id, sessionId: id };
-                  const promptText = (ui.title || '') + (ui.message ? '\n\n' + ui.message : '');
+                  const title = ui.title || '';
+                  const message = ui.message || '';
                   try {
                     if (ui.method === 'confirm') {
-                      body.confirmed = window.confirm(promptText || '确认？');
+                      const ans = await promptDialog.confirm({
+                        title: title || '确认操作',
+                        message: message || '请确认是否继续？'
+                      });
+                      if (ans.cancelled) body.cancelled = true;
+                      else body.confirmed = !!ans.confirmed;
                     } else if (ui.method === 'select') {
                       const options = Array.isArray(ui.options) ? ui.options : [];
-                      const ans = window.prompt((promptText || '请选择') + '\n\n' + options.join('\n'), options[0] || '');
-                      if (ans === null || !options.includes(ans)) body.cancelled = true;
-                      else body.value = ans;
+                      const ans = await promptDialog.select({
+                        title: title || '请选择',
+                        message,
+                        options,
+                        defaultValue: options[0] || ''
+                      });
+                      if (ans.cancelled || ans.value === null || !options.includes(ans.value)) body.cancelled = true;
+                      else body.value = ans.value;
+                    } else if (ui.method === 'input') {
+                      const ans = await promptDialog.input({
+                        title: title || '请输入',
+                        message,
+                        placeholder: ui.placeholder || '',
+                        defaultValue: ui.prefill || ''
+                      });
+                      if (ans.cancelled || ans.value === null) body.cancelled = true;
+                      else body.value = ans.value;
                     } else {
-                      const fallback = ui.method === 'editor' ? (ui.prefill || '') : (ui.placeholder || '');
-                      const ans = window.prompt(promptText || '输入', fallback);
-                      if (ans === null) body.cancelled = true;
-                      else body.value = ans;
+                      const ans = await promptDialog.editor({
+                        title: title || '编辑内容',
+                        message,
+                        prefill: ui.prefill || '',
+                        placeholder: ui.placeholder || ''
+                      });
+                      if (ans.cancelled || ans.value === null) body.cancelled = true;
+                      else body.value = ans.value;
                     }
                   } catch (_) {
                     body.cancelled = true;
                   }
                   try {
-                    await fetch('/api/pi/extension-ui-response', {
+                    const resp = await fetch('/api/pi/extension-ui-response', {
                       method: 'POST',
+                      credentials: 'same-origin',
                       headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify(body)
                     });
-                  } catch (_) {}
+                    if (!resp.ok) {
+                      reportError(await parseApiError(resp, 'pi/extension-ui-response'));
+                    }
+                  } catch (netErr) {
+                    reportError(netErr);
+                  }
                 })();
               }
             } else if (ev.type === 'tool_trace' || ev.type === 'context_budget') {
@@ -4285,6 +5285,12 @@ import {
               if ($('cacheStatusBadge').textContent.startsWith('思考')) $('cacheStatusBadge').textContent = '已完成';
             } else if (ev.type === 'error') {
               terminalError = true;
+              if (ev.code) {
+                throw new ApiError(ev.error || '生成中断', {
+                  status: ev.code === 'retry_turn_stale' ? 409 : 0,
+                  code: ev.code
+                });
+              }
               throw new Error(ev.error || '生成中断');
             }
           }
@@ -4303,8 +5309,33 @@ import {
         if (controller.signal.aborted || err.name === 'AbortError') {
           $('cacheStatusBadge').textContent = '已手动停止';
         } else if (terminalError || !runId || completed) {
-          reportStatus(`错误：${err.message}`);
-          if (proseNode && !streamedRaw) proseNode.textContent = `[请求失败] ${err.message}`;
+          if ($('cacheStatusBadge').textContent.startsWith('思考')) {
+            $('cacheStatusBadge').textContent = active?.ephemeral ? '临时无痕 · 已就绪' : '已就绪';
+          }
+          reportError(err);
+          const isStaleTurnConflict = err instanceof ApiError && err.status === 409 && err.code === 'retry_turn_stale';
+          if (!streamedRaw && !completed && !isStaleTurnConflict) {
+            ephemeralStreamError = {
+              sessionId: id,
+              message: err.message || '请求失败',
+              retry: buildRetrySnapshot({
+                sessionId: id,
+                content: effectiveReuseTurnId > 0 ? (retrySnap?.content || '') : text,
+                images: effectiveReuseTurnId > 0 ? (retrySnap?.images || []) : attachedImages,
+                model,
+                thinkingLevel: effectiveThinkingLevel,
+                regenerate: effectiveRegenerate,
+                triggerExisting: effectiveTriggerExisting,
+                fromComposer: effectiveFromComposer,
+                bridgeAuth: effectiveBridgeAuth,
+                strictView: effectiveStrictView,
+                present: effectivePresent,
+                persistence: userTurnState,
+                persistedTurn: persistedUserTurn,
+                preSendTail: effectivePreSendTail
+              })
+            };
+          }
         }
       } finally {
         if (flushTimer) clearTimeout(flushTimer);
@@ -4346,12 +5377,25 @@ import {
             try { currVars = objectJSON(active.varsJson); } catch {}
             diff();
           }
-          if (interrupted?.status !== 'committed' && !interrupted?.batches && refreshed?.turns && optimisticTurn && fromComposer && !$('composerInput').value && !turns.some(t => t.role === 'user' && !existingTurnIds.has(t.id) && t.content === text)) {
+          if (!isRetry && !persistedUserTurn && interrupted?.status !== 'committed' && !interrupted?.batches && refreshed?.turns && optimisticTurn && effectiveFromComposer && !$('composerInput').value && !pendingImages.length && !turns.some(t => t.role === 'user' && !existingTurnIds.has(t.id) && t.content === text)) {
             $('composerInput').value = text;
-            pendingImages = [...attachedImages, ...pendingImages];
-            renderPendingImages();
+            if (attachedImages.length) {
+              pendingImages = attachedImages.map(im => ({ ...im }));
+              renderPendingImages();
+            }
+          }
+          if (refreshed?.turns && ephemeralStreamError && ephemeralStreamError.sessionId === id && ephemeralStreamError.retry?.persistence === 'unknown') {
+            const rec = reconcileUnknownRetrySnapshot(ephemeralStreamError.retry, refreshed.turns);
+            if (rec.ok) {
+              ephemeralStreamError = { ...ephemeralStreamError, retry: rec.snapshot };
+            } else {
+              clearStreamErrorNotice();
+            }
           }
           resetMessageWindow({ stickToBottom: messageVirtual.stickToBottom, keepMeasurements: true });
+          if (ephemeralStreamError && ephemeralStreamError.sessionId === id) {
+            renderStreamErrorNotice();
+          }
           if (inline) canvas();
           else { renderCanvasTabs(); syncCanvasVars(); }
         }
@@ -4506,7 +5550,7 @@ import {
         if (d.text.length > 50000) { denyBridge('chat.send', 'text>50000'); return; }
         clearTimeout(autoTriggerTimer);
         ack(true);
-        run(() => stillCurrent() && send(d.text));
+        run(() => stillCurrent() && send(d.text, false, false, false, false, { bridgeAuth: { frameRole, type, capability: llmCapability || 'llm.send', authorization } }));
         return;
       }
       if (d?.type === 'pi-tavern-relay-event' && typeof d.eventName === 'string') {
@@ -4568,7 +5612,7 @@ import {
                   return;
                 }
                 if (!stillCurrent() || !frameIsCurrent(sourceFrame)) return;
-                if (!sending) run(() => stillCurrent() && send('', false, false, true));
+                if (!sending) run(() => stillCurrent() && send('', false, false, true, false, { bridgeAuth: { frameRole, type: 'pi-tavern-trigger', capability: 'llm.implicit_trigger', authorization } }));
               }, 400);
             }
           }
@@ -4666,7 +5710,7 @@ import {
       if (d?.type === 'pi-tavern-trigger') {
         clearTimeout(autoTriggerTimer);
         ack(true);
-        run(() => stillCurrent() && send('', false, false, true));
+        run(() => stillCurrent() && send('', false, false, true, false, { bridgeAuth: { frameRole, type, capability: llmCapability || 'llm.trigger', authorization } }));
         return;
       }
       if (d?.type === 'pi-tavern-slash' && typeof d.cmd === 'string') {
@@ -4674,7 +5718,9 @@ import {
         if (parsed) {
           clearTimeout(autoTriggerTimer);
           ack(true);
-          run(() => stillCurrent() && (parsed.action === 'send' ? send(parsed.text) : send('', false, false, true)));
+          run(() => stillCurrent() && (parsed.action === 'send'
+            ? send(parsed.text, false, false, false, false, { bridgeAuth: { frameRole, type, capability: llmCapability || 'llm.slash', authorization } })
+            : send('', false, false, true, false, { bridgeAuth: { frameRole, type, capability: llmCapability || 'llm.slash', authorization } })));
           return;
         }
         const mSetInput = /^\/setinput\s+([\s\S]+)$/i.exec(cmd);
