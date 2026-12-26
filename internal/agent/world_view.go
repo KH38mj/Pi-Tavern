@@ -7,6 +7,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -178,11 +179,13 @@ func activeOpenAIToolDefs(ctx context.Context, extraTools []map[string]any) []ma
 	return append(openAIToolDefs(), extraTools...)
 }
 
+var reLegacyIdentityMacro = regexp.MustCompile(`(?i)<(?:user|bot|char|group|charifnotgroup)>`)
+
 // hasUnprojectedTemplateSyntax reports whether text contains dynamic EJS or
 // macro syntax whose referenced inputs (userName, charName, vars, history,
 // nested getwi entries) cannot be proven authorized for a strict view.
 func hasUnprojectedTemplateSyntax(s string) bool {
-	return strings.Contains(s, "<%") || strings.Contains(s, "{{")
+	return strings.Contains(s, "<%") || strings.Contains(s, "{{") || reLegacyIdentityMacro.MatchString(s)
 }
 
 // executeStrictRetrievalTool is the independent, fail-closed execution path for
@@ -344,7 +347,7 @@ func (e *Engine) executeStrictRetrievalTool(
 			if m.Audience == nil || !m.Audience.VisibleTo(view.present) {
 				continue
 			}
-			if hasUnprojectedTemplateSyntax(m.Content) {
+			if hasUnprojectedTemplateSyntax(m.Category) || hasUnprojectedTemplateSyntax(m.Content) {
 				continue
 			}
 			items = append(items, m)

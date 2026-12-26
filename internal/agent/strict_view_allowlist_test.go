@@ -75,6 +75,14 @@ func strictRetrievalCardDoc() map[string]any {
 						"audience": map[string]any{"public": true},
 					},
 					{
+						"id":       7,
+						"comment":  "公开旧标签宏词条",
+						"keys":     []string{"规则", "旧标签"},
+						"enabled":  true,
+						"content":  "旧标签=<USER>|<CHAR>",
+						"audience": map[string]any{"public": true},
+					},
+					{
 						"id":       4,
 						"comment":  "私密子表",
 						"keys":     []string{"子表"},
@@ -257,7 +265,7 @@ func TestStrictViewAllowlistToolFilteringAndFailClosed(t *testing.T) {
 	for _, forbidden := range []string{
 		svSentinelUserName, svSentinelCharName, svSentinelSecretVar,
 		svSentinelNestedGetWI, svSentinelPrivateLore, svSentinelUntaggedLore,
-		"动态模板=", "宏模板=",
+		"动态模板=", "宏模板=", "旧标签=",
 	} {
 		if strings.Contains(loreOut, forbidden) {
 			t.Fatalf("strict card_lore leaked %q: %s", forbidden, loreOut)
@@ -638,6 +646,75 @@ func TestStrictViewBundledPiFinalRequestRegression(t *testing.T) {
 		t.Skip("PI_TAVERN_PI_RUNTIME not set")
 	}
 	ctx := context.Background()
+	t.Run("default_disabled", func(t *testing.T) {
+		tmp := t.TempDir()
+		dataDir := filepath.Join(tmp, "data")
+		agentDir := filepath.Join(dataDir, "pi")
+		if err := os.MkdirAll(agentDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var mu sync.Mutex
+		var rounds []string
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			rounds = append(rounds, string(raw))
+			mu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"id\":\"chatcmpl-sv-def\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"qa-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"默认无工具。\"},\"finish_reason\":null}]}\n\n")
+			fmt.Fprint(w, "data: {\"id\":\"chatcmpl-sv-def\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"qa-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\n")
+			fmt.Fprint(w, "data: [DONE]\n\n")
+		}))
+		defer upstream.Close()
+		models := map[string]any{"providers": map[string]any{"qa": map[string]any{
+			"baseUrl": upstream.URL + "/v1", "api": "openai-completions", "apiKey": "sk-fixture",
+			"models": []map[string]any{{"id": "qa-model", "name": "QA Model"}},
+		}}}
+		mb, _ := json.Marshal(models)
+		if err := os.WriteFile(filepath.Join(agentDir, "models.json"), mb, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		env := newWVEnvWithCard(t, strictRetrievalCardDoc(), nil)
+		if _, err := env.st.SaveSettings(ctx, store.AppSettings{
+			ProviderType: "openai",
+			BaseURL:      upstream.URL + "/v1",
+			APIKey:       "sk-fixture",
+			DefaultModel: "qa/qa-model",
+			UserName:     svSentinelUserName,
+			Temperature:  0.7,
+			RuntimeMode:  "pi_rpc",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		sid := "strict_bundled_pi_default_disabled"
+		seedStrictRetrievalScene(t, env.st, env.cardID, sid)
+		cli, err := pirpc.NewClient(dataDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cli.Close()
+		env.eng.SetPiClient(cli)
+
+		strictCtx := WithTurnView(ctx, TurnView{Present: []string{"messenger"}, Strict: true})
+		if err := env.eng.RunTurn(strictCtx, sid, "", false, func(StreamEvent) {}); err != nil {
+			t.Fatalf("bundled Pi default strict RunTurn: %v", err)
+		}
+		mu.Lock()
+		gotRounds := append([]string(nil), rounds...)
+		mu.Unlock()
+		if len(gotRounds) != 1 {
+			t.Fatalf("default strict bundled Pi expected 1 round, got %d", len(gotRounds))
+		}
+		decoded := wvDecodeBody(t, gotRounds[0])
+		if decoded.tools != 0 {
+			t.Fatalf("default strict bundled Pi must expose 0 tools, got %v", decoded.toolNames)
+		}
+		for _, forbidden := range []string{svSentinelUserName, svSentinelCharName, svSentinelSecretVar, svSentinelUntaggedTurn} {
+			if strings.Contains(gotRounds[0], forbidden) {
+				t.Fatalf("default strict bundled Pi leaked %q", forbidden)
+			}
+		}
+	})
 	cases := []struct {
 		name          string
 		present       []string

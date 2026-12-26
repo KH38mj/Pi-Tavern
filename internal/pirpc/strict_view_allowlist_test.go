@@ -304,6 +304,32 @@ assert.equal(ctxRes.messages[1].content[0].name, "card_lore");
 assert.equal(ctxRes.messages[2].role, "toolResult");
 assert.equal(ctxRes.messages[2].toolName, "card_lore");
 
+// 6. Default strict view (empty strictAllowedTools) disables all tools across all hooks.
+state.ctx.strictAllowedTools = [];
+await on("before_agent_start")({ systemPromptOptions: { skills: [{ name: "s", filePath: "/tmp/s" }] } });
+assert.deepEqual(activeTools, []);
+const blockedDefault = await on("tool_call")({ toolName: "card_lore", toolCallId: "t_def", input: { query: "规则" } });
+assert.equal(blockedDefault?.block, true);
+assert.equal(blockedDefault?.terminate, true);
+const defaultChatPayload = {
+  messages: [{ role: "user", content: "hi" }],
+  tools: [{ type: "function", function: { name: "card_lore", parameters: {} } }],
+};
+{
+  const box = abortCtx();
+  await on("before_provider_request")({ payload: defaultChatPayload }, box.ctx);
+  assert.equal(box.aborted, false);
+  assert.equal(defaultChatPayload.tools, undefined);
+}
+const defaultCtxRes = await on("context")({
+  messages: [
+    { role: "user", content: "current turn prompt" },
+    { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "card_lore", arguments: {} }] },
+    { role: "toolResult", toolCallId: "c1", toolName: "card_lore", content: [{ type: "text", text: "DROP" }] },
+  ],
+});
+assert.equal(defaultCtxRes.messages.length, 1);
+
 console.log("STRICT_VIEW_ALLOWLIST_NODE_OK");
 `
 	if err := os.WriteFile(harnessPath, []byte(harness), 0o644); err != nil {
