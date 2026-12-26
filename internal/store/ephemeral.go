@@ -130,6 +130,7 @@ func (s *Store) CreateEphemeralSessionWithSwipes(ctx context.Context, id, cardID
 	if err != nil {
 		return nil, err
 	}
+	initialVarsJSON = stripRestoredOwnedVars(spec, initialVarsJSON)
 
 	s.ephMu.Lock()
 	defer s.ephMu.Unlock()
@@ -421,7 +422,7 @@ func (s *Store) deleteEphemeralTurn(turnID int64, truncateAfter bool) error {
 		nextWI = "{}"
 	}
 	if varsSet {
-		entry.session.VarsJSON = nextVars
+		entry.session.VarsJSON = stripRestoredOwnedVars(entry.worldSpec, nextVars)
 	}
 	if wiSet {
 		entry.wiStateJSON = nextWI
@@ -520,7 +521,7 @@ func (s *Store) commitEphemeralAssistantTurn(sessionID, content, stateJSON, vars
 	entry.turns = append(entry.turns, t)
 	entry.syncPages(t, "new", nil)
 	if varsJSON != "" {
-		entry.session.VarsJSON = varsJSON
+		entry.session.VarsJSON = stripRestoredOwnedVars(entry.worldSpec, varsJSON)
 	}
 	if wiStateJSON != "" {
 		entry.wiStateJSON = wiStateJSON
@@ -539,6 +540,8 @@ func (s *Store) appendEphemeralTurnSwipe(sessionID, content string, tracesRaw js
 		return nil, sql.ErrNoRows
 	}
 	if len(entry.turns) == 0 || entry.turns[len(entry.turns)-1].Role != "assistant" {
+		preVars = stripRestoredOwnedVars(entry.worldSpec, preVars)
+		postVars = stripRestoredOwnedVars(entry.worldSpec, postVars)
 		stBytes, _ := json.Marshal(TurnState{
 			Traces:          tracesRaw,
 			PreVarsJSON:     preVars,
@@ -572,6 +575,8 @@ func (s *Store) appendEphemeralTurnSwipe(sessionID, content string, tracesRaw js
 
 	lastIdx := len(entry.turns) - 1
 	last := &entry.turns[lastIdx]
+	preVars = stripRestoredOwnedVars(entry.worldSpec, preVars)
+	postVars = stripRestoredOwnedVars(entry.worldSpec, postVars)
 	var st TurnState
 	if last.StateJSON != "" {
 		_ = json.Unmarshal([]byte(last.StateJSON), &st)
@@ -590,7 +595,7 @@ func (s *Store) appendEphemeralTurnSwipe(sessionID, content string, tracesRaw js
 			Traces:          st.Traces,
 			PreVarsJSON:     origPreVars,
 			PreWIStateJSON:  origPreWI,
-			PostVarsJSON:    st.PostVarsJSON,
+			PostVarsJSON:    stripRestoredOwnedVars(entry.worldSpec, st.PostVarsJSON),
 			PostWIStateJSON: st.PostWIStateJSON,
 			CreatedAt:       last.CreatedAt,
 		})
@@ -652,6 +657,12 @@ func (s *Store) switchEphemeralTurnSwipe(turnID int64, targetIdx int) (*Turn, *S
 			cp := *t
 			return &cp, cloneSession(entry.session), nil
 		}
+		for i := range st.Swipes {
+			st.Swipes[i].PreVarsJSON = stripRestoredOwnedVars(entry.worldSpec, st.Swipes[i].PreVarsJSON)
+			st.Swipes[i].PostVarsJSON = stripRestoredOwnedVars(entry.worldSpec, st.Swipes[i].PostVarsJSON)
+		}
+		st.PreVarsJSON = stripRestoredOwnedVars(entry.worldSpec, st.PreVarsJSON)
+		st.PostVarsJSON = stripRestoredOwnedVars(entry.worldSpec, st.PostVarsJSON)
 		n := len(st.Swipes)
 		idx := ((targetIdx % n) + n) % n
 		if st.SwipeIndex >= 0 && st.SwipeIndex < n && st.SwipeIndex == idx {
@@ -723,6 +734,7 @@ func (s *Store) forkEphemeralSession(newID, srcSessionID string, upToTurnID int6
 			}
 		}
 	}
+	forkVars = stripRestoredOwnedVars(src.worldSpec, forkVars)
 	srcLedger, err := src.worldLedger(upToTurnID, world.ProfileFromSpec(src.worldSpec))
 	if err != nil {
 		return nil, err
@@ -860,6 +872,7 @@ func (s *Store) ResetEphemeralSessionWithSwipes(_ context.Context, sessionID str
 	if strings.TrimSpace(initialVarsJSON) == "" {
 		initialVarsJSON = "{}"
 	}
+	initialVarsJSON = stripRestoredOwnedVars(entry.worldSpec, initialVarsJSON)
 	now := time.Now().UnixMilli()
 	entry.session.VarsJSON = initialVarsJSON
 	entry.wiStateJSON = "{}"
@@ -916,6 +929,8 @@ func (s *Store) replaceEphemeralTurnSwipes(turnID int64, swipes []string, swipeI
 				cands[j] = SwipeCandidate{CreatedAt: now}
 			}
 			cands[j].Content = content
+			cands[j].PreVarsJSON = stripRestoredOwnedVars(entry.worldSpec, cands[j].PreVarsJSON)
+			cands[j].PostVarsJSON = stripRestoredOwnedVars(entry.worldSpec, cands[j].PostVarsJSON)
 		}
 		if !entry.storyTail(i) && (entry.pageEdited(turnID) || swipeCandidatesHaveState(&st, cands)) {
 			return nil, nil, ErrHistoricalSwipeNeedsFork
@@ -1054,6 +1069,7 @@ func (s *Store) PromoteSession(ctx context.Context, tmpSessionID, permID, custom
 	var snapChapters []SessionChapter
 	if ok {
 		snapSession = entry.session
+		snapSession.VarsJSON = stripRestoredOwnedVars(entry.worldSpec, snapSession.VarsJSON)
 		snapWI = entry.wiStateJSON
 		snapTurns = cloneTurns(entry.turns)
 		snapChapters = validEphemeralChaptersForTurns(snapTurns, cloneChapters(entry.chapters))

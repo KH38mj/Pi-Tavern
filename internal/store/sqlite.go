@@ -486,6 +486,7 @@ func (s *Store) CreateSessionWithSwipes(ctx context.Context, id, cardID, title s
 	if err != nil {
 		return nil, err
 	}
+	initialVarsJSON = stripRestoredOwnedVars(spec, initialVarsJSON)
 
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO sessions (id, card_id, title, vars_json, world_spec_json, created_at, updated_at)
@@ -1486,6 +1487,10 @@ func (s *Store) DeleteTurn(ctx context.Context, turnID int64, truncateAfter bool
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(vars_json, '{}'), COALESCE(wi_state_json, '{}'), COALESCE(state_revision,0) FROM sessions WHERE id = ?`, t.SessionID).Scan(&currentVars, &currentWI, &currentRevision); err != nil {
 		return err
 	}
+	spec, err := loadSessionWorldSpecTx(ctx, tx, t.SessionID)
+	if err != nil {
+		return err
+	}
 	nextVars, nextWI, varsSet, wiSet := rollbackSnapshotTarget(remaining, removed, currentVars, currentWI)
 	if varsSet && strings.TrimSpace(nextVars) == "" {
 		nextVars = "{}"
@@ -1493,6 +1498,7 @@ func (s *Store) DeleteTurn(ctx context.Context, turnID int64, truncateAfter bool
 	if wiSet && strings.TrimSpace(nextWI) == "" {
 		nextWI = "{}"
 	}
+	nextVars = stripRestoredOwnedVars(spec, nextVars)
 
 	var delRes sql.Result
 	if truncateAfter {
@@ -1552,6 +1558,11 @@ func (s *Store) CommitAssistantTurnState(ctx context.Context, sessionID, content
 	defer func() { _ = tx.Rollback() }()
 
 	now := time.Now().UnixMilli()
+	spec, err := loadSessionWorldSpecTx(ctx, tx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	varsJSON = stripRestoredOwnedVars(spec, varsJSON)
 	res, err := tx.ExecContext(ctx, `
 		INSERT INTO turns (session_id, role, content, state_json, created_at) VALUES (?, 'assistant', ?, ?, ?)
 	`, sessionID, content, stateJSON, now)
@@ -1600,6 +1611,12 @@ func (s *Store) AppendTurnSwipeWithState(ctx context.Context, sessionID, content
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	spec, err := loadSessionWorldSpecTx(ctx, tx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	preVars = stripRestoredOwnedVars(spec, preVars)
+	postVars = stripRestoredOwnedVars(spec, postVars)
 
 	var last Turn
 	err = tx.QueryRowContext(ctx, `
@@ -1623,7 +1640,7 @@ func (s *Store) AppendTurnSwipeWithState(ctx context.Context, sessionID, content
 		_ = json.Unmarshal([]byte(last.StateJSON), &st)
 	}
 	if len(st.Swipes) == 0 {
-		origPostVars := st.PostVarsJSON
+		origPostVars := stripRestoredOwnedVars(spec, st.PostVarsJSON)
 		origPostWI := st.PostWIStateJSON
 		origPreVars := st.PreVarsJSON
 		if origPreVars == "" {
@@ -1810,6 +1827,16 @@ func (s *Store) SwitchTurnSwipeWithSession(ctx context.Context, turnID int64, ta
 		sess, gErr := s.GetSession(ctx, t.SessionID)
 		return &t, sess, gErr
 	}
+	spec, err := loadSessionWorldSpecTx(ctx, tx, t.SessionID)
+	if err != nil {
+		return nil, nil, err
+	}
+	for i := range st.Swipes {
+		st.Swipes[i].PreVarsJSON = stripRestoredOwnedVars(spec, st.Swipes[i].PreVarsJSON)
+		st.Swipes[i].PostVarsJSON = stripRestoredOwnedVars(spec, st.Swipes[i].PostVarsJSON)
+	}
+	st.PreVarsJSON = stripRestoredOwnedVars(spec, st.PreVarsJSON)
+	st.PostVarsJSON = stripRestoredOwnedVars(spec, st.PostVarsJSON)
 	n := len(st.Swipes)
 	idx := ((targetIdx % n) + n) % n
 	// Re-selecting the already-active candidate is a pure no-op, including on
@@ -1907,6 +1934,10 @@ func (s *Store) ReplaceTurnSwipes(ctx context.Context, turnID int64, swipes []st
 	if err := guardWorldEventsAtOrAfterTx(ctx, tx, t.SessionID, t.ID); err != nil {
 		return nil, nil, err
 	}
+	spec, err := loadSessionWorldSpecTx(ctx, tx, t.SessionID)
+	if err != nil {
+		return nil, nil, err
+	}
 	now := time.Now().UnixMilli()
 	n := len(swipes)
 	idx := ((swipeIndex % n) + n) % n
@@ -1918,6 +1949,8 @@ func (s *Store) ReplaceTurnSwipes(ctx context.Context, turnID int64, swipes []st
 			cands[i] = SwipeCandidate{CreatedAt: now}
 		}
 		cands[i].Content = content
+		cands[i].PreVarsJSON = stripRestoredOwnedVars(spec, cands[i].PreVarsJSON)
+		cands[i].PostVarsJSON = stripRestoredOwnedVars(spec, cands[i].PostVarsJSON)
 	}
 	if err := guardHistoricalSwipeTx(ctx, tx, t.ID, t.SessionID, &st, cands); err != nil {
 		return nil, nil, err
@@ -2068,6 +2101,7 @@ func (s *Store) ForkSession(ctx context.Context, newID, srcSessionID string, upT
 	if err != nil {
 		return nil, err
 	}
+	forkVars = stripRestoredOwnedVars(srcSpec, forkVars)
 	srcSpecJSON, err := encodeWorldSpecSnapshot(srcSpec)
 	if err != nil {
 		return nil, err
