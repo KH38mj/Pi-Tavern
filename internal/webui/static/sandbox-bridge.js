@@ -1015,6 +1015,13 @@ export const makeBridge = (varsObj, storeSeed, msgCount, metaObj, opts = {}) => 
           }
           emitLocal('message_updated',Math.max(0,window.__ptMsgCount-1));
         }
+        if(d?.type==='pi-tavern-sync-theme'&&(d.colorScheme==='light'||d.colorScheme==='dark')){
+          const scheme=d.colorScheme;
+          document.documentElement.style.colorScheme=scheme;
+          let meta=document.querySelector('meta[name="color-scheme"]');
+          if(!meta){meta=document.createElement('meta');meta.name='color-scheme';(document.head||document.documentElement).appendChild(meta);}
+          meta.setAttribute('content',scheme);
+        }
         if(d?.type==='pi-tavern-event'&&d.eventName){
           for(const fn of [...(listeners.get(d.eventName)||[])]){try{fn(...(Array.isArray(d.args)?d.args:[]))}catch(err){console.error(err)}}
         }
