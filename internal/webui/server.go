@@ -875,6 +875,8 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		if !hasAvatar && parsed.Compatibility != nil && parsed.Compatibility.HasEmbeddedAvatar {
 			hasAvatar = true
 		}
+		wsMode, _ := st.GetCardWorkspaceMode(r.Context(), id)
+		wsAvail := card.HasValidWorkspace(opts.DataDir, id)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"card":                parsed,
 			"scriptSourceVersion": scriptSourceVersion(id, parsed.TavernScripts),
@@ -882,7 +884,25 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			"worldbookEntries":    worldbookEntries,
 			"hasAvatar":           hasAvatar,
 			"compatibility":       parsed.Compatibility,
+			"workspaceMode":       wsMode,
+			"workspaceAvailable":  wsAvail,
 		})
+	})
+
+	mux.HandleFunc("GET /api/cards/sidecar", func(w http.ResponseWriter, r *http.Request) {
+		handleCardSidecarGet(w, r, st, opts.DataDir)
+	})
+	mux.HandleFunc("PUT /api/cards/sidecar", func(w http.ResponseWriter, r *http.Request) {
+		handleCardSidecarPut(w, r, st, opts.DataDir)
+	})
+	mux.HandleFunc("GET /api/cards/workspace", func(w http.ResponseWriter, r *http.Request) {
+		handleCardWorkspaceGet(w, r, st, opts.DataDir)
+	})
+	mux.HandleFunc("PUT /api/cards/workspace/mode", func(w http.ResponseWriter, r *http.Request) {
+		handleCardWorkspaceModePut(w, r, st, opts.DataDir)
+	})
+	mux.HandleFunc("POST /api/cards/workspace/export", func(w http.ResponseWriter, r *http.Request) {
+		handleCardWorkspaceExportPost(w, r, st, opts.DataDir)
 	})
 
 	mux.HandleFunc("POST /api/pi/extension-ui-response", func(w http.ResponseWriter, r *http.Request) {
@@ -1647,7 +1667,11 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 				writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
 				return
 			}
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			if errors.Is(err, store.ErrWorldSpecCorrupt) {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "session world spec corrupt"})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to update session vars"})
 			return
 		}
 		source := strings.TrimSpace(req.Source)

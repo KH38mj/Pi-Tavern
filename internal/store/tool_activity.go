@@ -35,7 +35,7 @@ func toolActivityOperationID(runID, callID string) string {
 // memory_store search from save/forget and are never stored in activity.
 func toolPermissionClass(toolName, argsJSON string) activity.PermissionClass {
 	switch toolName {
-	case toolcontract.ToolCardLore, toolcontract.ToolRecallHistory:
+	case toolcontract.ToolCardLore, toolcontract.ToolRecallHistory, toolcontract.ToolWorkspaceList, toolcontract.ToolWorkspaceRead, toolcontract.ToolWorkspaceSearch:
 		return activity.PermissionRead
 	case toolcontract.ToolMemoryStore:
 		var args struct {

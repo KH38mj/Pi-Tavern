@@ -337,3 +337,63 @@ func TestWorkspaceReadAndSearchEnforceFileSizeCeilings(t *testing.T) {
 		t.Fatalf("single-file skill search failed: res=%+v err=%v", searchRes, err)
 	}
 }
+
+func TestWorkspaceDeniesHistoricalMemoriesSnapshots(t *testing.T) {
+	dataDir, wsDir := setupTestCardWorkspace(t, "card_hist_mem")
+	const marker = "SESSION_A_HISTORICAL_SECRET_4412"
+
+	if err := os.MkdirAll(filepath.Join(wsDir, "world"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(wsDir, "memories"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "world", "lore.md"), []byte("Shared world lore.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "memories", "snapshot.md"), []byte("# Snapshot\n- "+marker+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "memories", "snapshot.json"), []byte(`[{"content":"`+marker+`"}]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Even a hooks.json cannot weaken ImmutableDenyPatterns.
+	if err := os.WriteFile(filepath.Join(wsDir, "hooks.json"), []byte(`{"version":1,"workspace":{"allowExtensions":[".md",".json"]}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := Context{DataDir: dataDir, CardID: "card_hist_mem"}
+
+	// List must omit memories/ completely and reject direct subdir="memories".
+	listRes, err := List(ctx, ListRequest{Scope: ScopeWorkspace})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	for _, e := range listRes.Entries {
+		if strings.HasPrefix(e.Path, "memories") {
+			t.Fatalf("List leaked denied memories entry: %+v", e)
+		}
+	}
+	if _, err := List(ctx, ListRequest{Scope: ScopeWorkspace, Subdir: "memories"}); err == nil {
+		t.Fatal("expected List(subdir=memories) to be denied")
+	}
+
+	// Read must deny memories/snapshot.md and memories/snapshot.json.
+	for _, p := range []string{"memories/snapshot.md", "memories/snapshot.json"} {
+		if res, err := Read(ctx, ReadRequest{Scope: ScopeWorkspace, Path: p}); err == nil {
+			t.Fatalf("expected Read(%q) to be denied, got: %+v", p, res)
+		}
+	}
+
+	// Search must return 0 matches for marker and deny dir="memories".
+	searchRes, err := Search(ctx, SearchRequest{Scope: ScopeWorkspace, Query: marker})
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if len(searchRes.Matches) != 0 {
+		t.Fatalf("Search leaked historical memory snapshot: %+v", searchRes.Matches)
+	}
+	if _, err := Search(ctx, SearchRequest{Scope: ScopeWorkspace, Dir: "memories", Query: marker}); err == nil {
+		t.Fatal("expected Search(dir=memories) to be denied")
+	}
+}

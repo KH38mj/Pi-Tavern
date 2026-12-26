@@ -16,7 +16,7 @@ func auditReference(raw string) string {
 }
 func auditTool(name string) string {
 	switch name {
-	case "", "vars_patch", "memory_save", "memory_forget", "card_lore", "recall_history", "memory_store", "update_vars":
+	case "", "vars_patch", "memory_save", "memory_forget", "card_lore", "recall_history", "memory_store", "update_vars", "workspace_list", "workspace_read", "workspace_search":
 		return name
 	}
 	return "other"

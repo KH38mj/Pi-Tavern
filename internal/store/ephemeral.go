@@ -126,7 +126,7 @@ func (s *Store) CreateEphemeralSessionWithSwipes(ctx context.Context, id, cardID
 		}
 	}
 	now := time.Now().UnixMilli()
-	spec, err := captureCardWorldSpec(ctx, s.db, cardID)
+	spec, err := s.captureCardWorldSpec(ctx, s.db, cardID)
 	if err != nil {
 		return nil, err
 	}

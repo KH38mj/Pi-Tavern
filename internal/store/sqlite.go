@@ -119,6 +119,12 @@ func (s *Store) migrate() error {
 	);
 	CREATE INDEX IF NOT EXISTS idx_card_name ON card_index(name);
 
+	CREATE TABLE IF NOT EXISTS card_workspace_settings (
+		card_id TEXT PRIMARY KEY,
+		mode TEXT NOT NULL DEFAULT 'legacy',
+		updated_at INTEGER NOT NULL
+	);
+
 	CREATE TABLE IF NOT EXISTS sessions (
 		id TEXT PRIMARY KEY,
 		card_id TEXT NOT NULL,
@@ -478,7 +484,7 @@ func (s *Store) CreateSessionWithSwipes(ctx context.Context, id, cardID, title s
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	spec, err := captureCardWorldSpec(ctx, tx, cardID)
+	spec, err := s.captureCardWorldSpec(ctx, tx, cardID)
 	if err != nil {
 		return nil, err
 	}

@@ -433,7 +433,9 @@
           "hasAvatar",
           "scriptSourceVersion",
           "isScratch",
-          "compatibility"
+          "compatibility",
+          "workspaceMode",
+          "workspaceAvailable"
         ]
       },
       "errors": [
@@ -454,7 +456,259 @@
         }
       ],
       "sideEffects": [],
-      "notes": "响应中 card.summary.filePath 仅返回文件名；card.loreEntries[].content 被清空，完整词条在 worldbookEntries 中返回；附带 parse-time compatibility 报告与 .charx 嵌入头像判定。"
+      "notes": "响应中 card.summary.filePath 仅返回文件名；card.loreEntries[].content 被清空，完整词条在 worldbookEntries 中返回；附带 parse-time compatibility 报告、.charx 嵌入头像判定及工作区模式。"
+    },
+    {
+      "method": "GET",
+      "path": "/api/cards/sidecar",
+      "group": "健康与卡片",
+      "summary": "读取角色卡的 W5 声明式 sidecar 规则清单（world_rules.json）",
+      "mutating": false,
+      "params": [
+        {
+          "name": "id",
+          "in": "query",
+          "type": "string",
+          "required": true,
+          "description": "卡片 ID"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "cardId",
+          "manifest",
+          "exists"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "missing id",
+          "when": "缺少 id 参数"
+        },
+        {
+          "status": 404,
+          "error": "card not found",
+          "when": "GetCardPath 找不到卡片"
+        },
+        {
+          "status": 500,
+          "error": "failed to load sidecar manifest",
+          "when": "读取或校验 sidecar 清单失败（不回显本机路径）"
+        }
+      ],
+      "sideEffects": []
+    },
+    {
+      "method": "PUT",
+      "path": "/api/cards/sidecar",
+      "group": "健康与卡片",
+      "summary": "校验并保存角色卡的 W5 声明式 sidecar 规则清单（不修改原卡文件；仅影响后续新建会话的快照固定）",
+      "mutating": true,
+      "params": [
+        {
+          "name": "cardId",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "卡片 ID"
+        },
+        {
+          "name": "manifest",
+          "in": "body",
+          "type": "object",
+          "required": true,
+          "description": "受控 W5 DeclarativeManifest（仅支持 clock/item/task/letter/knowledge 固定原语与 stat_data 只读镜像）"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "ok",
+          "cardId",
+          "manifest"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "invalid declarative manifest",
+          "when": "请求体非法、缺少 cardId/manifest、超限，或 manifest 校验失败（含 fieldErrors，不回显本机路径）"
+        },
+        {
+          "status": 404,
+          "error": "card not found",
+          "when": "GetCardPath 找不到卡片"
+        },
+        {
+          "status": 500,
+          "error": "failed to save sidecar manifest",
+          "when": "写入托管目录 world_rules.json 失败（不回显本机路径）"
+        }
+      ],
+      "sideEffects": [
+        "仅写入 <data-dir>/cards/<cardId>/world_rules.json，不修改原卡文件；新建会话在创建时解析、校验并固定到会话级 world_spec_json，已有旧档不受后续改写影响"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/cards/workspace",
+      "group": "健康与卡片",
+      "summary": "查询角色卡的只读工作区覆盖模式与根目录文件清单",
+      "mutating": false,
+      "params": [
+        {
+          "name": "id",
+          "in": "query",
+          "type": "string",
+          "required": true,
+          "description": "卡片 ID"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "cardId",
+          "mode",
+          "available",
+          "readOnly",
+          "files"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "missing id",
+          "when": "缺少 id 参数"
+        },
+        {
+          "status": 404,
+          "error": "card not found",
+          "when": "GetCardPath 找不到卡片"
+        },
+        {
+          "status": 500,
+          "error": "failed to load workspace mode",
+          "when": "读取工作区模式失败（不回显本机路径）"
+        }
+      ],
+      "sideEffects": []
+    },
+    {
+      "method": "PUT",
+      "path": "/api/cards/workspace/mode",
+      "group": "健康与卡片",
+      "summary": "设置角色卡的只读工作区检索模式（legacy / hybrid / workspace_first）",
+      "mutating": true,
+      "params": [
+        {
+          "name": "cardId",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "卡片 ID"
+        },
+        {
+          "name": "mode",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "legacy（默认）、hybrid 或 workspace_first"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "ok",
+          "cardId",
+          "mode",
+          "available",
+          "readOnly"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "invalid mode: must be legacy, hybrid, or workspace_first",
+          "when": "缺少 cardId 或 mode 不在允许枚举内"
+        },
+        {
+          "status": 404,
+          "error": "card not found",
+          "when": "GetCardPath 找不到卡片"
+        },
+        {
+          "status": 500,
+          "error": "failed to update workspace mode",
+          "when": "保存 SQLite card_workspace_settings 失败（不回显本机路径）"
+        }
+      ],
+      "sideEffects": [
+        "写入 SQLite card_workspace_settings 表，不修改原卡文件"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/cards/workspace/export",
+      "group": "健康与卡片",
+      "summary": "单向无损非破坏导出角色卡世界书与 sidecar 规则到只读工作区（写入前全量冲突检测，禁止导出会话记忆快照）",
+      "mutating": true,
+      "params": [
+        {
+          "name": "cardId",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "卡片 ID"
+        },
+        {
+          "name": "includeMemories",
+          "in": "body",
+          "type": "boolean",
+          "required": false,
+          "description": "已禁用；传入 true 将返回 400，防止跨存档记忆泄漏到卡级共享工作区"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "ok",
+          "cardId",
+          "readOnly",
+          "export"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "missing cardId",
+          "when": "缺少 cardId、工作区路径非法，或传入 includeMemories=true"
+        },
+        {
+          "status": 404,
+          "error": "card not found",
+          "when": "GetCardPath 找不到卡片"
+        },
+        {
+          "status": 409,
+          "error": "workspace_export_conflict",
+          "when": "任一目标文件（index.md、world/*.md、world/entries.json、sidecar/world_rules.json）已存在且非本工具生成或已被用户修改；返回相对路径 conflicts 列表且不写入任何文件"
+        },
+        {
+          "status": 500,
+          "error": "failed to export card workspace",
+          "when": "解析卡片或写入工作区文件失败（不回显本机路径）"
+        }
+      ],
+      "sideEffects": [
+        "先全量校验所有目标无冲突后，向 <data-dir>/cards/<cardId>/workspace/ 单向写入 index.md、world/*.md、world/entries.json 等只读文档并更新受管导出清单；响应中 export.workspaceDir 仅返回相对逻辑路径 cards/<cardId>/workspace，原卡文件与 SQLite 记忆权威源均不变（遵循 D03）"
+      ]
     },
     {
       "method": "POST",

@@ -25,8 +25,11 @@ var runActivityToolKinds = map[string]string{
 	toolcontract.ToolCardLore:      "card_lore",
 	toolcontract.ToolRecallHistory: "recall_history",
 	toolcontract.ToolMemoryStore:   "memory_store",
-	toolcontract.ToolUpdateVars:    "update_vars",
-	toolcontract.ToolPresetTool:    "other",
+	toolcontract.ToolUpdateVars:      "update_vars",
+	toolcontract.ToolWorkspaceList:   "workspace_list",
+	toolcontract.ToolWorkspaceRead:   "workspace_read",
+	toolcontract.ToolWorkspaceSearch: "workspace_search",
+	toolcontract.ToolPresetTool:      "other",
 }
 
 // RunActivity is one story.stage run projected for the usage activity panel.
@@ -66,7 +69,7 @@ func runActivityPermission(tool, class string) string {
 	case "read", "write":
 		return class
 	}
-	if tool == toolcontract.ToolCardLore || tool == toolcontract.ToolRecallHistory {
+	if tool == toolcontract.ToolCardLore || tool == toolcontract.ToolRecallHistory || toolcontract.IsWorkspaceToolName(tool) {
 		return "read"
 	}
 	return "write"

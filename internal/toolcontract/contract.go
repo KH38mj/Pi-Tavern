@@ -199,6 +199,27 @@ func IsHostToolName(name string) bool {
 	}
 }
 
+// WorkspaceSpecs returns the canonical read-only workspace tools from HostSpecs.
+func WorkspaceSpecs() []Spec {
+	var out []Spec
+	for _, spec := range HostSpecs() {
+		if IsWorkspaceToolName(spec.Name) {
+			out = append(out, spec)
+		}
+	}
+	return out
+}
+
+// IsWorkspaceToolName reports whether name is one of the read-only workspace tools.
+func IsWorkspaceToolName(name string) bool {
+	switch name {
+	case ToolWorkspaceList, ToolWorkspaceRead, ToolWorkspaceSearch:
+		return true
+	default:
+		return false
+	}
+}
+
 // IsStrictViewEligible reports whether a tool is on the host's read-only
 // strict-view retrieval allowlist. Derived directly from CanonicalSpecs so
 // tool declarations and runtime checks cannot drift.
@@ -327,7 +348,26 @@ func StrictBridgeSpecsJSON() string {
 }
 
 func OpenAIToolDefs() []map[string]any {
-	specs := HostSpecs()
+	return openAIToolDefsFromSpecs(HostSpecs())
+}
+
+// OpenAIToolDefsForMode returns the canonical host tools, including read-only
+// workspace tools only when includeWorkspace is true.
+func OpenAIToolDefsForMode(includeWorkspace bool) []map[string]any {
+	if includeWorkspace {
+		return OpenAIToolDefs()
+	}
+	var specs []Spec
+	for _, spec := range HostSpecs() {
+		if IsWorkspaceToolName(spec.Name) {
+			continue
+		}
+		specs = append(specs, spec)
+	}
+	return openAIToolDefsFromSpecs(specs)
+}
+
+func openAIToolDefsFromSpecs(specs []Spec) []map[string]any {
 	defs := make([]map[string]any, 0, len(specs))
 	for _, spec := range specs {
 		defs = append(defs, map[string]any{

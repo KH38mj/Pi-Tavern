@@ -55,9 +55,9 @@ type TraceRecord = store.ToolTrace
 type Engine struct {
 	prefixes   prefixMonitor
 	store      *store.Store
-	dataDir    string
 	httpClient *http.Client
 	piClient   pirpc.Runtime
+	dataDir    string
 
 	allowLoopback atomic.Bool
 	lookupIP      func(ctx context.Context, network, host string) ([]netip.Addr, error)
@@ -109,8 +109,8 @@ func (e *Engine) SetPiClient(c *pirpc.Client) {
 }
 
 // SetDataDir configures the isolated Tavern data directory used to resolve
-// per-card read-only workspaces and declarative hooks.json
-// (data/cards/<cardId>/workspace/).
+// per-card read-only workspaces, declarative hooks.json, and W5 sidecar manifests
+// (<dataDir>/cards/<cardId>/workspace/).
 func (e *Engine) SetDataDir(dir string) {
 	e.dataDir = strings.TrimSpace(dir)
 }
@@ -129,7 +129,6 @@ func (e *Engine) effectiveDataDir() string {
 	}
 	return ""
 }
-
 // SetRuntime injects a Runtime adapter (used by tests and future SDK backend).
 func (e *Engine) SetRuntime(r pirpc.Runtime) {
 	e.piClient = r
@@ -626,6 +625,8 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		}
 	}
 
+	wsState := e.resolveCardWorkspace(ctx, sess.CardID)
+
 	var sysPrompt string
 	if strictView != nil {
 		// Strict turns derive every model-facing surface from the frozen view.
@@ -633,7 +634,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	} else if isScratch {
 		sysPrompt = buildScratchSystemPrompt(parsedCard, sess.ScratchPrompt, cfg, wiRes, macroEnv, evalCtx)
 	} else {
-		sysPrompt = buildStableSystemPrompt(parsedCard, cfg, wiRes, macroEnv, evalCtx)
+		sysPrompt = buildStableSystemPromptWithWorkspace(parsedCard, cfg, wiRes, macroEnv, evalCtx, wsState)
 		if extra := strings.TrimSpace(sess.ScratchPrompt); extra != "" {
 			sysPrompt += "\n\n<session_scratch_note>\n" + strings.TrimSpace(macros.SubstituteParams(extra, macroEnv)) + "\n</session_scratch_note>"
 		}
@@ -672,8 +673,13 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		useTools = len(allowedTools) > 0
 		extraToolDefs = nil
 		extraToolRuntime = nil
-	} else if len(extraToolDefs) > 0 {
-		useTools = true
+	} else {
+		if wsState.Active {
+			useTools = true
+		}
+		if len(extraToolDefs) > 0 {
+			useTools = true
+		}
 	}
 	txKind := "send"
 	if regenerate {
@@ -694,6 +700,9 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	}
 	txCtx := store.WithTurnTransaction(ctx, turnTx)
 	txCtx = withTurnContextWindow(txCtx, cfg.ContextWindow)
+	if strictView == nil && wsState.Active {
+		txCtx = withTurnWorkspaceState(txCtx, wsState)
+	}
 	if !isScratch {
 		txCtx = withAccounting(txCtx, e.store, sessionID, turnTx.RunID, "main")
 	}
@@ -1809,6 +1818,13 @@ func buildScratchSystemPrompt(pc *card.ParsedCard, scratchPrompt string, cfg sto
 }
 
 func buildStableSystemPrompt(pc *card.ParsedCard, cfg store.AppSettings, wiRes worldinfo.Result, macroEnv *macros.Env, evalCtx *lorevm.EvalContext) string {
+	return buildStableSystemPromptWithWorkspace(pc, cfg, wiRes, macroEnv, evalCtx, turnWorkspaceState{
+		ConfiguredMode: card.WorkspaceModeLegacy,
+		EffectiveMode:  card.WorkspaceModeLegacy,
+	})
+}
+
+func buildStableSystemPromptWithWorkspace(pc *card.ParsedCard, cfg store.AppSettings, wiRes worldinfo.Result, macroEnv *macros.Env, evalCtx *lorevm.EvalContext, ws turnWorkspaceState) string {
 	charName := pc.Summary.Name
 	userName := strings.TrimSpace(cfg.UserName)
 	if userName == "" {
@@ -1894,7 +1910,15 @@ func buildStableSystemPrompt(pc *card.ParsedCard, cfg store.AppSettings, wiRes w
 	} else if len(pc.LoreEntries) > totalPinned {
 		fmt.Fprintf(&b, "（其余 %d 条可按需检索）", len(pc.LoreEntries)-totalPinned)
 	}
-	b.WriteString("。遇到地名、人物、势力、规则或历史回忆时，可调用 `card_lore` 进一步查阅设定；当剧情导致角色好感、物品、金钱、状态数值变化时，调用 `update_vars` 结构化更新变量；重要事件用 `memory_store` 记录，续写前若涉及跨楼约定或人物关系可用 `memory_store` 的 search 动作检索长期记忆（系统也会按当前话题自动召回相关条目）。\n</agent_tools_guide>\n\n")
+	b.WriteString("。遇到地名、人物、势力、规则或历史回忆时，可调用 `card_lore` 进一步查阅设定；当剧情导致角色好感、物品、金钱、状态数值变化时，调用 `update_vars` 结构化更新变量；重要事件用 `memory_store` 记录，续写前若涉及跨楼约定或人物关系可用 `memory_store` 的 search 动作检索长期记忆（系统也会按当前话题自动召回相关条目）。")
+	if ws.Active {
+		if ws.EffectiveMode == card.WorkspaceModeFirst {
+			b.WriteString("\n当前角色卡已启用只读工作区优先模式（workspace_first）：静态设定文档请优先使用 `workspace_list`、`workspace_read`、`workspace_search` 查阅（已迁移词条在 `card_lore` 中自动去重）；`workspace_*` 严格只读，跨回合可变剧情记忆与事实仍须 exclusively 通过 `memory_store` 事务写入。")
+		} else {
+			b.WriteString("\n当前角色卡已启用只读工作区混合模式（hybrid）：可使用 `workspace_list`、`workspace_read`、`workspace_search` 查阅静态工作区文档，并与 `card_lore` 传统世界书共存；`workspace_*` 严格只读，跨回合可变剧情记忆仍须通过 `memory_store` 事务写入。")
+		}
+	}
+	b.WriteString("\n</agent_tools_guide>\n\n")
 	if phi := rep(pc.PostHistoryInstr); phi != "" {
 		fmt.Fprintf(&b, "<author_note>\n%s\n</author_note>\n", phi)
 	}
@@ -2129,9 +2153,13 @@ func (e *Engine) executeToolInner(ctx context.Context, sessionID, cardID string,
 			e     card.LoreEntrySummary
 			score int
 		}
+		wsState := turnWorkspaceStateFromContext(ctx)
 		var hits []scored
 		for _, entry := range pc.LoreEntries {
 			if !entry.Enabled {
+				continue
+			}
+			if wsState.suppressesLoreEntry(entry) {
 				continue
 			}
 			sc := 0
