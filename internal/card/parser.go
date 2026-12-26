@@ -17,6 +17,22 @@ import (
 
 var pngMagic = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
 
+// maxCardDataBytes caps metadata chunks, decompressed card payloads, and JSON card files.
+const maxCardDataBytes int64 = 16 << 20 // 16 MiB
+
+var errCardDataTooLarge = errors.New("card data exceeds maximum allowed size")
+
+func readLimited(r io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, errCardDataTooLarge
+	}
+	return data, nil
+}
+
 // FileKind distinguishes character cards from standalone worldbooks and presets.
 type FileKind string
 
@@ -173,7 +189,15 @@ func ParseFile(path string) (*ParsedCard, error) {
 			return nil, err
 		}
 	case ".json":
-		rawJSON, err = os.ReadFile(path)
+		if info.Size() > maxCardDataBytes {
+			return nil, errCardDataTooLarge
+		}
+		f, openErr := os.Open(path)
+		if openErr != nil {
+			return nil, openErr
+		}
+		rawJSON, err = readLimited(f, maxCardDataBytes)
+		_ = f.Close()
 		if err != nil {
 			return nil, err
 		}
@@ -198,6 +222,12 @@ func ExtractPNGCardJSON(path string) ([]byte, error) {
 	}
 	defer f.Close()
 
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	fileSize := info.Size()
+
 	var magic [8]byte
 	if _, err := io.ReadFull(f, magic[:]); err != nil {
 		return nil, err
@@ -208,11 +238,13 @@ func ExtractPNGCardJSON(path string) ([]byte, error) {
 
 	var ccv3Raw, charaRaw []byte
 	var hdr [8]byte
+	offset := int64(len(magic))
 
 	for {
 		if _, err := io.ReadFull(f, hdr[:]); err != nil {
 			break
 		}
+		offset += int64(len(hdr))
 		length := binary.BigEndian.Uint32(hdr[0:4])
 		chunkType := string(hdr[4:8])
 
@@ -220,23 +252,43 @@ func ExtractPNGCardJSON(path string) ([]byte, error) {
 			break
 		}
 
+		chunkLen := int64(length)
+		remaining := fileSize - offset
+
 		// Skip pixel & unrelated chunks via Seek without allocating memory!
 		if chunkType != "tEXt" && chunkType != "zTXt" && chunkType != "iTXt" {
-			if _, err := f.Seek(int64(length)+4, io.SeekCurrent); err != nil {
+			if remaining < 4 || chunkLen > remaining-4 {
 				break
 			}
+			if _, err := f.Seek(chunkLen+4, io.SeekCurrent); err != nil {
+				break
+			}
+			offset += chunkLen + 4
 			continue
+		}
+
+		if chunkLen > maxCardDataBytes {
+			return nil, fmt.Errorf("png %s chunk length %d exceeds limit %d: %w", chunkType, length, maxCardDataBytes, errCardDataTooLarge)
+		}
+		if remaining < 4 || chunkLen > remaining-4 {
+			return nil, fmt.Errorf("png %s chunk length %d exceeds remaining file size", chunkType, length)
 		}
 
 		data := make([]byte, length)
 		if _, err := io.ReadFull(f, data); err != nil {
-			break
+			return nil, err
 		}
 		// Skip 4-byte CRC
-		_, _ = f.Seek(4, io.SeekCurrent)
+		if _, err := f.Seek(4, io.SeekCurrent); err != nil {
+			return nil, err
+		}
+		offset += chunkLen + 4
 
-		key, val, ok := decodePNGTextChunk(chunkType, data)
-		if !ok {
+		key, val, decErr := decodePNGTextChunk(chunkType, data)
+		if decErr != nil {
+			if errors.Is(decErr, errCardDataTooLarge) {
+				return nil, decErr
+			}
 			continue
 		}
 		switch strings.ToLower(key) {
@@ -271,34 +323,34 @@ func ExtractPNGCardJSON(path string) ([]byte, error) {
 	return decoded[:n], nil
 }
 
-func decodePNGTextChunk(chunkType string, data []byte) (string, []byte, bool) {
+func decodePNGTextChunk(chunkType string, data []byte) (string, []byte, error) {
 	nul := bytes.IndexByte(data, 0)
 	if nul <= 0 {
-		return "", nil, false
+		return "", nil, errors.New("invalid png text chunk header")
 	}
 	key := string(data[:nul])
 	rest := data[nul+1:]
 
 	switch chunkType {
 	case "tEXt":
-		return key, rest, true
+		return key, rest, nil
 	case "zTXt":
 		if len(rest) < 2 {
-			return "", nil, false
+			return "", nil, errors.New("truncated zTXt chunk")
 		}
 		zr, err := zlib.NewReader(bytes.NewReader(rest[1:]))
 		if err != nil {
-			return "", nil, false
+			return "", nil, err
 		}
 		defer zr.Close()
-		out, err := io.ReadAll(zr)
+		out, err := readLimited(zr, maxCardDataBytes)
 		if err != nil {
-			return "", nil, false
+			return "", nil, err
 		}
-		return key, out, true
+		return key, out, nil
 	case "iTXt":
 		if len(rest) < 2 {
-			return "", nil, false
+			return "", nil, errors.New("truncated iTXt chunk")
 		}
 		compFlag := rest[0]
 		rem := rest[2:]
@@ -306,25 +358,25 @@ func decodePNGTextChunk(chunkType string, data []byte) (string, []byte, bool) {
 		for i := 0; i < 2; i++ {
 			idx := bytes.IndexByte(rem, 0)
 			if idx < 0 {
-				return "", nil, false
+				return "", nil, errors.New("malformed iTXt chunk")
 			}
 			rem = rem[idx+1:]
 		}
 		if compFlag == 1 {
 			zr, err := zlib.NewReader(bytes.NewReader(rem))
 			if err != nil {
-				return "", nil, false
+				return "", nil, err
 			}
 			defer zr.Close()
-			out, err := io.ReadAll(zr)
+			out, err := readLimited(zr, maxCardDataBytes)
 			if err != nil {
-				return "", nil, false
+				return "", nil, err
 			}
-			return key, out, true
+			return key, out, nil
 		}
-		return key, rem, true
+		return key, rem, nil
 	}
-	return "", nil, false
+	return "", nil, errors.New("unsupported png text chunk")
 }
 
 func extractCharxJSON(path string) ([]byte, error) {
@@ -335,12 +387,15 @@ func extractCharxJSON(path string) ([]byte, error) {
 	defer zr.Close()
 	for _, f := range zr.File {
 		if f.Name == "card.json" {
+			if f.UncompressedSize64 > uint64(maxCardDataBytes) {
+				return nil, errCardDataTooLarge
+			}
 			rc, err := f.Open()
 			if err != nil {
 				return nil, err
 			}
 			defer rc.Close()
-			return io.ReadAll(rc)
+			return readLimited(rc, maxCardDataBytes)
 		}
 	}
 	return nil, errors.New("card.json not found in .charx archive")
@@ -398,11 +453,39 @@ func ParseCardBytes(rawJSON []byte, filePath string, fileSize int64, mtimeNs int
 	}
 
 	dataMap := top
-	if rawData, ok := top["data"]; ok && len(rawData) > 0 && rawData[0] == '{' {
-		var inner map[string]json.RawMessage
-		if err := json.Unmarshal(rawData, &inner); err == nil {
-			dataMap = inner
+	hasDataObj := false
+	if rawData, ok := top["data"]; ok {
+		trimmedData := bytes.TrimSpace(rawData)
+		if len(trimmedData) > 0 && trimmedData[0] == '{' {
+			var inner map[string]json.RawMessage
+			if err := json.Unmarshal(trimmedData, &inner); err == nil {
+				dataMap = inner
+				hasDataObj = true
+			}
 		}
+	}
+
+	hasCardField := spec != "" || hasDataObj
+	if !hasCardField {
+		for _, field := range []string{
+			"first_mes",
+			"description",
+			"personality",
+			"scenario",
+			"mes_example",
+			"character_book",
+			"alternate_greetings",
+			"system_prompt",
+			"post_history_instructions",
+		} {
+			if _, ok := dataMap[field]; ok {
+				hasCardField = true
+				break
+			}
+		}
+	}
+	if !hasCardField {
+		return &ParsedCard{Summary: sum}, nil
 	}
 
 	var pc ParsedCard

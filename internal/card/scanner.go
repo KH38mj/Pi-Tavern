@@ -4,13 +4,31 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
+	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
 	"time"
 )
+
+const (
+	maxScanDepth = 16
+	maxScanFiles = 10000
+)
+
+func isWithinRoot(target, root string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
 
 // ScanStats summarizes a high-concurrency directory scan pass.
 type ScanStats struct {
@@ -33,16 +51,67 @@ func ScanDirectory(ctx context.Context, dir string, workers int) ([]CardSummary,
 		}
 	}
 
+	rootAbs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, ScanStats{}, err
+	}
+	rootReal, err := filepath.EvalSymlinks(rootAbs)
+	if err != nil {
+		return nil, ScanStats{}, err
+	}
+	rootReal = filepath.Clean(rootReal)
+	rootInfo, err := os.Stat(rootReal)
+	if err != nil {
+		return nil, ScanStats{}, err
+	}
+	if !rootInfo.IsDir() {
+		return nil, ScanStats{}, fmt.Errorf("scan path is not a directory: %s", dir)
+	}
+
 	var paths []string
-	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+	err = filepath.WalkDir(rootReal, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return nil
 		}
-		if d.IsDir() {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		rel, relErr := filepath.Rel(rootReal, path)
+		if relErr != nil {
 			return nil
+		}
+		depth := 0
+		if rel != "." {
+			depth = strings.Count(rel, string(filepath.Separator)) + 1
+		}
+		if d.IsDir() {
+			if depth > maxScanDepth {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if depth > maxScanDepth {
+			return nil
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			resolved, symErr := filepath.EvalSymlinks(path)
+			if symErr != nil {
+				return nil
+			}
+			resolved = filepath.Clean(resolved)
+			if !isWithinRoot(resolved, rootReal) {
+				return nil
+			}
+			info, statErr := os.Stat(resolved)
+			if statErr != nil || info.IsDir() {
+				return nil
+			}
 		}
 		ext := strings.ToLower(filepath.Ext(d.Name()))
 		if ext == ".png" || ext == ".json" || ext == ".charx" {
+			if len(paths) >= maxScanFiles {
+				return fs.SkipAll
+			}
 			paths = append(paths, path)
 		}
 		return nil
