@@ -1201,6 +1201,12 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			}
 		}
 		checkPrefix()
+		// Strictly intra-turn protocol state: never persisted on Engine or across turns.
+		var turnProto struct {
+			responses bool
+			baseURL   string
+			model     string
+		}
 		for step := 0; step < 4; step++ {
 			if step > 0 && ledger != nil {
 				ledger.purpose = "tool"
@@ -1249,13 +1255,21 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 
 			// Retry only the selected protocol. Never return to a failed
 			// endpoint or chain an additional transport fallback after retry.
+			isGemini := strings.EqualFold(cfg.ProviderType, "gemini")
+			usingResponses := !isGemini && turnProto.responses && turnProto.baseURL == cfg.BaseURL && turnProto.model == model
 			send := e.streamOpenAIOnce
-			if strings.EqualFold(cfg.ProviderType, "gemini") {
+			if isGemini {
 				send = e.streamGeminiOnce
+			} else if usingResponses {
+				send = e.streamOpenAIResponsesOnce
 			}
 			attempt := func() {
 				if txCtx.Err() != nil {
 					callErr = txCtx.Err()
+					return
+				}
+				if err := checkTurnApproval(txCtx); err != nil {
+					callErr = fmt.Errorf("运行时资源批准已撤销: %w", err)
 					return
 				}
 				if err := strictView.verify(txCtx, e.store, sessionID); err != nil {
@@ -1268,13 +1282,15 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			fallbackAllowed := func() bool {
 				return callErr != nil && !sentOutput && useTools && !errors.Is(callErr, contextbudget.ErrProvider) && !errors.Is(callErr, contextbudget.ErrLocal)
 			}
-			if !strings.EqualFold(cfg.ProviderType, "gemini") {
-				if fallbackAllowed() && strings.Contains(strings.ToLower(callErr.Error()), "/v1/responses") {
+			if !isGemini {
+				if !usingResponses && fallbackAllowed() && strings.Contains(strings.ToLower(callErr.Error()), "/v1/responses") {
 					send = e.streamOpenAIResponsesOnce
+					usingResponses = true
 					attempt()
 				}
 				if step == 0 && fallbackAllowed() && isToolUnsupportedErr(callErr) {
 					send = e.streamOpenAIOnce
+					usingResponses = false
 					useTools = false
 					attempt()
 				}
@@ -1299,6 +1315,11 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 
 			if callErr != nil {
 				return callErr
+			}
+			if usingResponses {
+				turnProto.responses = true
+				turnProto.baseURL = cfg.BaseURL
+				turnProto.model = model
 			}
 			if strictView != nil && len(strictView.allowedTools) == 0 && len(calls) > 0 {
 				return errors.New("严格视角模式禁止工具调用")
@@ -1349,6 +1370,9 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 				ToolCalls: calls,
 			})
 			for _, tc := range calls {
+				if err := checkTurnApproval(txCtx); err != nil {
+					return fmt.Errorf("运行时资源批准已撤销: %w", err)
+				}
 				if strictView != nil {
 					if err := strictView.verify(txCtx, e.store, sessionID); err != nil {
 						return err
