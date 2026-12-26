@@ -2,6 +2,7 @@
 // Runs with Node (`node scripts/test-message-renderer.mjs`) using the real
 // vendored showdown and css-tools libraries.
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -176,6 +177,47 @@ test('malformed CSS fails closed without emitting raw <style> text', () => {
   assert.match(out, /CSS ERROR:/);
   assert.doesNotMatch(out, /<style>/i);
   assert.doesNotMatch(out, /evil\.example/i);
+});
+
+test('wraps dialogue quotes in <q> while keeping literal punctuation intact', () => {
+  const cases = [
+    ['straight', 'She said "hello there" quietly.', '<q>"hello there"</q>'],
+    ['curly', '她说：“你好世界”。', '<q>“你好世界”</q>'],
+    ['guillemet', 'Il dit «bonjour».', '<q>«bonjour»</q>'],
+    ['cjk-corner', '彼は「おはよう」と言った。', '<q>「おはよう」</q>'],
+    ['white-corner', '『内側の台詞』', '<q>『内側の台詞』</q>'],
+    ['fullwidth', '全角＂测试＂引号', '<q>＂测试＂</q>'],
+  ];
+  for (const [label, input, expected] of cases) {
+    const out = formatSTMessage(input);
+    assert.ok(out.includes(expected), `${label}: expected ${expected} in ${out}`);
+  }
+});
+
+test('does not wrap quotes inside code blocks, inline code, or HTML attributes', () => {
+  const out = formatSTMessage(
+    'Inline `const s = "no-q";` and <span class="hero" data-say="keep">text</span>.\n\n' +
+    '```js\nconst msg = "fenced";\n```\n\n' +
+    '~~~txt\n“tilde-fenced”\n~~~',
+  );
+  assert.doesNotMatch(out, /<q>"no-q"<\/q>/);
+  assert.doesNotMatch(out, /<q>"hero"<\/q>/);
+  assert.doesNotMatch(out, /<q>"keep"<\/q>/);
+  assert.doesNotMatch(out, /<q>"fenced"<\/q>/);
+  assert.doesNotMatch(out, /<q>“tilde-fenced”<\/q>/);
+  assert.match(out, /class="hero"/);
+  assert.match(out, /data-say="keep"/);
+});
+
+test('styles.css suppresses UA quote pseudo-elements on .msg-prose q for all themes', () => {
+  const css = fs.readFileSync(path.join(staticRoot, 'styles.css'), 'utf8');
+  assert.match(css, /\.msg-prose\s+q\s*\{[^}]*quotes:\s*none\s*;/);
+  assert.match(
+    css,
+    /\.msg-prose\s+q::before\s*,\s*\.msg-prose\s+q::after\s*\{[^}]*content:\s*none\s*;/,
+  );
+  const readerCss = fs.readFileSync(path.join(staticRoot, 'scenes', 'reader.css'), 'utf8');
+  assert.doesNotMatch(readerCss, /:is\(\[data-theme="crimson"\],\s*\[data-theme="sky"\]\)\s+#messageList\s+q/);
 });
 
 console.log(`\n${passed} message-renderer tests passed`);

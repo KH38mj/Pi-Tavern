@@ -718,6 +718,15 @@ body {
   color: var(--secondary);
 }
 
+.msg-prose q {
+  quotes: none;
+}
+
+.msg-prose q::before,
+.msg-prose q::after {
+  content: none;
+}
+
 .msg-prose table {
   display: block;
   max-width: 100%;
