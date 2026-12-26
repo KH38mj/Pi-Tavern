@@ -161,7 +161,11 @@ func (c *worldChannel) run(r *http.Request, db worldStore, q worldRequest) (map[
 		if worldResponse(v, c.scope) == nil || v.Version >= safeWorldInt {
 			return nil, "rule_conflict"
 		}
-		if q.Amount > 0 && ((q.Rule == world.ChangeItem && v.Items[q.Subject] > safeWorldInt-q.Amount) || (q.Rule != world.ChangeItem && v.Minute > safeWorldInt-q.Amount)) || q.Rule == world.LeaveLetter && v.Minute > safeWorldInt-2880 {
+		deliveryDelay := v.Profile.DeliveryDelay
+		if deliveryDelay <= 0 {
+			deliveryDelay = world.DefaultDeliveryDelay
+		}
+		if q.Amount > 0 && ((q.Rule == world.ChangeItem && v.Items[q.Subject] > safeWorldInt-q.Amount) || (q.Rule != world.ChangeItem && v.Minute > safeWorldInt-q.Amount)) || q.Rule == world.LeaveLetter && v.Minute > safeWorldInt-deliveryDelay {
 			return nil, "rule_conflict"
 		}
 		id := store.NewWorldOperation(q.SessionID)

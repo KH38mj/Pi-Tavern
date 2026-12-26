@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
+	"github.com/pi-tavern/pi-tavern/internal/macros"
 	"github.com/pi-tavern/pi-tavern/internal/pirpc"
 	"github.com/pi-tavern/pi-tavern/internal/store"
 )
@@ -180,6 +181,7 @@ func TestDeclarativeHooksDirectAndPiRPCParity(t *testing.T) {
 	piSess := makeSess("s_hooks_pi")
 
 	eng := NewEngine(st)
+	eng.SetAllowLoopbackUpstream(true) // Isolated httptest server.
 	var directEvents []StreamEvent
 	if err := eng.RunTurn(ctx, directSess, "", false, func(ev StreamEvent) {
 		directEvents = append(directEvents, ev)
@@ -326,6 +328,7 @@ func TestDeclarativeHooksPreservePrefixCacheStability(t *testing.T) {
 		t.Fatal(err)
 	}
 	eng := NewEngine(st)
+	eng.SetAllowLoopbackUpstream(true) // Isolated httptest server.
 
 	for i, msg := range []string{"第一轮消息", "第二轮完全不同的消息", "第三轮继续推进"} {
 		if _, err := st.AppendTurn(ctx, sess.ID, "user", msg, ""); err != nil {
@@ -416,8 +419,9 @@ func TestDeclarativeHooksBudgetShrinkAndRecoveryLedger(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	// ContextWindow=2500 forces local preflight overflow when bigOpt is present,
-	// and succeeds once optionalTail.shrink drops tail_optional.
+	// ContextWindow=4200 forces local preflight overflow when bigOpt is present,
+	// and succeeds once optionalTail.shrink drops tail_optional (#15 workspace
+	// tool declarations enlarge the base request).
 	cfg, err := st.SaveSettings(ctx, store.AppSettings{
 		RuntimeMode: "direct", ProviderType: "openai", BaseURL: upstream.URL + "/v1", APIKey: "sk-test",
 		DefaultModel: "mock-model", UserName: "玩家", ActivePresetName: presetName,
@@ -425,7 +429,7 @@ func TestDeclarativeHooksBudgetShrinkAndRecoveryLedger(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.ContextWindow = 2500
+	cfg.ContextWindow = 4200
 	cfg.ContextRetry = true
 	if _, err := st.SaveSettings(ctx, cfg); err != nil {
 		t.Fatal(err)
@@ -438,6 +442,7 @@ func TestDeclarativeHooksBudgetShrinkAndRecoveryLedger(t *testing.T) {
 		t.Fatal(err)
 	}
 	eng := NewEngine(st)
+	eng.SetAllowLoopbackUpstream(true) // Isolated httptest server.
 	sawReduce := false
 	if err := eng.RunTurn(ctx, sess.ID, "", false, func(ev StreamEvent) {
 		if ev.Type == "tool_trace" && ev.ToolName == "context_reduce" {
@@ -518,6 +523,7 @@ func TestDeclarativeHooksOnceCooldownAndStrictViewGating(t *testing.T) {
 		t.Fatal(err)
 	}
 	eng := NewEngine(st)
+	eng.SetAllowLoopbackUpstream(true) // Isolated httptest server.
 
 	for i := 1; i <= 3; i++ {
 		if _, err := st.AppendTurn(ctx, sess.ID, "user", fmt.Sprintf("turn %d", i), ""); err != nil {
@@ -603,6 +609,7 @@ func TestDeclarativeHooksInvalidWorkspaceFailsClosedAndLegacyFallback(t *testing
 		t.Fatal(err)
 	}
 	eng := NewEngine(st)
+	eng.SetAllowLoopbackUpstream(true) // Isolated httptest server.
 	sawRejectTrace := false
 	if err := eng.RunTurn(ctx, sess.ID, "", false, func(ev StreamEvent) {
 		if ev.Type == "tool_trace" && ev.ToolName == "declarative_hooks" && strings.Contains(ev.ToolTitle, "拒绝加载") {
@@ -617,5 +624,135 @@ func TestDeclarativeHooksInvalidWorkspaceFailsClosedAndLegacyFallback(t *testing
 	rawBody, _ := json.Marshal(seenBody)
 	if !strings.Contains(string(rawBody), "LEGACY_FRP_APPLIED") {
 		t.Fatalf("legacy FinalRequestProcessing fallback did not execute: %s", string(rawBody))
+	}
+}
+
+func TestDeclarativeHooksTemplatesStayReadOnly(t *testing.T) {
+	nested := map[string]any{"hp": float64(25)}
+	vars := map[string]any{"stat_data": nested, "top": "keep"}
+	env := &macros.Env{UserName: "玩家", Vars: vars}
+	in := hookEvalInput{Vars: vars, MacroEnv: env, RuntimeMode: "direct", TurnDepth: 1}
+	presetHooks := &card.HooksConfig{
+		Version: 1,
+		Rules: []card.DeclarativeHookRule{{
+			ID:        "template_write_attempt",
+			Lifecycle: card.HookLifecycleBeforeSend,
+			Inject: &card.HookInjectAction{
+				Slot:    card.HookSlotTailRequired,
+				Content: "{{setvar::stat_data.hp::999}}{{setvar::injected_top::1}}{{setvar::nested_path::new.deep.value}}TAIL",
+			},
+		}},
+	}
+	res := evaluatePreSendHooks(in, nil, presetHooks)
+	if len(res.TailRequired) != 1 || !strings.Contains(res.TailRequired[0], "TAIL") {
+		t.Fatalf("expected injected tail content, got %+v", res.TailRequired)
+	}
+	if got := nested["hp"]; got != float64(25) {
+		t.Fatalf("hook template mutated shared nested session var: stat_data.hp=%v", got)
+	}
+	if got := vars["top"]; got != "keep" {
+		t.Fatalf("hook template mutated shared session vars: top=%v", got)
+	}
+	if _, exists := vars["injected_top"]; exists {
+		t.Fatalf("hook template authored a top-level session var: %+v", vars)
+	}
+	if _, exists := vars["nested_path"]; exists {
+		t.Fatalf("hook template authored a nested session var: %+v", vars)
+	}
+	if len(vars) != 2 {
+		t.Fatalf("session vars gained entries from a hook template: %+v", vars)
+	}
+	if env.VarsChanged {
+		t.Fatalf("hook template must not mark the shared macro env dirty")
+	}
+}
+
+func TestDeclarativeHooksAfterResponseOnceAndCooldownPersist(t *testing.T) {
+	ctx := context.Background()
+	presetRaw := map[string]any{
+		"temperature": 0.7,
+		"prompts": []map[string]any{
+			{"identifier": "style", "role": "system", "content": "文风", "enabled": true},
+			{"identifier": "chatHistory", "marker": true, "enabled": true},
+		},
+		"hooks": map[string]any{
+			"version": 1,
+			"rules": []map[string]any{
+				{
+					"id":            "audit_once",
+					"lifecycle":     "after_response",
+					"when":          map[string]any{"once": true},
+					"afterResponse": map[string]any{"traceNote": "audited once"},
+				},
+				{
+					"id":            "audit_cooldown",
+					"lifecycle":     "after_response",
+					"when":          map[string]any{"cooldownTurns": 1},
+					"afterResponse": map[string]any{"traceNote": "cooled"},
+				},
+			},
+		},
+	}
+	st, cardID, presetName := setupDeclarativeHooksFixture(t, "", presetRaw)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"reply\"}}]}\n\ndata: [DONE]\n\n")
+		flusher.Flush()
+	}))
+	defer upstream.Close()
+
+	_, _ = st.SaveSettings(ctx, store.AppSettings{
+		RuntimeMode: "direct", ProviderType: "openai", BaseURL: upstream.URL + "/v1", APIKey: "sk-test",
+		DefaultModel: "mock-model", UserName: "玩家", ActivePresetName: presetName,
+	})
+	sess, err := st.CreateSession(ctx, "s_after_once", cardID, "AfterOnce", "开场", "{}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := NewEngine(st)
+	eng.SetAllowLoopbackUpstream(true) // Isolated httptest server.
+	var hits []int
+	for i := 1; i <= 3; i++ {
+		if _, err := st.AppendTurn(ctx, sess.ID, "user", fmt.Sprintf("turn %d", i), ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {}); err != nil {
+			t.Fatalf("turn %d RunTurn: %v", i, err)
+		}
+		turns, err := st.ListTurns(ctx, sess.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		for _, turn := range turns {
+			if turn.Role != "assistant" || turn.StateJSON == "" {
+				continue
+			}
+			var state store.TurnState
+			if json.Unmarshal([]byte(turn.StateJSON), &state) != nil {
+				continue
+			}
+			var traces []store.ToolTrace
+			if json.Unmarshal(state.Traces, &traces) != nil {
+				continue
+			}
+			for _, tr := range traces {
+				if tr.ToolName == "declarative_hooks" && strings.Contains(tr.Title, "after_response") {
+					count++
+				}
+			}
+		}
+		hits = append(hits, count)
+	}
+	if hits[0] != 1 {
+		t.Fatalf("turn 1 should record one after_response trace, got %d", hits[0])
+	}
+	if hits[1] != 1 {
+		t.Fatalf("turn 2 should skip once rule and cooled rule, trace count = %d", hits[1])
+	}
+	if hits[2] != 2 {
+		t.Fatalf("turn 3 should fire cooled rule again while once stays spent, trace count = %d", hits[2])
 	}
 }

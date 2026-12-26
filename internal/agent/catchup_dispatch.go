@@ -42,6 +42,9 @@ func (e *Engine) dispatchArchive(ctx context.Context, c store.CatchupCharge, sys
 	if model == "" {
 		return "", store.ErrCatchupDenied
 	}
+	if err := e.validateRuntimeOutboundURL(cfg.BaseURL, proto == "pi"); err != nil {
+		return "", err
+	}
 	ctx = withAccounting(ctx, e.store, c.SessionID, c.RunID, "rollup")
 	ledger := account(ctx)
 	ctx = context.WithValue(ctx, estimateKey{}, ledger.setEstimate)
@@ -61,6 +64,7 @@ func (e *Engine) dispatchArchive(ctx context.Context, c store.CatchupCharge, sys
 		client := *e.httpClient
 		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 		single := &Engine{httpClient: &client, store: e.store}
+		single.allowLoopback.Store(e.allowLoopback.Load())
 		send := single.streamOpenAIOnce
 		if proto == "gemini" {
 			send = single.streamGeminiOnce

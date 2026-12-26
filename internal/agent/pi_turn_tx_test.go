@@ -89,7 +89,7 @@ func TestPiEntryToolStagingFailureAndConflict(t *testing.T) {
 		}
 		return pirpc.TurnResult{FinalText: "Pi 正式提交。", ActiveModel: "mock-pi"}, nil
 	}
-	eng := NewEngine(st)
+	eng := newLoopbackTestEngine(st)
 	eng.SetRuntime(fake)
 
 	// 1) Pi runtime fails after tools staged: transaction revoked, no leaked facts.
@@ -207,7 +207,7 @@ func TestCancelledTurnStaleHandlerCannotWriteIntoNextTurn(t *testing.T) {
 		}
 		return pirpc.TurnResult{FinalText: "B 正常提交", ActiveModel: "mock-pi"}, nil
 	}
-	eng := NewEngine(st)
+	eng := newLoopbackTestEngine(st)
 	eng.SetRuntime(fake)
 
 	actx, cancelA := context.WithCancel(ctx)

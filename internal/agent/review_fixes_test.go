@@ -75,7 +75,7 @@ func TestReviewDirectSSEErrorFrameBeatsDone(t *testing.T) {
 				fmt.Fprint(w, tc.body)
 			}))
 			defer srv.Close()
-			e := &Engine{httpClient: &http.Client{}}
+			e := newLoopbackTestEngine(nil)
 			cfg := store.AppSettings{BaseURL: srv.URL, APIKey: "sk-test", ProviderType: "openai"}
 			if tc.name == "gemini" {
 				cfg.ProviderType = "gemini"
@@ -177,7 +177,7 @@ func TestReviewStreamTerminalSuccessAndTruncation(t *testing.T) {
 				fmt.Fprint(w, tc.body)
 			}))
 			defer upstream.Close()
-			e := &Engine{httpClient: &http.Client{}}
+			e := newLoopbackTestEngine(nil)
 			cfg := store.AppSettings{BaseURL: upstream.URL, APIKey: "fixture", ProviderType: tc.provider}
 			var got strings.Builder
 			var calls []toolCall
@@ -310,7 +310,7 @@ func TestReviewChatCompletionsFinishReasonTerminal(t *testing.T) {
 				fmt.Fprint(w, tc.body)
 			}))
 			defer upstream.Close()
-			e := &Engine{httpClient: &http.Client{}}
+			e := newLoopbackTestEngine(nil)
 			cfg := store.AppSettings{BaseURL: upstream.URL, APIKey: "fixture", ProviderType: "openai"}
 			var got strings.Builder
 			calls, _, _, err := e.streamOpenAIOnce(ctx, cfg, "m", []chatMsg{{Role: "user", Content: "hi"}}, true, func(s string) { got.WriteString(s) }, nil)
@@ -362,7 +362,7 @@ func TestReviewManagedPiResolvesOpaqueModelKey(t *testing.T) {
 	if err := st.UpsertCardSummaries(ctx, summaries); err != nil {
 		t.Fatal(err)
 	}
-	eng := NewEngine(st)
+	eng := newLoopbackTestEngine(st)
 	fake := pirpc.NewFakeRuntime()
 	var gotModels []string
 	fake.RunTurnFn = func(turnCtx context.Context, req pirpc.TurnRequest) (pirpc.TurnResult, error) {
@@ -443,7 +443,7 @@ func TestReviewChatFinishReasonFailureNotOverwrittenByLaterStop(t *testing.T) {
 				fmt.Fprint(w, tc.body)
 			}))
 			defer upstream.Close()
-			e := &Engine{httpClient: &http.Client{}}
+			e := newLoopbackTestEngine(nil)
 			cfg := store.DefaultAppSettings()
 			cfg.BaseURL = upstream.URL + "/v1"
 			cfg.APIKey = "fixture"

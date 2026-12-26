@@ -11,7 +11,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"sort"
 	"strings"
+	"unicode/utf8"
+
+	"github.com/pi-tavern/pi-tavern/internal/workspace"
 )
 
 // HookSource identifies where a declarative hooks.json document originated so
@@ -42,10 +46,10 @@ const (
 const (
 	HooksSchemaVersion      = 1
 	MaxHooksJSONBytes       = 256 * 1024 // 256 KiB
-	DefaultMaxReadLines     = 400
-	HardMaxReadLines        = 1000
-	DefaultMaxReadBytes     = 32768
-	HardMaxReadBytes        = 65536
+	DefaultMaxReadLines     = workspace.MaxReadLinesCeiling
+	HardMaxReadLines        = workspace.MaxReadLinesCeiling
+	DefaultMaxReadBytes     = workspace.MaxReadBytesCeiling
+	HardMaxReadBytes        = workspace.MaxReadBytesCeiling
 	HardMaxTotalInjectBytes = 65536
 	HardMaxRules            = 32
 	HardMaxInjectFiles      = 16
@@ -59,31 +63,22 @@ const (
 	HardMaxTraceNoteBytes   = 512
 )
 
-// DefaultWorkspaceAllowExtensions are the default safe plain-text extensions
-// readable by workspace hooks when workspace.allowExtensions is omitted.
+// DefaultWorkspaceAllowExtensions mirrors the shared per-card workspace defaults.
 var DefaultWorkspaceAllowExtensions = []string{".md", ".txt", ".json"}
 
 // HostSafePlainTextExtensions is the immutable host ceiling of safe plain-text
-// file extensions. Executable/script/binary extensions are never permitted.
-var HostSafePlainTextExtensions = map[string]bool{
-	".md":   true,
-	".txt":  true,
-	".json": true,
-	".yaml": true,
-	".yml":  true,
-	".csv":  true,
-	".toml": true,
-	".log":  true,
-}
+// file extensions, shared with internal/workspace.
+var HostSafePlainTextExtensions = func() map[string]bool {
+	out := make(map[string]bool, len(workspace.SafeTextExtensions))
+	for ext, ok := range workspace.SafeTextExtensions {
+		out[ext] = ok
+	}
+	return out
+}()
 
 // BuiltinWorkspaceDenyPatterns are immutable deny globs that hooks.json can
 // extend additively but never remove or bypass.
-var BuiltinWorkspaceDenyPatterns = []string{
-	"**/.env",
-	"**/.env.*",
-	"**/.git/**",
-	"private/**",
-}
+var BuiltinWorkspaceDenyPatterns = append([]string(nil), workspace.ImmutableDenyPatterns...)
 
 // HooksConfig is the unified, strictly validated declarative hooks.json schema.
 type HooksConfig struct {
@@ -216,13 +211,20 @@ func (c *HooksConfig) HasActiveRules() bool {
 }
 
 // EffectiveWorkspacePolicy returns the resolved workspace policy with defaults,
-// additive immutable deny patterns, and host hard ceilings applied.
+// additive immutable deny patterns, and host hard ceilings applied from the
+// shared per-card workspace policy.
 func (c *HooksConfig) EffectiveWorkspacePolicy() EffectiveWorkspacePolicy {
+	base := workspace.DefaultPolicy()
+	exts := make([]string, 0, len(base.AllowExtensions))
+	for ext := range base.AllowExtensions {
+		exts = append(exts, ext)
+	}
+	sort.Strings(exts)
 	p := EffectiveWorkspacePolicy{
-		AllowExtensions: append([]string(nil), DefaultWorkspaceAllowExtensions...),
-		DenyPatterns:    append([]string(nil), BuiltinWorkspaceDenyPatterns...),
-		MaxReadLines:    DefaultMaxReadLines,
-		MaxReadBytes:    DefaultMaxReadBytes,
+		AllowExtensions: exts,
+		DenyPatterns:    append([]string(nil), base.DenyPatterns...),
+		MaxReadLines:    min(base.MaxReadLines, workspace.MaxReadLinesCeiling),
+		MaxReadBytes:    min(base.MaxReadBytes, workspace.MaxReadBytesCeiling),
 	}
 	if c == nil || c.Workspace == nil {
 		return p
@@ -232,11 +234,15 @@ func (c *HooksConfig) EffectiveWorkspacePolicy() EffectiveWorkspacePolicy {
 		exts := make([]string, 0, len(ws.AllowExtensions))
 		for _, ext := range ws.AllowExtensions {
 			norm := strings.ToLower(strings.TrimSpace(ext))
-			if norm != "" && !slices.Contains(exts, norm) {
+			if norm == "" || !workspace.SafeTextExtensions[norm] {
+				continue
+			}
+			if !slices.Contains(exts, norm) {
 				exts = append(exts, norm)
 			}
 		}
 		if len(exts) > 0 {
+			sort.Strings(exts)
 			p.AllowExtensions = exts
 		}
 	}
@@ -247,12 +253,27 @@ func (c *HooksConfig) EffectiveWorkspacePolicy() EffectiveWorkspacePolicy {
 		}
 	}
 	if ws.MaxReadLines != nil && *ws.MaxReadLines > 0 {
-		p.MaxReadLines = min(*ws.MaxReadLines, HardMaxReadLines)
+		p.MaxReadLines = min(*ws.MaxReadLines, workspace.MaxReadLinesCeiling)
 	}
 	if ws.MaxReadBytes != nil && *ws.MaxReadBytes > 0 {
-		p.MaxReadBytes = min(*ws.MaxReadBytes, HardMaxReadBytes)
+		p.MaxReadBytes = min(*ws.MaxReadBytes, workspace.MaxReadBytesCeiling)
 	}
 	return p
+}
+
+func (p EffectiveWorkspacePolicy) toWorkspacePolicy() workspace.Policy {
+	exts := make(map[string]bool, len(p.AllowExtensions))
+	for _, ext := range p.AllowExtensions {
+		if norm := strings.ToLower(strings.TrimSpace(ext)); norm != "" {
+			exts[norm] = true
+		}
+	}
+	return workspace.Policy{
+		AllowExtensions: exts,
+		DenyPatterns:    append([]string(nil), p.DenyPatterns...),
+		MaxReadLines:    min(p.MaxReadLines, workspace.MaxReadLinesCeiling),
+		MaxReadBytes:    min(p.MaxReadBytes, workspace.MaxReadBytesCeiling),
+	}
 }
 
 // ParseHooksJSON strictly decodes and validates a declarative hooks.json payload.
@@ -283,7 +304,7 @@ func ParseHooksJSON(raw []byte, source HookSource) (*HooksConfig, error) {
 }
 
 // LoadHooksManifest loads and strictly validates a hooks.json manifest confined
-// within rootDir (modeled on internal/pirpc/resources.go confinement).
+// within rootDir using the shared internal/workspace confinement rules.
 // Returns (nil, nil) if the manifest file does not exist.
 func LoadHooksManifest(rootDir, relPath string, source HookSource) (*HooksConfig, error) {
 	if strings.TrimSpace(rootDir) == "" || strings.TrimSpace(relPath) == "" {
@@ -292,23 +313,21 @@ func LoadHooksManifest(rootDir, relPath string, source HookSource) (*HooksConfig
 	if err := validateRelativePathSyntax(relPath); err != nil {
 		return nil, fmt.Errorf("hooks manifest path invalid: %w", err)
 	}
-	absRoot, err := filepath.Abs(rootDir)
+	resolved, err := workspace.ResolveConfinedPath(rootDir, relPath, false)
 	if err != nil {
-		return nil, fmt.Errorf("hooks root invalid: %w", err)
-	}
-	absTarget, err := filepath.Abs(filepath.Join(absRoot, filepath.FromSlash(relPath)))
-	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		if strings.Contains(err.Error(), "resolves outside") {
+			return nil, errors.New("hooks manifest symlink resolves outside root directory")
+		}
 		return nil, fmt.Errorf("hooks manifest path invalid: %w", err)
 	}
-	relToRoot, err := filepath.Rel(absRoot, absTarget)
-	if err != nil || relToRoot == ".." || strings.HasPrefix(relToRoot, ".."+string(filepath.Separator)) {
-		return nil, errors.New("hooks manifest path escapes root directory")
-	}
-	info, err := os.Stat(absTarget)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
+	info, err := os.Stat(resolved)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
 		return nil, fmt.Errorf("hooks manifest unreadable: %w", err)
 	}
 	if !info.Mode().IsRegular() {
@@ -317,18 +336,17 @@ func LoadHooksManifest(rootDir, relPath string, source HookSource) (*HooksConfig
 	if info.Size() > MaxHooksJSONBytes {
 		return nil, fmt.Errorf("hooks manifest exceeds %d bytes", MaxHooksJSONBytes)
 	}
-	realRoot, rErr := filepath.EvalSymlinks(absRoot)
-	realTarget, tErr := filepath.EvalSymlinks(absTarget)
-	if rErr != nil || tErr != nil {
-		return nil, errors.New("hooks manifest symlink verification failed")
-	}
-	relReal, err := filepath.Rel(realRoot, realTarget)
-	if err != nil || relReal == ".." || strings.HasPrefix(relReal, ".."+string(filepath.Separator)) {
-		return nil, errors.New("hooks manifest symlink resolves outside root directory")
-	}
-	raw, err := os.ReadFile(realTarget)
+	f, err := os.Open(resolved)
 	if err != nil {
 		return nil, fmt.Errorf("hooks manifest read failed: %w", err)
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, MaxHooksJSONBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("hooks manifest read failed: %w", err)
+	}
+	if len(raw) > MaxHooksJSONBytes {
+		return nil, fmt.Errorf("hooks manifest exceeds %d bytes", MaxHooksJSONBytes)
 	}
 	return ParseHooksJSON(raw, source)
 }
@@ -584,60 +602,68 @@ func validateWorkspaceRelPath(rel string, policy EffectiveWorkspacePolicy) error
 		return err
 	}
 	norm := path.Clean(strings.TrimSpace(rel))
-	if MatchesAnyDenyPattern(norm, policy.DenyPatterns) {
+	wp := policy.toWorkspacePolicy()
+	if wp.IsDenied(norm) {
 		return fmt.Errorf("path %q is blocked by workspace denyPatterns", norm)
 	}
-	ext := strings.ToLower(path.Ext(norm))
-	if ext == "" || !slices.Contains(policy.AllowExtensions, ext) {
-		return fmt.Errorf("path %q extension %q is not in allowExtensions %v", norm, ext, policy.AllowExtensions)
+	if !wp.IsExtensionAllowed(norm) {
+		return fmt.Errorf("path %q extension %q is not in allowExtensions %v", norm, path.Ext(norm), policy.AllowExtensions)
 	}
 	return nil
 }
 
-// ResolveWorkspaceFile resolves relPath strictly inside workspaceRoot, verifying
-// path syntax, allowExtensions, additive denyPatterns, regular-file type, and
-// symlink confinement (modeled on internal/pirpc/resources.go).
+func effectiveReadLimits(policy EffectiveWorkspacePolicy) (maxLines, maxBytes int) {
+	maxLines = policy.MaxReadLines
+	if maxLines <= 0 || maxLines > workspace.MaxReadLinesCeiling {
+		maxLines = workspace.MaxReadLinesCeiling
+	}
+	maxBytes = policy.MaxReadBytes
+	if maxBytes <= 0 || maxBytes > workspace.MaxReadBytesCeiling {
+		maxBytes = workspace.MaxReadBytesCeiling
+	}
+	return maxLines, maxBytes
+}
+
+// ResolveWorkspaceFile resolves relPath strictly inside workspaceRoot using
+// the shared internal/workspace confinement rules plus the workspace policy.
 func ResolveWorkspaceFile(workspaceRoot, relPath string, policy EffectiveWorkspacePolicy) (string, error) {
 	if err := validateWorkspaceRelPath(relPath, policy); err != nil {
 		return "", err
 	}
 	norm := path.Clean(strings.TrimSpace(relPath))
+	resolved, err := workspace.ResolveConfinedPath(workspaceRoot, norm, false)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("workspace file %q not accessible: %w", norm, err)
+		}
+		if strings.Contains(err.Error(), "resolves outside") {
+			return "", fmt.Errorf("workspace file %q symlink resolves outside workspace", norm)
+		}
+		return "", fmt.Errorf("workspace file %q: %w", norm, err)
+	}
 	absRoot, err := filepath.Abs(workspaceRoot)
 	if err != nil {
 		return "", fmt.Errorf("workspace root invalid: %w", err)
 	}
-	absTarget, err := filepath.Abs(filepath.Join(absRoot, filepath.FromSlash(norm)))
+	realRoot, err := filepath.EvalSymlinks(absRoot)
 	if err != nil {
-		return "", fmt.Errorf("workspace path invalid: %w", err)
+		return "", fmt.Errorf("workspace root symlink check failed")
 	}
-	relToRoot, err := filepath.Rel(absRoot, absTarget)
-	if err != nil || relToRoot == ".." || strings.HasPrefix(relToRoot, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("path %q escapes workspace root", relPath)
-	}
-	info, err := os.Stat(absTarget)
+	realTarget, err := filepath.EvalSymlinks(resolved)
 	if err != nil {
-		return "", fmt.Errorf("workspace file %q not accessible: %w", norm, err)
-	}
-	if !info.Mode().IsRegular() {
-		return "", fmt.Errorf("workspace file %q must be a regular file", norm)
-	}
-	realRoot, rErr := filepath.EvalSymlinks(absRoot)
-	realTarget, tErr := filepath.EvalSymlinks(absTarget)
-	if rErr != nil || tErr != nil {
 		return "", fmt.Errorf("workspace file %q symlink check failed", norm)
 	}
 	relReal, err := filepath.Rel(realRoot, realTarget)
 	if err != nil || relReal == ".." || strings.HasPrefix(relReal, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("workspace file %q symlink resolves outside workspace", norm)
 	}
-	// Re-check resolved relative path against denyPatterns & allowExtensions.
 	resolvedSlash := filepath.ToSlash(relReal)
-	if MatchesAnyDenyPattern(resolvedSlash, policy.DenyPatterns) {
+	wp := policy.toWorkspacePolicy()
+	if wp.IsDenied(resolvedSlash) {
 		return "", fmt.Errorf("workspace file %q resolves to denied path", norm)
 	}
-	ext := strings.ToLower(path.Ext(resolvedSlash))
-	if ext == "" || !slices.Contains(policy.AllowExtensions, ext) {
-		return "", fmt.Errorf("workspace file %q resolves to disallowed extension %q", norm, ext)
+	if !wp.IsExtensionAllowed(resolvedSlash) {
+		return "", fmt.Errorf("workspace file %q resolves to disallowed extension %q", norm, path.Ext(resolvedSlash))
 	}
 	return realTarget, nil
 }
@@ -655,25 +681,20 @@ func ReadWorkspaceFile(workspaceRoot, relPath string, policy EffectiveWorkspaceP
 	}
 	defer f.Close()
 
-	maxBytes := policy.MaxReadBytes
-	if maxBytes <= 0 || maxBytes > HardMaxReadBytes {
-		maxBytes = DefaultMaxReadBytes
-	}
-	maxLines := policy.MaxReadLines
-	if maxLines <= 0 || maxLines > HardMaxReadLines {
-		maxLines = DefaultMaxReadLines
-	}
-
-	raw, err := io.ReadAll(io.LimitReader(f, int64(maxBytes)+1))
+	maxLines, maxBytes := effectiveReadLimits(policy)
+	raw, err := io.ReadAll(io.LimitReader(f, int64(maxBytes)+utf8.UTFMax))
 	if err != nil {
 		return "", false, err
 	}
 	truncated := false
 	if len(raw) > maxBytes {
-		raw = raw[:maxBytes]
 		truncated = true
 	}
-	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	text := truncateUTF8Prefix(string(raw), maxBytes)
+	if strings.ContainsRune(text, 0) || !utf8.ValidString(text) {
+		return "", false, errors.New("binary or non-UTF-8 workspace file is not allowed")
+	}
+	text = strings.ReplaceAll(text, "\r\n", "\n")
 	lines := strings.Split(text, "\n")
 	if len(lines) > maxLines {
 		lines = lines[:maxLines]
@@ -689,14 +710,7 @@ func ReadWorkspaceTailLines(workspaceRoot, relPath string, tailLines int, policy
 	if err != nil {
 		return "", false, err
 	}
-	maxBytes := policy.MaxReadBytes
-	if maxBytes <= 0 || maxBytes > HardMaxReadBytes {
-		maxBytes = DefaultMaxReadBytes
-	}
-	maxLines := policy.MaxReadLines
-	if maxLines <= 0 || maxLines > HardMaxReadLines {
-		maxLines = DefaultMaxReadLines
-	}
+	maxLines, maxBytes := effectiveReadLimits(policy)
 	if tailLines <= 0 {
 		return "", false, errors.New("tailLines must be positive")
 	}
@@ -715,20 +729,32 @@ func ReadWorkspaceTailLines(workspaceRoot, relPath string, tailLines int, policy
 	defer f.Close()
 
 	truncated := false
-	var raw []byte
+	var text string
 	if info.Size() > int64(maxBytes) {
 		truncated = true
 		if _, err := f.Seek(-int64(maxBytes), io.SeekEnd); err != nil {
 			return "", false, err
 		}
-		raw, err = io.ReadAll(io.LimitReader(f, int64(maxBytes)))
+		raw, err := io.ReadAll(io.LimitReader(f, int64(maxBytes)))
+		if err != nil {
+			return "", false, err
+		}
+		text = trimUTF8LeadingPartial(string(raw))
 	} else {
-		raw, err = io.ReadAll(io.LimitReader(f, int64(maxBytes)))
+		raw, err := io.ReadAll(io.LimitReader(f, int64(maxBytes)+utf8.UTFMax))
+		if err != nil {
+			return "", false, err
+		}
+		if len(raw) > maxBytes {
+			raw = raw[:maxBytes]
+			truncated = true
+		}
+		text = trimUTF8LeadingPartial(string(raw))
 	}
-	if err != nil {
-		return "", false, err
+	if strings.ContainsRune(text, 0) || !utf8.ValidString(text) {
+		return "", false, errors.New("binary or non-UTF-8 workspace file is not allowed")
 	}
-	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r\n", "\n")
 	text = strings.TrimSuffix(text, "\n")
 	lines := strings.Split(text, "\n")
 	if len(lines) > tailLines {
@@ -736,10 +762,53 @@ func ReadWorkspaceTailLines(workspaceRoot, relPath string, tailLines int, policy
 	}
 	out := strings.Join(lines, "\n")
 	if len(out) > maxBytes {
-		out = out[len(out)-maxBytes:]
+		out = trimUTF8Tail(out, maxBytes)
 		truncated = true
 	}
 	return out, truncated, nil
+}
+
+func truncateUTF8Prefix(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := 0
+	for cut < len(s) {
+		r, size := utf8.DecodeRuneInString(s[cut:])
+		if r == utf8.RuneError && size == 1 {
+			break
+		}
+		if cut+size > maxBytes {
+			break
+		}
+		cut += size
+	}
+	return s[:cut]
+}
+
+func trimUTF8LeadingPartial(s string) string {
+	for len(s) > 0 {
+		r, size := utf8.DecodeRuneInString(s)
+		if r == utf8.RuneError && size == 1 {
+			s = s[1:]
+			continue
+		}
+		break
+	}
+	return s
+}
+
+func trimUTF8Tail(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	return trimUTF8LeadingPartial(s[len(s)-maxBytes:])
 }
 
 func normalizeGlobPattern(pat string) string {

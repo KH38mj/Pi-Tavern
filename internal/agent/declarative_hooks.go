@@ -4,15 +4,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
 	"github.com/pi-tavern/pi-tavern/internal/macros"
 	"github.com/pi-tavern/pi-tavern/internal/store"
+	"github.com/pi-tavern/pi-tavern/internal/workspace"
 )
 
 type hookEvalInput struct {
@@ -32,16 +33,37 @@ type hookEvalInput struct {
 }
 
 type hookEvalResult struct {
-	TailRequired  []string
-	TailOptional  []string
-	MaxTokens     *int
-	Stop          []string
-	AppliedFiles  []string
-	AppliedRules  []string
-	Skipped       []string
-	Rejected      []string
-	TotalBytes    int
-	CappedEntries int
+	TailRequired         []string
+	TailOptional         []string
+	MaxTokens            *int
+	Stop                 []string
+	AppliedFiles         []string
+	AppliedRules         []string
+	OptionalAppliedRules []string
+	Skipped              []string
+	Rejected             []string
+	TotalBytes           int
+	CappedEntries        int
+}
+
+// dropOptionalAppliedRules forgets optional-injection rule history when budget
+// reduction or request rewriting drops that optional tail from the request.
+func (r *hookEvalResult) dropOptionalAppliedRules() {
+	if len(r.OptionalAppliedRules) == 0 {
+		return
+	}
+	drop := make(map[string]struct{}, len(r.OptionalAppliedRules))
+	for _, id := range r.OptionalAppliedRules {
+		drop[id] = struct{}{}
+	}
+	kept := r.AppliedRules[:0]
+	for _, id := range r.AppliedRules {
+		if _, ok := drop[id]; !ok {
+			kept = append(kept, id)
+		}
+	}
+	r.AppliedRules = kept
+	r.OptionalAppliedRules = nil
 }
 
 func (r *hookEvalResult) hasActivity() bool {
@@ -105,10 +127,10 @@ func loadCardWorkspaceHooks(dataDir, cardID string) (string, *card.HooksConfig, 
 	if strings.TrimSpace(dataDir) == "" || strings.TrimSpace(cardID) == "" || cardID == store.ScratchCardID {
 		return "", nil, nil
 	}
-	if strings.ContainsAny(cardID, "/\\") || strings.Contains(cardID, "..") {
-		return "", nil, fmt.Errorf("invalid cardID %q for workspace hooks", cardID)
+	workspaceDir, _, err := workspace.CardWorkspaceRoot(dataDir, cardID)
+	if err != nil {
+		return "", nil, err
 	}
-	workspaceDir := filepath.Join(dataDir, "cards", cardID, "workspace")
 	cfg, err := card.LoadHooksManifest(workspaceDir, "hooks.json", card.HookSourceWorkspace)
 	if err != nil {
 		return workspaceDir, nil, err
@@ -122,7 +144,7 @@ func loadCardWorkspaceHooks(dataDir, cardID string) (string, *card.HooksConfig, 
 // and sampling overrides.
 func evaluatePreSendHooks(in hookEvalInput, wsHooks *card.HooksConfig, presetHooks *card.HooksConfig) hookEvalResult {
 	var res hookEvalResult
-	if in.StrictView || in.SingleBatch {
+	if in.StrictView || in.SingleBatch || in.Scratch {
 		return res
 	}
 	if wsHooks == nil && presetHooks == nil {
@@ -249,8 +271,10 @@ func evaluatePreSendHooks(in hookEvalInput, wsHooks *card.HooksConfig, presetHoo
 						res.Skipped = append(res.Skipped, ruleID+": over total byte budget")
 						continue
 					}
+					optionalTruncated := false
 					if len(clipped) < len(rendered) {
 						res.CappedEntries++
+						optionalTruncated = rule.Inject.Slot == card.HookSlotTailOptional
 					}
 					switch rule.Inject.Slot {
 					case card.HookSlotTailRequired:
@@ -262,23 +286,22 @@ func evaluatePreSendHooks(in hookEvalInput, wsHooks *card.HooksConfig, presetHoo
 						continue
 					}
 					res.TotalBytes += len(clipped)
+					if optionalTruncated {
+						// A clipped optional injection never consumes once/cooldown history.
+						if rule.Sampling != nil {
+							applyHookSamplingRule(rule.Sampling, &res)
+						}
+						continue
+					}
 				}
 			}
 			if rule.Sampling != nil {
-				if rule.Sampling.MaxTokens != nil && *rule.Sampling.MaxTokens > 0 {
-					v := min(*rule.Sampling.MaxTokens, card.HardMaxSamplingTokens)
-					res.MaxTokens = &v
-				}
-				for _, s := range rule.Sampling.Stop {
-					if strings.TrimSpace(s) == "" || slices.Contains(res.Stop, s) {
-						continue
-					}
-					if len(res.Stop) < card.HardMaxStopStrings {
-						res.Stop = append(res.Stop, s)
-					}
-				}
+				applyHookSamplingRule(rule.Sampling, &res)
 			}
 			res.AppliedRules = append(res.AppliedRules, ruleID)
+			if rule.Inject != nil && rule.Inject.Slot == card.HookSlotTailOptional {
+				res.OptionalAppliedRules = append(res.OptionalAppliedRules, ruleID)
+			}
 		}
 	}
 
@@ -290,13 +313,14 @@ func evaluatePreSendHooks(in hookEvalInput, wsHooks *card.HooksConfig, presetHoo
 }
 
 // evaluateAfterResponseHooks runs pure read-only after_response declarative rules
-// and returns any diagnostic traces without mutating persisted state.
-func evaluateAfterResponseHooks(in hookEvalInput, wsHooks *card.HooksConfig, presetHooks *card.HooksConfig, finalText string) []TraceRecord {
-	if in.StrictView || in.SingleBatch {
-		return nil
+// and returns diagnostic traces plus fired rule IDs so once/cooldown history stays
+// consistent on later turns without mutating session state directly.
+func evaluateAfterResponseHooks(in hookEvalInput, wsHooks *card.HooksConfig, presetHooks *card.HooksConfig, finalText string) ([]TraceRecord, []string) {
+	if in.StrictView || in.SingleBatch || in.Scratch {
+		return nil, nil
 	}
 	if wsHooks == nil && presetHooks == nil {
-		return nil
+		return nil, nil
 	}
 	history := extractHookRuleHistory(in.PriorTurns)
 	currentAssistantIdx := countAssistantTurns(in.PriorTurns)
@@ -319,20 +343,26 @@ func evaluateAfterResponseHooks(in hookEvalInput, wsHooks *card.HooksConfig, pre
 			if !matched {
 				continue
 			}
-			applied = append(applied, ruleID)
-			if rule.AfterResponse != nil && strings.TrimSpace(rule.AfterResponse.TraceNote) != "" {
-				note := renderHookTemplate(rule.AfterResponse.TraceNote, in.MacroEnv)
-				if len(note) > card.HardMaxTraceNoteBytes {
-					note = note[:card.HardMaxTraceNoteBytes]
-				}
-				notes = append(notes, ruleID+": "+note)
+			// A rule with no rendered action (empty or blank traceNote) is a no-op:
+			// it must not emit a trace, count as fired, or burn once/cooldown history.
+			if rule.AfterResponse == nil || strings.TrimSpace(rule.AfterResponse.TraceNote) == "" {
+				continue
 			}
+			note := strings.TrimSpace(renderHookTemplate(rule.AfterResponse.TraceNote, in.MacroEnv))
+			if note == "" {
+				continue
+			}
+			if len(note) > card.HardMaxTraceNoteBytes {
+				note = truncateUTF8(note, card.HardMaxTraceNoteBytes)
+			}
+			applied = append(applied, ruleID)
+			notes = append(notes, ruleID+": "+note)
 		}
 	}
 	evalSource("workspace", wsHooks)
 	evalSource("preset", presetHooks)
 	if len(applied) == 0 {
-		return nil
+		return nil, nil
 	}
 	var det strings.Builder
 	fmt.Fprintf(&det, "applied_rules: %s\nresponse_bytes: %d", strings.Join(applied, ", "), len(finalText))
@@ -343,7 +373,25 @@ func evaluateAfterResponseHooks(in hookEvalInput, wsHooks *card.HooksConfig, pre
 		ToolName: "declarative_hooks",
 		Title:    fmt.Sprintf("声明式钩子（after_response） · 命中 %d 条规则", len(applied)),
 		Detail:   det.String(),
-	}}
+	}}, applied
+}
+
+func applyHookSamplingRule(s *card.HookSamplingOverride, res *hookEvalResult) {
+	if s == nil || res == nil {
+		return
+	}
+	if s.MaxTokens != nil && *s.MaxTokens > 0 {
+		v := min(*s.MaxTokens, card.HardMaxSamplingTokens)
+		res.MaxTokens = &v
+	}
+	for _, stop := range s.Stop {
+		if strings.TrimSpace(stop) == "" || slices.Contains(res.Stop, stop) {
+			continue
+		}
+		if len(res.Stop) < card.HardMaxStopStrings {
+			res.Stop = append(res.Stop, stop)
+		}
+	}
 }
 
 func applyHookSamplingOverrides(cfg *store.AppSettings, res hookEvalResult) {
@@ -397,37 +445,64 @@ func consumeHookBudget(remaining *int, text string) (string, bool) {
 }
 
 func truncateUTF8(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
-	}
 	if maxBytes <= 0 {
 		return ""
 	}
-	out := s[:maxBytes]
-	// Walk back over any incomplete UTF-8 continuation bytes.
-	for len(out) > 0 && (out[len(out)-1]&0xC0) == 0x80 {
-		out = out[:len(out)-1]
+	if len(s) <= maxBytes {
+		return s
 	}
-	if len(out) > 0 && (out[len(out)-1]&0x80) != 0 {
-		// Drop leading byte of a truncated multi-byte rune.
-		out = out[:len(out)-1]
+	cut := 0
+	for cut < len(s) {
+		_, size := utf8.DecodeRuneInString(s[cut:])
+		if cut+size > maxBytes {
+			break
+		}
+		cut += size
+	}
+	return s[:cut]
+}
+
+func cloneHookVars(vars map[string]any) map[string]any {
+	if vars == nil {
+		return nil
+	}
+	out := make(map[string]any, len(vars))
+	for k, v := range vars {
+		out[k] = cloneHookValue(v)
 	}
 	return out
 }
 
+func cloneHookValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, vv := range x {
+			out[k] = cloneHookValue(vv)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, vv := range x {
+			out[i] = cloneHookValue(vv)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
 func renderHookTemplate(tmpl string, env *macros.Env) string {
 	if env == nil {
-		return tmpl
+		return truncateUTF8(tmpl, card.HardMaxTemplateBytes)
 	}
-	// Clone Env with a shallow copy of Vars so declarative hooks are strictly read-only.
+	// Clone Env with deep-copied Vars/GlobalVars and an isolated PRNG: macro
+	// writes such as {{setvar::stat_data.hp::0}} mutate nested maps in place
+	// and {{roll}}/{{random}} must never advance the shared turn RNG.
 	envCopy := *env
-	if env.Vars != nil {
-		varsCopy := make(map[string]any, len(env.Vars))
-		for k, v := range env.Vars {
-			varsCopy[k] = v
-		}
-		envCopy.Vars = varsCopy
-	}
+	envCopy.Vars = cloneHookVars(env.Vars)
+	envCopy.GlobalVars = cloneHookVars(env.GlobalVars)
+	envCopy.RNG = macros.DeterministicRNG(env.ChatID, env.ModelName, env.CharName, "declarative_hook", tmpl)
 	envCopy.VarsChanged = false
 	out := macros.SubstituteParams(tmpl, &envCopy)
 	if len(out) > card.HardMaxTemplateBytes {
