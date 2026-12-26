@@ -7,6 +7,10 @@ import { setupReading } from './reading.js';
 import { setupPalettes } from './palettes.js';
 import { setupUIHost } from './ui-host.js';
 import { createModalDialog, createPromptDialog } from './modal-dialog.js';
+import {
+  cloneImmutableImages, buildRetrySnapshot, resolveRetryExecution,
+  createSidecarEditorStore
+} from './retry-sidecar-state.js';
 import { initTablist } from './aria-tabs.js';
 import { createWorkspaceUI } from './ui-actions.js';
 import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
@@ -88,7 +92,7 @@ import {
     const detectedOwnedPathsBySession = new Map();
     let ephemeralStreamError = null;
     let compatExportState = null;
-    let sidecarEditorOpen = false;
+    const sidecarEditorStore = createSidecarEditorStore();
     const promptDialog = createPromptDialog($('appPromptDialog'));
 
     class ApiError extends Error {
@@ -2378,7 +2382,8 @@ import {
       if (!cardId || cardId === '__scratch__') return null;
       const existing = sidecarCache.get(cardId);
       if (existing?.loaded && !force) return existing;
-      if (existing?.loading) return existing.loading;
+      if (existing?.loading && !force) return existing.loading;
+      const loadSeq = sidecarEditorStore.beginLoad(cardId);
       const promise = api(`cards/sidecar${query(cardId)}`).then(res => {
         const entry = {
           loaded: true,
@@ -2386,14 +2391,21 @@ import {
           manifest: res.manifest || null
         };
         sidecarCache.set(cardId, entry);
+        const applied = sidecarEditorStore.applyLoaded(cardId, entry, loadSeq);
         if (active?.cardId === cardId) {
           renderVarsOwnedPaths();
-          if (sidecarEditorOpen) renderCompatWorkspace();
+          if (sidecarEditorStore.get(cardId).open && !applied.stale) {
+            renderCompatWorkspace();
+          }
         }
         return entry;
       }).catch(() => {
         const entry = { loaded: true, exists: false, manifest: null };
         sidecarCache.set(cardId, entry);
+        const applied = sidecarEditorStore.applyLoaded(cardId, entry, loadSeq);
+        if (active?.cardId === cardId && sidecarEditorStore.get(cardId).open && !applied.stale) {
+          renderCompatWorkspace();
+        }
         return entry;
       });
       sidecarCache.set(cardId, { ...(existing || {}), loading: promise });
@@ -2423,6 +2435,10 @@ import {
       const wsAvail = wsEntry?.loaded ? wsEntry.available : !!res?.workspaceAvailable;
       const wsFiles = Array.isArray(wsEntry?.files) ? wsEntry.files : [];
       const scEntry = sidecarCache.get(cardId);
+      const prevEditor = document.activeElement?.id === 'sidecarRulesEditor' ? document.activeElement : null;
+      const prevEditorFocus = prevEditor && host.contains(prevEditor)
+        ? { start: prevEditor.selectionStart, end: prevEditor.selectionEnd, scrollTop: prevEditor.scrollTop }
+        : null;
 
       host.replaceChildren();
       host.hidden = false;
@@ -2650,20 +2666,26 @@ import {
       exportSec.append(exportOkBox, exportAlert);
       host.append(exportSec);
 
-      // 4. Collapsible world_rules.json sidecar editor
+      // 4. Collapsible world_rules.json sidecar editor (per-card isolated state)
+      const scState = sidecarEditorStore.get(cardId);
       const sidecarSec = node('div', 'compat-ws-section');
       const scDet = node('details', 'compat-sidecar-details');
-      scDet.open = sidecarEditorOpen;
+      scDet.open = scState.open;
       const scSum = node('summary', 'compat-sidecar-summary');
       const scMeta = node('div', 'compat-sidecar-meta');
-      scMeta.append(node('div', 'compat-sidecar-title', '世界规则 (world_rules.json)'));
+      const scTitleRow = node('div', 'compat-sidecar-title');
+      scTitleRow.append(document.createTextNode('世界规则 (world_rules.json)'));
+      const dirtyBadge = node('span', 'compat-sidecar-dirty-badge', '未保存');
+      dirtyBadge.hidden = !scState.dirty;
+      scTitleRow.append(dirtyBadge);
+      scMeta.append(scTitleRow);
       const ruleCount = scEntry?.manifest?.rules?.length || 0;
       const mirrorCount = scEntry?.manifest?.mirrors?.length || 0;
       const scSubText = scEntry?.loaded
         ? (scEntry.exists ? `${ruleCount} 条规则 · ${mirrorCount} 条镜像` : '尚未创建侧车规则')
         : '点击展开并加载侧车规则';
       scMeta.append(node('div', 'compat-ws-sub', scSubText));
-      const scEditTag = node('span', 'compat-sidecar-pill', sidecarEditorOpen ? '收起' : '编辑');
+      const scEditTag = node('span', 'compat-sidecar-pill', scState.open ? '收起' : '编辑');
       scSum.append(scMeta, scEditTag);
       scDet.append(scSum);
 
@@ -2673,10 +2695,7 @@ import {
       scTa.rows = 10;
       scTa.spellcheck = false;
       scTa.setAttribute('aria-label', '世界规则 world_rules.json');
-      const defaultTemplate = JSON.stringify({ version: 1, rules: [], mirrors: [] }, null, 2);
-      scTa.value = scEntry?.loaded
-        ? (scEntry.manifest ? JSON.stringify(scEntry.manifest, null, 2) : defaultTemplate)
-        : '';
+      scTa.value = sidecarEditorStore.getDisplayText(cardId, scEntry);
 
       const sizeLine = node('div', 'compat-sidecar-size');
       const sizeWarn = node('div', 'inline-alert is-warn');
@@ -2686,8 +2705,16 @@ import {
       fieldErrBox.id = 'sidecarFieldErrors';
       fieldErrBox.setAttribute('role', 'alert');
       fieldErrBox.hidden = true;
+      if (scState.error) {
+        renderInlineAlert(fieldErrBox, scState.error, { title: scState.errorTitle || 'world_rules.json 校验失败' });
+      }
 
       const saveBar = node('div', 'compat-sidecar-actions');
+      const btnGroup = node('div', 'compat-sidecar-btn-group');
+      const discardBtn = node('button', 'compat-sidecar-discard', '放弃更改');
+      discardBtn.type = 'button';
+      discardBtn.id = 'btnDiscardSidecarDraft';
+      discardBtn.hidden = !scState.dirty;
       const saveBtn = node('button', 'compat-sidecar-save', '保存 world_rules.json');
       saveBtn.type = 'button';
       saveBtn.id = 'btnSaveSidecarRules';
@@ -2704,11 +2731,32 @@ import {
         }
         saveBtn.disabled = over;
       };
-      scTa.addEventListener('input', updateSizeIndicator);
+      scTa.addEventListener('input', () => {
+        sidecarEditorStore.updateDraft(cardId, scTa.value, sidecarCache.get(cardId));
+        dirtyBadge.hidden = !scState.dirty;
+        discardBtn.hidden = !scState.dirty;
+        updateSizeIndicator();
+      });
       updateSizeIndicator();
+
+      discardBtn.addEventListener('click', () => run(async () => {
+        if (!scState.dirty) return;
+        const ans = await promptDialog.confirm({
+          title: '放弃未保存的世界规则更改？',
+          message: '当前 world_rules.json 存在未保存的编辑内容，确认放弃并恢复为已保存内容吗？',
+          confirmLabel: '放弃更改',
+          cancelLabel: '继续编辑',
+          danger: true
+        });
+        if (!ans.confirmed) return;
+        sidecarEditorStore.discardDraft(cardId, sidecarCache.get(cardId));
+        renderCompatWorkspace();
+        showToast('已恢复为已保存的 world_rules.json');
+      }));
 
       saveBtn.addEventListener('click', () => run(async () => {
         clearInlineAlert(fieldErrBox);
+        sidecarEditorStore.clearError(cardId);
         const bytes = new TextEncoder().encode(scTa.value).length;
         if (bytes > MAX_DECLARATIVE_MANIFEST_BYTES) {
           updateSizeIndicator();
@@ -2718,17 +2766,22 @@ import {
         try {
           parsedManifest = JSON.parse(scTa.value);
         } catch (err) {
-          reportError(new Error(`JSON 语法错误：${err.message}`), { bannerEl: fieldErrBox, title: 'world_rules.json 解析失败' });
+          const parseErr = new Error(`JSON 语法错误：${err.message}`);
+          sidecarEditorStore.recordSaveError(cardId, parseErr, 'world_rules.json 解析失败');
+          reportError(parseErr, { bannerEl: fieldErrBox, title: 'world_rules.json 解析失败' });
           return;
         }
         saveBtn.disabled = true;
         try {
           const out = await api('cards/sidecar', { cardId, manifest: parsedManifest }, 'PUT');
-          sidecarCache.set(cardId, { loaded: true, exists: true, manifest: out.manifest || parsedManifest });
+          const savedManifest = out.manifest || parsedManifest;
+          sidecarCache.set(cardId, { loaded: true, exists: true, manifest: savedManifest });
+          sidecarEditorStore.applySaved(cardId, savedManifest);
           renderVarsOwnedPaths();
           showToast('已保存 world_rules.json');
           renderCompatWorkspace();
         } catch (err) {
+          sidecarEditorStore.recordSaveError(cardId, err, 'world_rules.json 校验失败');
           reportError(err, { bannerEl: fieldErrBox, title: 'world_rules.json 校验失败' });
         } finally {
           saveBtn.disabled = false;
@@ -2736,25 +2789,28 @@ import {
         }
       }));
 
-      saveBar.append(sizeLine, saveBtn);
+      btnGroup.append(discardBtn, saveBtn);
+      saveBar.append(sizeLine, btnGroup);
       scBody.append(scTa, sizeWarn, fieldErrBox, saveBar);
       scDet.append(scBody);
 
       scDet.addEventListener('toggle', () => {
-        sidecarEditorOpen = scDet.open;
+        sidecarEditorStore.setOpen(cardId, scDet.open);
         scEditTag.textContent = scDet.open ? '收起' : '编辑';
         if (scDet.open && !sidecarCache.get(cardId)?.loaded) {
           scTa.placeholder = '正在加载 world_rules.json…';
-          ensureSidecarLoaded(cardId, true).then(entry => {
-            if (active?.cardId !== cardId) return;
-            scTa.value = entry?.manifest ? JSON.stringify(entry.manifest, null, 2) : defaultTemplate;
-            updateSizeIndicator();
-          });
+          ensureSidecarLoaded(cardId, true);
         }
       });
 
       sidecarSec.append(scDet);
       host.append(sidecarSec);
+
+      if (prevEditorFocus && scDet.open) {
+        scTa.focus();
+        try { scTa.setSelectionRange(prevEditorFocus.start, prevEditorFocus.end); } catch {}
+        scTa.scrollTop = prevEditorFocus.scrollTop;
+      }
     }
 
     function inspector() {
@@ -2958,7 +3014,6 @@ import {
       clearInlineAlert($('varsErrorBanner'));
       clearInlineAlert($('memoryErrorBanner'));
       compatExportState = null;
-      sidecarEditorOpen = false;
       resetMessageWindow();
       $('composerInput').value = '';
       if ($('scratchPromptInput')) $('scratchPromptInput').value = '';
@@ -3842,7 +3897,6 @@ import {
       clearInlineAlert($('varsErrorBanner'));
       clearInlineAlert($('memoryErrorBanner'));
       compatExportState = null;
-      sidecarEditorOpen = false;
       prevVars = {};
       artifact = null;
       canvasItems = [];
@@ -4600,15 +4654,15 @@ import {
       const actions = node('div', 'msg-actions');
       const retryBtn = node('button', 'btn-stream-retry', '重试');
       retryBtn.type = 'button';
-      retryBtn.addEventListener('click', () => run(async () => {
+      retryBtn.addEventListener('click', (e) => run(async () => {
+        if (sending || awaitingReceipt(active?.id)) return;
         const p = errState.retry;
-        clearStreamErrorNotice();
-        if (!p) return;
-        if (p.fromComposer && p.images?.length && !pendingImages.length) {
-          pendingImages = [...p.images];
-          renderPendingImages();
+        if (!p || !active || active.id !== p.sessionId) {
+          clearStreamErrorNotice();
+          return;
         }
-        await send(p.content, p.fromComposer, p.regenerate, p.triggerExisting, p.trustedSubmit);
+        clearStreamErrorNotice();
+        await send(p.content, p.fromComposer, p.regenerate, p.triggerExisting, Boolean(e?.isTrusted), { retrySnapshot: p });
       }));
       const dismissBtn = node('button', 'btn-stream-dismiss', '关闭');
       dismissBtn.type = 'button';
@@ -4620,15 +4674,53 @@ import {
       bottom();
     }
 
-    async function send(content, fromComposer = false, regenerate = false, triggerExisting = false, trustedSubmit = false) {
+    async function send(content, fromComposer = false, regenerate = false, triggerExisting = false, trustedSubmit = false, opts = null) {
       if (awaitingReceipt(active?.id)) return;
       if (sending) {
         if (!triggerExisting) abortCtrl?.abort();
         return;
       }
-      const text = String(content ?? '').trim();
-      const attachedImages = (fromComposer && !regenerate && !triggerExisting) ? [...pendingImages] : [];
-      if ((!text && !attachedImages.length && !regenerate && !triggerExisting) || !active || activeGeneration !== generation) return;
+      const retrySnap = opts?.retrySnapshot || null;
+      const isRetry = !!retrySnap;
+      let text, attachedImages, effectiveFromComposer, effectiveRegenerate, effectiveTriggerExisting, effectiveModel, effectiveThinkingLevel, effectiveBridgeAuth, resolvedCatchupScope;
+      if (isRetry) {
+        const resolved = resolveRetryExecution(retrySnap, {
+          activeSessionId: active?.id || '',
+          policyRevision,
+          settings,
+          eventTrusted: Boolean(trustedSubmit),
+          liveCatchupScope: catchup.scope()
+        });
+        if (!resolved.ok) {
+          clearStreamErrorNotice();
+          if (resolved.reason === 'bridge_auth_revoked') {
+            reportError(new Error('卡片脚本发送权限已被撤回，无法重试该请求'));
+          }
+          return;
+        }
+        text = resolved.content;
+        attachedImages = resolved.images;
+        effectiveFromComposer = resolved.fromComposer;
+        effectiveRegenerate = resolved.regenerate;
+        effectiveTriggerExisting = resolved.triggerExisting;
+        effectiveModel = resolved.model;
+        effectiveThinkingLevel = resolved.thinkingLevel;
+        effectiveBridgeAuth = resolved.bridgeAuth;
+        resolvedCatchupScope = resolved.catchupScope;
+      } else {
+        effectiveFromComposer = Boolean(fromComposer);
+        effectiveRegenerate = Boolean(regenerate);
+        effectiveTriggerExisting = Boolean(triggerExisting);
+        text = String(content ?? '').trim();
+        attachedImages = (effectiveFromComposer && !effectiveRegenerate && !effectiveTriggerExisting)
+          ? cloneImmutableImages(pendingImages)
+          : cloneImmutableImages([]);
+        effectiveModel = $('modelSelect').value || settings?.defaultModel || '';
+        effectiveThinkingLevel = thinkingOverride;
+        effectiveBridgeAuth = opts?.bridgeAuth || null;
+        resolvedCatchupScope = (Boolean(trustedSubmit) && effectiveFromComposer && effectiveModel === settings?.defaultModel && catchup.scope()) || '';
+      }
+      if ((!text && !attachedImages.length && !effectiveRegenerate && !effectiveTriggerExisting) || !active || activeGeneration !== generation) return;
       clearStreamErrorNotice();
 
       const id = active.id;
@@ -4648,7 +4740,7 @@ import {
       }
       if (!current()) return;
       prevVars = structuredClone(currVars);
-      const model = $('modelSelect').value || settings?.defaultModel || '';
+      const model = effectiveModel;
       chrome();
       $('cacheStatusBadge').textContent = '思考与生成中…';
 
@@ -4656,14 +4748,14 @@ import {
       // scroll position and floor number are stable while the stream starts.
       let optimisticTurn = null;
       const existingTurnIds = new Set(turns.map(t => t.id));
-      if (!regenerate && !triggerExisting && (text || attachedImages.length)) {
-        optimisticTurn = { id: `pending-${Date.now()}`, role: 'user', content: text, images: attachedImages, __pending: true };
+      if (!effectiveRegenerate && !effectiveTriggerExisting && (text || attachedImages.length)) {
+        optimisticTurn = { id: `pending-${Date.now()}`, role: 'user', content: text, images: attachedImages.map(im => ({ ...im })), __pending: true };
         turns.push(optimisticTurn);
         rebuildMessagePrefix();
         renderMessageWindow(true);
         bottom();
       }
-      if (fromComposer) {
+      if (!isRetry && effectiveFromComposer) {
         if ($('composerInput').value === content) $('composerInput').value = '';
         if (attachedImages.length) {
           pendingImages = [];
@@ -4714,13 +4806,13 @@ import {
       try {
         const body = {
             sessionId: id,
-            content: (regenerate || triggerExisting) ? '' : text,
+            content: (effectiveRegenerate || effectiveTriggerExisting) ? '' : text,
             model,
-            thinkingLevel: thinkingOverride,
-            regenerate,
+            thinkingLevel: effectiveThinkingLevel,
+            regenerate: effectiveRegenerate,
             images: attachedImages.map(im => ({ dataUrl: im.dataUrl, mimeType: im.mimeType, name: im.name }))
         };
-        const scope = trustedSubmit && fromComposer && model === settings?.defaultModel && catchup.scope();
+        const scope = resolvedCatchupScope;
         const res = scope ? await archiveChannel.stream({...body, catchupScope:scope}, controller.signal)
           : await fetch('/api/chat/stream', {method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body), signal:controller.signal});
         if (!res.ok) throw await parseApiError(res, 'chat/stream');
@@ -4942,7 +5034,17 @@ import {
             ephemeralStreamError = {
               sessionId: id,
               message: err.message || '请求失败',
-              retry: { content: text, regenerate, triggerExisting, thinkingOverride, fromComposer, trustedSubmit, images: attachedImages }
+              retry: buildRetrySnapshot({
+                sessionId: id,
+                content: text,
+                images: attachedImages,
+                model,
+                thinkingLevel: effectiveThinkingLevel,
+                regenerate: effectiveRegenerate,
+                triggerExisting: effectiveTriggerExisting,
+                fromComposer: effectiveFromComposer,
+                bridgeAuth: effectiveBridgeAuth
+              })
             };
           }
         }
@@ -4986,10 +5088,12 @@ import {
             try { currVars = objectJSON(active.varsJson); } catch {}
             diff();
           }
-          if (interrupted?.status !== 'committed' && !interrupted?.batches && refreshed?.turns && optimisticTurn && fromComposer && !$('composerInput').value && !turns.some(t => t.role === 'user' && !existingTurnIds.has(t.id) && t.content === text)) {
+          if (!isRetry && interrupted?.status !== 'committed' && !interrupted?.batches && refreshed?.turns && optimisticTurn && effectiveFromComposer && !$('composerInput').value && !pendingImages.length && !turns.some(t => t.role === 'user' && !existingTurnIds.has(t.id) && t.content === text)) {
             $('composerInput').value = text;
-            pendingImages = [...attachedImages, ...pendingImages];
-            renderPendingImages();
+            if (attachedImages.length) {
+              pendingImages = attachedImages.map(im => ({ ...im }));
+              renderPendingImages();
+            }
           }
           resetMessageWindow({ stickToBottom: messageVirtual.stickToBottom, keepMeasurements: true });
           if (ephemeralStreamError && ephemeralStreamError.sessionId === id) {
@@ -5149,7 +5253,7 @@ import {
         if (d.text.length > 50000) { denyBridge('chat.send', 'text>50000'); return; }
         clearTimeout(autoTriggerTimer);
         ack(true);
-        run(() => stillCurrent() && send(d.text));
+        run(() => stillCurrent() && send(d.text, false, false, false, false, { bridgeAuth: { frameRole, type, capability: llmCapability || 'llm.send', authorization } }));
         return;
       }
       if (d?.type === 'pi-tavern-relay-event' && typeof d.eventName === 'string') {
@@ -5211,7 +5315,7 @@ import {
                   return;
                 }
                 if (!stillCurrent() || !frameIsCurrent(sourceFrame)) return;
-                if (!sending) run(() => stillCurrent() && send('', false, false, true));
+                if (!sending) run(() => stillCurrent() && send('', false, false, true, false, { bridgeAuth: { frameRole, type: 'pi-tavern-trigger', capability: 'llm.implicit_trigger', authorization } }));
               }, 400);
             }
           }
@@ -5309,7 +5413,7 @@ import {
       if (d?.type === 'pi-tavern-trigger') {
         clearTimeout(autoTriggerTimer);
         ack(true);
-        run(() => stillCurrent() && send('', false, false, true));
+        run(() => stillCurrent() && send('', false, false, true, false, { bridgeAuth: { frameRole, type, capability: llmCapability || 'llm.trigger', authorization } }));
         return;
       }
       if (d?.type === 'pi-tavern-slash' && typeof d.cmd === 'string') {
@@ -5317,7 +5421,9 @@ import {
         if (parsed) {
           clearTimeout(autoTriggerTimer);
           ack(true);
-          run(() => stillCurrent() && (parsed.action === 'send' ? send(parsed.text) : send('', false, false, true)));
+          run(() => stillCurrent() && (parsed.action === 'send'
+            ? send(parsed.text, false, false, false, false, { bridgeAuth: { frameRole, type, capability: llmCapability || 'llm.slash', authorization } })
+            : send('', false, false, true, false, { bridgeAuth: { frameRole, type, capability: llmCapability || 'llm.slash', authorization } })));
           return;
         }
         const mSetInput = /^\/setinput\s+([\s\S]+)$/i.exec(cmd);

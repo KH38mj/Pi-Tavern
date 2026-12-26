@@ -4970,12 +4970,28 @@ dialog.prompt-dialog {
 }
 
 .compat-sidecar-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-size: 0.74rem;
   font-weight: 600;
   color: var(--text);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.compat-sidecar-dirty-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--hairline));
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+  color: var(--accent);
+  font-size: 0.62rem;
+  font-weight: 700;
 }
 
 .compat-sidecar-pill {
@@ -5028,6 +5044,29 @@ dialog.prompt-dialog {
 .compat-sidecar-size.is-over {
   color: var(--del-text);
   font-weight: 700;
+}
+
+.compat-sidecar-btn-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.app-shell .compat-sidecar-discard {
+  padding: 5px 9px;
+  border: 1px solid var(--hairline);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--secondary);
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.app-shell .compat-sidecar-discard:hover:not(:disabled) {
+  border-color: var(--del-text);
+  color: var(--del-text);
 }
 
 .app-shell .compat-sidecar-save {
