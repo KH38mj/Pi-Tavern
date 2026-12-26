@@ -406,3 +406,125 @@ func TestCardsUploadRejectsParserBombsAndAcceptsValidCard(t *testing.T) {
 		t.Fatalf("expected redacted filePath in upload response, got %q", imported[0].FilePath)
 	}
 }
+
+func TestNativePickDirectoryStillMountsArbitraryFolder(t *testing.T) {
+	dataDir := t.TempDir()
+	chosenDir := t.TempDir()
+
+	pngBytes := testPNGCardBytes(t, "chara", `{"name":"PickerHero","first_mes":"Picked!"}`)
+	cardPath := filepath.Join(chosenDir, "picker.png")
+	if err := os.WriteFile(cardPath, pngBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(filepath.Join(dataDir, "pi-tavern.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	srv := httptest.NewServer(NewHandlerWithOptions(st, Options{
+		DataDir:       dataDir,
+		PickDirectory: func() (string, error) { return chosenDir, nil },
+	}))
+	defer srv.Close()
+
+	pickResp, err := http.Post(srv.URL+"/api/cards/pick-dir", "application/json", bytes.NewReader([]byte(`{}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pickPayload struct {
+		Dir     string          `json:"dir"`
+		Indexed int             `json:"indexed"`
+		Stats   *card.ScanStats `json:"stats"`
+	}
+	decodeErr := json.NewDecoder(pickResp.Body).Decode(&pickPayload)
+	pickResp.Body.Close()
+	if decodeErr != nil {
+		t.Fatal(decodeErr)
+	}
+	if pickResp.StatusCode != http.StatusOK || pickPayload.Indexed != 1 {
+		t.Fatalf("expected pick-dir to mount chosen folder, status=%d payload=%+v", pickResp.StatusCode, pickPayload)
+	}
+
+	// Card responses redact host paths in every mode; the local picker keeps full
+	// folder labels in /api/cards/dirs so the desktop chip still shows where it points.
+	cardsResp, err := http.Get(srv.URL + "/api/cards")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cardsPayload struct {
+		Cards []card.CardSummary `json:"cards"`
+	}
+	if err := json.NewDecoder(cardsResp.Body).Decode(&cardsPayload); err != nil {
+		cardsResp.Body.Close()
+		t.Fatal(err)
+	}
+	cardsResp.Body.Close()
+	if len(cardsPayload.Cards) != 1 || cardsPayload.Cards[0].Name != "PickerHero" {
+		t.Fatalf("expected picked card indexed, got %+v", cardsPayload.Cards)
+	}
+	if cardsPayload.Cards[0].FilePath != "picker.png" {
+		t.Fatalf("expected redacted filePath picker.png, got %q", cardsPayload.Cards[0].FilePath)
+	}
+
+	avatarResp, err := http.Get(srv.URL + "/api/cards/avatar?id=" + cardsPayload.Cards[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	avatarResp.Body.Close()
+	if avatarResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected picked card avatar to load, got %d", avatarResp.StatusCode)
+	}
+
+	dirsResp, err := http.Get(srv.URL + "/api/cards/dirs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dirsPayload struct {
+		Dirs []struct {
+			ID      string `json:"id"`
+			DirPath string `json:"dirPath"`
+		} `json:"dirs"`
+	}
+	if err := json.NewDecoder(dirsResp.Body).Decode(&dirsPayload); err != nil {
+		dirsResp.Body.Close()
+		t.Fatal(err)
+	}
+	dirsResp.Body.Close()
+	if len(dirsPayload.Dirs) != 1 || !sameCanonicalPath(dirsPayload.Dirs[0].DirPath, chosenDir) {
+		t.Fatalf("expected desktop dirs to keep chosen folder label %q, got %+v", chosenDir, dirsPayload.Dirs)
+	}
+	if dirsPayload.Dirs[0].ID == "" {
+		t.Fatal("expected opaque id for picked folder")
+	}
+}
+
+func TestManagedScanExcludesWorkspaceDocuments(t *testing.T) {
+	data := t.TempDir()
+	root := filepath.Join(data, "cards")
+	for _, path := range []string{"normal.json", "a/workspace/nested/private.json"} {
+		name := filepath.Join(root, path)
+		if err := os.MkdirAll(filepath.Dir(name), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(name, []byte(`{"name":"Fixture","first_mes":"Hello"}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, err := store.Open(filepath.Join(data, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	h := NewHandlerWithOptions(st, Options{DataDir: data})
+	body, _ := json.Marshal(map[string]string{"dir": root})
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/cards/scan", bytes.NewReader(body)))
+	var result struct {
+		Indexed int `json:"indexed"`
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Indexed != 1 {
+		t.Fatalf("expected only normal.json, status=%d indexed=%d", w.Code, result.Indexed)
+	}
+}

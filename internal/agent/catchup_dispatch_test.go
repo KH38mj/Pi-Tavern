@@ -50,7 +50,7 @@ func TestArchiveDispatchBoundary(t *testing.T) {
 				http.Error(w, "fixture", 400)
 			}))
 			defer srv.Close()
-			eng := NewEngine(db)
+			eng := newLoopbackTestEngine(db)
 			cfg := store.AppSettings{DefaultModel: "qa/qa-model", RuntimeMode: "direct", ProviderType: path, MagicContextEnabled: true, BaseURL: srv.URL + "/v1", APIKey: "sk-fixture"}
 			if path == "pi" {
 				if os.Getenv(pirpc.EnvPiRuntimeDir) == "" {

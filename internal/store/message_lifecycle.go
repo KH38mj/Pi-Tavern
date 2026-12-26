@@ -82,7 +82,7 @@ func (s *Store) writeEphemeralMessage(m MessageWrite, current, presented Message
 	if _, err := e.pageTarget(m.TurnID); err != nil {
 		return MessageReceipt{}, err
 	}
-	return e.messages.write(m, current, presented, true)
+	return e.messages.writeWithWorld(m, current, presented, true, e.worldSpec)
 }
 
 func promotePages(ctx context.Context, tx *sql.Tx, sid string, tid int64, pages []MessagePage) error {

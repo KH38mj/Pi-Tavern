@@ -40,7 +40,7 @@ func TestBudgetAuthority(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	e := NewEngine(st)
+	e := newLoopbackTestEngine(st)
 	ctx := context.Background()
 	cfg := store.DefaultAppSettings()
 	cfg.DefaultModel = "ptmodel"
@@ -84,7 +84,7 @@ func TestBudgetProtocolPreflight(t *testing.T) {
 	var requests atomic.Int32
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { requests.Add(1); w.WriteHeader(400) }))
 	defer s.Close()
-	e := &Engine{}
+	e := newLoopbackTestEngine(nil)
 	cfg := store.AppSettings{BaseURL: s.URL, ContextWindow: 8192}
 	msgs := []chatMsg{{Role: "user", Content: strings.Repeat("楼", 9000)}}
 	for _, fn := range []func(context.Context, store.AppSettings, string, []chatMsg, bool, func(string), []map[string]any) ([]toolCall, int, int, error){e.streamOpenAIOnce, e.streamGeminiOnce, e.streamOpenAIResponsesOnce} {

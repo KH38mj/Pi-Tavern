@@ -100,7 +100,7 @@ func TestRealPiFinalModelPayloadMatchesFrozenDirectContext(t *testing.T) {
 	}
 	directSess := makeSession("s_real_direct")
 	piSess := makeSession("s_real_pi")
-	eng := NewEngine(st)
+	eng := newLoopbackTestEngine(st)
 	if err := eng.RunTurn(ctx, directSess.ID, "", false, func(StreamEvent) {}); err != nil {
 		t.Fatalf("direct RunTurn: %v", err)
 	}

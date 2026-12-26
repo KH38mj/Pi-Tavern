@@ -246,7 +246,7 @@ def configure(lab, mode, endpoint):
 
 def import_card(lab):
     raw = FIXTURE.read_text(encoding="utf-8")
-    cards_dir = lab.tmp / "cards"
+    cards_dir = lab.tmp / "data" / "cards"
     cards_dir.mkdir(parents=True, exist_ok=True)
     (cards_dir / "w7_sealed_letter_card.json").write_text(raw, encoding="utf-8")
     api(lab, "cards/scan", {"dir": str(cards_dir)})

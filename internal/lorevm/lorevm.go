@@ -32,7 +32,6 @@ var (
 	ejsProgram    *goja.Program
 	bootProgram   *goja.Program
 	compileErr    error
-	vmPool        sync.Pool
 )
 
 const bootHelperJS = `
@@ -52,36 +51,395 @@ const bootHelperJS = `
 	};
 	global.sessionStorage = global.localStorage;
 
+	const EJS_CACHE_LIMIT = 256;
+	const ejsTemplateCache = new Map();
+	const ejsCompileOpts = {
+		client: true,
+		async: true,
+		_with: true,
+		localsName: 'locals',
+		outputFunctionName: 'print',
+		rmWhitespace: false,
+		escape: function(x) {
+			if (x === undefined || x === null) return '';
+			return typeof x === 'string' ? x : JSON.stringify(x);
+		}
+	};
+
 	global.__renderEJSTemplate = async function(tpl, ctx) {
-		const fn = global.ejs.compile(tpl, {
-			client: true,
-			async: true,
-			_with: true,
-			localsName: 'locals',
-			outputFunctionName: 'print',
-			rmWhitespace: false,
-			escape: function(x) {
-				if (x === undefined || x === null) return '';
-				return typeof x === 'string' ? x : JSON.stringify(x);
-			}
-		});
+		let fn = ejsTemplateCache.get(tpl);
+		const cached = fn !== undefined;
+		if (!cached) {
+			fn = global.ejs.compile(tpl, ejsCompileOpts);
+		}
 		const res = await fn.call(ctx._, ctx);
+		if (!cached) {
+			if (ejsTemplateCache.size >= EJS_CACHE_LIMIT) {
+				const oldestKey = ejsTemplateCache.keys().next().value;
+				ejsTemplateCache.delete(oldestKey);
+			}
+			ejsTemplateCache.set(tpl, fn);
+		}
 		if (res === undefined || res === null) return '';
 		return typeof res === 'string' ? res : JSON.stringify(res);
 	};
 
-	const baselineKeys = new Set(Object.getOwnPropertyNames(global));
-	baselineKeys.add('__resetVMState');
-	global.__resetVMState = function() {
-		global.localStorage.clear();
-		for (const k of Object.getOwnPropertyNames(global)) {
-			if (!baselineKeys.has(k)) {
-				try { delete global[k]; } catch {}
-			}
+	const MESSAGE_SCOPE_READONLY_ERROR = '消息和候选的历史变量只读，不能直接修改剧情快照。';
+	const messageTargetKeys = ['turn_id', 'turnId', 'swipe_id', 'swipeId', 'swipe_index', 'swipeIndex', 'candidate_id', 'candidateId'];
+	const writeRejectTargetKeys = ['message_id', 'messageId', 'turn_id', 'turnId', 'swipe_id', 'swipeId', 'swipe_index', 'swipeIndex', 'candidate_id', 'candidateId'];
+
+	function normalizeScope(v) {
+		return typeof v === 'string' ? v.trim().toLowerCase() : '';
+	}
+	function isMessageScope(n) {
+		return n === 'message' || n === 'swipe' || n === 'candidate';
+	}
+	// Message/candidate variables are historical read-only snapshots until a
+	// per-message store exists. Reject unknown/message write options before any
+	// read-modify-write so array, object, addvar/insvar and alias paths cannot
+	// leak or partially mutate chat vars. Reads stay unchanged.
+	function rejectUnsupportedWriteScope(opts) {
+		if (opts === undefined || opts === null) return;
+		if (typeof opts === 'string') {
+			const n = normalizeScope(opts);
+			if (isMessageScope(n)) throw new Error(MESSAGE_SCOPE_READONLY_ERROR);
+			if (n === 'local' || n === 'chat' || n === 'global' || n === 'cache') return;
+			throw new Error('变量作用域无效或不支持: ' + opts);
 		}
+		if (typeof opts !== 'object') return;
+		for (const key of ['scope', 'type']) {
+			if (!(key in opts)) continue;
+			const v = opts[key];
+			if (v === undefined || v === null || v === '') continue;
+			const n = normalizeScope(v);
+			if (isMessageScope(n)) throw new Error(MESSAGE_SCOPE_READONLY_ERROR);
+			if (n === 'local' || n === 'chat' || n === 'global' || n === 'cache') continue;
+			throw new Error('变量作用域无效或不支持: ' + String(v));
+		}
+		for (const key of writeRejectTargetKeys) {
+			if (opts[key] !== undefined && opts[key] !== null) throw new Error(MESSAGE_SCOPE_READONLY_ERROR);
+		}
+	}
+	function canonicalMessageIndex(v) {
+		if (typeof v === 'string') {
+			const trimmed = v.trim();
+			if (trimmed === 'latest') return 'latest';
+			if (/^-?\d+$/.test(trimmed)) return String(Number(trimmed));
+			return 'raw:' + v;
+		}
+		if (typeof v === 'number' && isFinite(v) && Math.floor(v) === v) return String(v === 0 ? 0 : v);
+		return 'raw:' + String(v);
+	}
+	// Frozen message views have no candidate metadata, so any unresolved or
+	// conflicting selector is rejected before the host callback runs. A rejected
+	// request returns default/empty and never falls back to live session vars.
+	function classifyMessageRead(opts, forceMessage) {
+		if (opts === undefined || opts === null) {
+			return forceMessage ? { active: true, valid: true, readOpts: {} } : { active: false };
+		}
+		if (typeof opts === 'string') {
+			if (isMessageScope(normalizeScope(opts))) return { active: true, valid: true, readOpts: {} };
+			return forceMessage ? { active: true, valid: false } : { active: false };
+		}
+		if (typeof opts !== 'object') {
+			return forceMessage ? { active: true, valid: false } : { active: false };
+		}
+		const kinds = new Set();
+		let invalid = false;
+		for (const key of ['scope', 'type']) {
+			if (!(key in opts)) continue;
+			const v = opts[key];
+			if (v === undefined || v === null || v === '') continue;
+			if (typeof v !== 'string') { invalid = true; continue; }
+			const n = normalizeScope(v);
+			if (isMessageScope(n)) kinds.add('message');
+			else if (n === 'chat' || n === 'local' || n === 'global' || n === 'cache') kinds.add(n);
+			else invalid = true;
+		}
+		if (forceMessage) kinds.add('message');
+		const hasMessageId = opts.message_id !== undefined && opts.message_id !== null || opts.messageId !== undefined && opts.messageId !== null;
+		const hasTarget = messageTargetKeys.some(function(k) { return opts[k] !== undefined && opts[k] !== null; });
+		const intent = forceMessage || hasMessageId || hasTarget || kinds.has('message');
+		if (!intent) return { active: false };
+		if (invalid) return { active: true, valid: false };
+		let nonMessage = false;
+		kinds.forEach(function(k) { if (k !== 'message') nonMessage = true; });
+		if (nonMessage || hasTarget) return { active: true, valid: false };
+		let chosen;
+		let chosenCanon;
+		for (const key of ['message_id', 'messageId']) {
+			const v = opts[key];
+			if (v === undefined || v === null) continue;
+			const canon = canonicalMessageIndex(v);
+			if (chosen === undefined) { chosen = v; chosenCanon = canon; continue; }
+			if (canon !== chosenCanon) return { active: true, valid: false };
+		}
+		const readOpts = {};
+		if (chosen !== undefined) readOpts.message_id = chosenCanon === 'latest' ? chosenCanon : chosen;
+		return { active: true, valid: true, readOpts: readOpts };
+	}
+	function getFromMessagePage(page, path) {
+		if (!path) return page;
+		let val = global._.get(page, path);
+		if (val === undefined && page && page.stat_data && String(path).indexOf('stat_data') !== 0) {
+			val = global._.get(page.stat_data, path);
+		}
+		return val;
+	}
+
+	global.__evalLoreTemplate = function(c, tplInput) {
+		const _ = c._;
+		let chatMsgs = null;
+		function loadChatMsgs() {
+			if (chatMsgs === null) {
+				chatMsgs = JSON.parse(c.__hostGetChatMessagesJSON() || '[]') || [];
+			}
+			return chatMsgs;
+		}
+
+		// Do NOT bind 'stat_data' directly as a property if user writes 'const stat_data = ...' inside with(locals)?
+		// Wait: in JS 'with (locals) { const stat_data = ... }' works cleanly in block scope AND bare 'stat_data.xxx' resolves to locals.stat_data!
+		if (c.variables && c.variables.stat_data !== undefined) {
+			c.stat_data = c.variables.stat_data;
+		}
+
+		function resolveScopeRoot(opts) {
+			let raw = 'local';
+			if (typeof opts === 'string') {
+				raw = opts;
+			} else if (opts && typeof opts === 'object') {
+				const explicit = opts.scope !== undefined && opts.scope !== null && opts.scope !== '' ? opts.scope : opts.type;
+				if (explicit !== undefined && explicit !== null && explicit !== '') raw = explicit;
+			}
+			const scope = normalizeScope(raw);
+			if (scope === 'global') return c.global_variables;
+			if (scope === 'cache') return c.define;
+			return c.variables;
+		}
+
+		const hasMessagePage = c.__hostHasMessagePage === true;
+		function resolveMessageIndex(opts) {
+			const msgs = loadChatMsgs();
+			const total = msgs.length;
+			if (total <= 0) return -1;
+			const obj = (opts && typeof opts === 'object') ? opts : {};
+			for (const key of messageTargetKeys) {
+				if (obj[key] !== undefined && obj[key] !== null) return -1;
+			}
+			let raw;
+			if (obj.message_id !== undefined && obj.message_id !== null) raw = obj.message_id;
+			else if (obj.messageId !== undefined && obj.messageId !== null) raw = obj.messageId;
+			if (raw === undefined || raw === null || raw === 'latest') {
+				for (let i = total - 1; i >= 0; i--) {
+					if (normalizeScope(msgs[i] && msgs[i].role) !== 'system') return i;
+				}
+				return -1;
+			}
+			let numeric = raw;
+			if (typeof raw === 'string') {
+				const trimmed = raw.trim();
+				if (!/^-?\d+$/.test(trimmed)) return -1;
+				numeric = Number(trimmed);
+			}
+			if (typeof numeric !== 'number' || !isFinite(numeric) || Math.floor(numeric) !== numeric) return -1;
+			const index = numeric < 0 ? total + numeric : numeric;
+			return index >= 0 && index < total ? index : -1;
+		}
+		function readMessagePage(opts) {
+			const index = resolveMessageIndex(opts);
+			if (index < 0) return undefined;
+			let raw;
+			try { raw = c.__hostReadMessagePage(index); } catch (e) { return undefined; }
+			if (!raw) return undefined;
+			try {
+				const parsed = JSON.parse(raw);
+				if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+			} catch (e) {}
+			return undefined;
+		}
+
+		c.getvar = function(path, opts) {
+			const def = (opts && typeof opts === 'object' && 'defaults' in opts) ? opts.defaults : undefined;
+			if (hasMessagePage) {
+				const classified = classifyMessageRead(opts, false);
+				if (classified.active) {
+					if (!classified.valid) return def;
+					const page = readMessagePage(classified.readOpts);
+					if (page === undefined) return def;
+					const val = getFromMessagePage(page, path);
+					return val === undefined ? def : val;
+				}
+			}
+			if (!path) return c.variables;
+			const root = resolveScopeRoot(opts);
+			let val = _.get(root, path);
+			if (val === undefined && root === c.variables && c.variables.stat_data && String(path).indexOf('stat_data') !== 0) {
+				val = _.get(c.variables.stat_data, path);
+			}
+			return val === undefined ? def : val;
+		};
+		c.setvar = function(path, val, opts) {
+			rejectUnsupportedWriteScope(opts);
+			const root = resolveScopeRoot(opts);
+			_.set(root, path, val);
+			c.__hostMarkVarsDirty();
+			if (opts && opts.output) return val;
+			return '';
+		};
+		c.delvar = function(path, opts) {
+			rejectUnsupportedWriteScope(opts);
+			const root = resolveScopeRoot(opts);
+			_.unset(root, path);
+			c.__hostMarkVarsDirty();
+			return '';
+		};
+		c.incvar = function(path, opts) {
+			rejectUnsupportedWriteScope(opts);
+			const cur = Number(c.getvar(path, opts) || 0) + 1;
+			c.setvar(path, cur, opts);
+			return cur;
+		};
+		c.decvar = function(path, opts) {
+			rejectUnsupportedWriteScope(opts);
+			const cur = Number(c.getvar(path, opts) || 0) - 1;
+			c.setvar(path, cur, opts);
+			return cur;
+		};
+		c.addvar = function(path, delta, opts) {
+			rejectUnsupportedWriteScope(opts);
+			const prev = c.getvar(path, opts);
+			let next;
+			if ((prev === undefined || typeof prev === 'number' || !isNaN(Number(prev))) && !isNaN(Number(delta))) {
+				next = Number(prev || 0) + Number(delta);
+			} else if (Array.isArray(prev)) {
+				prev.push(delta);
+				next = prev;
+			} else {
+				next = String(prev || '') + String(delta);
+			}
+			c.setvar(path, next, opts);
+			if (opts && opts.output) return next;
+			return '';
+		};
+		c.insvar = function(path, keyOrVal, val, opts) {
+			rejectUnsupportedWriteScope(opts);
+			const target = c.getvar(path, opts);
+			if (Array.isArray(target)) {
+				target.push(keyOrVal);
+			} else if (target && typeof target === 'object') {
+				target[keyOrVal] = val;
+			} else {
+				c.setvar(path, val !== undefined ? { [keyOrVal]: val } : [keyOrVal], opts);
+			}
+			c.__hostMarkVarsDirty();
+			return '';
+		};
+
+		// ST-Prompt-Template standard variable aliases
+		c.getLocalVar = function(p, d) { return c.getvar(p, { scope: 'local', defaults: d }); };
+		c.setLocalVar = function(p, v) { return c.setvar(p, v, { scope: 'local' }); };
+		c.getMessageVar = function(p, d, opts) {
+			let res;
+			if (hasMessagePage) {
+				const classified = classifyMessageRead(opts, true);
+				if (classified.valid) {
+					const page = readMessagePage(classified.readOpts);
+					if (page !== undefined) res = getFromMessagePage(page, p);
+				}
+			} else {
+				res = c.getvar(p, { scope: 'message', defaults: undefined });
+				if (res === undefined && (p === 'stat_data' || !p)) {
+					res = c.variables.stat_data !== undefined ? c.variables.stat_data : c.variables;
+				}
+			}
+			return res === undefined ? d : res;
+		};
+		c.setMessageVar = function(p, v) { return c.setvar(p, v, { scope: 'message' }); };
+		c.getGlobalVar = function(p, d) { return c.getvar(p, { scope: 'global', defaults: d }); };
+		c.setGlobalVar = function(p, v) { return c.setvar(p, v, { scope: 'global' }); };
+		c.getVariables = function(opts) {
+			if (hasMessagePage) {
+				const classified = classifyMessageRead(opts, false);
+				if (classified.active) {
+					if (!classified.valid) return {};
+					const page = readMessagePage(classified.readOpts);
+					return page === undefined ? {} : page;
+				}
+			}
+			return c.variables;
+		};
+
+		// Worldbook cross-entry functions
+		c.getwi = function(a, b) {
+			if (b !== undefined && typeof b === 'string') return c.__hostGetWI(String(a || ''), b);
+			return c.__hostGetWI('', String(a || ''));
+		};
+		c.getWorldInfo = c.getwi;
+		c.activateWorldInfoByKeywords = function() { return ''; };
+
+		// Chat message inspection functions
+		c.getChatMessages = function(range) {
+			const msgs = loadChatMsgs();
+			if (typeof range === 'number') {
+				const idx = range < 0 ? msgs.length + range : range;
+				return idx >= 0 && idx < msgs.length ? [msgs[idx]] : [];
+			}
+			return msgs;
+		};
+		c.getChatMessage = function(idx, roleFilter) {
+			if (chatMsgs === null && typeof c.__hostGetChatMessage === 'function') {
+				if (typeof idx !== 'number' || !isFinite(idx) || Math.floor(idx) !== idx) return '';
+				if (roleFilter) {
+					if (typeof roleFilter !== 'string') return '';
+					return c.__hostGetChatMessage(idx, roleFilter);
+				}
+				return c.__hostGetChatMessage(idx, '');
+			}
+			const msgs = loadChatMsgs();
+			let pool = msgs;
+			if (roleFilter) pool = msgs.filter(function(m) { return m.role === roleFilter; });
+			const i = idx < 0 ? pool.length + idx : idx;
+			return (i >= 0 && i < pool.length) ? (pool[i].mes || '') : '';
+		};
+		c.matchChatMessages = function(pattern) {
+			try {
+				const re = pattern instanceof RegExp ? pattern : new RegExp(String(pattern), 'i');
+				const msgs = loadChatMsgs();
+				return msgs.some(function(m) { return re.test(m.mes || ''); });
+			} catch (e) { return false; }
+		};
+
+		// Macro & prompt injection helpers
+		c.substitudeMacros = function(s) { return c.__hostSubstMacros(String(s || '')); };
+		c.substituteMacros = c.substitudeMacros;
+		c.executeSlashCommands = function() { return ''; };
+		c.injectPrompt = function(content, opts) {
+			const o = (opts && typeof opts === 'object') ? opts : {};
+			c.__hostInjectPrompt(String(content || ''), String(o.position || 'in_chat'), Number(o.depth ?? 4), String(o.role || 'system'));
+			return '';
+		};
+
+		// Sync define properties onto context just like ST-Prompt-Template Object.assign(context, define)
+		if (c.define && typeof c.define === 'object') {
+			Object.assign(c, c.define);
+		}
+
+		const state = { settled: '', err: null };
+		global.__renderEJSTemplate(tplInput, c).then(
+			function(r) { state.settled = r; },
+			function(err) { state.err = err ? String(err.message || err) : 'ejs render error'; }
+		);
+		return state;
 	};
+
 })(this);
 `
+
+type loreVM struct {
+	vm        *goja.Runtime
+	lodashVal goja.Value
+	evalFn    goja.Callable
+}
 
 func ensureCompiled() error {
 	compileOnce.Do(func() {
@@ -98,14 +456,9 @@ func ensureCompiled() error {
 	return compileErr
 }
 
-func acquireVM() (*goja.Runtime, error) {
+func acquireVM() (*loreVM, error) {
 	if err := ensureCompiled(); err != nil {
 		return nil, err
-	}
-	if pooled := vmPool.Get(); pooled != nil {
-		vm := pooled.(*goja.Runtime)
-		vm.ClearInterrupt()
-		return vm, nil
 	}
 	vm := goja.New()
 	if _, err := vm.RunProgram(lodashProgram); err != nil {
@@ -117,16 +470,22 @@ func acquireVM() (*goja.Runtime, error) {
 	if _, err := vm.RunProgram(bootProgram); err != nil {
 		return nil, fmt.Errorf("init boot: %w", err)
 	}
-	return vm, nil
+	evalFn, ok := goja.AssertFunction(vm.Get("__evalLoreTemplate"))
+	if !ok {
+		return nil, fmt.Errorf("init boot: missing __evalLoreTemplate")
+	}
+	return &loreVM{
+		vm:        vm,
+		lodashVal: vm.Get("_"),
+		evalFn:    evalFn,
+	}, nil
 }
 
-func releaseVM(vm *goja.Runtime) {
-	if vm == nil {
+func releaseVM(pvm *loreVM) {
+	if pvm == nil || pvm.vm == nil {
 		return
 	}
-	vm.ClearInterrupt()
-	_, _ = vm.RunString(`if (typeof __resetVMState === 'function') __resetVMState();`)
-	vmPool.Put(vm)
+	pvm.vm.ClearInterrupt()
 }
 
 // InjectedPrompt mirrors ST-Prompt-Template injectPrompt(...) calls made inside EJS entries.
@@ -402,12 +761,12 @@ func evalRelaxedJSONObject(src string) map[string]any {
 	if err := json.Unmarshal([]byte(repaired), &m); err == nil && len(m) > 0 {
 		return m
 	}
-	vm, err := acquireVM()
+	pvm, err := acquireVM()
 	if err != nil {
 		return nil
 	}
-	defer releaseVM(vm)
-	v, err := vm.RunString("(" + repaired + ")")
+	defer releaseVM(pvm)
+	v, err := pvm.vm.RunString("(" + repaired + ")")
 	if err != nil || v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
 		return nil
 	}
@@ -548,11 +907,11 @@ func (ec *EvalContext) Eval(content string) string {
 		return clean
 	}
 
-	vm, err := acquireVM()
+	pvm, err := acquireVM()
 	if err != nil {
 		return clean
 	}
-	defer releaseVM(vm)
+	vm := pvm.vm
 
 	if ec.Vars == nil {
 		ec.Vars = make(map[string]any)
@@ -574,10 +933,10 @@ func (ec *EvalContext) Eval(content string) string {
 		vm.Interrupt("ejs execution timeout")
 	})
 	defer timer.Stop()
+	defer releaseVM(pvm)
 
 	ctxObj := vm.NewObject()
-	lodashVal := vm.Get("_")
-	_ = ctxObj.Set("_", lodashVal)
+	_ = ctxObj.Set("_", pvm.lodashVal)
 	_ = ctxObj.Set("variables", ec.Vars)
 	_ = ctxObj.Set("global_variables", ec.GlobalVars)
 	_ = ctxObj.Set("message_variables", ec.Vars)
@@ -675,348 +1034,63 @@ func (ec *EvalContext) Eval(content string) string {
 		})
 	}
 
-	msgsBytes, _ := json.Marshal(ec.Messages)
-	_ = vm.Set("__turnCtx", ctxObj)
-	_ = vm.Set("__tplInput", clean)
-	_ = vm.Set("__chatMessagesJSON", string(msgsBytes))
-
-	setupAndRun := `
-		(function() {
-			const c = __turnCtx;
-			const _ = c._;
-			const chatMsgs = JSON.parse(__chatMessagesJSON || '[]') || [];
-
-			// Do NOT bind 'stat_data' directly as a property if user writes 'const stat_data = ...' inside with(locals)?
-			// Wait: in JS 'with (locals) { const stat_data = ... }' works cleanly in block scope AND bare 'stat_data.xxx' resolves to locals.stat_data!
-			if (c.variables && c.variables.stat_data !== undefined) {
-				c.stat_data = c.variables.stat_data;
+	_ = ctxObj.Set("__hostGetChatMessage", func(idx int, roleFilter string) string {
+		if roleFilter == "" {
+			i := idx
+			if i < 0 {
+				i = len(ec.Messages) + i
 			}
-
-			const MESSAGE_SCOPE_READONLY_ERROR = '消息和候选的历史变量只读，不能直接修改剧情快照。';
-			function normalizeScope(v) {
-				return typeof v === 'string' ? v.trim().toLowerCase() : '';
+			if i < 0 || i >= len(ec.Messages) {
+				return ""
 			}
-			function isMessageScope(n) {
-				return n === 'message' || n === 'swipe' || n === 'candidate';
+			return ec.Messages[i].Content
+		}
+		if idx >= 0 {
+			seen := 0
+			for _, m := range ec.Messages {
+				if m.Role != roleFilter {
+					continue
+				}
+				if seen == idx {
+					return m.Content
+				}
+				seen++
 			}
-			function resolveScopeRoot(opts) {
-				let raw = 'local';
-				if (typeof opts === 'string') {
-					raw = opts;
-				} else if (opts && typeof opts === 'object') {
-					const explicit = opts.scope !== undefined && opts.scope !== null && opts.scope !== '' ? opts.scope : opts.type;
-					if (explicit !== undefined && explicit !== null && explicit !== '') raw = explicit;
-				}
-				const scope = normalizeScope(raw);
-				if (scope === 'global') return c.global_variables;
-				if (scope === 'cache') return c.define;
-				return c.variables;
+			return ""
+		}
+		target := -idx
+		seen := 0
+		for i := len(ec.Messages) - 1; i >= 0; i-- {
+			if ec.Messages[i].Role != roleFilter {
+				continue
 			}
-
-			// Message/candidate variables are historical read-only snapshots until a
-			// per-message store exists. Reject unknown/message write options before any
-			// read-modify-write so array, object, addvar/insvar and alias paths cannot
-			// leak or partially mutate chat vars. Reads stay unchanged.
-			function rejectUnsupportedWriteScope(opts) {
-				if (opts === undefined || opts === null) return;
-				if (typeof opts === 'string') {
-					const n = normalizeScope(opts);
-					if (isMessageScope(n)) throw new Error(MESSAGE_SCOPE_READONLY_ERROR);
-					if (n === 'local' || n === 'chat' || n === 'global' || n === 'cache') return;
-					throw new Error('变量作用域无效或不支持: ' + opts);
-				}
-				if (typeof opts !== 'object') return;
-				for (const key of ['scope', 'type']) {
-					if (!(key in opts)) continue;
-					const v = opts[key];
-					if (v === undefined || v === null || v === '') continue;
-					const n = normalizeScope(v);
-					if (isMessageScope(n)) throw new Error(MESSAGE_SCOPE_READONLY_ERROR);
-					if (n === 'local' || n === 'chat' || n === 'global' || n === 'cache') continue;
-					throw new Error('变量作用域无效或不支持: ' + String(v));
-				}
-				for (const key of ['message_id', 'messageId', 'turn_id', 'turnId', 'swipe_id', 'swipeId', 'swipe_index', 'swipeIndex', 'candidate_id', 'candidateId']) {
-					if (opts[key] !== undefined && opts[key] !== null) throw new Error(MESSAGE_SCOPE_READONLY_ERROR);
-				}
+			seen++
+			if seen == target {
+				return ec.Messages[i].Content
 			}
+		}
+		return ""
+	})
+	_ = ctxObj.Set("__hostGetChatMessagesJSON", func() string {
+		if len(ec.Messages) == 0 {
+			return "[]"
+		}
+		b, err := json.Marshal(ec.Messages)
+		if err != nil {
+			return "[]"
+		}
+		return string(b)
+	})
 
-			const hasMessagePage = c.__hostHasMessagePage === true;
-			const messageTargetKeys = ['turn_id', 'turnId', 'swipe_id', 'swipeId', 'swipe_index', 'swipeIndex', 'candidate_id', 'candidateId'];
-			function canonicalMessageIndex(v) {
-				if (typeof v === 'string') {
-					const trimmed = v.trim();
-					if (trimmed === 'latest') return 'latest';
-					if (/^-?\d+$/.test(trimmed)) return String(Number(trimmed));
-					return 'raw:' + v;
-				}
-				if (typeof v === 'number' && isFinite(v) && Math.floor(v) === v) return String(v === 0 ? 0 : v);
-				return 'raw:' + String(v);
-			}
-			// Frozen message views have no candidate metadata, so any unresolved or
-			// conflicting selector is rejected before the host callback runs. A rejected
-			// request returns default/empty and never falls back to live session vars.
-			function classifyMessageRead(opts, forceMessage) {
-				if (opts === undefined || opts === null) {
-					return forceMessage ? { active: true, valid: true, readOpts: {} } : { active: false };
-				}
-				if (typeof opts === 'string') {
-					if (isMessageScope(normalizeScope(opts))) return { active: true, valid: true, readOpts: {} };
-					return forceMessage ? { active: true, valid: false } : { active: false };
-				}
-				if (typeof opts !== 'object') {
-					return forceMessage ? { active: true, valid: false } : { active: false };
-				}
-				const kinds = new Set();
-				let invalid = false;
-				for (const key of ['scope', 'type']) {
-					if (!(key in opts)) continue;
-					const v = opts[key];
-					if (v === undefined || v === null || v === '') continue;
-					if (typeof v !== 'string') { invalid = true; continue; }
-					const n = normalizeScope(v);
-					if (isMessageScope(n)) kinds.add('message');
-					else if (n === 'chat' || n === 'local' || n === 'global' || n === 'cache') kinds.add(n);
-					else invalid = true;
-				}
-				if (forceMessage) kinds.add('message');
-				const hasMessageId = opts.message_id !== undefined && opts.message_id !== null || opts.messageId !== undefined && opts.messageId !== null;
-				const hasTarget = messageTargetKeys.some(function(k) { return opts[k] !== undefined && opts[k] !== null; });
-				const intent = forceMessage || hasMessageId || hasTarget || kinds.has('message');
-				if (!intent) return { active: false };
-				if (invalid) return { active: true, valid: false };
-				let nonMessage = false;
-				kinds.forEach(function(k) { if (k !== 'message') nonMessage = true; });
-				if (nonMessage || hasTarget) return { active: true, valid: false };
-				let chosen;
-				let chosenCanon;
-				for (const key of ['message_id', 'messageId']) {
-					const v = opts[key];
-					if (v === undefined || v === null) continue;
-					const canon = canonicalMessageIndex(v);
-					if (chosen === undefined) { chosen = v; chosenCanon = canon; continue; }
-					if (canon !== chosenCanon) return { active: true, valid: false };
-				}
-				const readOpts = {};
-				if (chosen !== undefined) readOpts.message_id = chosenCanon === 'latest' ? chosenCanon : chosen;
-				return { active: true, valid: true, readOpts: readOpts };
-			}
-			function resolveMessageIndex(opts) {
-				const total = chatMsgs.length;
-				if (total <= 0) return -1;
-				const obj = (opts && typeof opts === 'object') ? opts : {};
-				for (const key of ['turn_id', 'turnId', 'swipe_id', 'swipeId', 'swipe_index', 'swipeIndex', 'candidate_id', 'candidateId']) {
-					if (obj[key] !== undefined && obj[key] !== null) return -1;
-				}
-				let raw;
-				if (obj.message_id !== undefined && obj.message_id !== null) raw = obj.message_id;
-				else if (obj.messageId !== undefined && obj.messageId !== null) raw = obj.messageId;
-				if (raw === undefined || raw === null || raw === 'latest') {
-					for (let i = total - 1; i >= 0; i--) {
-						if (normalizeScope(chatMsgs[i] && chatMsgs[i].role) !== 'system') return i;
-					}
-					return -1;
-				}
-				let numeric = raw;
-				if (typeof raw === 'string') {
-					const trimmed = raw.trim();
-					if (!/^-?\d+$/.test(trimmed)) return -1;
-					numeric = Number(trimmed);
-				}
-				if (typeof numeric !== 'number' || !isFinite(numeric) || Math.floor(numeric) !== numeric) return -1;
-				const index = numeric < 0 ? total + numeric : numeric;
-				return index >= 0 && index < total ? index : -1;
-			}
-			function readMessagePage(opts) {
-				const index = resolveMessageIndex(opts);
-				if (index < 0) return undefined;
-				let raw;
-				try { raw = c.__hostReadMessagePage(index); } catch (e) { return undefined; }
-				if (!raw) return undefined;
-				try {
-					const parsed = JSON.parse(raw);
-					if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
-				} catch (e) {}
-				return undefined;
-			}
-			function getFromMessagePage(page, path) {
-				if (!path) return page;
-				let val = _.get(page, path);
-				if (val === undefined && page && page.stat_data && String(path).indexOf('stat_data') !== 0) {
-					val = _.get(page.stat_data, path);
-				}
-				return val;
-			}
-			c.getvar = function(path, opts) {
-				const def = (opts && typeof opts === 'object' && 'defaults' in opts) ? opts.defaults : undefined;
-				if (hasMessagePage) {
-					const classified = classifyMessageRead(opts, false);
-					if (classified.active) {
-						if (!classified.valid) return def;
-						const page = readMessagePage(classified.readOpts);
-						if (page === undefined) return def;
-						const val = getFromMessagePage(page, path);
-						return val === undefined ? def : val;
-					}
-				}
-				if (!path) return c.variables;
-				const root = resolveScopeRoot(opts);
-				let val = _.get(root, path);
-				if (val === undefined && root === c.variables && c.variables.stat_data && String(path).indexOf('stat_data') !== 0) {
-					val = _.get(c.variables.stat_data, path);
-				}
-				return val === undefined ? def : val;
-			};
-			c.setvar = function(path, val, opts) {
-				rejectUnsupportedWriteScope(opts);
-				const root = resolveScopeRoot(opts);
-				_.set(root, path, val);
-				c.__hostMarkVarsDirty();
-				if (opts && opts.output) return val;
-				return '';
-			};
-			c.delvar = function(path, opts) {
-				rejectUnsupportedWriteScope(opts);
-				const root = resolveScopeRoot(opts);
-				_.unset(root, path);
-				c.__hostMarkVarsDirty();
-				return '';
-			};
-			c.incvar = function(path, opts) {
-				rejectUnsupportedWriteScope(opts);
-				const cur = Number(c.getvar(path, opts) || 0) + 1;
-				c.setvar(path, cur, opts);
-				return cur;
-			};
-			c.decvar = function(path, opts) {
-				rejectUnsupportedWriteScope(opts);
-				const cur = Number(c.getvar(path, opts) || 0) - 1;
-				c.setvar(path, cur, opts);
-				return cur;
-			};
-			c.addvar = function(path, delta, opts) {
-				rejectUnsupportedWriteScope(opts);
-				const prev = c.getvar(path, opts);
-				let next;
-				if ((prev === undefined || typeof prev === 'number' || !isNaN(Number(prev))) && !isNaN(Number(delta))) {
-					next = Number(prev || 0) + Number(delta);
-				} else if (Array.isArray(prev)) {
-					prev.push(delta);
-					next = prev;
-				} else {
-					next = String(prev || '') + String(delta);
-				}
-				c.setvar(path, next, opts);
-				if (opts && opts.output) return next;
-				return '';
-			};
-			c.insvar = function(path, keyOrVal, val, opts) {
-				rejectUnsupportedWriteScope(opts);
-				const target = c.getvar(path, opts);
-				if (Array.isArray(target)) {
-					target.push(keyOrVal);
-				} else if (target && typeof target === 'object') {
-					target[keyOrVal] = val;
-				} else {
-					c.setvar(path, val !== undefined ? { [keyOrVal]: val } : [keyOrVal], opts);
-				}
-				c.__hostMarkVarsDirty();
-				return '';
-			};
-
-			// ST-Prompt-Template standard variable aliases
-			c.getLocalVar = function(p, d) { return c.getvar(p, { scope: 'local', defaults: d }); };
-			c.setLocalVar = function(p, v) { return c.setvar(p, v, { scope: 'local' }); };
-			c.getMessageVar = function(p, d, opts) {
-				let res;
-				if (hasMessagePage) {
-					const classified = classifyMessageRead(opts, true);
-					if (classified.valid) {
-						const page = readMessagePage(classified.readOpts);
-						if (page !== undefined) res = getFromMessagePage(page, p);
-					}
-				} else {
-					res = c.getvar(p, { scope: 'message', defaults: undefined });
-					if (res === undefined && (p === 'stat_data' || !p)) {
-						res = c.variables.stat_data !== undefined ? c.variables.stat_data : c.variables;
-					}
-				}
-				return res === undefined ? d : res;
-			};
-			c.setMessageVar = function(p, v) { return c.setvar(p, v, { scope: 'message' }); };
-			c.getGlobalVar = function(p, d) { return c.getvar(p, { scope: 'global', defaults: d }); };
-			c.setGlobalVar = function(p, v) { return c.setvar(p, v, { scope: 'global' }); };
-			c.getVariables = function(opts) {
-				if (hasMessagePage) {
-					const classified = classifyMessageRead(opts, false);
-					if (classified.active) {
-						if (!classified.valid) return {};
-						const page = readMessagePage(classified.readOpts);
-						return page === undefined ? {} : page;
-					}
-				}
-				return c.variables;
-			};
-
-			// Worldbook cross-entry functions
-			c.getwi = function(a, b) {
-				if (b !== undefined && typeof b === 'string') return c.__hostGetWI(String(a || ''), b);
-				return c.__hostGetWI('', String(a || ''));
-			};
-			c.getWorldInfo = c.getwi;
-			c.activateWorldInfoByKeywords = function() { return ''; };
-
-			// Chat message inspection functions
-			c.getChatMessages = function(range) {
-				if (typeof range === 'number') {
-					const idx = range < 0 ? chatMsgs.length + range : range;
-					return idx >= 0 && idx < chatMsgs.length ? [chatMsgs[idx]] : [];
-				}
-				return chatMsgs;
-			};
-			c.getChatMessage = function(idx, roleFilter) {
-				let pool = chatMsgs;
-				if (roleFilter) pool = chatMsgs.filter(function(m) { return m.role === roleFilter; });
-				const i = idx < 0 ? pool.length + idx : idx;
-				return (i >= 0 && i < pool.length) ? (pool[i].mes || '') : '';
-			};
-			c.matchChatMessages = function(pattern) {
-				try {
-					const re = pattern instanceof RegExp ? pattern : new RegExp(String(pattern), 'i');
-					return chatMsgs.some(function(m) { return re.test(m.mes || ''); });
-				} catch (e) { return false; }
-			};
-
-			// Macro & prompt injection helpers
-			c.substitudeMacros = function(s) { return c.__hostSubstMacros(String(s || '')); };
-			c.substituteMacros = c.substitudeMacros;
-			c.executeSlashCommands = function() { return ''; };
-			c.injectPrompt = function(content, opts) {
-				const o = (opts && typeof opts === 'object') ? opts : {};
-				c.__hostInjectPrompt(String(content || ''), String(o.position || 'in_chat'), Number(o.depth ?? 4), String(o.role || 'system'));
-				return '';
-			};
-
-			// Sync define properties onto context just like ST-Prompt-Template Object.assign(context, define)
-			if (c.define && typeof c.define === 'object') {
-				Object.assign(c, c.define);
-			}
-
-			global.__ejsSettled = '';
-			global.__ejsRenderErr = null;
-			__renderEJSTemplate(__tplInput, c).then(
-				function(r) { global.__ejsSettled = r; },
-				function(err) { global.__ejsRenderErr = err ? String(err.message || err) : 'ejs render error'; }
-			);
-		})()
-	`
-
-	if _, err := vm.RunString(setupAndRun); err != nil {
+	stateVal, err := pvm.evalFn(goja.Undefined(), ctxObj, vm.ToValue(clean))
+	if err != nil || stateVal == nil || goja.IsNull(stateVal) || goja.IsUndefined(stateVal) {
 		return stripFallbackEJSBlocks(clean)
 	}
-	if errVal := vm.Get("__ejsRenderErr"); errVal != nil && !goja.IsNull(errVal) && !goja.IsUndefined(errVal) && errVal.String() != "" {
+	stateObj := stateVal.ToObject(vm)
+	if errVal := stateObj.Get("err"); errVal != nil && !goja.IsNull(errVal) && !goja.IsUndefined(errVal) && errVal.String() != "" {
 		return stripFallbackEJSBlocks(clean)
 	}
-	settled := vm.Get("__ejsSettled")
+	settled := stateObj.Get("settled")
 	if settled == nil || goja.IsNull(settled) || goja.IsUndefined(settled) {
 		return ""
 	}
@@ -1064,16 +1138,17 @@ func ApplyUpdateVariables(assistantText string, vars map[string]any) (string, ma
 		cloned = make(map[string]any)
 	}
 
-	vm, err := acquireVM()
+	pvm, err := acquireVM()
 	if err != nil {
 		return assistantText, vars, false
 	}
-	defer releaseVM(vm)
+	vm := pvm.vm
 
 	timer := time.AfterFunc(250*time.Millisecond, func() {
 		vm.Interrupt("mvu update timeout")
 	})
 	defer timer.Stop()
+	defer releaseVM(pvm)
 
 	mutated := false
 	_ = vm.Set("__vars", cloned)

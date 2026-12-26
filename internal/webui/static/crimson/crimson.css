@@ -3,7 +3,7 @@
 .app-shell:not([data-theme="crimson"]) .ink-only { display: none; }
 
 .app-shell[data-theme="crimson"] {
-  --red: #ee092e;
+  --red: #d40829;
   --paper: #fffaf1;
   --black: #09090c;
   --bg: #101014;
@@ -14,7 +14,7 @@
   --secondary: #d6d3d3;
   --muted: #aaa8af;
   --hairline: #ffffff35;
-  --accent: #ff3756;
+  --accent: #d40829;
   --accent-ink: white;
   --active: #a90b29;
   --hover: #ffffff17;
@@ -153,7 +153,7 @@
     &:nth-child(5) { --shift: 0%; --angle: -4deg; }
     &:nth-child(6) { --shift: -3%; --angle: -8deg; }
     &:hover { background: none; }
-    &:focus-visible { outline: none; }
+    &:focus-visible { outline: 2px solid #ffdb54; outline-offset: 2px; }
     &::before {
       content: "";
       position: absolute;
@@ -553,7 +553,7 @@
     background: #1c1c22;
     padding: 8px 12px;
     caret-color: var(--accent);
-    &:focus-visible { outline: 1px solid #ffffff80; }
+    &:focus-visible { outline: 2px solid #ffdb54; outline-offset: -2px; }
   }
   & :is(#piRuntimeBadge, #modelSelect, #chatThinking, #btnAttachImage, #cacheStatusBadge) {
     color: var(--text);
