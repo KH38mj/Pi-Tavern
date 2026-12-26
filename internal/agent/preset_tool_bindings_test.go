@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
 	"github.com/pi-tavern/pi-tavern/internal/store"
@@ -25,7 +26,8 @@ func TestPresetToolBindingCompilesMergesAndRunsAsyncAction(t *testing.T) {
 			action: async (args) => JSON.stringify({ ok: true, got: args.x }),
 		};`,
 	}}
-	runtimes, warnings := compilePresetToolRuntimes(bindings)
+	ctx := context.Background()
+	runtimes, warnings := compilePresetToolRuntimes(ctx, bindings)
 	if len(warnings) != 0 || len(runtimes) != 1 {
 		t.Fatalf("compile failed: warnings=%v runtimes=%d", warnings, len(runtimes))
 	}
@@ -33,7 +35,7 @@ func TestPresetToolBindingCompilesMergesAndRunsAsyncAction(t *testing.T) {
 	if len(defs) != 1 || defs[0]["function"].(map[string]any)["name"] != "ping_tool" {
 		t.Fatalf("tool definition not generated: %+v", defs)
 	}
-	out, err := runtimes[0].invoke(`{"x":"yes"}`)
+	out, err := runtimes[0].invoke(ctx, `{"x":"yes"}`)
 	if err != nil || !strings.Contains(out, `"ok":true`) || !strings.Contains(out, `"got":"yes"`) {
 		t.Fatalf("async tool invocation failed: out=%q err=%v", out, err)
 	}
@@ -133,5 +135,87 @@ func TestPresetToolBindingsMergedIntoUpstreamRequestAndExecuted(t *testing.T) {
 	joined, _ := json.Marshal(msgs)
 	if !strings.Contains(string(joined), `"got":"hi"`) && !strings.Contains(string(joined), `\"got\":\"hi\"`) {
 		t.Fatalf("tool result was not returned to model: %s", joined)
+	}
+}
+
+func TestPresetToolBindingTimeoutCancelSizeAndStrictJSON(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Oversized tool script rejected
+	oversizedBindings := []card.PresetToolBinding{{
+		UUID: "big",
+		Name: "big_tool",
+		Code: "return { name: 'big_tool', action: () => 'ok' }; // " + strings.Repeat("x", presetScriptMaxBytes),
+	}}
+	runtimes, warnings := compilePresetToolRuntimes(ctx, oversizedBindings)
+	if len(runtimes) != 0 || len(warnings) == 0 {
+		t.Fatalf("expected oversized tool binding to be rejected, runtimes=%d warnings=%v", len(runtimes), warnings)
+	}
+
+	// 2. Infinite loop during compile terminates promptly
+	start := time.Now()
+	loopCompile := []card.PresetToolBinding{{
+		UUID: "loop_compile",
+		Name: "loop_compile",
+		Code: `while (true) {}`,
+	}}
+	runtimes, warnings = compilePresetToolRuntimes(ctx, loopCompile)
+	if len(runtimes) != 0 || len(warnings) == 0 {
+		t.Fatalf("expected compile-time infinite loop to fail, runtimes=%d warnings=%v", len(runtimes), warnings)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("compile-time infinite loop took too long: %v", elapsed)
+	}
+
+	// 3. Strict JSON parsing rejects non-JSON JS expression in invoke
+	echoBindings := []card.PresetToolBinding{{
+		UUID: "echo",
+		Name: "echo_tool",
+		Code: `return {
+			name: "echo_tool",
+			description: "echo",
+			action: (args) => JSON.stringify(args),
+		};`,
+	}}
+	runtimes, warnings = compilePresetToolRuntimes(ctx, echoBindings)
+	if len(warnings) != 0 || len(runtimes) != 1 {
+		t.Fatalf("compile echo_tool failed: warnings=%v", warnings)
+	}
+	out, err := runtimes[0].invoke(ctx, `(function(){return {x:'JS_EVAL_'+(1+1)};})()`)
+	if err == nil {
+		t.Fatalf("expected non-JSON JS expression to be rejected, got out=%q", out)
+	}
+	if strings.Contains(out, "JS_EVAL_2") {
+		t.Fatalf("non-JSON JS expression was evaluated: %q", out)
+	}
+
+	// 4. Infinite loop in action terminates promptly on timeout and on canceled context
+	loopAction := []card.PresetToolBinding{{
+		UUID: "loop_action",
+		Name: "loop_action",
+		Code: `return {
+			name: "loop_action",
+			description: "loop",
+			action: () => { while (true) {} },
+		};`,
+	}}
+	runtimes, warnings = compilePresetToolRuntimes(ctx, loopAction)
+	if len(warnings) != 0 || len(runtimes) != 1 {
+		t.Fatalf("compile loop_action failed: warnings=%v", warnings)
+	}
+	start = time.Now()
+	if _, err := runtimes[0].invoke(ctx, `{}`); err == nil {
+		t.Fatalf("expected timeout error from infinite loop action")
+	} else if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("action infinite loop took too long: %v", elapsed)
+	}
+
+	cctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	start = time.Now()
+	if _, err := runtimes[0].invoke(cctx, `{}`); err == nil {
+		t.Fatalf("expected cancellation error from canceled context")
+	} else if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+		t.Fatalf("canceled action took too long: %v", elapsed)
 	}
 }

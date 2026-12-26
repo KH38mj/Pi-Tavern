@@ -616,7 +616,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	var presetToolRuntimes []*presetToolRuntime
 	if strictView == nil && activePreset != nil && len(activePreset.Scripts.ToolBindings) > 0 {
 		var warnings []string
-		presetToolRuntimes, warnings = compilePresetToolRuntimes(activePreset.Scripts.ToolBindings)
+		presetToolRuntimes, warnings = compilePresetToolRuntimes(ctx, activePreset.Scripts.ToolBindings)
 		for _, warning := range warnings {
 			tr := TraceRecord{ToolName: "preset_tool_binding", Title: "预设工具绑定未装载 · 已跳过", Detail: warning}
 			traces = append(traces, tr)
@@ -865,7 +865,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		tail.post = strings.TrimPrefix(dynamicContextBlock, strings.TrimSpace(tail.full))
 	}
 	if strictView == nil && activePreset != nil && strings.TrimSpace(activePreset.Scripts.FinalRequestProcessing) != "" {
-		reqProc, reqErr := newPresetRequestProcessor(activePreset.Scripts.FinalRequestProcessing)
+		reqProc, reqErr := newPresetRequestProcessor(txCtx, activePreset.Scripts.FinalRequestProcessing)
 		if reqErr != nil {
 			tr := TraceRecord{ToolName: "preset_request_script", Title: "请求改写脚本编译失败 · 已回退原请求", Detail: reqErr.Error()}
 			traces = append(traces, tr)
@@ -875,7 +875,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			if useTools {
 				tools = append(openAIToolDefs(), extraToolDefs...)
 			}
-			nextMsgs, changed, pErr := reqProc.Process(msgs, model, cfg.UserName, parsedCard.Summary.Name, sessionID, tools)
+			nextMsgs, changed, pErr := reqProc.Process(txCtx, msgs, model, cfg.UserName, parsedCard.Summary.Name, sessionID, tools)
 			if pErr != nil {
 				tr := TraceRecord{ToolName: "preset_request_script", Title: "请求改写脚本执行失败 · 已回退原请求", Detail: pErr.Error()}
 				traces = append(traces, tr)
@@ -919,7 +919,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	var callFormatter *presetToolCallFormatter
 	consumeCalls := false
 	if strictView == nil && activePreset != nil && strings.TrimSpace(activePreset.Scripts.OutputToolCallFormatter) != "" {
-		if cf, cfErr := newPresetToolCallFormatter(activePreset.Scripts.OutputToolCallFormatter); cfErr != nil {
+		if cf, cfErr := newPresetToolCallFormatter(txCtx, activePreset.Scripts.OutputToolCallFormatter); cfErr != nil {
 			tr := TraceRecord{ToolName: "preset_tool_formatter", Title: "工具调用格式化脚本编译失败 · 已回退原工具调用", Detail: cfErr.Error()}
 			traces = append(traces, tr)
 			emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
@@ -1038,7 +1038,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			}
 			var outProc *presetOutputProcessor
 			if strictView == nil && strings.TrimSpace(outputScript) != "" {
-				if proc, pErr := newPresetOutputProcessor(outputScript); pErr != nil {
+				if proc, pErr := newPresetOutputProcessor(txCtx, outputScript); pErr != nil {
 					tr := TraceRecord{ToolName: "preset_output_script", Title: "预输出脚本编译失败 · 已回退原文", Detail: pErr.Error()}
 					traces = append(traces, tr)
 					emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
@@ -1057,7 +1057,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 					chunk = decoder.Push(rawDelta)
 				}
 				if outProc != nil && chunk != "" {
-					chunk = outProc.Feed(chunk, false)
+					chunk = outProc.Feed(txCtx, chunk, false)
 				}
 				if chunk != "" {
 					stepBuilder.WriteString(chunk)
@@ -1116,7 +1116,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 				}
 			}
 			if outProc != nil {
-				if tail := outProc.Feed("", true); tail != "" {
+				if tail := outProc.Feed(txCtx, "", true); tail != "" {
 					stepBuilder.WriteString(tail)
 					finalBuilder.WriteString(tail)
 					emit(StreamEvent{Type: "delta", Delta: tail})
@@ -1144,7 +1144,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			}
 
 			if len(calls) > 0 && callFormatter != nil {
-				formatted, fErr := callFormatter.Format(calls, stepBuilder.String())
+				formatted, fErr := callFormatter.Format(txCtx, calls, stepBuilder.String())
 				if fErr != nil {
 					tr := TraceRecord{ToolName: "preset_tool_formatter", Title: "工具调用格式化失败 · 已回退原工具调用", Detail: fErr.Error()}
 					traces = append(traces, tr)
@@ -1900,7 +1900,7 @@ func (e *Engine) executeToolInner(ctx context.Context, sessionID, cardID string,
 	name := tc.Function.Name
 	if len(extraTools) > 0 && extraTools[0] != nil {
 		if rt, ok := extraTools[0][name]; ok {
-			out, err := rt.invoke(tc.Function.Arguments)
+			out, err := rt.invoke(ctx, tc.Function.Arguments)
 			if err != nil {
 				return "预设工具执行失败: " + err.Error(), TraceRecord{ToolName: name, Title: "调用预设工具失败 · " + name, Detail: err.Error()}, ""
 			}

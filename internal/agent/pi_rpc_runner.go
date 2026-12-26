@@ -165,7 +165,7 @@ func (e *Engine) runTurnViaPiRPC(
 	}
 	var outProc *presetOutputProcessor
 	if strictView == nil && strings.TrimSpace(outputScript) != "" {
-		if proc, pErr := newPresetOutputProcessor(outputScript); pErr != nil {
+		if proc, pErr := newPresetOutputProcessor(ctx, outputScript); pErr != nil {
 			tr := TraceRecord{ToolName: "preset_output_script", Title: "预输出脚本编译失败 · 已回退原文", Detail: pErr.Error()}
 			stateMu.Lock()
 			*traces = append(*traces, tr)
@@ -458,7 +458,7 @@ func (e *Engine) runTurnViaPiRPC(
 					chunk = decoder.Push(rawDelta)
 				}
 				if outProc != nil && chunk != "" {
-					chunk = outProc.Feed(chunk, false)
+					chunk = outProc.Feed(ctx, chunk, false)
 				}
 				if chunk != "" {
 					finalBuilder.WriteString(chunk)
@@ -614,7 +614,7 @@ func (e *Engine) runTurnViaPiRPC(
 	if decoder != nil {
 		if tail := decoder.Flush(); tail != "" {
 			if outProc != nil {
-				tail = outProc.Feed(tail, false)
+				tail = outProc.Feed(ctx, tail, false)
 			}
 			if tail != "" {
 				finalBuilder.WriteString(tail)
@@ -623,7 +623,7 @@ func (e *Engine) runTurnViaPiRPC(
 		}
 	}
 	if outProc != nil {
-		if tail := outProc.Feed("", true); tail != "" {
+		if tail := outProc.Feed(ctx, "", true); tail != "" {
 			finalBuilder.WriteString(tail)
 			emit(StreamEvent{Type: "delta", Delta: tail})
 		}
@@ -639,7 +639,7 @@ func (e *Engine) runTurnViaPiRPC(
 			txt = d2.Push(txt) + d2.Flush()
 		}
 		if outProc != nil {
-			txt = outProc.Feed(txt, true)
+			txt = outProc.Feed(ctx, txt, true)
 		}
 		if txt != "" {
 			finalBuilder.WriteString(txt)
