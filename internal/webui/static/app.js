@@ -6,6 +6,8 @@ import { setupMessageAccess } from './message-access.js';
 import { setupReading } from './reading.js';
 import { setupPalettes } from './palettes.js';
 import { setupUIHost } from './ui-host.js';
+import { createModalDialog } from './modal-dialog.js';
+import { initTablist } from './aria-tabs.js';
 import { createWorkspaceUI } from './ui-actions.js';
 import { formatSTMessage, markdownRuleApplies } from './message-renderer.js';
 import { makeBridge } from './sandbox-bridge.js';
@@ -95,9 +97,10 @@ import {
       const badge = $('cacheStatusBadge');
       badge.textContent = message;
       // Reading layouts can hide just the toolbar, even with an active story.
-      if (!badge.getClientRects().length && modal.hidden && settingsModal.hidden) showToast(message);
+      if (!badge.getClientRects().length && !modal.open && !settingsModal.open) showToast(message);
     }
 
+    let fieldSeq = 0;
     function node(tag, cls, text) {
       const e = document.createElement(tag);
       if (cls) e.className = cls;
@@ -111,10 +114,44 @@ import {
       b.addEventListener('click', e => { e.stopPropagation(); run(action); });
       return b;
     }
+    function disclosureButton(cls, expanded, controlsId, onToggle, children = []) {
+      const b = node('button', cls);
+      b.type = 'button';
+      b.setAttribute('aria-expanded', String(!!expanded));
+      if (controlsId) b.setAttribute('aria-controls', controlsId);
+      if (children.length) b.append(...children);
+      b.addEventListener('click', e => { e.stopPropagation(); onToggle(e); });
+      return b;
+    }
+    function actionCardButton(cls, onActivate, label, children = []) {
+      const b = node('button', cls);
+      b.type = 'button';
+      if (label) b.setAttribute('aria-label', label);
+      if (children.length) b.append(...children);
+      b.addEventListener('click', e => { e.stopPropagation(); onActivate(e); });
+      return b;
+    }
+    function labeledField(labelText, control, { cls = 'lore-field-row', labelCls = '', idPrefix = 'pt-field' } = {}) {
+      const wrap = node('div', cls);
+      if (!control.id) control.id = `${idPrefix}-${++fieldSeq}`;
+      const lbl = node('label', labelCls, labelText);
+      lbl.htmlFor = control.id;
+      wrap.append(lbl, control);
+      return wrap;
+    }
+    function restoreFocusByKey(container, attr, key) {
+      if (!container || key == null) return;
+      for (const el of container.querySelectorAll(`[${attr}]`)) {
+        if (el.getAttribute(attr) === String(key)) {
+          el.focus({ preventScroll: true });
+          return;
+        }
+      }
+    }
     function run(fn) {
       Promise.resolve().then(fn).catch(err => {
         reportStatus(`错误：${err.message}`);
-        if (!modal.hidden) $('scanStatusText').textContent = err.message;
+        if (modal.open) $('scanStatusText').textContent = err.message;
       });
     }
     function on(id, event, fn) {
@@ -288,18 +325,19 @@ import {
       }
       tree();
     }
+    const cardLibraryDialog = createModalDialog(modal, {
+      initialFocus: () => $('libSearchInput'),
+      onClose: meta => {
+        uiHost.backFrom('btnOpenLibrary', !!meta?.enteringStory);
+      }
+    });
     function openModal() {
-      if (modal.hidden) modalOpener = document.activeElement;
-      modal.hidden = false;
+      cardLibraryDialog.open();
       applyFilter();
       run(loadDirs);
-      $('libSearchInput').focus();
     }
     function closeModal({ enteringStory = false } = {}) {
-      if (modal.hidden) return;
-      modal.hidden = true;
-      modalOpener?.focus();
-      uiHost.backFrom('btnOpenLibrary', enteringStory);
+      cardLibraryDialog.close({ enteringStory });
     }
     function applyFilter() {
       const term = lower($('libSearchInput').value.trim());
@@ -520,6 +558,7 @@ import {
         const isEditing = editingPersonaId === p.id;
         const chip = node('button', `persona-chip${isEditing ? ' is-editing' : ''}${isBound ? ' is-bound' : ''}`);
         chip.type = 'button';
+        chip.setAttribute('aria-pressed', String(isEditing));
         const av = node('span', 'persona-mini-avatar');
         fillAvatarNode(av, p.avatar, [...(p.name || '?')][0]);
         const txt = node('span', 'persona-chip-name', p.name + (p.isDefault ? ' ★' : ''));
@@ -789,6 +828,9 @@ import {
       }
     }
 
+    let rightTabs = null;
+    let canvasTabs = null;
+    let inspectorSubtabs = null;
     function tab(name) {
       shell.classList.remove('right-collapsed');
       $('btnToggleRight').setAttribute('aria-expanded', 'true');
@@ -802,6 +844,7 @@ import {
         panel.classList.toggle('is-active', selected);
         panel.classList.toggle('active', selected);
       }
+      rightTabs?.sync();
       if (name === 'memory') ui.run('memory.refresh');
       if (name === 'diff') loadVarsLedger();
     }
@@ -1041,23 +1084,31 @@ import {
     }
     function renderCanvasTabs() {
       const bar = $('canvasTabBar');
+      const previewPanel = $('canvasPreviewPanel');
       if (!bar) return;
       if (canvasItems.length <= 1) {
         bar.hidden = true;
         bar.replaceChildren();
+        if (previewPanel) previewPanel.removeAttribute('aria-labelledby');
         return;
       }
       bar.hidden = false;
       bar.replaceChildren(...canvasItems.map((item, idx) => {
-        const btn = button(`canvas-tab-btn${idx === activeCanvasIdx ? ' is-active' : ''}`, item.title || `面板 #${idx + 1}`, () => {
+        const selected = idx === activeCanvasIdx;
+        const btn = button(`canvas-tab-btn${selected ? ' is-active' : ''}`, item.title || `面板 #${idx + 1}`, () => {
           activeCanvasIdx = idx;
           artifact = canvasItems[idx];
           canvas(true);
         });
+        btn.id = `canvasTab-${idx}`;
+        btn.dataset.canvasIdx = String(idx);
         btn.setAttribute('role', 'tab');
-        btn.setAttribute('aria-selected', String(idx === activeCanvasIdx));
+        btn.setAttribute('aria-controls', 'canvasPreviewPanel');
+        btn.setAttribute('aria-selected', String(selected));
         return btn;
       }));
+      if (previewPanel) previewPanel.setAttribute('aria-labelledby', `canvasTab-${activeCanvasIdx}`);
+      canvasTabs?.sync();
     }
     function canvas(reveal = false) {
       inlineFrame?.remove();
@@ -1139,6 +1190,7 @@ import {
       if (row.querySelector('.turn-edit-area')) return;
       const area = node('textarea', 'turn-edit-area');
       area.value = t.content;
+      const field = labeledField('编辑消息内容', area, { cls: 'turn-edit-field', labelCls: 'sr-only', idPrefix: 'turn-edit' });
       const bar = node('div', 'msg-actions');
       bar.append(
         button('', '保存修改', async () => {
@@ -1150,10 +1202,10 @@ import {
           });
           if (res.ok && active?.id === id && generation === token) await select(id);
         }),
-        button('', '取消', () => { area.remove(); bar.remove(); proseEl.hidden = false; })
+        button('', '取消', () => { field.remove(); bar.remove(); proseEl.hidden = false; })
       );
       proseEl.hidden = true;
-      proseEl.after(area, bar);
+      proseEl.after(field, bar);
       area.focus();
     }
     // Canvas discovery must not depend on the virtual viewport.
@@ -1362,11 +1414,16 @@ import {
           if (!src) continue;
           const imgEl = document.createElement('img');
           imgEl.src = src;
-          imgEl.alt = im.name || 'image';
+          imgEl.alt = im.name || '附件图片';
           imgEl.className = 'msg-attached-img';
           imgEl.loading = 'lazy';
-          imgEl.addEventListener('click', () => window.open(src, '_blank', 'noopener'));
-          gal.append(imgEl);
+          const imgBtn = actionCardButton(
+            'msg-attached-img-btn',
+            () => window.open(src, '_blank', 'noopener'),
+            `在新标签页查看图片：${im.name || '附件图片'}`,
+            [imgEl]
+          );
+          gal.append(imgBtn);
         }
         if (gal.childNodes.length) row.append(gal);
       }
@@ -1381,9 +1438,9 @@ import {
         const curIdx = st.swipeIndex ?? (st.swipes.length - 1);
         const pill = node('span', 'swipe-pill');
         pill.append(
-          button('', '‹', ui.command('history.swipe').bind(null, t.id, curIdx - 1)),
+          button('', '‹', ui.command('history.swipe').bind(null, t.id, curIdx - 1), '上一条回复'),
           node('span', '', `${curIdx + 1} / ${st.swipes.length}`),
-          button('', '›', ui.command('history.swipe').bind(null, t.id, curIdx + 1))
+          button('', '›', ui.command('history.swipe').bind(null, t.id, curIdx + 1), '下一条回复')
         );
         actions.append(pill);
       }
@@ -1619,6 +1676,7 @@ import {
       if ($('inspSubLore')) $('inspSubLore').hidden = inspectorSubTab !== 'lore';
       if ($('inspSubPrompts')) $('inspSubPrompts').hidden = inspectorSubTab !== 'prompts';
       if ($('inspSubMeta')) $('inspSubMeta').hidden = inspectorSubTab !== 'meta';
+      inspectorSubtabs?.sync();
     }
     function formatPosChip(e) {
       if (e.position === 0) return '前文';
@@ -1691,21 +1749,23 @@ import {
           run(() => persistLoreOverrides(nextMap, `「${e.comment || '#' + e._idx}」已切换为 ${modeLabel[nextMode]}`));
         });
 
+        const bodyId = `lore-body-${e._idx ?? e.uid ?? ++fieldSeq}`;
         const titleEl = node('span', 'lore-card-title', e.comment || `未命名词条 #${e.uid ?? e._idx}`);
-        head.append(lampBtn, titleEl);
-        if (e._modified) head.append(node('span', 'lore-mod-tag', '已改'));
-
         const badges = node('span', 'lore-card-badges');
         badges.append(node('span', 'lore-meta-chip', formatPosChip(e)));
         if (e.order) badges.append(node('span', 'lore-meta-chip', `#${e.order}`));
         badges.append(node('span', '', `${e.charLength ?? 0}字`), node('span', 'lore-chevron', '▾'));
-        head.append(badges);
-
-        head.addEventListener('click', () => {
+        const toggleChildren = [titleEl];
+        if (e._modified) toggleChildren.push(node('span', 'lore-mod-tag', '已改'));
+        toggleChildren.push(badges);
+        const toggleBtn = disclosureButton('lore-card-toggle', isOpen, isOpen ? bodyId : '', () => {
           if (expandedLoreKeys.has(e._key)) expandedLoreKeys.delete(e._key);
           else expandedLoreKeys.add(e._key);
           lore();
-        });
+          restoreFocusByKey(list, 'data-lore-toggle', e._key);
+        }, toggleChildren);
+        toggleBtn.dataset.loreToggle = e._key;
+        head.append(lampBtn, toggleBtn);
         cardEl.append(head);
 
         if (!isOpen) {
@@ -1718,6 +1778,7 @@ import {
           if (e.preview) cardEl.append(node('p', 'lore-preview-line', e.preview));
         } else {
           const body = node('div', 'lore-card-body');
+          body.id = bodyId;
           const topbar = node('div', 'lore-body-topbar');
           const seg = node('div', 'lore-mode-seg');
           for (const [m, txt] of [['const', '🔵 常驻'], ['key', '🟢 关键词'], ['off', '⚫ 禁用']]) {
@@ -2105,14 +2166,14 @@ import {
         return;
       }
       for (const h of hits) {
-        const card = node('div', 'mem-flash-hit');
-        const head = node('div', 'mem-flash-hit-head');
+        const speaker = h.role === 'user' ? (settings?.userName || '玩家') : (detail?.summary?.name || '角色');
+        const head = node('span', 'mem-flash-hit-head');
         head.append(
-          node('span', '', `⚡ 第 #${h.floor} 楼 · ${h.role === 'user' ? (settings?.userName || '玩家') : (detail?.summary?.name || '角色')}`),
+          node('span', '', `⚡ 第 #${h.floor} 楼 · ${speaker}`),
           node('span', '', `BM25 ${h.score} · 点击跳转`)
         );
-        card.append(head, node('div', '', h.content));
-        card.addEventListener('click', () => scrollToFloor(h.floor));
+        const body = node('span', 'mem-flash-hit-body', h.content);
+        const card = actionCardButton('mem-flash-hit', () => scrollToFloor(h.floor), `跳转到第 ${h.floor} 楼（${speaker}）`, [head, body]);
         box.append(card);
       }
     }
@@ -2701,10 +2762,20 @@ import {
       for (const ch of sessionChapters) {
         const isOpen = expandedChapterIds.has(ch.id);
         const cardEl = node('article', `mem-chapter-card${ch.pinned ? '' : ' is-muted'}`);
+        const bodyId = `mem-chap-body-${ch.id}`;
         const head = node('div', 'mem-chapter-head');
-        head.append(
+        const toggleBtn = disclosureButton('mem-chap-toggle', isOpen, isOpen ? bodyId : '', () => {
+          if (expandedChapterIds.has(ch.id)) expandedChapterIds.delete(ch.id);
+          else expandedChapterIds.add(ch.id);
+          renderMemoryPanel();
+          restoreFocusByKey(listEl, 'data-chap-toggle', ch.id);
+        }, [
           node('span', 'mem-chap-idx', `第 ${ch.chapterIndex} 章`),
-          node('span', 'mem-chap-title', ch.title || `第 ${ch.chapterIndex} 章`),
+          node('span', 'mem-chap-title', ch.title || `第 ${ch.chapterIndex} 章`)
+        ]);
+        toggleBtn.dataset.chapToggle = String(ch.id);
+        head.append(
+          toggleBtn,
           button('mem-floor-jump', `#${ch.startFloor}~#${ch.endFloor}楼`, () => scrollToFloor(ch.startFloor), `定位到第 ${ch.startFloor} 楼`),
           button(`lore-status-btn ${ch.pinned ? 'mode-const' : 'mode-off'}`, ch.pinned ? '注入中' : '已停用', async () => {
             const res = await api('sessions/chapters/update', {
@@ -2721,42 +2792,34 @@ import {
             showToast(!ch.pinned ? `已启用第 ${ch.chapterIndex} 章注入前缀` : `已暂停第 ${ch.chapterIndex} 章注入`);
           })
         );
-        head.addEventListener('click', () => {
-          if (expandedChapterIds.has(ch.id)) expandedChapterIds.delete(ch.id);
-          else expandedChapterIds.add(ch.id);
-          renderMemoryPanel();
-        });
         cardEl.append(head);
 
         if (!isOpen) {
           cardEl.append(node('div', 'mem-chap-preview', ch.summary || '（无摘要）'));
         } else {
           const body = node('div', 'mem-chap-body');
-          const fTitle = node('div', 'lore-field-row');
+          body.id = bodyId;
           const inpTitle = node('input', 'lore-edit-input');
           inpTitle.type = 'text';
           inpTitle.value = ch.title || '';
-          fTitle.append(node('label', '', '章节标题'), inpTitle);
+          const fTitle = labeledField('章节标题', inpTitle, { idPrefix: 'chap-title' });
 
-          const fSum = node('div', 'lore-field-row');
           const areaSum = node('textarea', 'lore-edit-textarea');
           areaSum.rows = 4;
           areaSum.value = ch.summary || '';
-          fSum.append(node('label', '', '核心剧情脉络'), areaSum);
+          const fSum = labeledField('核心剧情脉络', areaSum, { idPrefix: 'chap-sum' });
 
-          const fState = node('div', 'lore-field-row');
           const inpState = node('input', 'lore-edit-input');
           inpState.type = 'text';
           inpState.placeholder = '时空位置 / 关系进展 / 关键状态定格';
           inpState.value = ch.stateNote || '';
-          fState.append(node('label', '', '状态与关系定格'), inpState);
+          const fState = labeledField('状态与关系定格', inpState, { idPrefix: 'chap-state' });
 
-          const fHooks = node('div', 'lore-field-row');
           const inpHooks = node('input', 'lore-edit-input');
           inpHooks.type = 'text';
           inpHooks.placeholder = '关键承诺 / 秘密 / 待回收伏笔';
           inpHooks.value = ch.hooks || '';
-          fHooks.append(node('label', '', '关键约定与伏笔'), inpHooks);
+          const fHooks = labeledField('关键约定与伏笔', inpHooks, { idPrefix: 'chap-hooks' });
 
           const foot = node('div', 'lore-body-footer');
           const delBtn = button('lore-revert-btn', '删除此章', async () => {
@@ -3084,8 +3147,11 @@ import {
           badge.classList.add('is-direct');
         }
       }
-      $('btnModePiRpc')?.classList.toggle('is-active', mode === 'pi_rpc');
-      $('btnModeDirect')?.classList.toggle('is-active', mode !== 'pi_rpc');
+      const isPiRpc = mode === 'pi_rpc';
+      $('btnModePiRpc')?.classList.toggle('is-active', isPiRpc);
+      $('btnModeDirect')?.classList.toggle('is-active', !isPiRpc);
+      if ($('radioModePiRpc')) $('radioModePiRpc').checked = isPiRpc;
+      if ($('radioModeDirect')) $('radioModeDirect').checked = !isPiRpc;
       if ($('piRpcPanel')) $('piRpcPanel').hidden = mode !== 'pi_rpc';
       // Keep endpoint/model source fields visible in Pi mode so a fresh install
       // can finish first-time configuration through the real UI.
@@ -3285,22 +3351,31 @@ import {
           });
         });
 
+        const isOpen = expandedPresetEntryIds.has(key);
+        const previewId = `preset-preview-${idx}`;
+        const titleId = `preset-entry-title-${idx}`;
         const posTag = node('span', `preset-pos-tag ${entry.position === 'post' ? 'is-post' : 'is-pre'}`, entry.position === 'post' ? '后置破冰' : '前置');
         const roleTag = node('span', 'preset-role-tag', entry.role || 'system');
         const titleEl = node('span', 'preset-entry-name', entry.name || entry.identifier || `条目 #${idx + 1}`);
+        titleEl.id = titleId;
         titleEl.title = entry.content || '';
-        left.append(chk, posTag, roleTag, titleEl);
-        left.addEventListener('click', () => {
+        chk.setAttribute('aria-labelledby', titleId);
+        const toggleBtn = disclosureButton('preset-entry-toggle', isOpen, isOpen ? previewId : '', () => {
           if (expandedPresetEntryIds.has(key)) expandedPresetEntryIds.delete(key);
           else expandedPresetEntryIds.add(key);
           renderPresetEntriesList(presetObj);
-        });
+          restoreFocusByKey(drawer, 'data-preset-toggle', key);
+        }, [posTag, roleTag, titleEl]);
+        toggleBtn.dataset.presetToggle = key;
+        left.append(chk, toggleBtn);
 
         const right = node('small', '', `${entry.charCount || (entry.content || '').length} 字`);
         top.append(left, right);
         row.append(top);
-        if (expandedPresetEntryIds.has(key)) {
-          row.append(node('div', 'preset-entry-preview', entry.content || ''));
+        if (isOpen) {
+          const previewEl = node('div', 'preset-entry-preview', entry.content || '');
+          previewEl.id = previewId;
+          row.append(previewEl);
         }
         return row;
       }));
@@ -3379,19 +3454,24 @@ import {
       }
       chatSelectSnapshot = null;
     }
+    const settingsDialog = createModalDialog(settingsModal, {
+      initialFocus: () => settingsModal.querySelector('input[name="runtimeMode"]:checked') || $('settingsCloseBtn'),
+      onClose: () => {
+        settingsFetchSeq++;
+        restoreChatEffectiveUI();
+        uiHost.backFrom('btnOpenSettings');
+      }
+    });
     function openSettings() {
       settingsFetchSeq++;
       snapshotChatModelSelect();
       messageAccess.render();
-      settingsModal.hidden = false;
+      settingsDialog.open();
       $('settingsStatusText').textContent = '';
       run(loadSettings);
     }
     function closeSettings() {
-      settingsFetchSeq++;
-      settingsModal.hidden = true;
-      restoreChatEffectiveUI();
-      uiHost.backFrom('btnOpenSettings');
+      settingsDialog.close();
     }
     async function fetchUpstreamModels() {
       const payload = {
@@ -4353,25 +4433,23 @@ import {
       run(() => uploadFileList(files));
     });
     on('modalCloseBtn', 'click', closeModal);
-    modal.addEventListener('click', e => { if (e.target === modal) closeModal(); });
     on('btnOpenSettings', 'click', openSettings);
     on('piRuntimeBadge', 'click', openSettings);
-    on('btnModePiRpc', 'click', () => {
+    function selectRuntimeMode(mode) {
       settingsFetchSeq++;
-      selectedRuntimeMode = 'pi_rpc';
+      selectedRuntimeMode = mode;
       syncPiRuntimeUI();
-      if (!piModels.length) run(() => syncPiModelsNow(false, 'draft'));
-      else populateModelSelects(settings?.models, settings?.defaultModel, piModels, false, 'draft');
-    });
-    on('btnModeDirect', 'click', () => {
-      settingsFetchSeq++;
-      selectedRuntimeMode = 'direct';
-      syncPiRuntimeUI();
-      populateModelSelects(settings?.models, settings?.defaultModel, null, false, 'draft');
-    });
+      if (mode === 'pi_rpc') {
+        if (!piModels.length) run(() => syncPiModelsNow(false, 'draft'));
+        else populateModelSelects(settings?.models, settings?.defaultModel, piModels, false, 'draft');
+      } else {
+        populateModelSelects(settings?.models, settings?.defaultModel, null, false, 'draft');
+      }
+    }
+    on('radioModePiRpc', 'change', () => { if ($('radioModePiRpc').checked) selectRuntimeMode('pi_rpc'); });
+    on('radioModeDirect', 'change', () => { if ($('radioModeDirect').checked) selectRuntimeMode('direct'); });
     on('btnSyncPiModels', 'click', () => syncPiModelsNow(false, 'draft'));
     on('settingsCloseBtn', 'click', closeSettings);
-    settingsModal.addEventListener('click', e => { if (e.target === settingsModal) closeSettings(); });
     settingsModal.addEventListener('input', () => { settingsFetchSeq++; });
     settingsModal.addEventListener('change', () => { settingsFetchSeq++; });
     function markCredentialScopeChanged() {
@@ -4529,6 +4607,21 @@ import {
     setupReading(api);
     // Start on the conversation rather than an empty canvas; explicit panels open it on demand.
     if (!artifact) shell.classList.add('right-collapsed');
+    rightTabs = initTablist(document.querySelector('.right-header .tab-bar'), {
+      onSelect: btn => tab(btn.dataset.tab)
+    });
+    canvasTabs = initTablist($('canvasTabBar'), {
+      onSelect: (_btn, idx) => {
+        if (idx >= 0 && idx < canvasItems.length) {
+          activeCanvasIdx = idx;
+          artifact = canvasItems[idx];
+          canvas(true);
+        }
+      }
+    });
+    inspectorSubtabs = initTablist(document.querySelector('#panelInspector .inspector-subtabs'), {
+      onSelect: btn => setInspectorSubTab(btn.dataset.subtab)
+    });
     for (const b of document.querySelectorAll('.tab-btn[data-tab]')) b.addEventListener('click', () => tab(b.dataset.tab));
     for (const b of $('libFilterBar').querySelectorAll('.filter-chip')) b.addEventListener('click', () => {
       filter = b.dataset.filter;
@@ -4552,27 +4645,63 @@ import {
     }, { passive: true, capture: true });
     document.addEventListener('keydown', e => {
       if (e.isComposing || shell.querySelector('dialog[open]') || (e.key === 'Escape' && shell.querySelector(':popover-open'))) return;
-      if (e.key === 'Escape') { closeModal(); closeSettings(); }
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
       if (lower(e.key) === 'k') { e.preventDefault(); openModal(); }
       if (lower(e.key) === 'b') { e.preventDefault(); shell.classList.toggle('left-collapsed'); }
     });
-    const resizer = $('rightResizer');
-    resizer.style.touchAction = 'none';
-    resizer.addEventListener('pointerdown', e => {
-      if (e.button !== 0) return;
-      e.preventDefault();
-      resizer.setPointerCapture(e.pointerId);
-    });
-    resizer.addEventListener('pointermove', e => {
-      if (!resizer.hasPointerCapture(e.pointerId)) return;
-      const box = shell.getBoundingClientRect();
-      const width = `${Math.min(box.width * 0.75, Math.max(240, box.right - e.clientX))}px`;
-      shell.style.setProperty('--right-width', width);
-      shell.style.setProperty('--right-pane-width', width);
-      $('rightPane').style.width = width;
-      $('rightPane').style.flexBasis = width;
-    });
+    function setupPaneResizer(resizer, container, pane, { minWidth = 240, maxRatio = 0.75, defaultWidth = 316 } = {}) {
+      if (!resizer || !container || !pane) return;
+      resizer.style.touchAction = 'none';
+      const bounds = () => {
+        const box = container.getBoundingClientRect();
+        const max = Math.max(minWidth, Math.round(box.width * maxRatio));
+        return { box, min: minWidth, max };
+      };
+      const currentWidth = () => {
+        const inlinePx = parseFloat(pane.style.width);
+        if (Number.isFinite(inlinePx) && inlinePx > 0) return inlinePx;
+        const rectW = pane.getBoundingClientRect().width;
+        return rectW > 0 ? rectW : defaultWidth;
+      };
+      const syncAria = value => {
+        const { min, max } = bounds();
+        const clamped = Math.round(Math.min(max, Math.max(min, value)));
+        resizer.setAttribute('aria-valuemin', String(min));
+        resizer.setAttribute('aria-valuemax', String(max));
+        resizer.setAttribute('aria-valuenow', String(clamped));
+        return clamped;
+      };
+      const applyWidth = nextWidth => {
+        const clamped = syncAria(nextWidth);
+        const px = `${clamped}px`;
+        container.style.setProperty('--right-width', px);
+        container.style.setProperty('--right-pane-width', px);
+        pane.style.width = px;
+        pane.style.flexBasis = px;
+      };
+      resizer.addEventListener('pointerdown', e => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        resizer.setPointerCapture(e.pointerId);
+      });
+      resizer.addEventListener('pointermove', e => {
+        if (!resizer.hasPointerCapture(e.pointerId)) return;
+        const { box } = bounds();
+        applyWidth(box.right - e.clientX);
+      });
+      resizer.addEventListener('keydown', e => {
+        const step = e.shiftKey ? 64 : 24;
+        const { min, max } = bounds();
+        if (e.key === 'ArrowLeft') { e.preventDefault(); applyWidth(currentWidth() + step); }
+        else if (e.key === 'ArrowRight') { e.preventDefault(); applyWidth(currentWidth() - step); }
+        else if (e.key === 'Home') { e.preventDefault(); applyWidth(min); }
+        else if (e.key === 'End') { e.preventDefault(); applyWidth(max); }
+        else if (e.key === 'Enter') { e.preventDefault(); applyWidth(defaultWidth); }
+      });
+      window.addEventListener('resize', () => syncAria(currentWidth()), { passive: true });
+      syncAria(currentWidth());
+    }
+    setupPaneResizer($('rightResizer'), shell, $('rightPane'));
     clear();
     run(async () => {
       const initialGeneration = generation;

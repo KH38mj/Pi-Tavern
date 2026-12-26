@@ -31,7 +31,7 @@
   check(active() === 'btnOpenLibrary', 'focus library');
   key('Enter');
   await tick();
-  check(!menu.open && !$('cardLibraryModal').hidden, 'open library');
+  check(!menu.open && $('cardLibraryModal').open, 'open library');
   await click('modalCloseBtn');
   check(menu.open && active() === 'btnOpenLibrary', 'return to calling choice');
   key('Home');
