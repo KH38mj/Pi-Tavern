@@ -989,13 +989,20 @@ def main():
         base = f'http://127.0.0.1:{ui_port}'
         processes = []
         browser = None
+        fixture_token = 'pi-tavern-local-regression-token'
+        server_env = os.environ.copy()
+        server_env.pop('PI_TAVERN_WEB_TOKEN', None)
+        auth_headers = {}
+        if args.web_auth:
+            server_env['PI_TAVERN_WEB_TOKEN'] = fixture_token
+            auth_headers['Authorization'] = 'Bearer ' + fixture_token
         with (root / 'server.log').open('wb') as log:
             try:
-                processes.append(subprocess.Popen([str(args.binary.resolve()), '--web', f'127.0.0.1:{ui_port}', '--data-dir', str(root / 'data')], stdout=log, stderr=log))
+                processes.append(subprocess.Popen([str(args.binary.resolve()), '--web', f'127.0.0.1:{ui_port}', '--data-dir', str(root / 'data')], stdout=log, stderr=log, env=server_env))
 
                 def api(path, data=None, headers=None):
                     body = json.dumps(data).encode() if data is not None else None
-                    req = urllib.request.Request(base + '/api/' + path, body, headers={'Content-Type': 'application/json', **(headers or {})})
+                    req = urllib.request.Request(base + '/api/' + path, body, headers={'Content-Type': 'application/json', **auth_headers, **(headers or {})})
                     with urllib.request.urlopen(req, timeout=5) as res:
                         return json.load(res)
 
@@ -1007,7 +1014,7 @@ def main():
                     api('sessions/turn', {'sessionId': sid, 'role': role, 'content': content})
                 def stream_chat(sid, content='', regenerate=False):
                     payload = json.dumps({'sessionId': sid, 'content': content, 'regenerate': regenerate}).encode()
-                    req = urllib.request.Request(base + '/api/chat/stream', payload, headers={'Content-Type': 'application/json'})
+                    req = urllib.request.Request(base + '/api/chat/stream', payload, headers={'Content-Type': 'application/json', **auth_headers})
                     with urllib.request.urlopen(req, timeout=20) as res:
                         return res.read().decode('utf-8')
                 append(b, 'assistant', 'SESSION_B_ONLY')
@@ -1066,6 +1073,14 @@ sendTavernMessage('INLINE_SEND_SHOULD_NOT_APPEAR').catch(()=>{{}});
                 browser.call('Network.setBlockedURLs', urls=['https://*'])
                 browser.call('Emulation.setDeviceMetricsOverride', width=1440, height=900, deviceScaleFactor=1, mobile=False)
                 browser.call('Page.navigate', url=base)
+                if args.web_auth:
+                    browser.until('document.querySelector("#authLoginDialog")?.open', 'unauthenticated browser prompted to log in')
+                    browser.js('authTokenInput.value = "wrong-fixture-token"; authLoginForm.requestSubmit()')
+                    browser.until('!authLoginError.hidden && authLoginError.textContent.includes("令牌无效") && authLoginDialog.open', 'wrong token rejected')
+                    browser.js(f'authTokenInput.value = {json.dumps(fixture_token)}; authLoginForm.requestSubmit()')
+                    browser.until('!authLoginDialog.open && startupStatus.hidden', 'valid token loads the app')
+                    assert browser.js('fetch("/api/sessions").then(r => r.status)') == 200
+                    print('PASS browser rejects wrong login token and resumes over session cookie')
                 browser.until("document.querySelector('#messageList')?.textContent.includes('Original reply marker')", 'initial session A')
                 assert browser.js("document.querySelector('link[rel=icon]')?.href.startsWith('data:')"), 'unexpected implicit favicon request'
                 browser.until("document.querySelectorAll('#canvasTabBar button').length === 2", 'all canvas tabs including offscreen history')
