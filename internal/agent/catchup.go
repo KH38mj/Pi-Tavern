@@ -40,7 +40,8 @@ func (e *Engine) CatchupScope(ctx context.Context, sid string) (store.AppSetting
 	}
 	proto := "chat"
 	if e.UsePiRPC(cfg) {
-		if !e.PiClient().SupportsSingleBatch() {
+		sb, ok := e.piClient.(interface{ SupportsSingleBatch() bool })
+		if !ok || !sb.SupportsSingleBatch() {
 			return cfg, "", ""
 		}
 		proto = "pi"
@@ -64,6 +65,8 @@ type recoveryAttempt struct {
 }
 
 func (e *Engine) RunTurnWithThinking(ctx context.Context, sid, model string, regen bool, level *string, emit func(StreamEvent)) error {
+	endInteractive := e.beginInteractiveTurn(sid, e.isPiRPCActive(ctx))
+	defer endInteractive()
 	a, ok := ctx.Value(catchupKey{}).(CatchupApproval)
 	if !ok || regen || a.Grant.SessionID != sid || a.Wall <= 0 {
 		return e.runPlannedTurn(ctx, sid, model, regen, level, emit, nil)

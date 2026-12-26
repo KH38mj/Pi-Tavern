@@ -1532,7 +1532,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			"totalTurns":  len(turns),
 			"coldCutIdx":  coldCut,
 			"hotTurns":    len(turns) - coldCut,
-			"magicConfig": map[string]any{"enabled": cfg.MagicContextEnabled, "hotWindowTurns": cfg.HotWindowTurns, "rollupChunkTurns": cfg.RollupChunkTurns},
+			"magicConfig": map[string]any{"enabled": cfg.MagicContextEnabled, "idleRollupEnabled": cfg.IdleRollupEnabled, "hotWindowTurns": cfg.HotWindowTurns, "rollupChunkTurns": cfg.RollupChunkTurns},
 		})
 	})
 
@@ -2496,7 +2496,25 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		}
 		staticServer.ServeHTTP(w, r)
 	}))
-	return protectBrowserAPI(auth.middleware(mux))
+	return closableHandler{
+		Handler: protectBrowserAPI(auth.middleware(mux)),
+		closeFn: func() error {
+			eng.Close()
+			return nil
+		},
+	}
+}
+
+type closableHandler struct {
+	http.Handler
+	closeFn func() error
+}
+
+func (h closableHandler) Close() error {
+	if h.closeFn != nil {
+		return h.closeFn()
+	}
+	return nil
 }
 
 // Opaque-origin card frames only use the explicit postMessage bridge. Reject

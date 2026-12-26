@@ -13,6 +13,7 @@ import (
 	"github.com/pi-tavern/pi-tavern/internal/gateway"
 	"github.com/pi-tavern/pi-tavern/internal/pirpc"
 	"github.com/pi-tavern/pi-tavern/internal/store"
+	"github.com/pi-tavern/pi-tavern/internal/toolcontract"
 	"github.com/pi-tavern/pi-tavern/internal/workspace"
 )
 
@@ -468,9 +469,31 @@ func (e *Engine) runTurnViaPiRPC(
 					emit(StreamEvent{Type: "delta", Delta: chunk})
 				}
 			},
+			OnBeforeRequest: func() error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if strictView != nil {
+					return strictView.verify(ctx, e.store, sess.ID)
+				}
+				return nil
+			},
 			OnBeforeTool: func(callID, name string, args map[string]any) error {
 				if err := ctx.Err(); err != nil {
 					return err
+				}
+				if strictView != nil {
+					if err := strictView.verify(ctx, e.store, sess.ID); err != nil {
+						return err
+					}
+					if err := checkTurnApproval(ctx); err != nil {
+						if tx := store.TurnTransactionFromContext(ctx); tx != nil {
+							_ = e.store.RevokeTurnTransaction(context.Background(), tx.RunID, "runtime resource approval revoked: "+err.Error())
+						}
+						return err
+					}
+					rawArgs, _ := json.Marshal(args)
+					return toolcontract.ValidateStrictViewToolCall(name, rawArgs, strictView.allowedTools)
 				}
 				// Host calls already have a transactional gate. skill_read is
 				// Go-brokered read-only but must still pass live grant verification.
@@ -590,12 +613,29 @@ func (e *Engine) runTurnViaPiRPC(
 	if strictView != nil {
 		piReq.StrictView = true
 		piReq.ViewID = strictView.viewID
+		piReq.StrictAllowedTools = append([]string(nil), strictView.allowedTools...)
 		piReq.HasCardLore = false
 		piReq.HasMVU = false
 		piReq.HasRecall = false
 		piReq.HasPresetTools = false
-		piReq.Handlers = pirpc.ToolHandlers{}
-		piReq.ResourceApproval = nil
+		if len(strictView.allowedTools) == 0 {
+			piReq.Handlers = pirpc.ToolHandlers{}
+			piReq.ResourceApproval = nil
+		} else {
+			piReq.Handlers = pirpc.ToolHandlers{
+				OnCardLore:     func(query string) (string, error) { return handleCardLore("", query) },
+				OnCardLoreCall: handleCardLore,
+				OnMemoryStore: func(action, query, category, content string, id int64) (string, error) {
+					return handleMemoryStore("", action, query, category, content, id, 0, 0)
+				},
+				OnMemoryStoreCall: handleMemoryStore,
+				OnRecallHistory: func(startFloor, endFloor int, query string) (string, error) {
+					return handleRecallHistory("", startFloor, endFloor, query)
+				},
+				OnRecallHistoryCall: handleRecallHistory,
+			}
+			piReq.ResourceApproval = turnResourceApprovalFromContext(ctx)
+		}
 	}
 	res, err := e.piClient.RunTurn(ctx, piReq)
 

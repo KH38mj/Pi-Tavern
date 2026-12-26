@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
+	"github.com/pi-tavern/pi-tavern/internal/contextbudget"
 	"github.com/pi-tavern/pi-tavern/internal/macros"
 	"github.com/pi-tavern/pi-tavern/internal/store"
 )
@@ -193,7 +196,33 @@ func cleanHTMLForRollup(s string) string {
 // When forceManual is true, it requires at least 3 unarchived floors and
 // archives up to RollupChunkTurns while keeping at least 2 live turns.
 func (e *Engine) RollupSessionChapter(ctx context.Context, sessionID string, forceManual bool) (*store.SessionChapter, error) {
-	return e.rollupSessionChapterLimited(ctx, sessionID, forceManual, 0)
+	return e.rollupSessionChapterLimited(ctx, sessionID, forceManual, 0, false)
+}
+
+// checkBackgroundRollupGrant verifies that background idle rollup has an active,
+// non-revoked, non-expired, non-exhausted catchup grant matching the session's
+// current scope. Any missing, revoked, expired, mismatched, pending, or
+// exhausted grant fails closed with store.ErrCatchupDenied.
+func (e *Engine) checkBackgroundRollupGrant(ctx context.Context, sessionID string) (proto, scope string, grant store.CatchupGrant, remCalls, remInput int, err error) {
+	_, proto, scope = e.CatchupScope(ctx, sessionID)
+	if scope == "" {
+		return "", "", store.CatchupGrant{}, 0, 0, store.ErrCatchupDenied
+	}
+	grant, hasGrant, gErr := e.store.ActiveCatchupGrant(ctx, sessionID, scope)
+	if gErr != nil {
+		return "", "", store.CatchupGrant{}, 0, 0, gErr
+	}
+	if !hasGrant {
+		return "", "", store.CatchupGrant{}, 0, 0, store.ErrCatchupDenied
+	}
+	remCalls, remInput, bErr := e.store.CatchupBalance(ctx, grant)
+	if bErr != nil {
+		return "", "", store.CatchupGrant{}, 0, 0, bErr
+	}
+	if remCalls <= 0 || remInput <= 0 {
+		return "", "", store.CatchupGrant{}, 0, 0, store.ErrCatchupDenied
+	}
+	return proto, scope, grant, remCalls, remInput, nil
 }
 
 // chapterRollupPlan is the 1-based inclusive floor slice chosen for archiving.
@@ -294,7 +323,7 @@ func planChapterRollup(allTurns, windowTurns []store.Turn, chapters []store.Sess
 	return chapterRollupPlan{StartFloor: gapStart, EndFloor: gapStart + sliceLen - 1}, true, nil
 }
 
-func (e *Engine) rollupSessionChapterLimited(ctx context.Context, sessionID string, forceManual bool, maxTurns int) (*store.SessionChapter, error) {
+func (e *Engine) rollupSessionChapterLimited(ctx context.Context, sessionID string, forceManual bool, maxTurns int, requireGrant bool) (*store.SessionChapter, error) {
 	sess, err := e.store.GetSession(ctx, sessionID)
 	if err != nil {
 		return nil, err
@@ -305,6 +334,9 @@ func (e *Engine) rollupSessionChapterLimited(ctx context.Context, sessionID stri
 	}
 	if !forceManual && !cfg.MagicContextEnabled {
 		return nil, nil
+	}
+	if requireGrant && (forceManual || !cfg.IdleRollupEnabled) {
+		return nil, store.ErrCatchupDenied
 	}
 
 	allTurns, err := e.store.ListTurns(ctx, sessionID)
@@ -409,7 +441,43 @@ func (e *Engine) rollupSessionChapterLimited(ctx context.Context, sessionID stri
 	if sumModel == "" {
 		sumModel = cfg.DefaultModel
 	}
-	rawOut, err := e.GenerateRaw(context.WithValue(ctx, rollupKey{}, true), GenerateRawRequest{
+	genCtx := context.WithValue(ctx, rollupKey{}, true)
+	if requireGrant {
+		// Background idle rollup fails closed unless the session has a valid,
+		// active grant for its current model/budget scope with remaining quota.
+		proto, scope, grant, _, remInput, gErr := e.checkBackgroundRollupGrant(ctx, sessionID)
+		if gErr != nil {
+			return nil, gErr
+		}
+		sysJSON, _ := json.Marshal(sys)
+		userJSON, _ := json.Marshal(userPrompt)
+		estInput := contextbudget.TokensForBytes(len(sysJSON) + len(userJSON) + 512)
+		if estInput <= 0 || estInput > grant.BatchInput || estInput > remInput {
+			return nil, store.ErrCatchupDenied
+		}
+		var nonce [12]byte
+		if _, err := rand.Read(nonce[:]); err != nil {
+			return nil, err
+		}
+		op := hex.EncodeToString(nonce[:])
+		charge := store.CatchupCharge{
+			GrantID:     grant.ID,
+			SessionID:   sessionID,
+			Scope:       scope,
+			OperationID: op,
+			BatchNo:     1,
+			Protocol:    proto,
+			RunID:       "idle_" + op,
+			Epoch:       grant.Epoch,
+			Tier:        1,
+			Input:       estInput,
+			Output:      grant.BatchOutput,
+		}
+		genCtx = withAccounting(genCtx, e.store, sessionID, charge.RunID, "rollup")
+		genCtx = context.WithValue(genCtx, estimateKey{}, account(genCtx).setEstimate)
+		genCtx = context.WithValue(genCtx, archiveChargeKey{}, charge)
+	}
+	rawOut, err := e.GenerateRaw(genCtx, GenerateRawRequest{
 		SessionID:    sessionID,
 		Model:        sumModel,
 		SystemPrompt: sys,

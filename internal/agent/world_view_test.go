@@ -323,10 +323,11 @@ func wvSeedPrivateScene(t *testing.T, env *wvEnv, sid string) {
 }
 
 type wvDecoded struct {
-	messages []string
-	roles    []string
-	tools    int
-	text     string
+	messages  []string
+	roles     []string
+	tools     int
+	toolNames []string
+	text      string
 }
 
 func wvDecodeBody(t *testing.T, raw string) wvDecoded {
@@ -348,8 +349,22 @@ func wvDecodeBody(t *testing.T, raw string) wvDecoded {
 	}
 	if tools, ok := payload["tools"].([]any); ok {
 		out.tools = len(tools)
+		for _, item := range tools {
+			tm, _ := item.(map[string]any)
+			fn, _ := tm["function"].(map[string]any)
+			if name, _ := fn["name"].(string); name != "" {
+				out.toolNames = append(out.toolNames, name)
+			}
+		}
 	}
 	return out
+}
+
+func assertStrictNoTools(t *testing.T, decoded wvDecoded) {
+	t.Helper()
+	if decoded.tools != 0 || len(decoded.toolNames) != 0 {
+		t.Fatalf("default strict request must not declare tools, got %v (count %d)", decoded.toolNames, decoded.tools)
+	}
 }
 
 func wvAssertTracesClean(t *testing.T, events []StreamEvent, env *wvEnv, sid string) {
@@ -415,9 +430,7 @@ func TestWorldViewStrictAllowedViews(t *testing.T) {
 					t.Fatalf("present %v missing public state %q: %s", present, want, decoded.text)
 				}
 			}
-			if decoded.tools != 0 {
-				t.Fatalf("strict request must not declare tools, got %d", decoded.tools)
-			}
+			assertStrictNoTools(t, decoded)
 			wvAssertTracesClean(t, events, env, sid)
 		})
 	}
@@ -474,9 +487,7 @@ func TestWorldViewStrictHiddenViews(t *testing.T) {
 					t.Fatalf("present %v missing public state %q: %s", tc.present, want, decoded.text)
 				}
 			}
-			if decoded.tools != 0 {
-				t.Fatalf("strict request must not declare tools, got %d", decoded.tools)
-			}
+			assertStrictNoTools(t, decoded)
 			wvAssertTracesClean(t, events, env, sid)
 		})
 	}
@@ -736,9 +747,7 @@ func TestWorldViewStrictIsolationZeroLeak(t *testing.T) {
 			if userMsgs != 1 {
 				t.Fatalf("strict request must carry exactly one user message, got %d: %+v", userMsgs, decoded.roles)
 			}
-			if decoded.tools != 0 {
-				t.Fatalf("strict request must not declare tools, got %d", decoded.tools)
-			}
+			assertStrictNoTools(t, decoded)
 			for _, ev := range events {
 				blob := ev.Type + ev.Delta + ev.ToolName + ev.ToolTitle + ev.ToolDetail
 				for _, sentinel := range allSentinels {

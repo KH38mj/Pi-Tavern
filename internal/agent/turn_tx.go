@@ -9,6 +9,7 @@ import (
 	"github.com/pi-tavern/pi-tavern/internal/card"
 	"github.com/pi-tavern/pi-tavern/internal/pirpc"
 	"github.com/pi-tavern/pi-tavern/internal/store"
+	"github.com/pi-tavern/pi-tavern/internal/toolcontract"
 )
 
 type turnApprovalCheckKey struct{}
@@ -58,15 +59,32 @@ func checkTurnApproval(ctx context.Context) error {
 // executeTool wraps the legacy tool implementation with per-turn authorization,
 // durable call idempotency (runId+callId) and audit completion.
 func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *card.ParsedCard, allTurns []store.Turn, coldCutIdx int, currVarsJSON, lastUserMsg, userName string, tc toolCall, extraTools ...map[string]*presetToolRuntime) (string, TraceRecord, string) {
-	tx := store.TurnTransactionFromContext(ctx)
-	if tx == nil {
-		return e.executeToolInner(ctx, sessionID, cardID, pc, allTurns, coldCutIdx, currVarsJSON, lastUserMsg, userName, tc, extraTools...)
-	}
 	name := tc.Function.Name
+	strictView := strictTurnViewFromContext(ctx)
+	if strictView != nil {
+		if err := toolcontract.ValidateStrictViewToolCall(name, []byte(tc.Function.Arguments), strictView.allowedTools); err != nil {
+			out := "工具调用被拒绝: " + err.Error()
+			return out, TraceRecord{ToolName: name, Title: "工具调用被拒绝 · " + name, Detail: err.Error()}, ""
+		}
+		if err := strictView.verify(ctx, e.store, sessionID); err != nil {
+			out := "工具调用被拒绝: " + err.Error()
+			return out, TraceRecord{ToolName: name, Title: "工具调用被拒绝 · " + name, Detail: err.Error()}, ""
+		}
+	}
+	tx := store.TurnTransactionFromContext(ctx)
 	if err := checkTurnApproval(ctx); err != nil {
-		_ = e.store.RevokeTurnTransaction(context.Background(), tx.RunID, "runtime resource approval revoked: "+err.Error())
+		if tx != nil {
+			_ = e.store.RevokeTurnTransaction(context.Background(), tx.RunID, "runtime resource approval revoked: "+err.Error())
+		}
 		out := "工具调用被拒绝: " + err.Error()
 		return out, TraceRecord{ToolName: name, Title: "工具调用被拒绝 · " + name, Detail: err.Error()}, ""
+	}
+	if tx == nil {
+		if strictView != nil {
+			out, trace := e.executeStrictRetrievalTool(ctx, sessionID, cardID, pc, strictView, tc)
+			return out, trace, ""
+		}
+		return e.executeToolInner(ctx, sessionID, cardID, pc, allTurns, coldCutIdx, currVarsJSON, lastUserMsg, userName, tc, extraTools...)
 	}
 	auth, err := e.store.AuthorizeTurnToolCall(ctx, tx, tc.ID, name, tc.Function.Arguments)
 	if err != nil {
@@ -76,7 +94,16 @@ func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *
 	if auth.Replayed {
 		return auth.Result, TraceRecord{ToolName: name, Title: "重复工具调用（幂等重放） · " + name, Detail: "同一 runId+callId 不再重复执行"}, ""
 	}
-	out, trace, nextVars := e.executeToolInner(ctx, sessionID, cardID, pc, allTurns, coldCutIdx, currVarsJSON, lastUserMsg, userName, tc, extraTools...)
+	var (
+		out      string
+		trace    TraceRecord
+		nextVars string
+	)
+	if strictView != nil {
+		out, trace = e.executeStrictRetrievalTool(ctx, sessionID, cardID, pc, strictView, tc)
+	} else {
+		out, trace, nextVars = e.executeToolInner(ctx, sessionID, cardID, pc, allTurns, coldCutIdx, currVarsJSON, lastUserMsg, userName, tc, extraTools...)
+	}
 	status := "completed"
 	if strings.HasPrefix(out, "工具调用被拒绝") || strings.Contains(out, "失败") || strings.Contains(out, "未找到属于当前角色卡") {
 		status = "failed"

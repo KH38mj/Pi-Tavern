@@ -62,8 +62,9 @@ type Engine struct {
 	allowLoopback atomic.Bool
 	lookupIP      func(ctx context.Context, network, host string) ([]netip.Addr, error)
 
-	uiMu      sync.Mutex
-	uiPending map[string]pendingExtensionUI
+	uiMu       sync.Mutex
+	uiPending  map[string]pendingExtensionUI
+	idleRollup *idleRollupScheduler
 }
 
 type pendingExtensionUI struct {
@@ -73,8 +74,9 @@ type pendingExtensionUI struct {
 
 func NewEngine(st *store.Store) *Engine {
 	e := &Engine{
-		store:     st,
-		uiPending: map[string]pendingExtensionUI{},
+		store:      st,
+		uiPending:  map[string]pendingExtensionUI{},
+		idleRollup: newIdleRollupScheduler(),
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.DialContext = e.safeDialContext
@@ -442,6 +444,10 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		}
 	}
 	usePi := e.UsePiRPC(cfg)
+	if usePi {
+		endPiTurn := e.beginInteractiveTurn(sessionID, true)
+		defer endPiTurn()
+	}
 	model := resolveRequestedModel(cfg, modelOverride, usePi)
 	scopeBudget(&cfg, model, usePi)
 	if !usePi && strings.TrimSpace(cfg.BaseURL) == "" {
@@ -455,9 +461,6 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	if err != nil {
 		return err
 	}
-	// Prefix-cache guard: defer chapter rollup until the conversation has been
-	// idle longer than the cache TTL. The pending newest user turn is excluded
-	// from the rollup source so it can still be answered in this turn.
 	if recovery != nil {
 		if err := recovery.pin(turns); err != nil {
 			return err
@@ -469,13 +472,15 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			return store.ErrCatchupDenied
 		}
 	}
-	if recovery == nil && !regenerate && strictView == nil && cfg.MagicContextEnabled && cfg.CacheTTLSeconds > 0 {
+	// When background idle rollup is OFF (default), preserve main's deferred
+	// synchronous rollup on the next interactive turn after CacheTTLSeconds.
+	if recovery == nil && !regenerate && strictView == nil && cfg.MagicContextEnabled && !cfg.IdleRollupEnabled && cfg.CacheTTLSeconds > 0 {
 		if lastAssistant := lastAssistantTurnTime(turns); lastAssistant > 0 && time.Now().UnixMilli()-lastAssistant >= int64(cfg.CacheTTLSeconds)*1000 {
 			limitTurns := len(turns)
 			if limitTurns > 0 && turns[limitTurns-1].Role == "user" {
 				limitTurns--
 			}
-			if rolled, rErr := e.rollupSessionChapterLimited(ctx, sessionID, false, limitTurns); rErr == nil && rolled != nil {
+			if rolled, rErr := e.rollupSessionChapterLimited(ctx, sessionID, false, limitTurns, false); rErr == nil && rolled != nil {
 				emit(StreamEvent{Type: "chapter_rollup", Chapter: rolled})
 				if refreshed, lErr := e.store.ListTurns(ctx, sessionID); lErr == nil {
 					turns = refreshed
@@ -628,7 +633,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	var sysPrompt string
 	if strictView != nil {
 		// Strict turns derive every model-facing surface from the frozen view.
-		sysPrompt = strictViewSystemPrompt
+		sysPrompt = strictView.systemPrompt()
 	} else if isScratch {
 		sysPrompt = buildScratchSystemPrompt(parsedCard, sess.ScratchPrompt, cfg, wiRes, macroEnv, evalCtx)
 	} else {
@@ -651,7 +656,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		finalBuilder strings.Builder
 		currVarsJSON = preVarsJSON
 		varsDirty    = false
-		useTools     = strictView == nil && (!isScratch || coldCutIdx > 0 || len(parsedCard.LoreEntries) > 0)
+		useTools     = !isScratch || coldCutIdx > 0 || len(parsedCard.LoreEntries) > 0
 	)
 	var presetToolRuntimes []*presetToolRuntime
 	if strictView == nil && activePreset != nil && len(activePreset.Scripts.ToolBindings) > 0 {
@@ -665,17 +670,25 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	}
 	extraToolDefs := presetToolDefs(presetToolRuntimes)
 	extraToolRuntime := presetToolRuntimeMap(presetToolRuntimes)
-	if strictView == nil && wsState.Active {
-		useTools = true
-	}
-	if len(extraToolDefs) > 0 {
-		useTools = true
+	allowedTools := turnTxAllowedTools(presetToolRuntimes)
+	if strictView != nil {
+		allowedTools = append([]string(nil), strictView.allowedTools...)
+		useTools = len(allowedTools) > 0
+		extraToolDefs = nil
+		extraToolRuntime = nil
+	} else {
+		if wsState.Active {
+			useTools = true
+		}
+		if len(extraToolDefs) > 0 {
+			useTools = true
+		}
 	}
 	txKind := "send"
 	if regenerate {
 		txKind = "regenerate"
 	}
-	turnTx, txErr := e.store.BeginTurnTransaction(ctx, sessionID, txKind, turnTxAllowedTools(presetToolRuntimes))
+	turnTx, txErr := e.store.BeginTurnTransaction(ctx, sessionID, txKind, allowedTools)
 	if txErr != nil {
 		return fmt.Errorf("创建回合事务失败: %w", txErr)
 	}
@@ -690,7 +703,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	}
 	txCtx := store.WithTurnTransaction(ctx, turnTx)
 	txCtx = withTurnContextWindow(txCtx, cfg.ContextWindow)
-	if wsState.Active {
+	if strictView == nil && wsState.Active {
 		txCtx = withTurnWorkspaceState(txCtx, wsState)
 	}
 	if !isScratch {
@@ -1267,7 +1280,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			if callErr != nil {
 				return callErr
 			}
-			if strictView != nil && len(calls) > 0 {
+			if strictView != nil && len(strictView.allowedTools) == 0 && len(calls) > 0 {
 				return errors.New("严格视角模式禁止工具调用")
 			}
 
@@ -1316,6 +1329,11 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 				ToolCalls: calls,
 			})
 			for _, tc := range calls {
+				if strictView != nil {
+					if err := strictView.verify(txCtx, e.store, sessionID); err != nil {
+						return err
+					}
+				}
 				resText, trace, nextVars := e.executeTool(txCtx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, currVarsJSON, lastUserMsg, cfg.UserName, tc, extraToolRuntime)
 				if nextVars != "" && nextVars != currVarsJSON {
 					currVarsJSON = nextVars
@@ -1453,6 +1471,9 @@ skipMVUSettle:
 		return err
 	}
 	txActive = false
+	if !regenerate && strictView == nil && cfg.MagicContextEnabled && cfg.IdleRollupEnabled && cfg.CacheTTLSeconds > 0 {
+		e.scheduleIdleRollup(sessionID, time.Duration(cfg.CacheTTLSeconds)*time.Second)
+	}
 	if commitVars != "" {
 		emit(StreamEvent{Type: "vars_updated", VarsJSON: currVarsJSON})
 	}
@@ -1959,7 +1980,7 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 	if req.Temperature != nil && *req.Temperature >= 0 {
 		cfg.Temperature = *req.Temperature
 	}
-	if req.SessionID != "" && !store.IsEphemeralSession(req.SessionID) {
+	if account(ctx) == nil && req.SessionID != "" && !store.IsEphemeralSession(req.SessionID) {
 		if sess, se := e.store.GetSession(ctx, req.SessionID); se == nil && sess.CardID != store.ScratchCardID {
 			purpose := "raw"
 			if ctx.Value(rollupKey{}) != nil {
@@ -1971,6 +1992,12 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 	}
 	model := resolveRequestedModel(cfg, req.Model, usePi)
 	scopeBudget(&cfg, model, usePi)
+	charge, hasCharge := ctx.Value(archiveChargeKey{}).(store.CatchupCharge)
+	if hasCharge {
+		outCap := charge.Output
+		cfg.Sampling = &card.PresetSampling{MaxTokens: &outCap}
+		cfg.EnableZhuyinCodec = false
+	}
 
 	var msgs []chatMsg
 	if strings.TrimSpace(req.SystemPrompt) != "" {
@@ -2041,7 +2068,7 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 		if userText == "" {
 			userText = "请按指令直接输出结果。"
 		}
-		res, pErr := e.piClient.RunTurn(ctx, pirpc.TurnRequest{
+		piReq := pirpc.TurnRequest{
 			OnEstimate: account(ctx).setEstimate, Callbacks: pirpc.StreamCallbacks{OnMeter: account(ctx).piEvent},
 			ContextWindow:   cfg.ContextWindow,
 			Model:           model,
@@ -2049,7 +2076,14 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 			UserMessage:     userText,
 			SystemPrompt:    sysText,
 			HistoryMessages: hist,
-		})
+		}
+		if hasCharge {
+			outCap := charge.Output
+			piReq.SingleBatchInput = charge.Input
+			piReq.ProviderParams = &pirpc.ProviderParams{MaxTokens: &outCap}
+			piReq.Callbacks.ReserveBatch = func() error { return e.reserveArchive(ctx) }
+		}
+		res, pErr := e.piClient.RunTurn(ctx, piReq)
 		account(ctx).piFinish(ctx, pErr)
 		if pErr != nil {
 			return "", pErr
@@ -2078,6 +2112,10 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 
 func (e *Engine) executeToolInner(ctx context.Context, sessionID, cardID string, pc *card.ParsedCard, allTurns []store.Turn, coldCutIdx int, currVarsJSON, lastUserMsg, userName string, tc toolCall, extraTools ...map[string]*presetToolRuntime) (string, TraceRecord, string) {
 	name := tc.Function.Name
+	if strictTurnViewFromContext(ctx) != nil {
+		reason := "严格视角禁止进入通用工具路径"
+		return "工具调用被拒绝: " + reason, TraceRecord{ToolName: name, Title: "工具调用被拒绝 · " + name, Detail: reason}, ""
+	}
 	if len(extraTools) > 0 && extraTools[0] != nil {
 		if rt, ok := extraTools[0][name]; ok {
 			out, err := rt.invoke(ctx, tc.Function.Arguments)
@@ -2492,7 +2530,7 @@ func (e *Engine) streamOpenAIOnce(
 		"stream_options": map[string]any{"include_usage": true},
 	}
 	if useTools {
-		payload["tools"] = append(openAIToolDefs(), extraTools...)
+		payload["tools"] = activeOpenAIToolDefs(ctx, extraTools)
 	}
 	applyPresetSamplingOpenAI(payload, cfg.Sampling, false)
 	if effort := thinking.Effort(model, cfg.ThinkingLevel); effort != "" {
@@ -2840,7 +2878,7 @@ func (e *Engine) streamGeminiOnce(
 		}
 	}
 	if useTools {
-		allTools := append(openAIToolDefs(), extraTools...)
+		allTools := activeOpenAIToolDefs(ctx, extraTools)
 		decls := make([]map[string]any, 0, len(allTools))
 		for _, td := range allTools {
 			fn := td["function"].(map[string]any)
@@ -3063,7 +3101,7 @@ func (e *Engine) streamOpenAIResponsesOnce(
 		payload["instructions"] = instructions
 	}
 	if useTools {
-		allTools := append(openAIToolDefs(), extraTools...)
+		allTools := activeOpenAIToolDefs(ctx, extraTools)
 		rTools := make([]map[string]any, 0, len(allTools))
 		for _, td := range allTools {
 			fn := td["function"].(map[string]any)

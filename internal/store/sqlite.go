@@ -753,6 +753,7 @@ type AppSettings struct {
 	Temperature          float64              `json:"temperature"`
 	ConstantLoreMaxChars int                  `json:"constantLoreMaxChars"`
 	MagicContextEnabled  bool                 `json:"magicContextEnabled"`
+	IdleRollupEnabled    bool                 `json:"idleRollupEnabled"` // explicit opt-in for background idle chapter rollup (default false)
 	HotWindowTurns       int                  `json:"hotWindowTurns"`
 	RollupChunkTurns     int                  `json:"rollupChunkTurns"`
 	CacheTTLSeconds      int                  `json:"cacheTtlSeconds"`
@@ -805,6 +806,7 @@ func DefaultAppSettings() AppSettings {
 		Temperature:          0.85,
 		ConstantLoreMaxChars: 24000,
 		MagicContextEnabled:  true,
+		IdleRollupEnabled:    false,
 		HotWindowTurns:       30,
 		RollupChunkTurns:     20,
 		CacheTTLSeconds:      3600,

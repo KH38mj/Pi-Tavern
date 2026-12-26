@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -126,6 +127,9 @@ func main() {
 			WebAuthToken:          webToken,
 			AllowLoopbackUpstream: allowLoopback,
 		})
+		if c, ok := handler.(io.Closer); ok {
+			defer c.Close()
+		}
 		log.Printf("Pi-Tavern listening on http://%s (isolated data: %s)", *webAddr, *dataDir)
 		if err := http.ListenAndServe(*webAddr, handler); err != nil {
 			log.Fatal(err)
@@ -186,6 +190,9 @@ func main() {
 			return paths, nil
 		},
 	})
+	if c, ok := handler.(io.Closer); ok {
+		defer c.Close()
+	}
 
 	go func() {
 		_ = http.Serve(ln, handler)

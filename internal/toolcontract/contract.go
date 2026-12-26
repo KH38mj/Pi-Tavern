@@ -5,6 +5,8 @@ package toolcontract
 
 import (
 	"encoding/json"
+	"fmt"
+	"strings"
 )
 
 const (
@@ -19,18 +21,23 @@ const (
 )
 
 type Spec struct {
-	Name        string
-	Label       string
-	Description string
-	Parameters  map[string]any
+	Name                 string
+	Label                string
+	Description          string
+	Parameters           map[string]any
+	ReadOnly             bool
+	StrictViewEligible   bool
+	StrictViewParameters map[string]any
 }
 
 func CanonicalSpecs() []Spec {
 	return []Spec{
 		{
-			Name:        ToolCardLore,
-			Label:       "Card Lore",
-			Description: "按关键词检索当前角色卡的世界书（设定、地点、人物、技能、势力、规则）。",
+			Name:               ToolCardLore,
+			Label:              "Card Lore",
+			Description:        "按关键词检索当前角色卡的世界书（设定、地点、人物、技能、势力、规则）。",
+			ReadOnly:           true,
+			StrictViewEligible: true,
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -40,9 +47,11 @@ func CanonicalSpecs() []Spec {
 			},
 		},
 		{
-			Name:        ToolUpdateVars,
-			Label:       "Update Variables",
-			Description: "结构化增量更新当前会话的状态栏变量（如好感度、金钱、生命值、位置、物品清单），无需在正文手写变量代码。",
+			Name:               ToolUpdateVars,
+			Label:              "Update Variables",
+			Description:        "结构化增量更新当前会话的状态栏变量（如好感度、金钱、生命值、位置、物品清单），无需在正文手写变量代码。",
+			ReadOnly:           false,
+			StrictViewEligible: false,
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -52,9 +61,11 @@ func CanonicalSpecs() []Spec {
 			},
 		},
 		{
-			Name:        ToolMemoryStore,
-			Label:       "Memory Store",
-			Description: "检索、保存或遗忘跨回合的重要剧情记忆与事实约定；相同事实不会重复堆积。",
+			Name:               ToolMemoryStore,
+			Label:              "Memory Store",
+			Description:        "检索、保存或遗忘跨回合的重要剧情记忆与事实约定；相同事实不会重复堆积。",
+			ReadOnly:           false,
+			StrictViewEligible: true,
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -68,11 +79,21 @@ func CanonicalSpecs() []Spec {
 				},
 				"required": []string{"action"},
 			},
+			StrictViewParameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action": map[string]any{"type": "string", "enum": []string{"search"}},
+					"query":  map[string]any{"type": "string", "description": "search 时的查询词"},
+				},
+				"required": []string{"action"},
+			},
 		},
 		{
-			Name:        ToolRecallHistory,
-			Label:       "Recall History",
-			Description: "当早先对话已折叠进章节归档时，按楼层区间或关键词翻阅原始逐字对话记录（如核对百楼前的约定台词或细节）。",
+			Name:               ToolRecallHistory,
+			Label:              "Recall History",
+			Description:        "当早先对话已折叠进章节归档时，按楼层区间或关键词翻阅原始逐字对话记录（如核对百楼前的约定台词或细节）。",
+			ReadOnly:           true,
+			StrictViewEligible: true,
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -83,9 +104,11 @@ func CanonicalSpecs() []Spec {
 			},
 		},
 		{
-			Name:        ToolWorkspaceList,
-			Label:       "Workspace List",
-			Description: "只读列出当前角色卡工作区（scope=workspace）、.charx 附带文本资料（scope=card）或已批准技能资料（scope=skill）中的允许文件与目录。",
+			Name:               ToolWorkspaceList,
+			Label:              "Workspace List",
+			Description:        "只读列出当前角色卡工作区（scope=workspace）、.charx 附带文本资料（scope=card）或已批准技能资料（scope=skill）中的允许文件与目录。",
+			ReadOnly:           true,
+			StrictViewEligible: false,
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -98,9 +121,11 @@ func CanonicalSpecs() []Spec {
 			},
 		},
 		{
-			Name:        ToolWorkspaceRead,
-			Label:       "Workspace Read",
-			Description: "只读分页读取当前角色卡工作区、.charx 附带文本资料或已批准技能引用文件的 UTF-8 文本内容（受行数与字节上限约束）。",
+			Name:               ToolWorkspaceRead,
+			Label:              "Workspace Read",
+			Description:        "只读分页读取当前角色卡工作区、.charx 附带文本资料或已批准技能引用文件的 UTF-8 文本内容（受行数与字节上限约束）。",
+			ReadOnly:           true,
+			StrictViewEligible: false,
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -116,9 +141,11 @@ func CanonicalSpecs() []Spec {
 			},
 		},
 		{
-			Name:        ToolWorkspaceSearch,
-			Label:       "Workspace Search",
-			Description: "在当前角色卡只读工作区、.charx 附带文本资料或已批准技能资料中按关键词检索匹配的相对路径、行号与片段。",
+			Name:               ToolWorkspaceSearch,
+			Label:              "Workspace Search",
+			Description:        "在当前角色卡只读工作区、.charx 附带文本资料或已批准技能资料中按关键词检索匹配的相对路径、行号与片段。",
+			ReadOnly:           true,
+			StrictViewEligible: false,
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -132,9 +159,11 @@ func CanonicalSpecs() []Spec {
 			},
 		},
 		{
-			Name:        ToolPresetTool,
-			Label:       "Preset Tool",
-			Description: "Invoke a preset-defined custom tool by name. Only use names listed under <available_preset_tools> in the system prompt, and pass their arguments object as the arguments field.",
+			Name:               ToolPresetTool,
+			Label:              "Preset Tool",
+			Description:        "Invoke a preset-defined custom tool by name. Only use names listed under <available_preset_tools> in the system prompt, and pass their arguments object as the arguments field.",
+			ReadOnly:           false,
+			StrictViewEligible: false,
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -189,6 +218,133 @@ func IsWorkspaceToolName(name string) bool {
 	default:
 		return false
 	}
+}
+
+// IsStrictViewEligible reports whether a tool is on the host's read-only
+// strict-view retrieval allowlist. Derived directly from CanonicalSpecs so
+// tool declarations and runtime checks cannot drift.
+func IsStrictViewEligible(name string) bool {
+	for _, spec := range HostSpecs() {
+		if spec.Name == name {
+			return spec.StrictViewEligible
+		}
+	}
+	return false
+}
+
+// FilterStrictViewAllowedTools deduplicates and filters requested tool names
+// down to those eligible under the canonical strict-view retrieval contract.
+func FilterStrictViewAllowedTools(requested []string) []string {
+	if len(requested) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(requested))
+	out := make([]string, 0, len(requested))
+	for _, name := range requested {
+		if IsStrictViewEligible(name) && !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// ValidateStrictViewToolCall enforces the canonical strict-view runtime check
+// against the turn's declared allowlist and read-only parameter constraints.
+func ValidateStrictViewToolCall(name string, rawArgs []byte, allowed []string) error {
+	if len(allowed) == 0 {
+		return fmt.Errorf("严格视角模式禁用所有工具")
+	}
+	inAllowlist := false
+	for _, candidate := range allowed {
+		if candidate == name {
+			inAllowlist = true
+			break
+		}
+	}
+	if !inAllowlist || !IsStrictViewEligible(name) {
+		return fmt.Errorf("严格视角仅允许白名单只读检索工具，已拒绝 %s", name)
+	}
+	if name == ToolMemoryStore {
+		var memArgs struct {
+			Action string `json:"action"`
+		}
+		if len(rawArgs) == 0 || json.Unmarshal(rawArgs, &memArgs) != nil || !strings.EqualFold(strings.TrimSpace(memArgs.Action), "search") {
+			return fmt.Errorf("严格视角仅允许 memory_store 的只读 search 操作")
+		}
+	}
+	return nil
+}
+
+// StrictViewSpecs returns the canonical read-only retrieval tool specs exposed
+// under strictView, excluding mutating tools and restricting memory_store to
+// action="search".
+func StrictViewSpecs() []Spec {
+	specs := HostSpecs()
+	out := make([]Spec, 0, len(specs))
+	for _, spec := range specs {
+		if !spec.StrictViewEligible {
+			continue
+		}
+		cp := spec
+		if cp.StrictViewParameters != nil {
+			cp.Parameters = cp.StrictViewParameters
+		}
+		cp.ReadOnly = true
+		out = append(out, cp)
+	}
+	return out
+}
+
+// StrictViewToolNames returns the canonical ordered list of strict-view
+// allowlisted retrieval tool names.
+func StrictViewToolNames() []string {
+	specs := StrictViewSpecs()
+	names := make([]string, 0, len(specs))
+	for _, spec := range specs {
+		names = append(names, spec.Name)
+	}
+	return names
+}
+
+// StrictViewOpenAIToolDefs returns OpenAI-format tool declarations for
+// strict-view turns, excluding mutating tools and restricting memory_store to search.
+func StrictViewOpenAIToolDefs() []map[string]any {
+	specs := StrictViewSpecs()
+	defs := make([]map[string]any, 0, len(specs))
+	for _, spec := range specs {
+		defs = append(defs, map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        spec.Name,
+				"description": spec.Description,
+				"parameters":  spec.Parameters,
+			},
+		})
+	}
+	return defs
+}
+
+// StrictBridgeSpecsJSON returns the JSON-encoded strict-view tool schemas
+// embedded in the Pi RPC bridge so Pi enforces the exact same read-only
+// schemas as the Direct HTTP kernel.
+func StrictBridgeSpecsJSON() string {
+	specs := StrictViewSpecs()
+	type bridgeSpec struct {
+		Name        string         `json:"name"`
+		Label       string         `json:"label"`
+		Description string         `json:"description"`
+		Parameters  map[string]any `json:"parameters"`
+	}
+	out := make([]bridgeSpec, 0, len(specs))
+	for _, spec := range specs {
+		out = append(out, bridgeSpec{Name: spec.Name, Label: spec.Label, Description: spec.Description, Parameters: spec.Parameters})
+	}
+	raw, _ := json.Marshal(out)
+	return string(raw)
 }
 
 func OpenAIToolDefs() []map[string]any {
