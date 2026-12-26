@@ -1078,7 +1078,16 @@ sendTavernMessage('INLINE_SEND_SHOULD_NOT_APPEAR').catch(()=>{{}});
                 browser.until("document.activeElement?.classList.contains('turn-edit-area')", 'edit row focused')
                 browser.js("document.querySelector('#messageViewport').scrollTop=0")
                 browser.until("document.querySelector('#messageList [data-floor=\"1\"]') && document.activeElement?.classList.contains('turn-edit-area') && document.querySelectorAll('#messageList .msg-row').length < 35", 'focused row pinned while new viewport renders')
-                browser.js("[...document.activeElement.parentElement.querySelectorAll('button')].find(b=>b.textContent==='取消').click();document.querySelector('#messageViewport').scrollTop=document.querySelector('#messageViewport').scrollHeight")
+                browser.js("""(() => {
+                  const edit = document.activeElement, row = edit.closest('.msg-row');
+                  if (!edit.labels?.length) throw Error('unlabelled edit field');
+                  const cancel = [...row.querySelectorAll('button')].find(b => b.textContent === '取消');
+                  if (!cancel || cancel.disabled) throw Error('cancel unavailable');
+                  cancel.click();
+                })()""")
+                browser.until("!document.querySelector('#messageList .turn-edit-area')", 'cancel closed editor')
+                browser.js("document.querySelector('#messageViewport').scrollTop=document.querySelector('#messageViewport').scrollHeight")
+                browser.until("document.querySelector('#messageList').innerText.includes('Original reply marker')", 'cancel restored original prose')
                 print('PASS focused virtual history scroll')
                 browser.until("[...document.querySelectorAll('#messageList button')].some(b=>b.textContent.includes('重新生成'))", 'regenerate button')
                 browser.js("[...document.querySelectorAll('#messageList button')].find(b=>b.textContent.includes('重新生成')).click()")
@@ -1096,15 +1105,45 @@ sendTavernMessage('INLINE_SEND_SHOULD_NOT_APPEAR').catch(()=>{{}});
                 browser.until("document.querySelector('#messageList').textContent.includes('New stream marker') && !document.querySelector('.stream-preview') && document.querySelector('#btnSend').textContent.includes('发送')", 'saved turn')
                 assert api(f'sessions/detail?id={a}')['turns'][-1]['content'] == Upstream.response
                 print('PASS streaming text and saved final panel')
-                # Delay A's completion refresh after a persisted SSE done event; then select B.
-                browser.js(f'''(()=>{{const real=window.fetch;window.fetch=async (url,opts)=>{{const res=await real(url,opts);if(window.holdA&&String(url).includes('sessions/detail?id={a}')){{window.holdA=false;window.refreshHeld=true;await new Promise(resolve=>window.releaseRefresh=resolve)}}return res}};window.holdA=true}})()''')
+                # Hold A's persisted done frame until B is open. The normal
+                # incremental completion path no longer fetches sessions/detail.
+                browser.js(r"""(() => {
+                  const real = window.fetch;
+                  window.fetch = async (url, opts) => {
+                    const res = await real(url, opts);
+                    if (url !== '/api/chat/stream') return res;
+                    window.fetch = real;
+                    const reader = res.body.getReader(), decoder = new TextDecoder();
+                    let buf = '';
+                    return {ok: res.ok, status: res.status, body: {getReader: () => ({read: async () => {
+                      const chunk = await reader.read();
+                      if (chunk.done) return chunk;
+                      buf += decoder.decode(chunk.value, {stream: true});
+                      let at;
+                      while ((at = buf.indexOf('\n\n')) !== -1) {
+                        const frame = buf.slice(0, at).trim(); buf = buf.slice(at + 2);
+                        if (!frame.startsWith('data:')) continue;
+                        const raw = frame.slice(5).trim();
+                        if (!raw || raw === '[DONE]') continue;
+                        const event = JSON.parse(raw);
+                        if (event.type !== 'done' || !event.turn) continue;
+                        await new Promise(resolve => window.releaseDone = resolve);
+                        window.doneReleased = true;
+                        break;
+                      }
+                      return chunk;
+                    }})}};
+                  };
+                })()""")
                 Upstream.response = 'OLD_SESSION_RACE_MARKER'
                 browser.js("document.querySelector('#composerInput').value='Race message';document.querySelector('#btnSend').click()")
-                browser.until('window.refreshHeld === true', 'completion refresh delayed')
+                browser.until("typeof window.releaseDone === 'function'", 'persisted done frame held')
+                assert api(f'sessions/detail?id={a}')['turns'][-1]['content'] == Upstream.response
                 browser.js("[...document.querySelectorAll('.thread-title')].find(b=>b.textContent==='Regression B').click()")
-                browser.until("document.querySelector('#messageList').textContent.includes('SESSION_B_ONLY')", 'select B during A refresh')
-                browser.js('window.releaseRefresh()')
-                time.sleep(.4)
+                browser.until("document.querySelector('#messageList').textContent.includes('SESSION_B_ONLY')", 'select B before A done')
+                browser.js('window.releaseDone()')
+                browser.until('window.doneReleased === true', 'A done frame released')
+                browser.js('new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))')
                 assert browser.js("document.querySelector('#messageList').textContent.includes('SESSION_B_ONLY') && !document.querySelector('#messageList').textContent.includes('OLD_SESSION_RACE_MARKER')")
                 print('PASS completion cannot overwrite another session')
                 three_srcdoc = browser.until("(()=>{const f=document.querySelector('iframe.inline-iframe-embed[title=\"Three 探针\"]');return f?f.srcdoc:null})()", 'three probe frame mounted')
