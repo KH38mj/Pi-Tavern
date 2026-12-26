@@ -139,21 +139,15 @@ func CardWorkspaceRoot(dataDir, cardID string) (string, bool, error) {
 		return "", false, errors.New("card workspace path invalid")
 	}
 	wsRoot := filepath.Join(absCard, "workspace")
-	info, err := os.Stat(wsRoot)
-	if errors.Is(err, os.ErrNotExist) {
-		return wsRoot, false, nil
-	}
-	if err != nil {
-		return "", false, errors.New("workspace directory unreadable")
-	}
-	if !info.IsDir() {
-		return "", false, errors.New("workspace path is not a directory")
-	}
-	realCards, err := filepath.EvalSymlinks(absCards)
-	if err == nil {
-		realWS, wErr := filepath.EvalSymlinks(wsRoot)
-		if wErr != nil || !isWithinRoot(realCards, realWS) {
-			return "", false, errors.New("workspace resolves outside cards directory")
+	// Being below cards/ is not sufficient: either component may redirect
+	// to a sibling. Only the configured cards root itself may be an alias.
+	for _, dir := range []string{absCard, wsRoot} {
+		info, err := os.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			return wsRoot, false, nil
+		}
+		if err != nil || !info.IsDir() || redirectedEntry(info) {
+			return "", false, errors.New("workspace directory invalid or redirected")
 		}
 	}
 	return wsRoot, true, nil
@@ -312,11 +306,12 @@ func walkConfinedDir(confinedRoot, walkRoot, logicalPrefix string, pol Policy, m
 			return nil
 		}
 
-		// Verify symlink confinement for every entry.
-		if d.Type()&os.ModeSymlink != 0 {
-			if _, cErr := ResolveConfinedPath(confinedRoot, relSlash, d.IsDir()); cErr != nil {
-				return nil
+		info, err := d.Info()
+		if err != nil || redirectedEntry(info) {
+			if d.IsDir() {
+				return filepath.SkipDir
 			}
+			return nil
 		}
 
 		displayPath := relSlash
@@ -327,14 +322,10 @@ func walkConfinedDir(confinedRoot, walkRoot, logicalPrefix string, pol Policy, m
 			entries = append(entries, ListEntry{Path: displayPath, Type: "dir"})
 			return nil
 		}
-		if !d.Type().IsRegular() && d.Type()&os.ModeSymlink == 0 {
+		if !info.Mode().IsRegular() {
 			return nil
 		}
 		if !pol.IsExtensionAllowed(relSlash) {
-			return nil
-		}
-		info, err := d.Info()
-		if err != nil {
 			return nil
 		}
 		entries = append(entries, ListEntry{Path: displayPath, Type: "file", Size: info.Size()})

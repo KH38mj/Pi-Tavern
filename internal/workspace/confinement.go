@@ -48,6 +48,19 @@ func ResolveConfinedPath(root, rel string, allowDir bool) (string, error) {
 		return "", errors.New("path escapes the approved root")
 	}
 
+	// A link into a denied subtree can bypass policy even when its target
+	// remains inside the approved root. Check each lexical component.
+	current := absRoot
+	for _, name := range strings.Split(cleanRel, string(filepath.Separator)) {
+		current = filepath.Join(current, name)
+		entry, err := os.Lstat(current)
+		if errors.Is(err, os.ErrNotExist) {
+			return "", os.ErrNotExist
+		}
+		if err != nil || redirectedEntry(entry) {
+			return "", errors.New("path component is inaccessible or redirected")
+		}
+	}
 	info, err := os.Stat(absTarget)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
