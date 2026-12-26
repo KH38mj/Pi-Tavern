@@ -499,3 +499,32 @@ func TestNativePickDirectoryStillMountsArbitraryFolder(t *testing.T) {
 		t.Fatal("expected opaque id for picked folder")
 	}
 }
+
+func TestManagedScanExcludesWorkspaceDocuments(t *testing.T) {
+	data := t.TempDir()
+	root := filepath.Join(data, "cards")
+	for _, path := range []string{"normal.json", "a/workspace/nested/private.json"} {
+		name := filepath.Join(root, path)
+		if err := os.MkdirAll(filepath.Dir(name), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(name, []byte(`{"name":"Fixture","first_mes":"Hello"}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, err := store.Open(filepath.Join(data, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	h := NewHandlerWithOptions(st, Options{DataDir: data})
+	body, _ := json.Marshal(map[string]string{"dir": root})
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/cards/scan", bytes.NewReader(body)))
+	var result struct {
+		Indexed int `json:"indexed"`
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Indexed != 1 {
+		t.Fatalf("expected only normal.json, status=%d indexed=%d", w.Code, result.Indexed)
+	}
+}

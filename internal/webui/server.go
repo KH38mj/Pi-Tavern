@@ -356,17 +356,24 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		}
 	}
 
+	managedCardsCanonical := ""
+	if managedCardsDir != "" {
+		if resolved, err := canonicalDirPath(managedCardsDir); err == nil {
+			managedCardsCanonical = resolved
+		}
+	}
+
 	// Auto-sync managed cards dir + previously added watched_dirs in background on boot
 	go func() {
 		ctx := context.Background()
 		if managedCardsDir != "" {
-			if summaries, _, err := card.ScanDirectory(ctx, managedCardsDir, 0); err == nil && len(summaries) > 0 {
+			if summaries, _, err := card.ScanCardLibrary(ctx, managedCardsDir, 0, managedCardsCanonical); err == nil && len(summaries) > 0 {
 				_ = st.UpsertCardSummaries(ctx, summaries)
 			}
 		}
 		if dirs, err := st.ListWatchedDirs(ctx); err == nil {
 			for _, d := range dirs {
-				if summaries, _, err := card.ScanDirectory(ctx, d.DirPath, 0); err == nil {
+				if summaries, _, err := card.ScanCardLibrary(ctx, d.DirPath, 0, managedCardsCanonical); err == nil {
 					_ = st.UpsertCardSummaries(ctx, summaries)
 					_ = st.UpsertWatchedDir(ctx, d.DirPath, len(summaries))
 				}
@@ -375,13 +382,6 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 	}()
 
 	nativeDesktop := opts.PickDirectory != nil
-	managedCardsCanonical := ""
-	if managedCardsDir != "" {
-		if resolved, err := canonicalDirPath(managedCardsDir); err == nil {
-			managedCardsCanonical = resolved
-		}
-	}
-
 	resolveApprovedScanDir := func(ctx context.Context, rawDir, rawID string) (string, bool) {
 		id := strings.TrimSpace(rawID)
 		dir := strings.TrimSpace(rawDir)
@@ -453,7 +453,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 
 	scanAndRemember := func(ctx context.Context, dir string) (*card.ScanStats, int, error) {
 		clean := filepath.Clean(strings.TrimSpace(dir))
-		summaries, stats, err := card.ScanDirectory(ctx, clean, 0)
+		summaries, stats, err := card.ScanCardLibrary(ctx, clean, 0, managedCardsCanonical)
 		if err != nil {
 			return nil, 0, err
 		}

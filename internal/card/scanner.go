@@ -43,6 +43,27 @@ type ScanStats struct {
 
 // ScanDirectory walks dir concurrently using worker goroutines and returns all discovered summaries.
 func ScanDirectory(ctx context.Context, dir string, workers int) ([]CardSummary, ScanStats, error) {
+	return ScanCardLibrary(ctx, dir, workers, "")
+}
+
+// ScanCardLibrary keeps <managed>/<cardID>/workspace out of the global card
+// index, even when a watched directory is an ancestor of the managed root.
+func ScanCardLibrary(ctx context.Context, dir string, workers int, managed string) ([]CardSummary, ScanStats, error) {
+	inWorkspace := func(path string) bool {
+		if managed == "" {
+			return false
+		}
+		rel, err := filepath.Rel(managed, path)
+		if err != nil {
+			return false
+		}
+		first, rest, ok := strings.Cut(rel, string(filepath.Separator))
+		if !ok || first == ".." {
+			return false
+		}
+		second, _, _ := strings.Cut(rest, string(filepath.Separator))
+		return strings.EqualFold(second, "workspace")
+	}
 	start := time.Now()
 	if workers <= 0 {
 		workers = runtime.NumCPU() * 2
@@ -85,7 +106,7 @@ func ScanDirectory(ctx context.Context, dir string, workers int) ([]CardSummary,
 			depth = strings.Count(rel, string(filepath.Separator)) + 1
 		}
 		if d.IsDir() {
-			if depth > maxScanDepth {
+			if depth > maxScanDepth || inWorkspace(path) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -99,7 +120,7 @@ func ScanDirectory(ctx context.Context, dir string, workers int) ([]CardSummary,
 				return nil
 			}
 			resolved = filepath.Clean(resolved)
-			if !isWithinRoot(resolved, rootReal) {
+			if !isWithinRoot(resolved, rootReal) || inWorkspace(resolved) {
 				return nil
 			}
 			info, statErr := os.Stat(resolved)
