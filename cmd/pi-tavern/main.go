@@ -38,9 +38,10 @@ func resolveDefaultDataDir() string {
 
 func main() {
 	var (
-		dataDir   = flag.String("data-dir", resolveDefaultDataDir(), "Isolated directory for SQLite DB, cards, sessions, and memories")
-		webAddr   = flag.String("web", "", "Run in headless HTTP/LAN server mode (e.g. 127.0.0.1:4329 or 0.0.0.0:4329) instead of opening desktop window")
-		benchScan = flag.String("bench-scan", "", "Benchmark concurrent card scan + SQLite index on a directory and exit")
+		dataDir      = flag.String("data-dir", resolveDefaultDataDir(), "Isolated directory for SQLite DB, cards, sessions, and memories")
+		webAddr      = flag.String("web", "", "Run in headless HTTP/LAN server mode (e.g. 127.0.0.1:4329 or 0.0.0.0:4329) instead of opening desktop window")
+		webTokenFile = flag.String("web-token-file", "", "Path to a file containing the operator auth token for --web mode (alternative to PI_TAVERN_WEB_TOKEN)")
+		benchScan    = flag.String("bench-scan", "", "Benchmark concurrent card scan + SQLite index on a directory and exit")
 	)
 	flag.Parse()
 
@@ -82,8 +83,16 @@ func main() {
 
 	// Headless / LAN Web Server Mode (automatically falls back to browser file/folder picker & drag-drop)
 	if *webAddr != "" {
+		webToken, err := resolveWebAuthToken(*webAddr, *webTokenFile, os.LookupEnv, os.Stderr)
+		if err != nil {
+			log.Fatalf("web auth configuration: %v", err)
+		}
+		// Never leave the operator token in the process environment where child processes could inherit it.
+		_ = os.Unsetenv(envWebAuthToken)
+
 		handler := webui.NewHandlerWithOptions(st, webui.Options{
-			DataDir: *dataDir,
+			DataDir:      *dataDir,
+			WebAuthToken: webToken,
 		})
 		log.Printf("Pi-Tavern listening on http://%s (isolated data: %s)", *webAddr, *dataDir)
 		if err := http.ListenAndServe(*webAddr, handler); err != nil {

@@ -5,7 +5,7 @@
   "global": {
     "entrypoint": "cmd/pi-tavern --web 127.0.0.1:4329 --data-dir <隔离目录>",
     "defaultBaseUrl": "http://127.0.0.1:4329",
-    "auth": "本地/局域网信任模型，无鉴权；不要暴露到不可信网络",
+    "auth": "回环地址（127.0.0.1 / ::1 / localhost）默认免登录；非回环 --web 绑定或显式配置令牌时，除 GET /api/health 与 POST /api/auth/login 外所有 /api/* 路由要求 Authorization: Bearer <token> 或已签名 HttpOnly/SameSite=Strict 会话 Cookie",
     "isolation": "全部持久化数据写入 --data-dir；角色卡源目录按只读处理",
     "errorShape": "除阅读偏好接口使用 text/plain、头像/NotFound 使用 text/plain 外，错误体为 {\"error\":\"...\"}",
     "crossOriginProtection": {
@@ -20,6 +20,74 @@
     "mutatingSemantics": "mutating=true 表示调用会修改服务端持久化或会话状态（包括 GET /api/sessions/detail 的变量自动回填）；false 表示只读查询、探测或纯外部生成调用"
   },
   "routes": [
+    {
+      "method": "POST",
+      "path": "/api/auth/login",
+      "group": "健康与卡片",
+      "summary": "使用操作者令牌交换已签名的 HttpOnly 会话 Cookie（带按 IP 失败限流）",
+      "mutating": true,
+      "params": [
+        {
+          "name": "token",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "操作者访问令牌（来自 PI_TAVERN_WEB_TOKEN、--web-token-file 或非回环启动时 stderr 打印的一次性令牌）"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "ok"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "missing token",
+          "when": "请求 JSON 非法或缺少 token"
+        },
+        {
+          "status": 401,
+          "error": "invalid token",
+          "when": "令牌校验失败"
+        },
+        {
+          "status": 429,
+          "error": "too many login attempts, please try again later",
+          "when": "同一客户端 IP 连续失败触发登录限流"
+        }
+      ],
+      "sideEffects": [
+        "校验通过后下发 Path=/api、HttpOnly、SameSite=Strict 的签名会话 Cookie（HTTPS 下附带 Secure）"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/auth/logout",
+      "group": "健康与卡片",
+      "summary": "注销当前 Web 会话并撤销签名 Cookie",
+      "mutating": true,
+      "params": [],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "ok"
+        ]
+      },
+      "errors": [
+        {
+          "status": 401,
+          "error": "authentication required",
+          "when": "开启 Web 鉴权且未携带有效 Bearer 令牌或会话 Cookie"
+        }
+      ],
+      "sideEffects": [
+        "在服务端撤销当前会话 ID 并清除 pi_tavern_session Cookie"
+      ]
+    },
     {
       "method": "GET",
       "path": "/api/health",

@@ -7,7 +7,7 @@
 - `tool_trace` 与楼层历史里的工具追踪仅显示分类和安全提示；不透传原始参数、结果或扩展工具自定义名称。正常剧情、变量和玩家存档不是诊断数据，分享前仍应自行检查。
 
 - 启动入口：`cmd/pi-tavern --web 127.0.0.1:4329 --data-dir <隔离目录>`，示例地址 `http://127.0.0.1:4329`（不传 --web 则为桌面模式）。
-- 隔离与鉴权：全部持久化数据写入 --data-dir；角色卡源目录按只读处理；本地/局域网信任模型，无鉴权；不要暴露到不可信网络。
+- 隔离与鉴权：全部持久化数据写入 --data-dir；角色卡源目录按只读处理；回环地址（127.0.0.1 / ::1 / localhost）默认免登录，非回环 `--web` 绑定自动或显式启用令牌鉴权（`PI_TAVERN_WEB_TOKEN` / `--web-token-file` / 启动时 stderr 一次性随机令牌），除 `GET /api/health` 与 `POST /api/auth/login` 外所有 `/api/*` 路由均要求 `Authorization: Bearer <token>` 或已签名的 `HttpOnly; SameSite=Strict` 会话 Cookie。
 - 错误形状：除阅读偏好接口使用 text/plain、头像/NotFound 使用 text/plain 外，错误体为 {"error":"..."}。
 - 跨源保护：所有 /api/* 请求 中，浏览器 Origin 非空且不等于当前 scheme://Host，或 Sec-Fetch-Site 为 cross-site/same-site 时拒绝，返回 HTTP 403 `{"error":"cross-origin browser API access denied"}`。
 - 静态路由：GET /（含 /vendor/* 静态资源）由嵌入前端提供，不属于业务 API；/vendor/* 响应带 Access-Control-Allow-Origin: *。
@@ -21,6 +21,8 @@
 
 | 接口 | 读写 | 参数 | 成功响应 | 错误 | 副作用与说明 |
 |---|---|---|---|---|---|
+| `POST /api/auth/login` | 写 | `token`（body, string, 必填）：操作者访问令牌 | 200 `application/json; charset=utf-8`；字段：`ok` | 400 `missing token`：JSON 非法或缺少 token<br>401 `invalid token`：令牌校验失败<br>429 `too many login attempts, please try again later`：同 IP 失败次数触发限流 | 校验通过后下发 `Path=/api; HttpOnly; SameSite=Strict` 的签名会话 Cookie（HTTPS 下带 `Secure`）；不接受 URL 查询参数令牌 |
+| `POST /api/auth/logout` | 写 | 无 | 200 `application/json; charset=utf-8`；字段：`ok` | 401 `authentication required`：开启 Web 鉴权且未携带有效 Bearer 令牌或会话 Cookie | 在服务端撤销当前会话 ID 并清除 `pi_tavern_session` Cookie |
 | `GET /api/health` | 读/探针 | 无 | 200 `application/json; charset=utf-8`；字段：`ok`, `engine`, `nativeDialog` | 无显式业务错误 | 无持久化副作用 |
 | `GET /api/cards` | 读/探针 | 无 | 200 `application/json; charset=utf-8`；字段：`cards` | 500 `<err.Error()>`：读取 SQLite 卡片索引失败 | 无持久化副作用 |
 | `GET /api/cards/dirs` | 读/探针 | 无 | 200 `application/json; charset=utf-8`；字段：`dirs`, `detected`, `managedDir`, `nativeDialog` | 500 `<err.Error()>`：读取 watched_dirs 失败 | 只读探测本机常见 SillyTavern 目录是否存在（不写入数据库） |

@@ -4047,3 +4047,73 @@ body {
 .mem-longterm-item, .mem-usage-group { flex-shrink: 0; }
 .mem-longterm-list { max-height: min(48vh, 470px); }
 .mem-usage-metric { white-space: normal; }
+
+.auth-login-dialog {
+  width: min(420px, calc(100vw - 32px));
+  padding: 0;
+  border: 1px solid var(--hairline);
+  border-radius: 14px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow);
+}
+.auth-login-dialog::backdrop {
+  background: var(--scrim);
+  backdrop-filter: blur(4px);
+}
+.auth-login-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 22px 24px;
+}
+.auth-login-head h2 {
+  margin: 0;
+  font-size: 1.0625rem;
+  font-weight: 600;
+}
+.auth-login-note {
+  margin: 0;
+  font-size: 0.875rem;
+  line-height: 1.55;
+  color: var(--secondary);
+}
+.auth-login-note code {
+  font-family: var(--mono);
+  font-size: 0.8125rem;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--sheet-elevated);
+  color: var(--text);
+}
+.auth-login-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 0.875rem;
+  color: var(--secondary);
+}
+.auth-login-field input {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  background: var(--sheet-elevated);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 0.875rem;
+}
+.auth-login-field input:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.auth-login-error {
+  margin: 0;
+  font-size: 0.8125rem;
+  color: var(--del-text);
+}
+.auth-login-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 2px;
+}
