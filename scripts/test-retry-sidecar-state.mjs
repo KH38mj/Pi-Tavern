@@ -385,4 +385,127 @@ const {
   assert.equal(recDiverged.reason, 'history_changed');
 }
 
+// 9. Live strictView.resolveTurnView() + operatorAvailable integration on pre-delta retry
+{
+  const { createStrictViewController } = await import(pathToFileURL(path.join(root, 'strict-view.js')).href);
+  let canOperate = true;
+  const strict = createStrictViewController({ operatorAvailable: () => canOperate });
+  strict.bindSession('sess-1');
+  strict.setEnabled(true, 'sess-1');
+  strict.setPublicParticipants('sess-1', ['alice', 'bob']);
+  strict.togglePublicParticipant('alice', true, 'sess-1');
+  strict.togglePublicParticipant('bob', true, 'sess-1');
+
+  const greeting = { id: 1, role: 'assistant', content: 'Welcome', stateJson: '', createdAt: 100 };
+  const landed = { id: 2, role: 'user', content: 'hi', stateJson: '', createdAt: 200 };
+  const landedVer = computeTurnVersion(landed);
+
+  const strictSnap = buildRetrySnapshot({
+    sessionId: 'sess-1',
+    content: 'hi',
+    images: [],
+    model: 'model-a',
+    fromComposer: true,
+    strictView: true,
+    present: ['alice', 'bob'],
+    persistence: 'persisted',
+    persistedTurn: { id: 2, version: landedVer },
+    preSendTail: captureTailState([greeting])
+  });
+
+  // 9a. User narrows live present (removes 'bob') before retry -> uses live ['alice'], never stale ['alice', 'bob']
+  strict.togglePublicParticipant('bob', false, 'sess-1');
+  const resNarrowed = resolveRetryExecution(strictSnap, {
+    activeSessionId: 'sess-1',
+    turns: [greeting, landed],
+    settings: { defaultModel: 'model-a' },
+    eventTrusted: true,
+    turnView: strict.resolveTurnView('sess-1'),
+    operatorAvailable: canOperate
+  });
+  assert.equal(resNarrowed.ok, true);
+  assert.equal(resNarrowed.strictView, true);
+  assert.deepEqual(resNarrowed.present, ['alice']);
+
+  // 9b. resetSession('sess-1') keeps strictLatch enabled with unconfirmed public-only [] -> never sends stale ['alice', 'bob']
+  strict.resetSession('sess-1');
+  const resReset = resolveRetryExecution(strictSnap, {
+    activeSessionId: 'sess-1',
+    turns: [greeting, landed],
+    settings: { defaultModel: 'model-a' },
+    eventTrusted: true,
+    turnView: strict.resolveTurnView('sess-1'),
+    operatorAvailable: canOperate
+  });
+  assert.equal(resReset.ok, true);
+  assert.equal(resReset.strictView, true);
+  assert.deepEqual(resReset.present, []);
+
+  // 9c. Non-strict failed snapshot, then user enables strictView with ['alice'] before retry -> never bypasses strict-view
+  strict.setPublicParticipants('sess-1', ['alice', 'bob']);
+  strict.togglePublicParticipant('alice', true, 'sess-1');
+  const nonStrictSnap = buildRetrySnapshot({
+    sessionId: 'sess-1',
+    content: 'hi',
+    images: [],
+    model: 'model-a',
+    fromComposer: true,
+    strictView: false,
+    persistence: 'not_persisted',
+    preSendTail: captureTailState([greeting])
+  });
+  const resUpgraded = resolveRetryExecution(nonStrictSnap, {
+    activeSessionId: 'sess-1',
+    turns: [greeting],
+    settings: { defaultModel: 'model-a' },
+    eventTrusted: true,
+    turnView: strict.resolveTurnView('sess-1'),
+    operatorAvailable: canOperate
+  });
+  assert.equal(resUpgraded.ok, true);
+  assert.equal(resUpgraded.strictView, true);
+  assert.deepEqual(resUpgraded.present, ['alice']);
+
+  // 9d. Strict failed snapshot, then user disables strictView -> fails closed (never silently downgrades out of strict mode)
+  strict.setEnabled(false, 'sess-1');
+  const resDowngradeBlocked = resolveRetryExecution(strictSnap, {
+    activeSessionId: 'sess-1',
+    turns: [greeting, landed],
+    settings: { defaultModel: 'model-a' },
+    eventTrusted: true,
+    turnView: strict.resolveTurnView('sess-1'),
+    operatorAvailable: canOperate
+  });
+  assert.equal(resDowngradeBlocked.ok, false);
+  assert.equal(resDowngradeBlocked.reason, 'strict_view_changed');
+
+  // 9e. Strict failed snapshot, operator privilege revoked -> fails closed with operator_unavailable
+  strict.setEnabled(true, 'sess-1');
+  canOperate = false;
+  const resRevoked = resolveRetryExecution(strictSnap, {
+    activeSessionId: 'sess-1',
+    turns: [greeting, landed],
+    settings: { defaultModel: 'model-a' },
+    eventTrusted: true,
+    turnView: strict.resolveTurnView('sess-1'),
+    operatorAvailable: canOperate
+  });
+  assert.equal(resRevoked.ok, false);
+  assert.equal(resRevoked.reason, 'operator_unavailable');
+
+  // 9f. Session switch causes strict.resolveTurnView('sess-1') to return session_mismatch -> fails closed
+  canOperate = true;
+  strict.bindSession('sess-2');
+  const resSwitched = resolveRetryExecution(strictSnap, {
+    activeSessionId: 'sess-1',
+    turns: [greeting, landed],
+    settings: { defaultModel: 'model-a' },
+    eventTrusted: true,
+    turnView: strict.resolveTurnView('sess-1'),
+    operatorAvailable: canOperate
+  });
+  assert.equal(resSwitched.ok, false);
+  assert.equal(resSwitched.reason, 'strict_view_changed');
+}
+
 console.log('test-retry-sidecar-state.mjs: all assertions passed');

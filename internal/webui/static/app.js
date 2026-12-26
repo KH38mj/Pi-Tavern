@@ -4908,7 +4908,9 @@ import {
           policyRevision,
           settings,
           eventTrusted: Boolean(trustedSubmit),
-          liveCatchupScope: catchup.scope()
+          liveCatchupScope: catchup.scope(),
+          turnView: strictView.resolveTurnView(active?.id || ''),
+          operatorAvailable: isOperatorAvailable()
         });
         if (!resolved.ok) {
           clearStreamErrorNotice();
@@ -4916,6 +4918,10 @@ import {
             reportError(new Error('卡片脚本发送权限已被撤回，无法重试该请求'));
           } else if (resolved.reason === 'turn_stale') {
             reportError(new Error('待重试的消息已变更、已删除或已有新楼层，无法继续重试'));
+          } else if (resolved.reason === 'operator_unavailable') {
+            reportError(new Error('桌面操作员权限已失效，严格视角本次未发送'));
+          } else if (resolved.reason === 'strict_view_changed') {
+            reportError(new Error('当前会话视角已变更，本次未发送，请核对后再试'));
           }
           return;
         }
@@ -5042,19 +5048,19 @@ import {
         const canOperateNow = isOperatorAvailable();
         const turnView = strictView.resolveTurnView(id);
         const useStrictView = Boolean(effectiveStrictView || turnView.strictView);
-        if (!turnView.ok || !current() || (useStrictView && !canOperateNow)) {
+        if (!turnView.ok || !current() || (useStrictView && !canOperateNow) || (effectiveStrictView && !turnView.strictView)) {
           if (userTurnState === 'unknown') userTurnState = 'not_persisted';
+          effectiveStrictView = Boolean(useStrictView || turnView.reason === 'operator_unavailable');
+          effectivePresent = undefined;
           throw new Error(
             turnView.reason === 'operator_unavailable' || (useStrictView && !canOperateNow)
               ? '桌面操作员权限已失效，严格视角本次未发送'
               : '当前会话视角已变更，本次未发送，请核对后再试'
           );
         }
-        const usePresent = effectiveStrictView && Array.isArray(effectivePresent)
-          ? [...effectivePresent]
-          : [...turnView.present];
+        const usePresent = useStrictView ? [...turnView.present] : undefined;
         effectiveStrictView = useStrictView;
-        effectivePresent = useStrictView ? usePresent : undefined;
+        effectivePresent = usePresent;
         const body = {
             sessionId: id,
             content: (effectiveRegenerate || effectiveTriggerExisting || effectiveReuseTurnId > 0) ? '' : text,

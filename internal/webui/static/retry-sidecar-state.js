@@ -301,7 +301,9 @@ export function resolveRetryExecution(snapshot, {
   policyRevision = 0,
   settings = null,
   eventTrusted = false,
-  liveCatchupScope = ''
+  liveCatchupScope = '',
+  turnView = null,
+  operatorAvailable = undefined
 } = {}) {
   if (!snapshot || typeof snapshot !== 'object') {
     return { ok: false, reason: 'missing_snapshot' };
@@ -315,6 +317,33 @@ export function resolveRetryExecution(snapshot, {
   }
   if (snapshot.persistence === 'unknown') {
     return { ok: false, reason: 'needs_reconcile' };
+  }
+
+  let resolvedStrictView = Boolean(snapshot.strictView);
+  let resolvedPresent = snapshot.present;
+  if (turnView && typeof turnView === 'object') {
+    const canOperate = operatorAvailable === undefined
+      ? turnView.reason !== 'operator_unavailable'
+      : Boolean(operatorAvailable);
+    const wantsStrict = Boolean(snapshot.strictView || turnView.strictView);
+    if (!turnView.ok) {
+      if (turnView.reason === 'operator_unavailable' || (wantsStrict && !canOperate)) {
+        return { ok: false, reason: 'operator_unavailable', detail: turnView.reason || '' };
+      }
+      return { ok: false, reason: 'strict_view_changed', detail: turnView.reason || '' };
+    }
+    if (wantsStrict && !canOperate) {
+      return { ok: false, reason: 'operator_unavailable', detail: 'operator_unavailable' };
+    }
+    if (snapshot.strictView && !turnView.strictView) {
+      return { ok: false, reason: 'strict_view_changed', detail: 'strict_view_disabled' };
+    }
+    resolvedStrictView = Boolean(turnView.strictView);
+    resolvedPresent = resolvedStrictView
+      ? Object.freeze((Array.isArray(turnView.present) ? turnView.present : []).map(x => String(x)))
+      : undefined;
+  } else if (resolvedStrictView && operatorAvailable === false) {
+    return { ok: false, reason: 'operator_unavailable', detail: 'operator_unavailable' };
   }
 
   const persistedTurns = Array.isArray(turns) ? turns.filter(t => t && !t.__pending) : null;
@@ -386,8 +415,8 @@ export function resolveRetryExecution(snapshot, {
     triggerExisting: snapshot.triggerExisting,
     fromComposer: snapshot.fromComposer,
     bridgeAuth: snapshot.bridgeAuth,
-    strictView: snapshot.strictView,
-    present: snapshot.present,
+    strictView: resolvedStrictView,
+    present: resolvedPresent,
     trustedSubmit: retryTrusted,
     catchupScope: scope
   };
