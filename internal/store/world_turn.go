@@ -70,8 +70,8 @@ func commitWorldTx(ctx context.Context, tx *sql.Tx, run string, saved *Turn, com
 	return nil
 }
 
-func (e *ephemeralEntry) commitWorldRAM(ctx context.Context, run string, turnID int64, commands []world.Command) error {
-	l, err := e.worldLedger(0)
+func (e *ephemeralEntry) commitWorldRAM(ctx context.Context, run string, turnID int64, commands []world.Command, profile ...world.RuleProfile) error {
+	l, err := e.worldLedger(0, profile...)
 	if err != nil {
 		return err
 	}

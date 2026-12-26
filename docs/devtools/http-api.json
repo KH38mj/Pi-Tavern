@@ -5,7 +5,7 @@
   "global": {
     "entrypoint": "cmd/pi-tavern --web 127.0.0.1:4329 --data-dir <隔离目录>",
     "defaultBaseUrl": "http://127.0.0.1:4329",
-    "auth": "本地/局域网信任模型，无鉴权；不要暴露到不可信网络",
+    "auth": "回环地址（127.0.0.1 / ::1 / localhost）默认免登录；非回环 --web 绑定或显式配置令牌时，除 GET /api/health 与 POST /api/auth/login 外所有 /api/* 路由要求 Authorization: Bearer <token> 或已签名 HttpOnly/SameSite=Strict 会话 Cookie",
     "isolation": "全部持久化数据写入 --data-dir；角色卡源目录按只读处理",
     "errorShape": "除阅读偏好接口使用 text/plain、头像/NotFound 使用 text/plain 外，错误体为 {\"error\":\"...\"}",
     "crossOriginProtection": {
@@ -20,6 +20,74 @@
     "mutatingSemantics": "mutating=true 表示调用会修改服务端持久化或会话状态（包括 GET /api/sessions/detail 的变量自动回填）；false 表示只读查询、探测或纯外部生成调用"
   },
   "routes": [
+    {
+      "method": "POST",
+      "path": "/api/auth/login",
+      "group": "健康与卡片",
+      "summary": "使用操作者令牌交换已签名的 HttpOnly 会话 Cookie（带按 IP 失败限流）",
+      "mutating": true,
+      "params": [
+        {
+          "name": "token",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "操作者访问令牌（来自 PI_TAVERN_WEB_TOKEN、--web-token-file 或非回环启动时 stderr 打印的一次性令牌）"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "ok"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "missing token",
+          "when": "请求 JSON 非法或缺少 token"
+        },
+        {
+          "status": 401,
+          "error": "invalid token",
+          "when": "令牌校验失败"
+        },
+        {
+          "status": 429,
+          "error": "too many login attempts, please try again later",
+          "when": "同一客户端 IP 连续失败触发登录限流"
+        }
+      ],
+      "sideEffects": [
+        "校验通过后下发 Path=/api、HttpOnly、SameSite=Strict 的签名会话 Cookie（HTTPS 下附带 Secure）"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/auth/logout",
+      "group": "健康与卡片",
+      "summary": "注销当前 Web 会话并撤销签名 Cookie",
+      "mutating": true,
+      "params": [],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "ok"
+        ]
+      },
+      "errors": [
+        {
+          "status": 401,
+          "error": "authentication required",
+          "when": "开启 Web 鉴权且未携带有效 Bearer 令牌或会话 Cookie"
+        }
+      ],
+      "sideEffects": [
+        "在服务端撤销当前会话 ID 并清除 pi_tavern_session Cookie"
+      ]
+    },
     {
       "method": "GET",
       "path": "/api/health",
@@ -60,7 +128,8 @@
           "when": "读取 SQLite 卡片索引失败"
         }
       ],
-      "sideEffects": []
+      "sideEffects": [],
+      "notes": "响应中的 filePath 仅返回文件名（脱敏本机绝对路径）；每张卡摘要附带 parse-time compatibility 报告。"
     },
     {
       "method": "GET",
@@ -88,7 +157,8 @@
       ],
       "sideEffects": [
         "只读探测本机常见 SillyTavern 目录是否存在（不写入数据库）"
-      ]
+      ],
+      "notes": "dirs 每项含 id、dirPath、cardCount、updatedAt；无原生对话框（Web/LAN）时 dirPath 脱敏为目录名，detected 为空、managedDir 为空；桌面模式保留完整目录标签供目录芯片显示。"
     },
     {
       "method": "DELETE",
@@ -98,11 +168,18 @@
       "mutating": true,
       "params": [
         {
+          "name": "id",
+          "in": "query",
+          "type": "string",
+          "required": false,
+          "description": "要取消挂载的 watched_dirs 不透明 ID（与 dir 至少提供一个）"
+        },
+        {
           "name": "dir",
           "in": "query",
           "type": "string",
-          "required": true,
-          "description": "要取消挂载的目录绝对路径"
+          "required": false,
+          "description": "要取消挂载的目录路径或不透明 ID（与 id 至少提供一个）"
         }
       ],
       "success": {
@@ -116,7 +193,12 @@
         {
           "status": 400,
           "error": "missing dir",
-          "when": "缺少或空白 dir 参数"
+          "when": "id 与 dir 均为空"
+        },
+        {
+          "status": 404,
+          "error": "watched directory not found",
+          "when": "未匹配到已挂载目录，且非桌面模式按 dir 直接删除"
         },
         {
           "status": 500,
@@ -126,7 +208,8 @@
       ],
       "sideEffects": [
         "从 SQLite watched_dirs 删除记录；不修改该目录内的卡片文件"
-      ]
+      ],
+      "notes": "按 id 或 dir 匹配 watched_dirs 后删除记录；不修改该目录内的卡片文件。"
     },
     {
       "method": "POST",
@@ -139,21 +222,26 @@
         "status": 200,
         "contentType": "application/json; charset=utf-8",
         "fields": [
-          "fallback | canceled | dir, stats, indexed"
+          "fallback | canceled | dir, stats, indexed, reports"
         ]
       },
       "errors": [
         {
           "status": 500,
           "error": "<err.Error()>",
-          "when": "原生对话框失败或扫描/入库失败"
+          "when": "原生目录对话框失败"
+        },
+        {
+          "status": 500,
+          "error": "card scan failed",
+          "when": "目录扫描或入库失败（不回显原始异常或本机路径）"
         }
       ],
       "sideEffects": [
         "桌面模式弹出系统目录选择器；无原生对话框时返回 fallback，由浏览器 webkitdirectory 接管",
         "选中目录后扫描角色卡、写入卡片索引并记录 watched_dirs"
       ],
-      "notes": "响应三种形态：{\"fallback\":\"webkitdirectory\"}、{\"canceled\":true} 或 {\"dir\":...,\"stats\":...,\"indexed\":...}。"
+      "notes": "响应三种形态：{\"fallback\":\"webkitdirectory\"}、{\"canceled\":true} 或 {\"dir\":...,\"stats\":...,\"indexed\":...,\"reports\":...}（reports 为每张卡的 compatibility 报告）。"
     },
     {
       "method": "POST",
@@ -173,14 +261,19 @@
         {
           "status": 500,
           "error": "<err.Error()>",
-          "when": "原生对话框失败或导入失败"
+          "when": "原生文件对话框失败"
+        },
+        {
+          "status": 500,
+          "error": "card import failed",
+          "when": "导入或入库失败（不回显原始异常或本机路径）"
         }
       ],
       "sideEffects": [
         "桌面模式弹出系统文件选择器；无原生对话框时返回 fallback=files",
         "把选中的 .png/.json/.charx 复制到 <data-dir>/cards/ 并写入卡片索引"
       ],
-      "notes": "无对话框时返回 {\"fallback\":\"files\"}；取消返回 {\"canceled\":true}。"
+      "notes": "无对话框时返回 {\"fallback\":\"files\"}；取消返回 {\"canceled\":true}；响应中 imported[].filePath 仅返回文件名。"
     },
     {
       "method": "POST",
@@ -202,13 +295,14 @@
         "contentType": "application/json; charset=utf-8",
         "fields": [
           "imported",
-          "count"
+          "count",
+          "rejected"
         ]
       },
       "errors": [
         {
           "status": 400,
-          "error": "<multipart 解析错误>",
+          "error": "invalid multipart form data",
           "when": "请求不是合法 multipart/form-data 或超过 64 MiB"
         },
         {
@@ -218,27 +312,35 @@
         },
         {
           "status": 500,
-          "error": "<err.Error()>",
+          "error": "card index write failed",
           "when": "写卡片索引失败"
         }
       ],
       "sideEffects": [
-        "把有效文件写入 <data-dir>/cards/（同名自动加随机后缀），解析成功才入库索引；无效文件从托管目录删除"
-      ]
+        "把有效文件写入 <data-dir>/cards/（同名自动加随机后缀），解析成功才入库索引并返回 compatibility 报告；无效文件从托管目录删除并在 rejected 返回结构化拒绝原因"
+      ],
+      "notes": "仅接收 .png/.json/.charx；imported[].filePath 仅返回文件名，compatibility 为 parse-time 报告；无效文件从托管目录删除并在 rejected 返回 {filename, code, reason}（code 如 unsupported_extension/unreadable/parse_error/not_character_card，reason 为通用文案，不回显原始异常、本机路径或上传路径）。"
     },
     {
       "method": "POST",
       "path": "/api/cards/scan",
       "group": "健康与卡片",
-      "summary": "扫描一个目录并刷新卡片索引",
+      "summary": "扫描一个已批准目录并刷新卡片索引",
       "mutating": true,
       "params": [
         {
           "name": "dir",
           "in": "body",
           "type": "string",
-          "required": true,
-          "description": "要扫描的目录路径"
+          "required": false,
+          "description": "要扫描的已批准目录路径或不透明 ID（与 id 至少提供一个）"
+        },
+        {
+          "name": "id",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "已挂载 watched_dirs 的不透明 ID（与 dir 至少提供一个）"
         }
       ],
       "success": {
@@ -246,30 +348,37 @@
         "contentType": "application/json; charset=utf-8",
         "fields": [
           "stats",
-          "indexed"
+          "indexed",
+          "reports"
         ]
       },
       "errors": [
         {
           "status": 400,
           "error": "missing dir",
-          "when": "请求 JSON 非法或 dir 为空"
+          "when": "请求 JSON 非法或 dir 与 id 均为空"
+        },
+        {
+          "status": 403,
+          "error": "directory is not in approved card directories",
+          "when": "目录未挂载、不是托管卡目录、非桌面自动探测目录，或符号链接逃逸出批准目录"
         },
         {
           "status": 500,
-          "error": "<err.Error()>",
-          "when": "目录扫描或索引写入失败"
+          "error": "card scan failed",
+          "when": "目录扫描或索引写入失败（不回显原始异常或本机路径）"
         }
       ],
       "sideEffects": [
-        "递归扫描目录、Upsert 卡片摘要并把目录记录进 watched_dirs"
+        "仅扫描已批准目录（托管卡目录、已挂载 watched_dirs，桌面模式下本机自动探测目录）；递归有界扫描 .png/.json/.charx",
+        "Upsert 卡片摘要并返回每张卡的 compatibility 报告（reports 只含 id/name/compatibility，不含本机路径）；非托管目录会记录进 watched_dirs"
       ]
     },
     {
       "method": "GET",
       "path": "/api/cards/avatar",
       "group": "健康与卡片",
-      "summary": "读取角色卡 PNG 头像二进制",
+      "summary": "读取角色卡头像二进制（.png 原图或 .charx 内嵌头像）",
       "mutating": false,
       "params": [
         {
@@ -282,17 +391,22 @@
       ],
       "success": {
         "status": 200,
-        "contentType": "image/png"
+        "contentType": "image/png | image/jpeg | image/webp | image/gif"
       },
       "errors": [
         {
+          "status": 403,
+          "error": "card path outside approved directories",
+          "when": "卡片文件不在已批准目录内（text/plain）"
+        },
+        {
           "status": 404,
           "error": "404 page not found",
-          "when": "缺少 id、卡片不存在或文件不是 .png（text/plain）"
+          "when": "缺少 id、卡片不存在，或 .charx 无安全栅格头像（SVG/字节格式不符/超限均拒绝，text/plain）"
         }
       ],
       "sideEffects": [],
-      "notes": "成功响应带 Cache-Control: public, max-age=86400；失败走 http.NotFound，非 JSON。"
+      "notes": "无持久化副作用；读取前校验卡片路径属于批准目录；支持 .png 原图与 .charx 内嵌头像（仅安全栅格格式，按文件内容嗅探校验）；成功响应带 Cache-Control: public, max-age=86400；失败走 http.NotFound，非 JSON。"
     },
     {
       "method": "GET",
@@ -318,7 +432,8 @@
           "worldbookEntries",
           "hasAvatar",
           "scriptSourceVersion",
-          "isScratch"
+          "isScratch",
+          "compatibility"
         ]
       },
       "errors": [
@@ -334,12 +449,12 @@
         },
         {
           "status": 500,
-          "error": "<err.Error()>",
-          "when": "解析卡片文件失败"
+          "error": "card parse failed",
+          "when": "解析卡片文件失败（不回显原始异常或本机路径）"
         }
       ],
       "sideEffects": [],
-      "notes": "响应中 card.loreEntries[].content 被清空，完整词条在 worldbookEntries 中返回。"
+      "notes": "响应中 card.summary.filePath 仅返回文件名；card.loreEntries[].content 被清空，完整词条在 worldbookEntries 中返回；附带 parse-time compatibility 报告与 .charx 嵌入头像判定。"
     },
     {
       "method": "POST",

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
 	"github.com/pi-tavern/pi-tavern/internal/store"
@@ -35,16 +36,17 @@ func TestPresetOutputProcessorStreamingHoldAndConsole(t *testing.T) {
 		out = text.replace(/<[^>]*>/g, "");
 		return { output: out, hold, state };
 	}`
-	p, err := newPresetOutputProcessor(script)
+	ctx := context.Background()
+	p, err := newPresetOutputProcessor(ctx, script)
 	if err != nil {
 		t.Fatalf("newPresetOutputProcessor: %v", err)
 	}
 	var got strings.Builder
 	chunks := []string{"finishReason: STOP\n你", "好<ga", "me>世界"}
 	for _, c := range chunks {
-		got.WriteString(p.Feed(c, false))
+		got.WriteString(p.Feed(ctx, c, false))
 	}
-	got.WriteString(p.Feed("", true))
+	got.WriteString(p.Feed(ctx, "", true))
 	if got.String() != "你好世界" {
 		t.Fatalf("unexpected processed stream: %q", got.String())
 	}
@@ -135,7 +137,7 @@ func TestOutputPreprocessingExecutesInEngineAndPersistsAcrossStore(t *testing.T)
 	_, _ = st.AppendTurn(ctx, sess.ID, "user", "请回应", "")
 
 	var deltaText strings.Builder
-	if err := NewEngine(st).RunTurn(ctx, sess.ID, "", false, func(ev StreamEvent) {
+	if err := newLoopbackTestEngine(st).RunTurn(ctx, sess.ID, "", false, func(ev StreamEvent) {
 		if ev.Type == "delta" {
 			deltaText.WriteString(ev.Delta)
 		}
@@ -162,7 +164,8 @@ func TestPresetRequestProcessorRewritesAndFallsBackOnHostError(t *testing.T) {
 		{Role: "system", Content: "sys"},
 		{Role: "user", Content: "hello"},
 	}
-	proc, err := newPresetRequestProcessor(`({ request }) => {
+	ctx := context.Background()
+	proc, err := newPresetRequestProcessor(ctx, `({ request }) => {
 		const ctx = window.SillyTavern.getContext();
 		request.messages.push({ role: "system", content: "INJECTED:" + ctx.name2 });
 		return request;
@@ -170,7 +173,7 @@ func TestPresetRequestProcessorRewritesAndFallsBackOnHostError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}
-	next, changed, err := proc.Process(msgs, "m", "user", "char", "sess", nil)
+	next, changed, err := proc.Process(ctx, msgs, "m", "user", "char", "sess", nil)
 	if err != nil || !changed || len(next) != 3 {
 		t.Fatalf("request script did not rewrite: err=%v changed=%v next=%+v", err, changed, next)
 	}
@@ -178,16 +181,112 @@ func TestPresetRequestProcessorRewritesAndFallsBackOnHostError(t *testing.T) {
 		t.Fatalf("unexpected rewritten message: %+v", next[2])
 	}
 
-	bad, err := newPresetRequestProcessor(`({ request }) => { return SillyTavern.getContext().missing.deep.value; }`)
+	bad, err := newPresetRequestProcessor(ctx, `({ request }) => { return SillyTavern.getContext().missing.deep.value; }`)
 	if err != nil {
 		t.Fatalf("compile bad: %v", err)
 	}
 	orig := append([]chatMsg(nil), msgs...)
-	unchanged, changed, err := bad.Process(orig, "m", "user", "char", "sess", nil)
+	unchanged, changed, err := bad.Process(ctx, orig, "m", "user", "char", "sess", nil)
 	if err == nil {
 		t.Fatalf("expected host-dependent script to return an error so caller falls back")
 	}
 	if changed || len(unchanged) != len(orig) || unchanged[1].Content != "hello" {
 		t.Fatalf("fallback must keep original request intact: changed=%v msgs=%+v", changed, unchanged)
+	}
+}
+
+func TestPresetOutputProcessorTimeoutCancelAndSizeGuard(t *testing.T) {
+	ctx := context.Background()
+
+	// Oversized script rejected before compile
+	oversized := "({ buffer }) => ({ output: buffer, hold: '' }) // " + strings.Repeat("a", presetScriptMaxBytes)
+	if _, err := newPresetOutputProcessor(ctx, oversized); err == nil {
+		t.Fatalf("expected oversized output script to be rejected")
+	}
+
+	// Infinite loop at compile time terminates promptly
+	start := time.Now()
+	if _, err := newPresetOutputProcessor(ctx, `(() => { while (true) {} })()`); err == nil {
+		t.Fatalf("expected compile-time infinite loop to error")
+	} else if time.Since(start) > 2*time.Second {
+		t.Fatalf("compile-time infinite loop took too long: %v", time.Since(start))
+	}
+
+	// Infinite loop in Feed times out, marks broken=true, and falls back to raw text
+	p, err := newPresetOutputProcessor(ctx, `({ buffer }) => { while (true) {} }`)
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	start = time.Now()
+	out := p.Feed(ctx, "raw-chunk", false)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("Feed infinite loop took too long: %v", elapsed)
+	}
+	if out != "raw-chunk" {
+		t.Fatalf("expected raw fallback on Feed timeout, got %q", out)
+	}
+	if !p.broken {
+		t.Fatalf("expected p.broken=true after Feed timeout")
+	}
+	// Subsequent Feed should immediately bypass broken VM
+	start = time.Now()
+	if out2 := p.Feed(ctx, "next-chunk", true); out2 != "next-chunk" || time.Since(start) > 100*time.Millisecond {
+		t.Fatalf("expected immediate raw fallback when broken, got %q in %v", out2, time.Since(start))
+	}
+
+	// Canceled context terminates Feed promptly
+	p2, err := newPresetOutputProcessor(ctx, `({ buffer }) => { while (true) {} }`)
+	if err != nil {
+		t.Fatalf("compile p2: %v", err)
+	}
+	cctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	start = time.Now()
+	out3 := p2.Feed(cctx, "cancel-chunk", false)
+	if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+		t.Fatalf("canceled Feed took too long: %v", elapsed)
+	}
+	if out3 != "cancel-chunk" || !p2.broken {
+		t.Fatalf("expected raw fallback and broken=true on canceled Feed, got %q broken=%v", out3, p2.broken)
+	}
+}
+
+func TestPresetRequestProcessorTimeoutCancelAndSizeGuard(t *testing.T) {
+	ctx := context.Background()
+	msgs := []chatMsg{{Role: "user", Content: "hi"}}
+
+	// Oversized script rejected
+	oversized := "({ request }) => request // " + strings.Repeat("b", presetScriptMaxBytes)
+	if _, err := newPresetRequestProcessor(ctx, oversized); err == nil {
+		t.Fatalf("expected oversized request script to be rejected")
+	}
+
+	// Infinite loop during Process terminates promptly
+	proc, err := newPresetRequestProcessor(ctx, `({ request }) => { while (true) {} }`)
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	start := time.Now()
+	_, changed, err := proc.Process(ctx, msgs, "m", "u", "c", "s", nil)
+	if err == nil {
+		t.Fatalf("expected timeout error from infinite loop")
+	}
+	if changed {
+		t.Fatalf("expected changed=false on timeout")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("request processor infinite loop took too long: %v", elapsed)
+	}
+
+	// Context cancellation terminates promptly
+	cctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	start = time.Now()
+	_, _, err = proc.Process(cctx, msgs, "m", "u", "c", "s", nil)
+	if err == nil {
+		t.Fatalf("expected cancellation error")
+	}
+	if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+		t.Fatalf("canceled request processor took too long: %v", elapsed)
 	}
 }

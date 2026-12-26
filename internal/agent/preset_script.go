@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
@@ -19,10 +20,13 @@ type presetOutputProcessor struct {
 	broken  bool
 }
 
-func newPresetOutputProcessor(script string) (*presetOutputProcessor, error) {
+func newPresetOutputProcessor(ctx context.Context, script string) (*presetOutputProcessor, error) {
 	script = strings.TrimSpace(script)
 	if script == "" {
 		return nil, nil
+	}
+	if err := validatePresetScriptSize(script); err != nil {
+		return nil, fmt.Errorf("编译预输出脚本失败: %w", err)
 	}
 	rt := goja.New()
 	console := rt.NewObject()
@@ -35,7 +39,9 @@ func newPresetOutputProcessor(script string) (*presetOutputProcessor, error) {
 	_ = rt.Set("console", console)
 	_ = rt.Set("window", rt.NewObject())
 
-	value, err := rt.RunString("(" + script + ")")
+	value, err := runWithGojaTimeout(ctx, rt, presetScriptTimeout, func() (goja.Value, error) {
+		return rt.RunString("(" + script + ")")
+	})
 	if err != nil {
 		return nil, fmt.Errorf("编译预输出脚本失败: %w", err)
 	}
@@ -52,7 +58,7 @@ func newPresetOutputProcessor(script string) (*presetOutputProcessor, error) {
 
 // Feed accepts one raw streaming chunk (or an empty chunk with final=true to
 // flush) and returns the text that should be shown and persisted.
-func (p *presetOutputProcessor) Feed(delta string, final bool) string {
+func (p *presetOutputProcessor) Feed(ctx context.Context, delta string, final bool) string {
 	if p == nil {
 		return delta
 	}
@@ -65,7 +71,9 @@ func (p *presetOutputProcessor) Feed(delta string, final bool) string {
 	_ = arg.Set("buffer", buffer)
 	_ = arg.Set("final", final)
 	_ = arg.Set("state", p.state)
-	res, err := p.fn(goja.Undefined(), arg)
+	res, err := runWithGojaTimeout(ctx, p.rt, presetScriptTimeout, func() (goja.Value, error) {
+		return p.fn(goja.Undefined(), arg)
+	})
 	if err != nil || goja.IsUndefined(res) || goja.IsNull(res) {
 		p.broken = true
 		return buffer

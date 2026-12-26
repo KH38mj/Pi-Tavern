@@ -80,7 +80,7 @@ export function planHistorySync({ prevIndexed, turns, rules = [], markdownRuleAp
   for (let i = 0; i < prevLen; i++) {
     const prev = prevIndexed[i];
     const next = turns[i];
-    if (!next || next.__pending) return { fullReset: true };
+    if (!prev || !next || next.__pending) return { fullReset: true };
     if (prev.id == null || next.id == null || prev.id !== next.id) return { fullReset: true };
     if (prev.role !== next.role) return { fullReset: true };
     if (prev.content !== next.content) {

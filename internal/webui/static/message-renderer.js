@@ -89,6 +89,35 @@ function encodeStyleTags(text) {
   return text.replaceAll(styleRegex, (_whole, body) => `<custom-style>${encodeURIComponent(body)}</custom-style>`);
 }
 
+const SAFE_FRAGMENT_URL_RE = /(?<![a-zA-Z0-9_-])url\(\s*(?:#[a-zA-Z0-9_-]+|"#([a-zA-Z0-9_-]+)"|'#([a-zA-Z0-9_-]+)')\s*\)/gi;
+const BLOCKED_URL_FUNC_RE = /(?:url|image-set|-webkit-image-set|src)\s*\(/i;
+const BLOCKED_AT_RULES = new Set(['import', 'namespace']);
+
+function normalizeCssValue(value) {
+  return value
+    // Strip CSS comments (including unclosed trailing comments).
+    .replace(/\/\*[\s\S]*?(?:\*\/|$)/g, '')
+    // Decode CSS backslash escapes in a single pass per CSS Syntax Level 3:
+    // line continuations, 1-6 digit hex escapes (+ optional whitespace), and single-char escapes.
+    .replace(/\\(?:\r\n|[\r\n\f]|([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?|([\s\S]))/g, (_match, hex, ch) => {
+      if (hex !== undefined) {
+        const codePoint = Number.parseInt(hex, 16);
+        if (codePoint === 0 || codePoint > 0x10ffff || (codePoint >= 0xd800 && codePoint <= 0xdfff)) {
+          return '\uFFFD';
+        }
+        return String.fromCodePoint(codePoint);
+      }
+      return ch ?? '';
+    });
+}
+
+function hasBlockedExternalUrl(value) {
+  const normalized = normalizeCssValue(value);
+  if (normalized.includes('//') || normalized.includes('://')) return true;
+  const withoutSafeFragments = normalized.replace(SAFE_FRAGMENT_URL_RE, '');
+  return BLOCKED_URL_FUNC_RE.test(withoutSafeFragments);
+}
+
 function decodeStyleTags(text, prefix = '.msg-prose ') {
   const styleDecodeRegex = /<custom-style>(.+?)<\/custom-style>/gms;
   const cssTools = globalThis.cssTools?.default || globalThis.cssTools;
@@ -116,15 +145,26 @@ function decodeStyleTags(text, prefix = '.msg-prose ') {
       // no `value`) and some at-rule entries omit it; only inspect string values.
       rule.declarations = rule.declarations.filter(declaration => {
         if (typeof declaration?.value !== 'string') return true;
-        return !declaration.value.includes('://');
+        return !hasBlockedExternalUrl(declaration.value);
       });
     }
   }
+  function isMisparsedAtRule(rule) {
+    // css-tools only recognizes lowercase at-rule names; case variants and
+    // escape-obfuscated at-rules (e.g. @IMPORT or backslash-escaped import) fall through as
+    // selector rules. Drop them instead of prefixing an invalid selector.
+    return rule?.type === 'rule' && Array.isArray(rule.selectors) &&
+      rule.selectors.some(selector => typeof selector === 'string' && /^\s*@/.test(selector));
+  }
   function sanitizeRuleSet(ruleSet) {
+    if (!ruleSet || typeof ruleSet !== 'object') return;
     if (Array.isArray(ruleSet.selectors) || Array.isArray(ruleSet.declarations)) sanitizeRule(ruleSet);
     if (Array.isArray(ruleSet.rules)) {
-      ruleSet.rules = ruleSet.rules.filter(rule => rule.type !== 'import');
+      ruleSet.rules = ruleSet.rules.filter(rule => !BLOCKED_AT_RULES.has(rule?.type) && !isMisparsedAtRule(rule));
       for (const rule of ruleSet.rules) sanitizeRuleSet(rule);
+    }
+    if (Array.isArray(ruleSet.keyframes)) {
+      for (const keyframe of ruleSet.keyframes) sanitizeRuleSet(keyframe);
     }
   }
 

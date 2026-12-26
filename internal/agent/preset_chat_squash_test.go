@@ -75,7 +75,7 @@ func TestPresetChatSquashMergesHistoryAndAppliesPostScript(t *testing.T) {
 	_, _ = st.AppendTurn(ctx, sess.ID, "user", "甲", "")
 	_, _ = st.AppendTurn(ctx, sess.ID, "assistant", "乙", "")
 	_, _ = st.AppendTurn(ctx, sess.ID, "user", "丙", "")
-	eng := NewEngine(st)
+	eng := newLoopbackTestEngine(st)
 	if err := eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {}); err != nil {
 		t.Fatalf("RunTurn: %v", err)
 	}

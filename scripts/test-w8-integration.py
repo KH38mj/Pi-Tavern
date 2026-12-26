@@ -267,8 +267,8 @@ def legacy_card():
     }
 
 
-def install_legacy_card(lab, root):
-    folder = root / "cards"
+def install_legacy_card(lab):
+    folder = lab.tmp / "data" / "cards"
     folder.mkdir(parents=True, exist_ok=True)
     (folder / LEGACY_CARD_FILE).write_text(json.dumps(legacy_card(), ensure_ascii=False), encoding="utf-8")
     lab.api("cards/scan", {"dir": str(folder)})
@@ -541,7 +541,7 @@ def run_web_phase(binary, root, shots):
     with Lab(binary, desktop=False) as lab, upstream() as up:
         browser = lab.browser
         network = network_tap(browser)
-        card = install_legacy_card(lab, root)
+        card = install_legacy_card(lab)
         detail = lab.api("cards/detail?id=" + card)
         check("web_legacy_card_greetings", len(detail["greetings"]) == 3)
         entries = detail.get("worldbookEntries") or []
@@ -618,7 +618,7 @@ def run_desktop_phase(binary, root, shots):
     with Lab(binary, desktop=True) as lab, upstream() as up:
         browser = lab.browser
         network = network_tap(browser)
-        card = install_legacy_card(lab, root)
+        card = install_legacy_card(lab)
         sid = lab.api("sessions", {"cardId": card, "title": "旧档合成局", "greetingIndex": 1,
                                    "ephemeral": False})["session"]["id"]
         configure_direct(lab, up.endpoint())
@@ -949,7 +949,7 @@ def promote_and_fault_stage(binary, work, mappings):
     with db_app(binary, work) as lab, upstream() as up:
         configure_direct(lab, up.endpoint())
         # Seed a real indexed synthetic card and create a chat session on it so usage_attempts has a real committed row.
-        card_id = install_legacy_card(lab, work)
+        card_id = install_legacy_card(lab)
         chat_sid = MH["api"](lab, "sessions", {"cardId": card_id, "title": "W8 迁移后续聊对照", "ephemeral": False})["session"]["id"]
         raw = MH["http_raw"](lab, "chat/stream", {"sessionId": chat_sid, "content": "PTW8MIGRATECHAT 迁移后续聊"})
         MH["verify_stream"](raw, "done")

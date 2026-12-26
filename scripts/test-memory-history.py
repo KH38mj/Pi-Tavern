@@ -222,7 +222,7 @@ def configure(lab, mode, endpoint):
 
 
 def make_card(lab):
-    cards_dir = lab.tmp / "cards"
+    cards_dir = lab.tmp / "data" / "cards"
     cards_dir.mkdir(parents=True, exist_ok=True)
     card = {
         "spec": "chara_card_v3",

@@ -149,7 +149,7 @@ export function setupScenes(shell, history) {
   scope.listen(document, 'keydown', e => {
     if (!active() || e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.isComposing ||
         !(e.target === document.body || e.target === viewport || nav.contains(e.target) || e.target.closest('.topbar button')) ||
-        shell.querySelector('dialog[open], :popover-open, .modal-backdrop:not([hidden])')) return;
+        shell.querySelector('dialog[open], :popover-open')) return;
     if (e.key === 'Enter' && e.target === document.body && !reply.hidden && !reply.disabled) {
       e.preventDefault();
       compose(true);

@@ -172,6 +172,13 @@ import { MessageVirtualList, MESSAGE_ROW_ESTIMATE } from '../internal/webui/stat
   assert.equal(regenPlan.fullReset, false);
   assert.deepEqual(regenPlan.extractIndices, [199]);
   assert.deepEqual(regenPlan.dirtyIndices, [199]);
+
+  // A sparse prevIndexed entry (indexHistory skipped a pending turn) must fall
+  // back to a full reset instead of throwing while reading prev.id.
+  const sparsePrev = prevIndexed.slice(0, 199);
+  sparsePrev.length = 200;
+  const afterSparse = [...turns.map(t => ({ ...t })), { id: 201, role: 'assistant', content: 'reply', stateJson: '' }];
+  assert.deepEqual(planHistorySync({ prevIndexed: sparsePrev, turns: afterSparse, rules, markdownRuleApplies }), { fullReset: true });
 }
 
 // 5. MessageVirtualList read-then-write, linear mount, in-place prefix, ResizeObserver, syncTail
