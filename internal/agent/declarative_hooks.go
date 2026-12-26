@@ -343,14 +343,20 @@ func evaluateAfterResponseHooks(in hookEvalInput, wsHooks *card.HooksConfig, pre
 			if !matched {
 				continue
 			}
-			applied = append(applied, ruleID)
-			if rule.AfterResponse != nil && strings.TrimSpace(rule.AfterResponse.TraceNote) != "" {
-				note := renderHookTemplate(rule.AfterResponse.TraceNote, in.MacroEnv)
-				if len(note) > card.HardMaxTraceNoteBytes {
-					note = truncateUTF8(note, card.HardMaxTraceNoteBytes)
-				}
-				notes = append(notes, ruleID+": "+note)
+			// A rule with no rendered action (empty or blank traceNote) is a no-op:
+			// it must not emit a trace, count as fired, or burn once/cooldown history.
+			if rule.AfterResponse == nil || strings.TrimSpace(rule.AfterResponse.TraceNote) == "" {
+				continue
 			}
+			note := strings.TrimSpace(renderHookTemplate(rule.AfterResponse.TraceNote, in.MacroEnv))
+			if note == "" {
+				continue
+			}
+			if len(note) > card.HardMaxTraceNoteBytes {
+				note = truncateUTF8(note, card.HardMaxTraceNoteBytes)
+			}
+			applied = append(applied, ruleID)
+			notes = append(notes, ruleID+": "+note)
 		}
 	}
 	evalSource("workspace", wsHooks)
