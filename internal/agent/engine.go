@@ -46,6 +46,7 @@ type StreamEvent struct {
 	CachedToks  int                       `json:"cachedTokens,omitempty"`
 	CacheRatio  float64                   `json:"cacheRatio,omitempty"`
 	Error       string                    `json:"error,omitempty"`
+	Code        string                    `json:"code,omitempty"`
 	ExtensionUI *pirpc.ExtensionUIRequest `json:"extensionUI,omitempty"`
 }
 
@@ -457,9 +458,15 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		return err
 	}
 
+	reuseTarget, hasReuse := turnReuseFromContext(ctx)
 	turns, err := e.store.ListTurns(ctx, sessionID)
 	if err != nil {
 		return err
+	}
+	if hasReuse {
+		if err := ValidateTurnReuseSnapshot(sessionID, turns, reuseTarget); err != nil {
+			return err
+		}
 	}
 	if recovery != nil {
 		if err := recovery.pin(turns); err != nil {
@@ -483,7 +490,14 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			if rolled, rErr := e.rollupSessionChapterLimited(ctx, sessionID, false, limitTurns, false); rErr == nil && rolled != nil {
 				emit(StreamEvent{Type: "chapter_rollup", Chapter: rolled})
 				if refreshed, lErr := e.store.ListTurns(ctx, sessionID); lErr == nil {
+					if hasReuse {
+						if err := ValidateTurnReuseSnapshot(sessionID, refreshed, reuseTarget); err != nil {
+							return err
+						}
+					}
 					turns = refreshed
+				} else if hasReuse {
+					return lErr
 				}
 			}
 		}
@@ -695,6 +709,15 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			_ = e.store.RevokeTurnTransaction(context.Background(), turnTx.RunID, "turn aborted before commit")
 		}
 	}()
+	if hasReuse {
+		verifyTurns, vErr := e.store.ListTurns(ctx, sessionID)
+		if vErr != nil {
+			return vErr
+		}
+		if err := ValidateTurnReuseSnapshot(sessionID, verifyTurns, reuseTarget); err != nil {
+			return err
+		}
+	}
 	if !isScratch && !store.IsEphemeralSession(sessionID) {
 		emit(StreamEvent{Type: "run_started", RunID: turnTx.RunID})
 	}

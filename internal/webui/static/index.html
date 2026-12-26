@@ -460,6 +460,7 @@
       </section>
       <div id="messageViewport" class="message-viewport">
         <div id="messageList" class="message-list" role="log" aria-label="会话消息"></div>
+        <div id="streamErrorNotice" class="stream-error-notice" role="alert" aria-live="assertive" hidden></div>
         <div id="sceneIntro"><strong>轮到你了</strong><span>写下第一句，故事由你开场。</span></div>
         <div class="tape-only tape-leader">
           <strong>从第一句话开始</strong>
@@ -627,6 +628,8 @@
         <details id="worldPanel" hidden><summary>世界状态</summary></details>
         <details id="worldKnowledgePanel" hidden><summary>世界事实与知情视图</summary></details>
         <div id="worldWebNotice" class="desktop-only-badge" role="note" hidden>桌面端专属 · 世界状态与世界事实面板仅在桌面应用可用</div>
+        <div id="varsOwnedNotice" class="panel-info-banner" hidden></div>
+        <div id="varsErrorBanner" class="inline-alert is-error" role="alert" hidden></div>
         <label for="varsEditor">会话变量</label>
         <textarea id="varsEditor" class="vars-editor" rows="10" spellcheck="false">{}</textarea>
         <button id="btnApplyVars" type="button">应用变量</button>
@@ -673,11 +676,13 @@
 
         <div id="inspSubMeta" class="insp-subpanel" role="tabpanel" aria-labelledby="subtabMeta" hidden>
           <div id="inspectorMeta" class="insp-meta-card"></div>
+          <section id="inspectorCompatWorkspace" class="compat-ws-card" aria-label="兼容与工作区" hidden></section>
           <h3 class="insp-sub-heading">正则脚本 <span id="inspRegexCount" class="subtab-count">0</span></h3>
           <div id="inspectorRegexList" class="insp-card-stack"></div>
         </div>
       </section>
       <section id="panelMemory" class="tab-panel" role="tabpanel" aria-labelledby="tabMemory" hidden>
+        <div id="memoryErrorBanner" class="inline-alert is-error" role="alert" hidden></div>
         <div class="mem-hero-card">
           <div class="mem-hero-top">
             <button type="button" id="btnMagicToggle" class="mem-toggle-pill is-on" aria-pressed="true" title="开启或暂停本应用酒馆版 Magic Context">
@@ -805,6 +810,7 @@
           <span class="drop-hint">也可直接拖拽卡片文件到窗口</span>
           <span id="scanStatusText" role="status"></span>
         </div>
+        <div id="cardImportDiagnostics" class="import-diag-banner" role="region" aria-label="导入诊断" hidden></div>
         <div id="watchedDirsBar" class="watched-dirs-bar" role="region" aria-label="已挂载目录"></div>
         <div class="library-toolbar">
           <input id="libSearchInput" type="search" placeholder="搜索名称、作者或标签" aria-label="搜索卡片" autocomplete="off">
@@ -1040,6 +1046,8 @@
         </footer>
       </form>
     </dialog>
+
+    <dialog id="appPromptDialog" class="modal-dialog prompt-dialog" aria-labelledby="appPromptTitle" hidden></dialog>
 
     <div id="toastBar" class="toast-bar" role="status" aria-live="polite" hidden></div>
     <div id="dropOverlay" class="drop-overlay" hidden>

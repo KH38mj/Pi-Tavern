@@ -230,6 +230,15 @@ func (e *Engine) recoverBatch(ctx context.Context, a CatchupApproval, r *recover
 	if err != nil {
 		return err
 	}
+	if reuseTarget, hasReuse := turnReuseFromContext(ctx); hasReuse {
+		curTurns, lErr := e.store.ListTurns(ctx, g.SessionID)
+		if lErr != nil {
+			return lErr
+		}
+		if err := ValidateTurnReuseSnapshot(g.SessionID, curTurns, reuseTarget); err != nil {
+			return err
+		}
+	}
 	c := store.CatchupCharge{SessionID: g.SessionID, Scope: scope, GrantID: g.ID, Epoch: g.Epoch, OperationID: op, BatchNo: n, Protocol: p, RunID: fmt.Sprintf("cu_%s_%d", op, n), Tier: b.Tier, Input: b.Input, Output: b.MaxOutput}
 	ctx = store.WithCatchupPath(ctx, r.history, r.revision, r.reads)
 	raw, err := e.dispatchArchive(ctx, c, sys, user)
