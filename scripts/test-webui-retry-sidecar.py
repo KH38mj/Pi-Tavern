@@ -251,6 +251,18 @@ def composer_state(page):
     )
 
 
+def count_in_upstream_payload(payload: dict, text_needle: str, img_b64: str = "") -> tuple[int, int]:
+    serialized = json.dumps(payload, ensure_ascii=False)
+    t_cnt = serialized.count(text_needle) if text_needle else 0
+    i_cnt = serialized.count(img_b64) if img_b64 else 0
+    return (t_cnt, i_cnt)
+
+
+def saved_user_turns_matching(base_url: str, session_id: str, text_needle: str) -> list[dict]:
+    detail = api_json(base_url, f"/api/sessions/detail?id={session_id}")
+    return [t for t in detail.get("turns", []) if t.get("role") == "user" and t.get("content") == text_needle]
+
+
 def run_tests(binary: Path, screenshot_dir: Path | None):
     tmp_dir = Path(tempfile.mkdtemp(prefix="pt-retry-sidecar-"))
     upstream = SyntheticUpstream()
@@ -297,9 +309,15 @@ def run_tests(binary: Path, screenshot_dir: Path | None):
         sess_a = api_json(base_url, "/api/sessions", {"cardId": card_a["id"]})["session"]
         sess_b = api_json(base_url, "/api/sessions", {"cardId": card_b["id"]})["session"]
 
-        png_a = make_png(220, 40, 40)   # red
-        png_b = make_png(40, 80, 220)   # blue
+        png_a = make_png(220, 40, 40)    # red (A2)
+        png_a3 = make_png(210, 50, 40)   # red-orange (A3)
+        png_a4 = make_png(230, 30, 50)   # crimson (A4)
+        png_a6 = make_png(200, 35, 45)   # dark red (A6)
+        png_b = make_png(40, 80, 220)    # blue (live draft)
         b64_a = base64.b64encode(png_a).decode("ascii")
+        b64_a3 = base64.b64encode(png_a3).decode("ascii")
+        b64_a4 = base64.b64encode(png_a4).decode("ascii")
+        b64_a6 = base64.b64encode(png_a6).decode("ascii")
         b64_b = base64.b64encode(png_b).decode("ascii")
 
         with sync_playwright() as p:
@@ -349,15 +367,18 @@ def run_tests(binary: Path, screenshot_dir: Path | None):
 
             assert len(stream_reqs) == 2, f"expected 2 stream requests, got {len(stream_reqs)}"
             r1, r2 = stream_reqs[0], stream_reqs[1]
-            # Tuple check: (oldText, newText, hasImage)
-            t1 = (r1.get("content") == "OLD_PLAIN_TEXT", r1.get("content") == "NEW_DRAFT_TEXT", bool(r1.get("images")))
-            t2 = (r2.get("content") == "OLD_PLAIN_TEXT", r2.get("content") == "NEW_DRAFT_TEXT", bool(r2.get("images")))
-            assert t1 == (True, False, False), f"req1 tuple mismatch: {t1}"
-            assert t2 == (True, False, False), f"req2 tuple mismatch (leaked new image!): {t2}"
+            assert r1.get("content") == "OLD_PLAIN_TEXT" and not r1.get("images"), f"A1 req1 mismatch: {r1}"
+            assert r2.get("reuseTurnId", 0) > 0 and r2.get("reuseTurnVersion"), f"A1 req2 must reuse landed turn: {r2}"
+            assert r2.get("content") == "" and not r2.get("images"), f"A1 req2 must not resend content/images: {r2}"
+            assert len(upstream.requests) == 2, f"A1 expected 2 upstream requests, got {len(upstream.requests)}"
+            counts_a1 = [count_in_upstream_payload(req, "OLD_PLAIN_TEXT", b64_b) for req in upstream.requests]
+            assert counts_a1 == [(1, 0), (1, 0)], f"A1 upstream (old_text, leaked_blue_img) counts mismatch: {counts_a1}"
+            saved_a1 = saved_user_turns_matching(base_url, sess_a["id"], "OLD_PLAIN_TEXT")
+            assert len(saved_a1) == 1, f"A1 duplicate saved user turns: {len(saved_a1)}"
             draft = composer_state(page)
             assert draft["text"] == "NEW_DRAFT_TEXT", f"draft text mutated: {draft}"
             assert draft["imageCount"] == 1 and draft["imageAlts"] == ["new_draft.png"], f"draft image consumed: {draft}"
-            print("PASS A1: plain->image retry isolated request and preserved new draft + image")
+            print("PASS A1: plain->image retry reused landed turn (no duplicate), isolated upstream, preserved new draft + image")
 
             # Clear draft for next test
             page.locator("#composerImagesStrip .composer-img-rm").click()
@@ -388,14 +409,17 @@ def run_tests(binary: Path, screenshot_dir: Path | None):
             page.wait_for_function("() => document.body.innerText.includes('RETRY_IMG_A_OK')")
 
             assert len(stream_reqs) == 2
-            assert stream_reqs[1]["content"] == "MSG_WITH_A"
-            assert len(stream_reqs[1]["images"]) == 1
-            assert stream_reqs[1]["images"][0]["name"] == "img_a.png"
-            assert b64_a in stream_reqs[1]["images"][0]["dataUrl"]
+            assert stream_reqs[1].get("reuseTurnId", 0) > 0 and stream_reqs[1].get("content") == "" and not stream_reqs[1].get("images")
+            counts_a2 = [count_in_upstream_payload(req, "MSG_WITH_A", b64_a) for req in upstream.requests]
+            assert counts_a2 == [(1, 1), (1, 1)], f"A2 upstream (text, red_img) counts mismatch: {counts_a2}"
+            leaked_b_a2 = [count_in_upstream_payload(req, "MSG_WITH_B", b64_b) for req in upstream.requests]
+            assert leaked_b_a2 == [(0, 0), (0, 0)], f"A2 leaked draft B into upstream: {leaked_b_a2}"
+            saved_a2 = saved_user_turns_matching(base_url, sess_a["id"], "MSG_WITH_A")
+            assert len(saved_a2) == 1, f"A2 duplicate saved user turns: {len(saved_a2)}"
             draft = composer_state(page)
             assert draft["text"] == "MSG_WITH_B", f"A2 draft text mismatch: {draft}"
             assert draft["imageCount"] == 1 and draft["imageAlts"] == ["img_b.png"], f"A2 draft image mismatch: {draft}"
-            print("PASS A2: image A -> image B retry sent image A and preserved draft B")
+            print("PASS A2: image A -> image B retry reused landed turn with exact (1,1) upstream counts and preserved draft B")
 
             # ================================================================
             # SUITE A3: 同文字不同附件 (Same text, different attachment)
@@ -408,7 +432,7 @@ def run_tests(binary: Path, screenshot_dir: Path | None):
                 {"status": 200, "text": "RETRY_SAME_TEXT_OK"},
             )
             page.fill("#composerInput", "IDENTICAL_TEXT")
-            attach_synthetic_image(page, "img_a.png", png_a)
+            attach_synthetic_image(page, "img_a3.png", png_a3)
             page.wait_for_function("() => document.querySelectorAll('#composerImagesStrip .composer-img-chip').length === 1")
             page.click("#btnSend")
             page.wait_for_selector("#streamErrorNotice .btn-stream-retry", state="visible")
@@ -423,15 +447,18 @@ def run_tests(binary: Path, screenshot_dir: Path | None):
             page.wait_for_function("() => document.body.innerText.includes('RETRY_SAME_TEXT_OK')")
 
             assert len(stream_reqs) == 2
-            assert stream_reqs[1]["content"] == "IDENTICAL_TEXT"
-            assert len(stream_reqs[1]["images"]) == 1 and stream_reqs[1]["images"][0]["name"] == "img_a.png"
+            assert stream_reqs[1].get("reuseTurnId", 0) > 0 and stream_reqs[1].get("content") == "" and not stream_reqs[1].get("images")
+            counts_a3 = [count_in_upstream_payload(req, "IDENTICAL_TEXT", b64_a3) for req in upstream.requests]
+            assert counts_a3 == [(1, 1), (1, 1)], f"A3 upstream counts mismatch: {counts_a3}"
+            assert all(count_in_upstream_payload(req, "", b64_b)[1] == 0 for req in upstream.requests), "A3 leaked img_b"
+            assert len(saved_user_turns_matching(base_url, sess_a["id"], "IDENTICAL_TEXT")) == 1
             draft = composer_state(page)
             assert draft["text"] == "IDENTICAL_TEXT", f"A3 same-text draft was cleared!: {draft}"
             assert draft["imageCount"] == 1 and draft["imageAlts"] == ["img_b.png"], f"A3 draft image mutated: {draft}"
-            print("PASS A3: same text different attachment did not clear composer or consume img_b")
+            print("PASS A3: same text different attachment reused landed turn and did not clear composer or consume img_b")
 
             # ================================================================
-            # SUITE A4: 用户已移除附件 + 连续失败 + 模型/思考参数核对
+            # SUITE A4: Web 连续两次 400 后成功 + 期间修改草稿(新文字+蓝图) + 模型/思考参数核对
             # ================================================================
             page.locator("#composerImagesStrip .composer-img-rm").click()
             stream_reqs.clear()
@@ -443,35 +470,73 @@ def run_tests(binary: Path, screenshot_dir: Path | None):
             )
             page.select_option("#chatThinking", "high")
             page.fill("#composerInput", "CONSEC_MSG")
-            attach_synthetic_image(page, "img_a.png", png_a)
+            attach_synthetic_image(page, "img_a4.png", png_a4)
             page.wait_for_function("() => document.querySelectorAll('#composerImagesStrip .composer-img-chip').length === 1")
             page.click("#btnSend")
             page.wait_for_selector("#streamErrorNotice .btn-stream-retry", state="visible")
 
-            # User removes attachment & clears composer, and changes thinking level to "low"
+            # Modify live draft to different text + blue image AND change thinking level to "low"
             clear_composer_images(page)
-            page.fill("#composerInput", "")
+            page.fill("#composerInput", "LIVE_DRAFT_BLUE")
+            attach_synthetic_image(page, "img_b.png", png_b)
+            page.wait_for_function("() => document.querySelectorAll('#composerImagesStrip .composer-img-chip').length === 1")
             page.select_option("#chatThinking", "low")
 
             # 1st retry -> fails again (consecutive failure)
             page.click("#streamErrorNotice .btn-stream-retry")
             page.wait_for_function("() => document.querySelector('#streamErrorNotice')?.innerText.includes('synthetic-400-consec-2')")
             draft = composer_state(page)
-            assert draft["text"] == "" and draft["imageCount"] == 0, f"A4 retry restored removed draft/image!: {draft}"
+            assert draft["text"] == "LIVE_DRAFT_BLUE" and draft["imageCount"] == 1 and draft["imageAlts"] == ["img_b.png"], f"A4 retry1 mutated live draft: {draft}"
 
             # 2nd retry -> succeeds
             page.click("#streamErrorNotice .btn-stream-retry")
             page.wait_for_function("() => document.body.innerText.includes('RETRY_CONSEC_OK')")
 
             assert len(stream_reqs) == 3
+            assert stream_reqs[0]["content"] == "CONSEC_MSG" and len(stream_reqs[0]["images"]) == 1
+            reuse_id = stream_reqs[1].get("reuseTurnId", 0)
+            reuse_ver = stream_reqs[1].get("reuseTurnVersion", "")
+            assert reuse_id > 0 and reuse_ver, f"A4 retry1 missing reuseTurnId/Version: {stream_reqs[1]}"
+            assert stream_reqs[2].get("reuseTurnId") == reuse_id and stream_reqs[2].get("reuseTurnVersion") == reuse_ver
             for idx, r in enumerate(stream_reqs):
-                assert r["content"] == "CONSEC_MSG", f"req {idx} content mismatch: {r}"
-                assert len(r["images"]) == 1 and r["images"][0]["name"] == "img_a.png", f"req {idx} images mismatch"
                 assert r["model"] == "synth-model-a", f"req {idx} model mismatch: {r.get('model')}"
                 assert r.get("thinkingLevel") == "high", f"req {idx} thinkingLevel mismatch: {r.get('thinkingLevel')}"
+            for idx in (1, 2):
+                assert stream_reqs[idx]["content"] == "" and stream_reqs[idx]["images"] == [], f"A4 retry {idx} must not resend payload"
+
+            # Exact count of original text & red image in EVERY upstream payload must stay (1, 1)!
+            counts_a4 = [count_in_upstream_payload(req, "CONSEC_MSG", b64_a4) for req in upstream.requests]
+            assert counts_a4 == [(1, 1), (1, 1), (1, 1)], f"A4 upstream counts duplicated!: {counts_a4}"
+            leaked_a4 = [count_in_upstream_payload(req, "LIVE_DRAFT_BLUE", b64_b) for req in upstream.requests]
+            assert leaked_a4 == [(0, 0), (0, 0), (0, 0)], f"A4 live draft leaked into upstream!: {leaked_a4}"
+            # Final saved user turn count in session must stay 1!
+            saved_a4 = saved_user_turns_matching(base_url, sess_a["id"], "CONSEC_MSG")
+            assert len(saved_a4) == 1 and saved_a4[0]["id"] == reuse_id, f"A4 saved user turn count != 1: {saved_a4}"
             draft = composer_state(page)
-            assert draft["text"] == "" and draft["imageCount"] == 0, f"A4 final draft mutated: {draft}"
-            print("PASS A4: removed attachment not restored, consecutive failures + model/thinking preserved")
+            assert draft["text"] == "LIVE_DRAFT_BLUE" and draft["imageCount"] == 1 and draft["imageAlts"] == ["img_b.png"], f"A4 final draft mutated: {draft}"
+            print("PASS A4: Web consecutive-failure retry kept upstream counts [(1,1),(1,1),(1,1)], saved user turn count=1, live draft isolated")
+
+            # Clean draft after A4
+            clear_composer_images(page)
+            page.fill("#composerInput", "")
+
+            # ================================================================
+            # SUITE A4b: Turn edited before Retry -> invalidated cleanly (no stale reuse)
+            # ================================================================
+            stream_reqs.clear()
+            upstream.clear()
+            upstream.enqueue({"status": 400, "error": "synthetic-400-before-edit"})
+            page.fill("#composerInput", "EDIT_INVALIDATE_MSG")
+            page.click("#btnSend")
+            page.wait_for_selector("#streamErrorNotice .btn-stream-retry", state="visible")
+            landed_edit_turns = saved_user_turns_matching(base_url, sess_a["id"], "EDIT_INVALIDATE_MSG")
+            assert len(landed_edit_turns) == 1
+            # Mutate the turn on the server (simulating another tab/API edit) so client hits 409 retry_turn_stale
+            api_json(base_url, "/api/turns", {"id": landed_edit_turns[0]["id"], "content": "EDIT_INVALIDATE_MSG_MODIFIED"}, method="PUT")
+            page.click("#streamErrorNotice .btn-stream-retry")
+            page.wait_for_selector("#streamErrorNotice", state="hidden")
+            assert len(upstream.requests) == 1, "A4b stale edited turn must not dispatch to upstream!"
+            print("PASS A4b: server-side edit invalidated retry via atomic 409 retry_turn_stale")
 
             # ================================================================
             # SUITE A5: 切档 (Session switch clears error card & prevents cross-session retry)
@@ -675,8 +740,10 @@ def run_tests(binary: Path, screenshot_dir: Path | None):
                 {"status": 200, "text": "DESKTOP_REVOKED_OK"},
             )
 
-            # 1st send: trusted user click with active catchup -> uses archiveChannel.stream with catchupScope
+            # 1st send: trusted user click with red image + active catchup -> uses archiveChannel.stream with catchupScope
             desktop_page.fill("#composerInput", "DESKTOP_CATCHUP_MSG")
+            attach_synthetic_image(desktop_page, "img_a6.png", png_a6)
+            desktop_page.wait_for_function("() => document.querySelectorAll('#composerImagesStrip .composer-img-chip').length === 1")
             desktop_page.click("#btnSend")
             desktop_page.wait_for_selector("#streamErrorNotice .btn-stream-retry", state="visible")
             calls_after_1 = desktop_page.evaluate("() => window.__ptArchiveStreamCalls.length")
@@ -684,12 +751,19 @@ def run_tests(binary: Path, screenshot_dir: Path | None):
             first_scope = desktop_page.evaluate("() => window.__ptArchiveStreamCalls[0]?.catchupScope || ''")
             assert first_scope == "desktop-scope-v1", f"A6 unexpected first catchupScope: {first_scope}"
 
-            # Synthetic untrusted .click() while catchup is STILL active -> must NOT reuse trustedSubmit!
+            # Modify desktop live draft to different text + blue image between failures
+            clear_composer_images(desktop_page)
+            desktop_page.fill("#composerInput", "DESKTOP_DRAFT_BLUE")
+            attach_synthetic_image(desktop_page, "img_b.png", png_b)
+            desktop_page.wait_for_function("() => document.querySelectorAll('#composerImagesStrip .composer-img-chip').length === 1")
+
+            # Synthetic untrusted .click() while catchup is STILL active -> must NOT reuse trustedSubmit, must reuse landed turn!
             desktop_page.evaluate("() => document.querySelector('#streamErrorNotice .btn-stream-retry').click()")
             desktop_page.wait_for_function("() => document.querySelector('#streamErrorNotice')?.innerText.includes('synthetic-400-catchup-2')")
             calls_after_untrusted = desktop_page.evaluate("() => window.__ptArchiveStreamCalls.length")
             assert calls_after_untrusted == 1, f"A6 untrusted retry reused trustedSubmit/archiveChannel!: {calls_after_untrusted}"
             assert not desktop_stream_reqs[1].get("catchupScope"), "A6 untrusted retry leaked catchupScope"
+            assert desktop_stream_reqs[1].get("reuseTurnId", 0) > 0 and desktop_stream_reqs[1].get("content") == "" and desktop_stream_reqs[1].get("images") == []
 
             # Revoke catchup authorization in desktop panel
             if desktop_page.locator("#tabMemory").is_hidden():
@@ -700,13 +774,24 @@ def run_tests(binary: Path, screenshot_dir: Path | None):
             desktop_page.click("#btnCatchupRevoke")
             desktop_page.wait_for_timeout(300)
 
-            # Trusted real user click on Retry AFTER revocation -> must NOT reuse revoked catchupScope!
+            # Trusted real user click on Retry AFTER revocation -> must NOT reuse revoked catchupScope, must reuse landed turn!
             desktop_page.click("#streamErrorNotice .btn-stream-retry")
             desktop_page.wait_for_function("() => document.body.innerText.includes('DESKTOP_REVOKED_OK')")
             calls_after_revoked = desktop_page.evaluate("() => window.__ptArchiveStreamCalls.length")
             assert calls_after_revoked == 1, f"A6 revoked catchup still used archiveChannel.stream!: {calls_after_revoked}"
             assert not desktop_stream_reqs[2].get("catchupScope"), f"A6 revoked catchup leaked scope: {desktop_stream_reqs[2]}"
-            print("PASS A6: desktop WebView2 catchup revocation and untrusted click did not reuse expired authorization")
+            assert desktop_stream_reqs[2].get("reuseTurnId") == desktop_stream_reqs[1].get("reuseTurnId")
+
+            # Verify desktop upstream counts stayed exact (1, 1) on every attempt, saved user turn count == 1, and live draft untouched!
+            counts_a6 = [count_in_upstream_payload(req, "DESKTOP_CATCHUP_MSG", b64_a6) for req in upstream.requests]
+            assert counts_a6 == [(1, 1), (1, 1), (1, 1)], f"A6 desktop upstream counts duplicated!: {counts_a6}"
+            leaked_a6 = [count_in_upstream_payload(req, "DESKTOP_DRAFT_BLUE", b64_b) for req in upstream.requests]
+            assert leaked_a6 == [(0, 0), (0, 0), (0, 0)], f"A6 desktop live draft leaked into upstream!: {leaked_a6}"
+            saved_a6 = saved_user_turns_matching(base_url, sess_a["id"], "DESKTOP_CATCHUP_MSG")
+            assert len(saved_a6) == 1, f"A6 desktop saved user turn count != 1: {saved_a6}"
+            desktop_draft = composer_state(desktop_page)
+            assert desktop_draft["text"] == "DESKTOP_DRAFT_BLUE" and desktop_draft["imageCount"] == 1 and desktop_draft["imageAlts"] == ["img_b.png"], f"A6 desktop draft mutated: {desktop_draft}"
+            print("PASS A6: desktop WebView2 consecutive-failure retry kept upstream [(1,1),(1,1),(1,1)], saved user turn count=1, draft isolated, revoked catchup blocked")
 
             desktop_ctx.close()
             browser.close()

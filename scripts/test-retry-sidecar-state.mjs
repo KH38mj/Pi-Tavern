@@ -1,14 +1,20 @@
 // Directed unit & negative contract tests for retry-sidecar-state.js
 // Run: node scripts/test-retry-sidecar-state.mjs
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const root = path.resolve(import.meta.dirname, '..', 'internal/webui/static');
 const {
   DEFAULT_SIDECAR_TEMPLATE,
+  sha256Hex,
+  computeTurnVersion,
+  captureTailState,
+  turnImagesMatchSnapshot,
   cloneImmutableImages,
   buildRetrySnapshot,
+  reconcileUnknownRetrySnapshot,
   validateBridgeAuth,
   resolveRetryExecution,
   persistedSidecarText,
@@ -229,6 +235,154 @@ const {
   assert.deepEqual(cloneImmutableImages(null), []);
   assert.deepEqual(cloneImmutableImages(undefined), []);
   assert.deepEqual(cloneImmutableImages([]), []);
+}
+
+// 7. Pure-JS SHA-256 matches Node crypto (ASCII, UTF-8 Chinese, NUL bytes) & computeTurnVersion sensitivity
+{
+  for (const sample of ['', 'hello', '你好世界\0测试\0{"images":[]}', 'a'.repeat(200)]) {
+    const expected = crypto.createHash('sha256').update(sample, 'utf8').digest('hex');
+    assert.equal(sha256Hex(sample), expected, `sha256Hex mismatch for ${sample}`);
+  }
+  const baseTurn = { id: 3, role: 'user', content: 'hello', stateJson: '', createdAt: 1700000000000 };
+  const vBase = computeTurnVersion(baseTurn);
+  assert.notEqual(computeTurnVersion({ ...baseTurn, content: 'hello edited' }), vBase);
+  assert.notEqual(computeTurnVersion({ ...baseTurn, stateJson: '{"images":[]}' }), vBase);
+  assert.notEqual(computeTurnVersion({ ...baseTurn, id: 4 }), vBase);
+}
+
+// 8. Three-case pre-delta persistence state machine + invalidation on edit/delete/swipe/new turn
+{
+  const greeting = { id: 1, role: 'assistant', content: 'Welcome', stateJson: '', createdAt: 100 };
+  const preSendTail = captureTailState([greeting]);
+  const redImg = { dataUrl: 'data:image/png;base64,UkVE', mimeType: 'image/png', name: 'red.png' };
+  const blueImg = { dataUrl: 'data:image/png;base64,QkxVRQ==', mimeType: 'image/png', name: 'blue.png' };
+  const landedUserTurn = {
+    id: 3,
+    role: 'user',
+    content: 'RED_MSG',
+    stateJson: JSON.stringify({ images: [{ mimeType: 'image/png', data: 'UkVE', name: 'red.png' }] }),
+    createdAt: 200
+  };
+  const landedVersion = computeTurnVersion(landedUserTurn);
+
+  // Case 1: not_persisted -> resends original snapshot if tail unchanged; invalidated if new turn arrived
+  const snapCase1 = buildRetrySnapshot({
+    sessionId: 'sess-1',
+    content: 'RED_MSG',
+    images: [redImg],
+    model: 'model-a',
+    fromComposer: true,
+    persistence: 'not_persisted',
+    preSendTail
+  });
+  const resCase1 = resolveRetryExecution(snapCase1, {
+    activeSessionId: 'sess-1',
+    turns: [greeting],
+    settings: { defaultModel: 'model-a' },
+    eventTrusted: true,
+    liveCatchupScope: 'scope-1'
+  });
+  assert.equal(resCase1.ok, true);
+  assert.equal(resCase1.mode, 'resend');
+  assert.equal(resCase1.reuseTurnId, 0);
+  assert.equal(resCase1.content, 'RED_MSG');
+  assert.equal(resCase1.images.length, 1);
+
+  const resCase1Stale = resolveRetryExecution(snapCase1, {
+    activeSessionId: 'sess-1',
+    turns: [greeting, landedUserTurn],
+    settings: { defaultModel: 'model-a' },
+    eventTrusted: true
+  });
+  assert.equal(resCase1Stale.ok, false);
+  assert.equal(resCase1Stale.reason, 'turn_stale');
+
+  // Case 2: persisted -> reuses exact turn ID + version with empty content/images; preserves strictView
+  const snapCase2 = buildRetrySnapshot({
+    sessionId: 'sess-1',
+    content: 'RED_MSG',
+    images: [redImg],
+    model: 'model-a',
+    thinkingLevel: 'high',
+    fromComposer: true,
+    strictView: true,
+    present: ['alice'],
+    persistence: 'persisted',
+    persistedTurn: { id: 3, version: landedVersion },
+    preSendTail
+  });
+  const resCase2 = resolveRetryExecution(snapCase2, {
+    activeSessionId: 'sess-1',
+    turns: [greeting, landedUserTurn],
+    settings: { defaultModel: 'model-a' },
+    eventTrusted: true,
+    liveCatchupScope: 'scope-1'
+  });
+  assert.equal(resCase2.ok, true);
+  assert.equal(resCase2.mode, 'reuse_turn');
+  assert.equal(resCase2.reuseTurnId, 3);
+  assert.equal(resCase2.reuseTurnVersion, landedVersion);
+  assert.equal(resCase2.content, '');
+  assert.deepEqual(resCase2.images, []);
+  assert.equal(resCase2.strictView, true);
+  assert.deepEqual(resCase2.present, ['alice']);
+  assert.equal(resCase2.catchupScope, 'scope-1');
+
+  // Invalidate on edit
+  const editedTurn = { ...landedUserTurn, content: 'RED_MSG_EDITED' };
+  assert.equal(resolveRetryExecution(snapCase2, { activeSessionId: 'sess-1', turns: [greeting, editedTurn], eventTrusted: true }).reason, 'turn_stale');
+  // Invalidate on delete
+  assert.equal(resolveRetryExecution(snapCase2, { activeSessionId: 'sess-1', turns: [greeting], eventTrusted: true }).reason, 'turn_stale');
+  // Invalidate on swipe/stateJson mutation
+  const swipedTurn = { ...landedUserTurn, stateJson: JSON.stringify({ images: [{ mimeType: 'image/png', data: 'UkVE', name: 'red.png' }], swipeIndex: 1 }) };
+  assert.equal(resolveRetryExecution(snapCase2, { activeSessionId: 'sess-1', turns: [greeting, swipedTurn], eventTrusted: true }).reason, 'turn_stale');
+  // Invalidate when another turn arrived after it
+  const newerTurn = { id: 4, role: 'assistant', content: 'Reply', stateJson: '', createdAt: 300 };
+  assert.equal(resolveRetryExecution(snapCase2, { activeSessionId: 'sess-1', turns: [greeting, landedUserTurn, newerTurn], eventTrusted: true }).reason, 'turn_stale');
+
+  // Case 3: unknown -> requires reconcile first
+  const snapCase3 = buildRetrySnapshot({
+    sessionId: 'sess-1',
+    content: 'RED_MSG',
+    images: [redImg],
+    model: 'model-a',
+    fromComposer: true,
+    persistence: 'unknown',
+    preSendTail
+  });
+  assert.equal(resolveRetryExecution(snapCase3, { activeSessionId: 'sess-1', turns: [greeting], eventTrusted: true }).reason, 'needs_reconcile');
+
+  // Case 3a: landed turn matches role + content + exact red image -> transitions to persisted
+  const recLanded = reconcileUnknownRetrySnapshot(snapCase3, [greeting, landedUserTurn]);
+  assert.equal(recLanded.ok, true);
+  assert.equal(recLanded.snapshot.persistence, 'persisted');
+  assert.equal(recLanded.snapshot.persistedTurn.id, 3);
+  assert.equal(recLanded.snapshot.persistedTurn.version, landedVersion);
+
+  // Case 3 negative: same text but BLUE image -> must NOT match by text alone!
+  const blueUserTurn = {
+    id: 3,
+    role: 'user',
+    content: 'RED_MSG',
+    stateJson: JSON.stringify({ images: [{ mimeType: 'image/png', data: 'QkxVRQ==', name: 'blue.png' }] }),
+    createdAt: 200
+  };
+  assert.equal(turnImagesMatchSnapshot(blueUserTurn, [redImg]), false);
+  assert.equal(turnImagesMatchSnapshot(blueUserTurn, [blueImg]), true);
+  const recWrongImg = reconcileUnknownRetrySnapshot(snapCase3, [greeting, blueUserTurn]);
+  assert.equal(recWrongImg.ok, false);
+  assert.equal(recWrongImg.reason, 'history_changed');
+
+  // Case 3b: no new turn landed -> transitions to not_persisted
+  const recNotLanded = reconcileUnknownRetrySnapshot(snapCase3, [greeting]);
+  assert.equal(recNotLanded.ok, true);
+  assert.equal(recNotLanded.snapshot.persistence, 'not_persisted');
+  assert.equal(recNotLanded.snapshot.persistedTurn, null);
+
+  // Case 3c: multiple turns arrived -> history_changed
+  const recDiverged = reconcileUnknownRetrySnapshot(snapCase3, [greeting, landedUserTurn, newerTurn]);
+  assert.equal(recDiverged.ok, false);
+  assert.equal(recDiverged.reason, 'history_changed');
 }
 
 console.log('test-retry-sidecar-state.mjs: all assertions passed');

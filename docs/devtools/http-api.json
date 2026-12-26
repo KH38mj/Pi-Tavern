@@ -1249,6 +1249,20 @@
           "description": "true 为重生成最后一楼，不追加 user 楼"
         },
         {
+          "name": "reuseTurnId",
+          "in": "body",
+          "type": "integer",
+          "required": false,
+          "description": "可选；重试已落库的末尾 user 楼时指定原楼层 id，后端原子校验其仍为最新 user 楼后复用而不重复追加；不可与 regenerate/content/images 同时传入"
+        },
+        {
+          "name": "reuseTurnVersion",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "可选；配合 reuseTurnId 传入目标 user 楼版本摘要（SHA-256），楼层被编辑或切换候选时返回 409 retry_turn_stale"
+        },
+        {
           "name": "thinkingLevel",
           "in": "body",
           "type": "string",
@@ -1336,13 +1350,28 @@
         },
         {
           "status": 400,
+          "error": "invalid reuseTurnId",
+          "when": "reuseTurnId < 0 或仅传 reuseTurnVersion 未传 reuseTurnId"
+        },
+        {
+          "status": 400,
+          "error": "reuseTurnId cannot be combined with regenerate, content, or images",
+          "when": "reuseTurnId > 0 与 regenerate/content/images 互斥"
+        },
+        {
+          "status": 400,
           "error": "<ParseDataURL 错误>",
           "when": "images 无法解析为合法 data URL"
         },
         {
+          "status": 409,
+          "error": "retry_turn_stale",
+          "when": "reuseTurnId 指向的 user 楼已变更、被删除/编辑/切换或不再是最新楼层"
+        },
+        {
           "status": 500,
           "error": "<err.Error()>",
-          "when": "AppendTurn 追加 user 楼失败"
+          "when": "AppendTurn 追加 user 楼或读取楼层失败"
         },
         {
           "status": 500,
@@ -1351,7 +1380,8 @@
         }
       ],
       "sideEffects": [
-        "若不 regenerate 且有正文或图片，先向会话追加 user 楼并发送 user_turn 事件",
+        "若传入 reuseTurnId > 0，原子校验该 id 及可选 reuseTurnVersion 仍为会话最新 user 楼后复用该楼层（不追加重复 user 楼，也不发送 user_turn）",
+        "若不 regenerate 且未传 reuseTurnId 且有正文或图片，先向会话追加 user 楼并发送 user_turn 事件",
         "调用直连上游或 Pi RPC 完成生成；按模式可能触发 card_lore/update_vars/memory_store 等工具",
         "成功时原子提交 assistant 楼、变量/世界书快照、记忆、变量账本事件与审计；可能触发章节合并和 chapter_rollup 事件",
         "失败/取消/协议不完整时回滚回合事务，不落库半截回复",

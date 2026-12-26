@@ -9,6 +9,7 @@ import { setupUIHost } from './ui-host.js';
 import { createModalDialog, createPromptDialog } from './modal-dialog.js';
 import {
   cloneImmutableImages, buildRetrySnapshot, resolveRetryExecution,
+  computeTurnVersion, captureTailState, reconcileUnknownRetrySnapshot,
   createSidecarEditorStore
 } from './retry-sidecar-state.js';
 import { initTablist } from './aria-tabs.js';
@@ -1485,6 +1486,7 @@ import {
       const seq = ++swipeSeq;
       const res = await api('turns/swipe', { id: turnId, index: nextIdx });
       if (!res?.turn || !active || active.id !== reqSessionId || seq !== swipeSeq || token !== generation) return;
+      clearStreamErrorNotice();
       const idx = turns.findIndex(x => x.id === turnId);
       if (idx !== -1) turns[idx] = res.turn;
       if (res.session) {
@@ -1510,6 +1512,7 @@ import {
       const res = await fetch(`/api/turns?id=${encodeURIComponent(turnId)}`, { method: 'DELETE', credentials: 'same-origin' });
       if (!res.ok) throw await parseApiError(res, 'turns');
       if (active?.id !== id || generation !== token) return;
+      clearStreamErrorNotice();
       await select(id);
     }
     function startEditTurn(row, proseEl, t) {
@@ -1528,7 +1531,10 @@ import {
             body: JSON.stringify({ id: t.id, content: area.value })
           });
           if (!res.ok) throw await parseApiError(res, 'turns');
-          if (active?.id === id && generation === token) await select(id);
+          if (active?.id === id && generation === token) {
+            clearStreamErrorNotice();
+            await select(id);
+          }
         }),
         button('', '取消', () => { field.remove(); bar.remove(); proseEl.hidden = false; })
       );
@@ -4686,7 +4692,6 @@ import {
           clearStreamErrorNotice();
           return;
         }
-        clearStreamErrorNotice();
         await send(p.content, p.fromComposer, p.regenerate, p.triggerExisting, Boolean(e?.isTrusted), { retrySnapshot: p });
       }));
       const dismissBtn = node('button', 'btn-stream-dismiss', '关闭');
@@ -4705,12 +4710,34 @@ import {
         if (!triggerExisting) abortCtrl?.abort();
         return;
       }
-      const retrySnap = opts?.retrySnapshot || null;
+      let retrySnap = opts?.retrySnapshot || null;
       const isRetry = !!retrySnap;
       let text, attachedImages, effectiveFromComposer, effectiveRegenerate, effectiveTriggerExisting, effectiveModel, effectiveThinkingLevel, effectiveBridgeAuth, resolvedCatchupScope;
+      let effectiveReuseTurnId = 0, effectiveReuseTurnVersion = '', effectivePersistedTurn = null;
+      let effectivePreSendTail = null, effectiveStrictView = false, effectivePresent = undefined;
       if (isRetry) {
+        if (retrySnap.persistence === 'unknown') {
+          if (!active || active.id !== retrySnap.sessionId) {
+            clearStreamErrorNotice();
+            return;
+          }
+          const checkId = active.id, checkToken = generation;
+          const refreshedBeforeRetry = await api(`sessions/detail?id=${encodeURIComponent(checkId)}`);
+          if (!active || active.id !== checkId || generation !== checkToken) return;
+          if (refreshedBeforeRetry?.turns) turns = refreshedBeforeRetry.turns;
+          if (Array.isArray(refreshedBeforeRetry?.chapters)) sessionChapters = refreshedBeforeRetry.chapters;
+          const rec = reconcileUnknownRetrySnapshot(retrySnap, turns);
+          if (!rec.ok) {
+            clearStreamErrorNotice();
+            resetMessageWindow({ stickToBottom: messageVirtual.stickToBottom, keepMeasurements: true });
+            reportError(new Error('待重试的消息已变更、已删除或已有新楼层，无法继续重试'));
+            return;
+          }
+          retrySnap = rec.snapshot;
+        }
         const resolved = resolveRetryExecution(retrySnap, {
           activeSessionId: active?.id || '',
+          turns,
           policyRevision,
           settings,
           eventTrusted: Boolean(trustedSubmit),
@@ -4720,17 +4747,25 @@ import {
           clearStreamErrorNotice();
           if (resolved.reason === 'bridge_auth_revoked') {
             reportError(new Error('卡片脚本发送权限已被撤回，无法重试该请求'));
+          } else if (resolved.reason === 'turn_stale') {
+            reportError(new Error('待重试的消息已变更、已删除或已有新楼层，无法继续重试'));
           }
           return;
         }
         text = resolved.content;
         attachedImages = resolved.images;
+        effectiveReuseTurnId = resolved.reuseTurnId || 0;
+        effectiveReuseTurnVersion = resolved.reuseTurnVersion || '';
+        effectivePersistedTurn = resolved.persistedTurn || null;
+        effectivePreSendTail = resolved.preSendTail || captureTailState(turns);
         effectiveFromComposer = resolved.fromComposer;
         effectiveRegenerate = resolved.regenerate;
         effectiveTriggerExisting = resolved.triggerExisting;
         effectiveModel = resolved.model;
         effectiveThinkingLevel = resolved.thinkingLevel;
         effectiveBridgeAuth = resolved.bridgeAuth;
+        effectiveStrictView = Boolean(resolved.strictView);
+        effectivePresent = resolved.present;
         resolvedCatchupScope = resolved.catchupScope;
       } else {
         effectiveFromComposer = Boolean(fromComposer);
@@ -4740,12 +4775,15 @@ import {
         attachedImages = (effectiveFromComposer && !effectiveRegenerate && !effectiveTriggerExisting)
           ? cloneImmutableImages(pendingImages)
           : cloneImmutableImages([]);
+        effectivePreSendTail = captureTailState(turns);
         effectiveModel = $('modelSelect').value || settings?.defaultModel || '';
         effectiveThinkingLevel = thinkingOverride;
         effectiveBridgeAuth = opts?.bridgeAuth || null;
+        effectiveStrictView = Boolean(opts?.strictView);
+        effectivePresent = Array.isArray(opts?.present) ? opts.present.map(x => String(x)) : undefined;
         resolvedCatchupScope = (Boolean(trustedSubmit) && effectiveFromComposer && effectiveModel === settings?.defaultModel && catchup.scope()) || '';
       }
-      if ((!text && !attachedImages.length && !effectiveRegenerate && !effectiveTriggerExisting) || !active || activeGeneration !== generation) return;
+      if ((!text && !attachedImages.length && !effectiveRegenerate && !effectiveTriggerExisting && !(effectiveReuseTurnId > 0)) || !active || activeGeneration !== generation) return;
       clearStreamErrorNotice();
 
       const id = active.id;
@@ -4773,7 +4811,11 @@ import {
       // scroll position and floor number are stable while the stream starts.
       let optimisticTurn = null;
       const existingTurnIds = new Set(turns.map(t => t.id));
-      if (!effectiveRegenerate && !effectiveTriggerExisting && (text || attachedImages.length)) {
+      let userTurnState = (effectiveRegenerate || effectiveTriggerExisting)
+        ? 'not_needed'
+        : (effectiveReuseTurnId > 0 ? 'persisted' : 'unknown');
+      let persistedUserTurn = effectiveReuseTurnId > 0 ? effectivePersistedTurn : null;
+      if (!effectiveRegenerate && !effectiveTriggerExisting && !(effectiveReuseTurnId > 0) && (text || attachedImages.length)) {
         optimisticTurn = { id: `pending-${Date.now()}`, role: 'user', content: text, images: attachedImages.map(im => ({ ...im })), __pending: true };
         turns.push(optimisticTurn);
         rebuildMessagePrefix();
@@ -4831,16 +4873,29 @@ import {
       try {
         const body = {
             sessionId: id,
-            content: (effectiveRegenerate || effectiveTriggerExisting) ? '' : text,
+            content: (effectiveRegenerate || effectiveTriggerExisting || effectiveReuseTurnId > 0) ? '' : text,
             model,
             thinkingLevel: effectiveThinkingLevel,
             regenerate: effectiveRegenerate,
-            images: attachedImages.map(im => ({ dataUrl: im.dataUrl, mimeType: im.mimeType, name: im.name }))
+            images: (effectiveReuseTurnId > 0)
+              ? []
+              : attachedImages.map(im => ({ dataUrl: im.dataUrl, mimeType: im.mimeType, name: im.name }))
         };
+        if (effectiveReuseTurnId > 0) {
+          body.reuseTurnId = effectiveReuseTurnId;
+          if (effectiveReuseTurnVersion) body.reuseTurnVersion = effectiveReuseTurnVersion;
+        }
+        if (effectiveStrictView) {
+          body.strictView = true;
+          if (Array.isArray(effectivePresent)) body.present = [...effectivePresent];
+        }
         const scope = resolvedCatchupScope;
         const res = scope ? await archiveChannel.stream({...body, catchupScope:scope}, controller.signal)
           : await fetch('/api/chat/stream', {method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body), signal:controller.signal});
-        if (!res.ok) throw await parseApiError(res, 'chat/stream');
+        if (!res.ok) {
+          if (userTurnState === 'unknown') userTurnState = 'not_persisted';
+          throw await parseApiError(res, 'chat/stream');
+        }
 
         const reader = res.body.getReader();
         const dec = new TextDecoder();
@@ -4865,6 +4920,11 @@ import {
               runId = typeof ev.runId === 'string' ? ev.runId : '';
               if (runId) pendingReceipts.set(id, {runId, owner:controller});
             } else if (ev.type === 'user_turn' && ev.turn) {
+              userTurnState = 'persisted';
+              persistedUserTurn = {
+                id: Number(ev.turn.id) || 0,
+                version: computeTurnVersion(ev.turn)
+              };
               const pendingIdx = turns.findIndex(t => t.__pending);
               if (pendingIdx >= 0) {
                 const pending = turns[pendingIdx];
@@ -5055,20 +5115,26 @@ import {
             $('cacheStatusBadge').textContent = active?.ephemeral ? '临时无痕 · 已就绪' : '已就绪';
           }
           reportError(err);
-          if (!streamedRaw && !completed) {
+          const isStaleTurnConflict = err instanceof ApiError && err.status === 409 && err.code === 'retry_turn_stale';
+          if (!streamedRaw && !completed && !isStaleTurnConflict) {
             ephemeralStreamError = {
               sessionId: id,
               message: err.message || '请求失败',
               retry: buildRetrySnapshot({
                 sessionId: id,
-                content: text,
-                images: attachedImages,
+                content: effectiveReuseTurnId > 0 ? (retrySnap?.content || '') : text,
+                images: effectiveReuseTurnId > 0 ? (retrySnap?.images || []) : attachedImages,
                 model,
                 thinkingLevel: effectiveThinkingLevel,
                 regenerate: effectiveRegenerate,
                 triggerExisting: effectiveTriggerExisting,
                 fromComposer: effectiveFromComposer,
-                bridgeAuth: effectiveBridgeAuth
+                bridgeAuth: effectiveBridgeAuth,
+                strictView: effectiveStrictView,
+                present: effectivePresent,
+                persistence: userTurnState,
+                persistedTurn: persistedUserTurn,
+                preSendTail: effectivePreSendTail
               })
             };
           }
@@ -5113,11 +5179,19 @@ import {
             try { currVars = objectJSON(active.varsJson); } catch {}
             diff();
           }
-          if (!isRetry && interrupted?.status !== 'committed' && !interrupted?.batches && refreshed?.turns && optimisticTurn && effectiveFromComposer && !$('composerInput').value && !pendingImages.length && !turns.some(t => t.role === 'user' && !existingTurnIds.has(t.id) && t.content === text)) {
+          if (!isRetry && !persistedUserTurn && interrupted?.status !== 'committed' && !interrupted?.batches && refreshed?.turns && optimisticTurn && effectiveFromComposer && !$('composerInput').value && !pendingImages.length && !turns.some(t => t.role === 'user' && !existingTurnIds.has(t.id) && t.content === text)) {
             $('composerInput').value = text;
             if (attachedImages.length) {
               pendingImages = attachedImages.map(im => ({ ...im }));
               renderPendingImages();
+            }
+          }
+          if (refreshed?.turns && ephemeralStreamError && ephemeralStreamError.sessionId === id && ephemeralStreamError.retry?.persistence === 'unknown') {
+            const rec = reconcileUnknownRetrySnapshot(ephemeralStreamError.retry, refreshed.turns);
+            if (rec.ok) {
+              ephemeralStreamError = { ...ephemeralStreamError, retry: rec.snapshot };
+            } else {
+              clearStreamErrorNotice();
             }
           }
           resetMessageWindow({ stickToBottom: messageVirtual.stickToBottom, keepMeasurements: true });
