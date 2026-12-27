@@ -2095,3 +2095,108 @@ func TestW9_4UnifiedW9_3IntegrationCDFirstPacketAndDefaultEquivalence(t *testing
 		t.Fatalf("Pi RPC casual chat C vs D must be identical with empty tail: C=%q D=%q", piCasualC.TailContext, piCasualD.TailContext)
 	}
 }
+
+// TestW9_4TrustedWebUIGroupEntryBindsTurnNavigation verifies the exact
+// ControlsForW9NavigationGroup entry used by internal/webui/w9_eval_enabled.go:
+//   - Group C and Group D derive identical <w9_navigation_guide> and neutral tool
+//     descriptions from the turn's authoritative visibility scope & catalog.
+//   - Clue turns emit <w9_visible_cue> ONLY in Group D (never DefaultW9SyntheticShortCue).
+//   - Casual chatter emits 0-byte cue in BOTH Group C and Group D (byte-identical packets).
+//   - Group B remains byte-identical to default (nil).
+func TestW9_4TrustedWebUIGroupEntryBindsTurnNavigation(t *testing.T) {
+	ctx := context.Background()
+	ctrlB, okB := ControlsForW9NavigationGroup(RecallGroupB)
+	ctrlC, okC := ControlsForW9NavigationGroup(RecallGroupC)
+	ctrlD, okD := ControlsForW9NavigationGroup(RecallGroupD)
+	if !okB || !okC || !okD {
+		t.Fatalf("ControlsForW9NavigationGroup failed: B=%v C=%v D=%v", okB, okC, okD)
+	}
+	if ctrlB.UseTurnNavigation || !ctrlC.UseTurnNavigation || !ctrlD.UseTurnNavigation {
+		t.Fatalf("unexpected UseTurnNavigation flags: B=%v C=%v D=%v", ctrlB.UseTurnNavigation, ctrlC.UseTurnNavigation, ctrlD.UseTurnNavigation)
+	}
+	if ctrlD.ShortCue != "" {
+		t.Fatalf("Group D entry must not retain legacy placeholder cue, got %q", ctrlD.ShortCue)
+	}
+
+	runDirect := func(t *testing.T, sid, userMsg string, ctrl *RecallExperimentControls) (string, string) {
+		t.Helper()
+		var captured string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			captured = string(raw)
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"ok"}}]}`)
+			fmt.Fprintln(w)
+			fmt.Fprintln(w, `data: {"choices":[{"delta":{},"finish_reason":"stop"}]}`)
+			fmt.Fprintln(w)
+			fmt.Fprintln(w, `data: [DONE]`)
+			fmt.Fprintln(w)
+		}))
+		defer srv.Close()
+
+		env := newW9_4Env(t, w9ExperimentCardDoc(), nil, "")
+		configureW9_4Settings(t, env.st, srv.URL+"/v1")
+		seedW9ExperimentSession(t, env.st, env.cardID, sid)
+		if _, err := env.st.AppendTurn(ctx, sid, "user", userMsg, ""); err != nil {
+			t.Fatalf("AppendTurn(%s): %v", sid, err)
+		}
+		runCtx := ctx
+		if ctrl != nil {
+			runCtx = WithRecallExperimentControls(ctx, *ctrl)
+		}
+		if err := env.eng.RunTurn(runCtx, sid, "", false, func(StreamEvent) {}); err != nil {
+			t.Fatalf("RunTurn(%s): %v", sid, err)
+		}
+		parsed, ok := parseW9OpenAIPacket(captured)
+		if !ok {
+			t.Fatalf("failed to parse Direct first packet JSON for %s", sid)
+		}
+		var sb strings.Builder
+		for _, m := range parsed.Messages {
+			sb.WriteString(m.Content)
+			sb.WriteByte('\n')
+		}
+		return captured, sb.String()
+	}
+
+	clueMsg := "我把那枚在北境捡到的银色徽章放在桌上。"
+	casualMsg := "我把茶杯往她那边推了推，说今天风雪小了些。"
+
+	rawNil, _ := runDirect(t, "w9_4_entry_nil", clueMsg, nil)
+	rawB, textB := runDirect(t, "w9_4_entry_b", clueMsg, &ctrlB)
+	if rawNil != rawB {
+		t.Fatalf("Group B must remain byte-identical to default (nil)")
+	}
+	if strings.Contains(textB, "<w9_navigation_guide>") || strings.Contains(textB, "<w9_visible_cue") {
+		t.Fatalf("Group B must not contain W9-4 navigation or visible cue")
+	}
+
+	_, textC := runDirect(t, "w9_4_entry_c", clueMsg, &ctrlC)
+	_, textD := runDirect(t, "w9_4_entry_d", clueMsg, &ctrlD)
+	for label, text := range map[string]string{"C": textC, "D": textD} {
+		if !strings.Contains(text, "<w9_navigation_guide>") {
+			t.Fatalf("Group %s missing <w9_navigation_guide>", label)
+		}
+		if strings.Contains(text, DefaultW9SyntheticShortCue) {
+			t.Fatalf("Group %s leaked legacy placeholder cue", label)
+		}
+		if strings.Contains(text, w9TagDeferredTitle) {
+			t.Fatalf("Group %s leaked deferred title", label)
+		}
+	}
+	if strings.Contains(textC, "<recall_short_cue>") || strings.Contains(textC, "<w9_visible_cue") {
+		t.Fatalf("Group C must not contain short cue")
+	}
+	if !strings.Contains(textD, "<recall_short_cue>") || !strings.Contains(textD, `<w9_visible_cue source="lore">`) {
+		t.Fatalf("Group D clue turn missing scene-derived <w9_visible_cue source=\"lore\">: %s", textD)
+	}
+
+	casualRawC, _ := runDirect(t, "w9_4_entry_casual_c", casualMsg, &ctrlC)
+	casualRawD, casualTextD := runDirect(t, "w9_4_entry_casual_d", casualMsg, &ctrlD)
+	if casualRawC != casualRawD {
+		t.Fatalf("casual chatter C vs D must be byte-identical (0-byte cue)")
+	}
+	if strings.Contains(casualTextD, "<recall_short_cue>") || strings.Contains(casualTextD, "<w9_visible_cue") || strings.Contains(casualTextD, DefaultW9SyntheticShortCue) {
+		t.Fatalf("casual chatter must emit NO cue in Group D")
+	}
+}

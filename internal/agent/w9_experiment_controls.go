@@ -66,9 +66,10 @@ type RecallExperimentControls struct {
 
 	// W9-4 extension hooks (unexported from JSON so external HTTP headers cannot
 	// inject arbitrary code; wired in-process by W9-4).
-	NeutralNavigationOverride  string                                                  `json:"-"`
-	NeutralToolDescriptionFunc func(name string, strict bool, fallback string) string  `json:"-"`
-	ShortCueProvider           func(ctx context.Context, in RecallCueInput) string     `json:"-"`
+	UseTurnNavigation          bool                                                   `json:"-"`
+	NeutralNavigationOverride  string                                                 `json:"-"`
+	NeutralToolDescriptionFunc func(name string, strict bool, fallback string) string `json:"-"`
+	ShortCueProvider           func(ctx context.Context, in RecallCueInput) string    `json:"-"`
 }
 
 // W9HostToolReturnEvidence captures an independent host-side tool execution

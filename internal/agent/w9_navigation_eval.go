@@ -399,6 +399,72 @@ func W9FormatZeroResultNotice(toolName, query string) string {
 	return fmt.Sprintf("[%s] 当前可见范围内未检索到与 %q 匹配的记录。%s", toolName, q, W9ZeroResultGuidance)
 }
 
+// ControlsForW9NavigationGroup returns per-turn RecallExperimentControls for
+// trusted `-tags w9eval` group entry points (such as internal/webui). Groups C
+// and D enable turn-scoped W9-4 navigation & scene-only D-cue binding via
+// BuildW9NavigationExperimentControls (never falling back to W9-3's static
+// placeholder cue), while Groups A and B preserve their exact default behavior.
+func ControlsForW9NavigationGroup(group RecallExperimentGroup) (RecallExperimentControls, bool) {
+	ctrl, ok := ControlsForGroup(group)
+	if !ok {
+		return RecallExperimentControls{}, false
+	}
+	upper := RecallExperimentGroup(strings.ToUpper(strings.TrimSpace(string(group))))
+	if upper == RecallGroupC || upper == RecallGroupD {
+		ctrl.UseTurnNavigation = true
+		ctrl.ShortCue = ""
+	}
+	return ctrl, true
+}
+
+func (e *Engine) bindW9TurnNavigationControls(
+	ctx context.Context,
+	evalCtrl *RecallExperimentControls,
+	sess *store.Session,
+	parsedCard *card.ParsedCard,
+	wsState turnWorkspaceState,
+	promptTurns []store.Turn,
+	strictView *strictTurnView,
+	allowedTools []string,
+	approvalRevoked bool,
+) (context.Context, *RecallExperimentControls) {
+	if evalCtrl == nil || !evalCtrl.UseTurnNavigation || sess == nil {
+		return ctx, evalCtrl
+	}
+	var branchHead string
+	var candidateID string
+	if n := len(promptTurns); n > 0 {
+		last := promptTurns[n-1]
+		branchHead = fmt.Sprintf("turn-%d", last.ID)
+		candidateID = fmt.Sprintf("cand-%d-%d", last.ID, n)
+	}
+	scope := NewW9VisibilityScope(
+		sess.ID,
+		sess.CardID,
+		branchHead,
+		candidateID,
+		0,
+		0,
+		strictView,
+		wsState,
+		allowedTools,
+		approvalRevoked,
+	)
+	var wsCtxPtr *workspace.Context
+	if strictView == nil && wsState.Active {
+		wsCtx := e.buildWorkspaceContext(ctx, sess.CardID, parsedCard)
+		wsCtxPtr = &wsCtx
+	}
+	catalog := BuildW9NavigationCatalog(ctx, e.store, parsedCard, wsState, promptTurns, strictView, wsCtxPtr, scope)
+	bound, _, ok := BuildW9NavigationExperimentControls(RecallExperimentGroup(evalCtrl.Group), scope, catalog, nil)
+	if !ok {
+		return ctx, evalCtrl
+	}
+	bound.UseTurnNavigation = true
+	nextCtx := WithRecallExperimentControls(ctx, bound)
+	return nextCtx, &bound
+}
+
 // BuildW9NavigationExperimentControls wires W9-4 neutral navigation, neutral
 // tool descriptions, and scene-only D-mode short cues into W9-3's unified
 // RecallExperimentControls entry without expanding permissions or touching

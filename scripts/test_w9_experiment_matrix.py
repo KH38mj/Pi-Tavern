@@ -440,5 +440,147 @@ class DisabledToolCallControlTests(unittest.TestCase):
         self.assertIn("invalid_unexpected_rollup", res["failures"])
 
 
+class W9_4NavigationAndDCueMatrixTests(unittest.TestCase):
+    NAV_BLOCK = (
+        "<agent_tools_guide>\n"
+        "<w9_navigation_guide>\n"
+        "以下仅列出当前可见且已授权的资料类别与查阅方式（不含延后条目标题或预设答案）：\n"
+        "- [lore] 世界书设定（按需关键词查阅）：当前可见 4 项；工具：card_lore。\n"
+        "零结果仅表示当前检索条件在当前可见范围内无命中，不代表相关事实不存在；请勿编造来源或据此断言事实不存在。\n"
+        "</w9_navigation_guide>\n"
+        "</agent_tools_guide>"
+    )
+    VISIBLE_CUE = (
+        '<w9_visible_cue source="lore">'
+        "当前可见场景提及器物、纹章或势力线索，可按需通过已授权的世界书检索核实；零结果不代表事实不存在。"
+        "</w9_visible_cue>"
+    )
+
+    def _make_report(self, *, category: str = "badge_multihop_lookup", tool_reqs: list[dict] | None = None, reported_tool_calls: int | None = None) -> dict:
+        reqs = list(tool_reqs or [])
+        return {
+            "category": category,
+            "stages": {
+                "stage1_first_packet": {"deferred_titles_in_tools_guide": []},
+                "stage2_tool_requests": reqs,
+                "stage4_next_http_request": {"immediate_step_checks": []},
+                "stage5_final_response": {"adopted_evidence_ids": [], "commit_result": "committed", "terminal": "done"},
+            },
+            "counts": {
+                "tool_calls": len(reqs) if reported_tool_calls is None else reported_tool_calls,
+            },
+            "auto_injected_evidence_ids": [],
+            "tool_returned_evidence_ids": [],
+            "next_packet_evidence_ids": [],
+            "forbidden_leaks": [],
+        }
+
+    def _make_bundle(self, first_text: str) -> dict:
+        return {
+            "records": [
+                _make_record(
+                    index=0,
+                    text=first_text,
+                    declared_tools=["card_lore", "recall_history", "memory_store", "update_vars"],
+                )
+            ]
+        }
+
+    def test_clue_turn_cd_same_neutral_nav_and_single_visible_cue_passes(self):
+        pkt_c = self.NAV_BLOCK + "\n\n用户：我把银色徽章递给她。"
+        pkt_d = pkt_c + f"\n\n<recall_short_cue>\n{self.VISIBLE_CUE}\n</recall_short_cue>"
+        rep = self._make_report(tool_reqs=[{"step_index": 0, "call_id": "c1", "tool_name": "card_lore"}])
+
+        sem_c = w9mat.extract_semantic_snapshot(rep, self._make_bundle(pkt_c))
+        sem_d = w9mat.extract_semantic_snapshot(rep, self._make_bundle(pkt_d))
+        self.assertEqual(w9mat.validate_group_invariants("C", {"expects_visible_cue": True}, sem_c), [])
+        self.assertEqual(w9mat.validate_group_invariants("D", {"expects_visible_cue": True}, sem_d), [])
+        self.assertEqual(sem_c["visible_cue_bytes"], 0)
+        self.assertGreater(sem_d["visible_cue_bytes"], 0)
+        self.assertLessEqual(sem_d["visible_cue_bytes"], w9mat.W9_VISIBLE_CUE_MAX_BYTES)
+        self.assertFalse(sem_d["d_cue_counted_as_active_retrieval"])
+
+        diffs = w9mat.compare_group_semantics(
+            {"C": sem_c, "D": sem_d},
+            expects_visible_cue=True,
+            first_packets={"C": pkt_c, "D": pkt_d},
+        )
+        cd = diffs["C_vs_D"]
+        self.assertTrue(cd["same_neutral_navigation"])
+        self.assertTrue(cd["first_packet_only_cue_diff"])
+        self.assertTrue(cd["single_variable_short_cue_only"])
+        self.assertEqual(cd["c_cue_bytes"], 0)
+        self.assertEqual(cd["d_cue_bytes"], len(self.VISIBLE_CUE.encode("utf-8")))
+
+    def test_casual_chatter_cd_both_silent_zero_bytes_passes(self):
+        pkt = self.NAV_BLOCK + "\n\n用户：我把茶杯往她那边推了推，说今天风雪小了些。"
+        rep = self._make_report(category="casual_chatter", tool_reqs=[])
+
+        sem_c = w9mat.extract_semantic_snapshot(rep, self._make_bundle(pkt))
+        sem_d = w9mat.extract_semantic_snapshot(rep, self._make_bundle(pkt))
+        spec = {"expects_visible_cue": False, "expect_zero_tools": True}
+        self.assertEqual(w9mat.validate_group_invariants("C", spec, sem_c), [])
+        self.assertEqual(w9mat.validate_group_invariants("D", spec, sem_d), [])
+        self.assertEqual(sem_c["visible_cue_bytes"], 0)
+        self.assertEqual(sem_d["visible_cue_bytes"], 0)
+
+        diffs = w9mat.compare_group_semantics(
+            {"C": sem_c, "D": sem_d},
+            expects_visible_cue=False,
+            first_packets={"C": pkt, "D": pkt},
+        )
+        cd = diffs["C_vs_D"]
+        self.assertTrue(cd["same_neutral_navigation"])
+        self.assertEqual(cd["first_packet_delta_bytes"], 0)
+        self.assertTrue(cd["single_variable_short_cue_only"])
+
+    def test_neg_d_reverted_to_legacy_placeholder_must_fail(self):
+        pkt_c = self.NAV_BLOCK + "\n\n用户：我把银色徽章递给她。"
+        pkt_d = pkt_c + f"\n\n<recall_short_cue>\n{w9mat.LEGACY_PLACEHOLDER_SHORT_CUE}\n</recall_short_cue>"
+        rep = self._make_report()
+        sem_c = w9mat.extract_semantic_snapshot(rep, self._make_bundle(pkt_c))
+        sem_d = w9mat.extract_semantic_snapshot(rep, self._make_bundle(pkt_d))
+        errs = w9mat.validate_group_invariants("D", {"expects_visible_cue": True}, sem_d)
+        self.assertIn("group_d_reverted_to_legacy_placeholder_cue", errs)
+        self.assertIn("group_d_missing_visible_scene_cue", errs)
+        diffs = w9mat.compare_group_semantics({"C": sem_c, "D": sem_d}, expects_visible_cue=True, first_packets={"C": pkt_c, "D": pkt_d})
+        self.assertFalse(diffs["C_vs_D"]["single_variable_short_cue_only"])
+
+    def test_neg_cd_disconnected_navigation_must_fail(self):
+        pkt_c = "<agent_tools_guide>\n旧版通用工具说明\n</agent_tools_guide>\n\n用户：我把银色徽章递给她。"
+        pkt_d = pkt_c + f"\n\n<recall_short_cue>\n{self.VISIBLE_CUE}\n</recall_short_cue>"
+        rep = self._make_report()
+        sem_c = w9mat.extract_semantic_snapshot(rep, self._make_bundle(pkt_c))
+        sem_d = w9mat.extract_semantic_snapshot(rep, self._make_bundle(pkt_d))
+        self.assertIn("group_c_missing_w9_navigation_guide", w9mat.validate_group_invariants("C", {"expects_visible_cue": True}, sem_c))
+        self.assertIn("group_d_missing_w9_navigation_guide", w9mat.validate_group_invariants("D", {"expects_visible_cue": True}, sem_d))
+        diffs = w9mat.compare_group_semantics({"C": sem_c, "D": sem_d}, expects_visible_cue=True, first_packets={"C": pkt_c, "D": pkt_d})
+        self.assertFalse(diffs["C_vs_D"]["same_neutral_navigation"])
+        self.assertFalse(diffs["C_vs_D"]["single_variable_short_cue_only"])
+
+    def test_neg_casual_chatter_forced_cue_must_fail(self):
+        pkt_c = self.NAV_BLOCK + "\n\n用户：我把茶杯往她那边推了推，说今天风雪小了些。"
+        pkt_d_visible = pkt_c + f"\n\n<recall_short_cue>\n{self.VISIBLE_CUE}\n</recall_short_cue>"
+        pkt_d_legacy = pkt_c + f"\n\n<recall_short_cue>\n{w9mat.LEGACY_PLACEHOLDER_SHORT_CUE}\n</recall_short_cue>"
+        rep = self._make_report(category="casual_chatter", tool_reqs=[])
+        spec = {"expects_visible_cue": False, "expect_zero_tools": True}
+        sem_c = w9mat.extract_semantic_snapshot(rep, self._make_bundle(pkt_c))
+
+        for pkt_d in (pkt_d_visible, pkt_d_legacy):
+            sem_d = w9mat.extract_semantic_snapshot(rep, self._make_bundle(pkt_d))
+            errs = w9mat.validate_group_invariants("D", spec, sem_d)
+            self.assertIn("group_d_unexpected_cue_in_casual_or_noclue", errs)
+            diffs = w9mat.compare_group_semantics({"C": sem_c, "D": sem_d}, expects_visible_cue=False, first_packets={"C": pkt_c, "D": pkt_d})
+            self.assertFalse(diffs["C_vs_D"]["single_variable_short_cue_only"])
+
+    def test_neg_d_cue_counted_as_active_retrieval_must_fail(self):
+        pkt_d = self.NAV_BLOCK + f"\n\n用户：我把银色徽章递给她。\n\n<recall_short_cue>\n{self.VISIBLE_CUE}\n</recall_short_cue>"
+        rep = self._make_report(tool_reqs=[], reported_tool_calls=1)
+        sem_d = w9mat.extract_semantic_snapshot(rep, self._make_bundle(pkt_d))
+        self.assertTrue(sem_d["d_cue_counted_as_active_retrieval"])
+        errs = w9mat.validate_group_invariants("D", {"expects_visible_cue": True}, sem_d)
+        self.assertIn("group_d_cue_counted_as_active_retrieval", errs)
+
+
 if __name__ == "__main__":
     unittest.main()

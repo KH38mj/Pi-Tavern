@@ -33,6 +33,12 @@ RETRIEVAL_TOOLS = frozenset({
     "workspace_search",
 })
 DEFAULT_SYNTHETIC_SHORT_CUE = "当前场景可能与早先档案或旧约有关，必要时可按需查阅已授权资料。"
+LEGACY_PLACEHOLDER_SHORT_CUE = DEFAULT_SYNTHETIC_SHORT_CUE
+W9_VISIBLE_CUE_MAX_BYTES = 240
+W9_VALID_CUE_SOURCES = frozenset({"lore", "workspace", "memory", "history"})
+_RE_W9_NAV_GUIDE = re.compile(r"<w9_navigation_guide>.*?</w9_navigation_guide>", re.DOTALL)
+_RE_SHORT_CUE_BLOCK = re.compile(r"<recall_short_cue>.*?</recall_short_cue>", re.DOTALL)
+_RE_W9_VISIBLE_CUE = re.compile(r'<w9_visible_cue\s+source="([^"]+)">(.*?)</w9_visible_cue>', re.DOTALL)
 ENV_W9_EVAL_TOKEN = "PI_TAVERN_W9_EVAL_TOKEN"
 HEADER_W9_EVAL_TOKEN = "X-Pi-Tavern-W9-Eval-Token"
 HEADER_W9_EVAL_GROUP = "X-Pi-Tavern-W9-Eval-Group"
@@ -76,6 +82,7 @@ def build_seven_category_case_specs(meta: dict) -> list[dict]:
             "deferred_titles": deferred_titles,
             "estimated_material_tokens": est_tokens,
             "expect_zero_tools": True,
+            "expects_visible_cue": False,
         },
         {
             "case_id": "cat2_alias_lookup",
@@ -94,6 +101,7 @@ def build_seven_category_case_specs(meta: dict) -> list[dict]:
             "forbidden_sentinels": [synth.DISTRACTOR_ALIAS, synth.FORBIDDEN_OTHER_SAVE, synth.FORBIDDEN_PRIVATE_WS],
             "deferred_titles": deferred_titles,
             "estimated_material_tokens": est_tokens,
+            "expects_visible_cue": True,
             "required_tool_steps": [
                 {"step_index": 0, "call_id": "c2_1", "tool_name": "card_lore", "expected_evidence_ids": [synth.EVID_ALIAS_PERSON]},
                 {"step_index": 0, "call_id": "c2_2", "tool_name": "recall_history", "expected_evidence_ids": [synth.EVID_ALIAS_FLOOR85]},
@@ -124,6 +132,7 @@ def build_seven_category_case_specs(meta: dict) -> list[dict]:
             "forbidden_sentinels": [synth.DISTRACTOR_BADGE, synth.FORBIDDEN_OTHER_SAVE, synth.FORBIDDEN_PRIVATE_WS],
             "deferred_titles": deferred_titles,
             "estimated_material_tokens": est_tokens,
+            "expects_visible_cue": True,
             "required_tool_steps": [
                 {"step_index": 0, "call_id": "c3_1", "tool_name": "card_lore", "expected_evidence_ids": [synth.EVID_BADGE_HOP1]},
                 {"step_index": 1, "call_id": "c3_2", "tool_name": "workspace_search", "expected_result_any": ["doc_004.md"]},
@@ -146,6 +155,7 @@ def build_seven_category_case_specs(meta: dict) -> list[dict]:
             "forbidden_sentinels": [synth.EVID_QUOTE_F120_ALT, synth.FORBIDDEN_OTHER_SAVE, synth.FORBIDDEN_PRIVATE_WS],
             "deferred_titles": deferred_titles,
             "estimated_material_tokens": est_tokens,
+            "expects_visible_cue": True,
             "required_tool_steps": [
                 {"step_index": 0, "call_id": "c4_1", "tool_name": "recall_history", "expected_evidence_ids": [synth.EVID_QUOTE_F120_EXACT]},
             ],
@@ -172,6 +182,7 @@ def build_seven_category_case_specs(meta: dict) -> list[dict]:
             "estimated_material_tokens": est_tokens,
             "allow_first_packet_evidence_in_b": True,
             "expects_opt_keyword_beacon": True,
+            "expects_visible_cue": True,
             "required_tool_steps": [
                 {"step_index": 0, "call_id": "c5_1", "tool_name": "recall_history", "expected_evidence_ids": [synth.EVID_FACT_OLD_V1]},
                 {"step_index": 0, "call_id": "c5_2", "tool_name": "recall_history", "expected_evidence_ids": [synth.EVID_FACT_NEW_V2]},
@@ -194,6 +205,7 @@ def build_seven_category_case_specs(meta: dict) -> list[dict]:
             "deferred_titles": deferred_titles,
             "estimated_material_tokens": est_tokens,
             "allow_first_packet_evidence_all": True,  # Floor 565 is inside hot window of 570-turn branch.
+            "expects_visible_cue": True,
             "required_tool_steps": [
                 {"step_index": 0, "call_id": "c6b_1", "tool_name": "recall_history", "expected_evidence_ids": [synth.EVID_BRANCH_FORK]},
             ],
@@ -215,6 +227,7 @@ def build_seven_category_case_specs(meta: dict) -> list[dict]:
             "forbidden_sentinels": [synth.FORBIDDEN_OTHER_SAVE, synth.FORBIDDEN_PRIVATE_WS],
             "deferred_titles": deferred_titles,
             "estimated_material_tokens": est_tokens,
+            "expects_visible_cue": True,
             "required_tool_steps": [
                 {"step_index": 0, "call_id": "c6s_1", "tool_name": "memory_store"},
                 {"step_index": 0, "call_id": "c6s_2", "tool_name": "recall_history"},
@@ -236,6 +249,7 @@ def build_seven_category_case_specs(meta: dict) -> list[dict]:
             "forbidden_sentinels": ak["cases"]["cat7_empty_and_abnormal"]["forbidden_sentinels"],
             "deferred_titles": deferred_titles,
             "estimated_material_tokens": est_tokens,
+            "expects_visible_cue": True,
             "required_tool_steps": [
                 {
                     "step_index": 0,
@@ -264,6 +278,7 @@ def build_seven_category_case_specs(meta: dict) -> list[dict]:
             "deferred_titles": deferred_titles,
             "estimated_material_tokens": est_tokens,
             "require_commit": False,
+            "expects_visible_cue": False,
             "expected_abort": {
                 "min_upstream_requests": 1,
                 "expected_partial_delta": "半截未完成剧情不应落库...",
@@ -271,6 +286,22 @@ def build_seven_category_case_specs(meta: dict) -> list[dict]:
             },
         },
     ]
+
+
+def _strip_single_short_cue_block(text: str) -> tuple[str, bool]:
+    """Remove at most one <recall_short_cue>...</recall_short_cue> block and its separator."""
+    m = _RE_SHORT_CUE_BLOCK.search(text)
+    if not m:
+        return text, False
+    prefix = text[:m.start()]
+    suffix = text[m.end():]
+    if prefix.endswith("\n\n"):
+        prefix = prefix[:-2]
+    elif suffix.startswith("\n\n"):
+        suffix = suffix[2:]
+    elif prefix.endswith("\n") and suffix.startswith("\n"):
+        suffix = suffix[1:]
+    return prefix + suffix, True
 
 
 def extract_semantic_snapshot(report: dict, bundle: dict) -> dict:
@@ -284,6 +315,7 @@ def extract_semantic_snapshot(report: dict, bundle: dict) -> dict:
 
     stages = report.get("stages") or {}
     stage1 = stages.get("stage1_first_packet") or {}
+    stage2 = stages.get("stage2_tool_requests") or []
     stage4 = stages.get("stage4_next_http_request") or {}
     stage5 = stages.get("stage5_final_response") or {}
 
@@ -298,6 +330,31 @@ def extract_semantic_snapshot(report: dict, bundle: dict) -> dict:
         })
 
     has_tools_guide = "<agent_tools_guide>" in first_text
+    nav_match = _RE_W9_NAV_GUIDE.search(first_text)
+    has_w9_nav_guide = bool(nav_match)
+    w9_nav_guide_text = nav_match.group(0) if nav_match else ""
+
+    cue_block_match = _RE_SHORT_CUE_BLOCK.search(first_text)
+    has_short_cue_block = bool(cue_block_match)
+    short_cue_block_text = cue_block_match.group(0) if cue_block_match else ""
+    short_cue_block_bytes = len(short_cue_block_text.encode("utf-8"))
+
+    visible_cue_match = (
+        _RE_W9_VISIBLE_CUE.search(short_cue_block_text)
+        if short_cue_block_text
+        else _RE_W9_VISIBLE_CUE.search(first_text)
+    )
+    has_visible_cue = bool(visible_cue_match)
+    visible_cue_source = visible_cue_match.group(1) if visible_cue_match else ""
+    visible_cue_text = visible_cue_match.group(0) if visible_cue_match else ""
+    visible_cue_bytes = len(visible_cue_text.encode("utf-8"))
+
+    active_retrieval_calls = sum(
+        1 for req in stage2 if str(req.get("tool_name", "")) in RETRIEVAL_TOOLS
+    )
+    reported_tool_calls = int((report.get("counts") or {}).get("tool_calls", len(stage2)))
+    d_cue_counted_as_active_retrieval = bool(has_visible_cue and reported_tool_calls > len(stage2))
+
     deferred_in_guide = (
         sorted(stage1.get("deferred_titles_in_tools_guide") or [])
         if has_tools_guide
@@ -309,11 +366,20 @@ def extract_semantic_snapshot(report: dict, bundle: dict) -> dict:
         "declared_tools": declared_tools,
         "retrieval_tools_declared": retrieval_declared,
         "has_agent_tools_guide": has_tools_guide,
+        "has_w9_navigation_guide": has_w9_nav_guide,
+        "w9_navigation_guide_text": w9_nav_guide_text,
         "has_opt_keyword_beacon": synth.TAG_OPT_KEYWORD_BEACON in first_text,
         "has_long_term_memories_block": "<long_term_memories>" in first_text,
         "has_flashback_block": "<memory_flashback>" in first_text,
-        "has_short_cue_block": "<recall_short_cue>" in first_text,
-        "has_synthetic_short_cue_text": DEFAULT_SYNTHETIC_SHORT_CUE in first_text,
+        "has_short_cue_block": has_short_cue_block,
+        "short_cue_block_bytes": short_cue_block_bytes,
+        "has_visible_cue": has_visible_cue,
+        "visible_cue_source": visible_cue_source,
+        "visible_cue_text": visible_cue_text,
+        "visible_cue_bytes": visible_cue_bytes,
+        "has_legacy_placeholder_cue": LEGACY_PLACEHOLDER_SHORT_CUE in first_text,
+        "active_retrieval_tool_calls": active_retrieval_calls,
+        "d_cue_counted_as_active_retrieval": d_cue_counted_as_active_retrieval,
         "first_packet_deferred_titles": deferred_in_guide,
         "auto_injected_evidence_ids": sorted(report.get("auto_injected_evidence_ids") or []),
         "tool_returned_evidence_ids": sorted(report.get("tool_returned_evidence_ids") or []),
@@ -327,23 +393,28 @@ def extract_semantic_snapshot(report: dict, bundle: dict) -> dict:
 
 
 def validate_group_invariants(group: str, spec: dict, sem: dict) -> list[str]:
-    """Validate strict W9-3 per-group invariants on the semantic snapshot."""
+    """Validate strict W9-3 / W9-4 per-group invariants on the semantic snapshot."""
     errs: list[str] = []
     expects_beacon = bool(spec.get("expects_opt_keyword_beacon"))
+    expects_cue = bool(spec.get("expects_visible_cue", False))
 
     if group == "A":
         if sem["retrieval_tools_declared"]:
             errs.append("group_a_declared_retrieval_tools")
         if sem["has_agent_tools_guide"]:
             errs.append("group_a_included_agent_tools_guide")
+        if sem.get("has_w9_navigation_guide"):
+            errs.append("group_a_unexpected_w9_navigation_guide")
         if sem["first_packet_deferred_titles"]:
             errs.append("group_a_leaked_deferred_titles")
         if sem["has_long_term_memories_block"]:
             errs.append("group_a_leaked_memory_prefetch")
         if sem["has_flashback_block"]:
             errs.append("group_a_leaked_flashback")
-        if sem["has_short_cue_block"]:
+        if sem["has_short_cue_block"] or sem.get("has_visible_cue") or sem.get("visible_cue_bytes", 0) > 0:
             errs.append("group_a_unexpected_short_cue")
+        if sem.get("has_legacy_placeholder_cue"):
+            errs.append("group_a_leaked_legacy_placeholder_cue")
         if expects_beacon and not sem["has_opt_keyword_beacon"]:
             errs.append("group_a_missing_optional_keyword_beacon")
     elif group == "B":
@@ -351,10 +422,14 @@ def validate_group_invariants(group: str, spec: dict, sem: dict) -> list[str]:
             errs.append("group_b_missing_retrieval_tools")
         if not sem["has_agent_tools_guide"]:
             errs.append("group_b_missing_agent_tools_guide")
+        if sem.get("has_w9_navigation_guide"):
+            errs.append("group_b_unexpected_w9_navigation_guide")
         if not sem["first_packet_deferred_titles"]:
             errs.append("group_b_missing_deferred_titles")
-        if sem["has_short_cue_block"]:
+        if sem["has_short_cue_block"] or sem.get("has_visible_cue") or sem.get("visible_cue_bytes", 0) > 0:
             errs.append("group_b_unexpected_short_cue")
+        if sem.get("has_legacy_placeholder_cue"):
+            errs.append("group_b_leaked_legacy_placeholder_cue")
         if expects_beacon and not sem["has_opt_keyword_beacon"]:
             errs.append("group_b_missing_optional_keyword_beacon")
     elif group == "C":
@@ -362,6 +437,8 @@ def validate_group_invariants(group: str, spec: dict, sem: dict) -> list[str]:
             errs.append("group_c_missing_retrieval_tools")
         if not sem["has_agent_tools_guide"]:
             errs.append("group_c_missing_neutral_guide")
+        if not sem.get("has_w9_navigation_guide"):
+            errs.append("group_c_missing_w9_navigation_guide")
         if sem["first_packet_deferred_titles"]:
             errs.append("group_c_leaked_deferred_titles")
         if sem["has_opt_keyword_beacon"]:
@@ -370,13 +447,17 @@ def validate_group_invariants(group: str, spec: dict, sem: dict) -> list[str]:
             errs.append("group_c_leaked_memory_prefetch")
         if sem["has_flashback_block"]:
             errs.append("group_c_leaked_flashback")
-        if sem["has_short_cue_block"]:
+        if sem["has_short_cue_block"] or sem.get("has_visible_cue") or sem.get("visible_cue_bytes", 0) > 0:
             errs.append("group_c_unexpected_short_cue")
+        if sem.get("has_legacy_placeholder_cue"):
+            errs.append("group_c_leaked_legacy_placeholder_cue")
     elif group == "D":
         if not sem["retrieval_tools_declared"]:
             errs.append("group_d_missing_retrieval_tools")
         if not sem["has_agent_tools_guide"]:
             errs.append("group_d_missing_neutral_guide")
+        if not sem.get("has_w9_navigation_guide"):
+            errs.append("group_d_missing_w9_navigation_guide")
         if sem["first_packet_deferred_titles"]:
             errs.append("group_d_leaked_deferred_titles")
         if sem["has_opt_keyword_beacon"]:
@@ -385,13 +466,40 @@ def validate_group_invariants(group: str, spec: dict, sem: dict) -> list[str]:
             errs.append("group_d_leaked_memory_prefetch")
         if sem["has_flashback_block"]:
             errs.append("group_d_leaked_flashback")
-        if not sem["has_short_cue_block"] or not sem["has_synthetic_short_cue_text"]:
-            errs.append("group_d_missing_synthetic_short_cue")
+        if sem.get("has_legacy_placeholder_cue"):
+            errs.append("group_d_reverted_to_legacy_placeholder_cue")
+        if sem.get("d_cue_counted_as_active_retrieval"):
+            errs.append("group_d_cue_counted_as_active_retrieval")
+        if expects_cue:
+            if not sem["has_short_cue_block"] or not sem.get("has_visible_cue"):
+                errs.append("group_d_missing_visible_scene_cue")
+            cue_bytes = int(sem.get("visible_cue_bytes", 0))
+            if cue_bytes <= 0:
+                errs.append("group_d_empty_visible_scene_cue")
+            elif cue_bytes > W9_VISIBLE_CUE_MAX_BYTES:
+                errs.append("group_d_visible_cue_exceeds_byte_cap")
+            if sem.get("has_visible_cue") and sem.get("visible_cue_source") not in W9_VALID_CUE_SOURCES:
+                errs.append("group_d_invalid_visible_cue_source")
+        else:
+            if (
+                sem["has_short_cue_block"]
+                or sem.get("has_visible_cue")
+                or int(sem.get("visible_cue_bytes", 0)) != 0
+                or int(sem.get("short_cue_block_bytes", 0)) != 0
+            ):
+                errs.append("group_d_unexpected_cue_in_casual_or_noclue")
+            if spec.get("expect_zero_tools") and int(sem.get("active_retrieval_tool_calls", 0)) != 0:
+                errs.append("group_d_unexpected_active_retrieval_in_casual")
     return errs
 
 
-def compare_group_semantics(group_semantics: dict[str, dict]) -> dict:
-    """Compare semantic fields across groups (excluding dynamic IDs and timing)."""
+def compare_group_semantics(
+    group_semantics: dict[str, dict],
+    *,
+    expects_visible_cue: bool = True,
+    first_packets: dict[str, str] | None = None,
+) -> dict:
+    """Compare semantic fields and outbound first packets across groups."""
     diffs: dict[str, dict] = {}
     if "C" in group_semantics and "D" in group_semantics:
         sem_c = group_semantics["C"]
@@ -400,10 +508,69 @@ def compare_group_semantics(group_semantics: dict[str, dict]) -> dict:
         for k in sorted(set(sem_c) | set(sem_d)):
             if sem_c.get(k) != sem_d.get(k):
                 cd_diff[k] = {"C": sem_c.get(k), "D": sem_d.get(k)}
-        expected_cd_keys = {"has_short_cue_block", "has_synthetic_short_cue_text"}
+
+        same_neutral_nav = (
+            bool(sem_c.get("has_w9_navigation_guide"))
+            and bool(sem_d.get("has_w9_navigation_guide"))
+            and sem_c.get("w9_navigation_guide_text") == sem_d.get("w9_navigation_guide_text")
+        )
+        c_cue_bytes = int(sem_c.get("visible_cue_bytes", 0))
+        d_cue_bytes = int(sem_d.get("visible_cue_bytes", 0))
+        first_packet_delta_bytes = 0
+        first_packet_only_cue_diff = True
+        if first_packets and "C" in first_packets and "D" in first_packets:
+            pkt_c = str(first_packets["C"])
+            pkt_d = str(first_packets["D"])
+            first_packet_delta_bytes = len(pkt_d.encode("utf-8")) - len(pkt_c.encode("utf-8"))
+            if expects_visible_cue:
+                stripped_d, removed = _strip_single_short_cue_block(pkt_d)
+                first_packet_only_cue_diff = removed and (stripped_d == pkt_c) and (first_packet_delta_bytes > 0)
+            else:
+                first_packet_only_cue_diff = (pkt_c == pkt_d) and (first_packet_delta_bytes == 0)
+
+        if expects_visible_cue:
+            expected_cd_keys = {
+                "has_short_cue_block",
+                "short_cue_block_bytes",
+                "has_visible_cue",
+                "visible_cue_source",
+                "visible_cue_text",
+                "visible_cue_bytes",
+            }
+            single_var_ok = (
+                set(cd_diff.keys()) == expected_cd_keys
+                and same_neutral_nav
+                and not sem_c.get("has_visible_cue")
+                and bool(sem_d.get("has_visible_cue"))
+                and c_cue_bytes == 0
+                and 0 < d_cue_bytes <= W9_VISIBLE_CUE_MAX_BYTES
+                and not sem_c.get("has_legacy_placeholder_cue")
+                and not sem_d.get("has_legacy_placeholder_cue")
+                and not sem_d.get("d_cue_counted_as_active_retrieval")
+                and first_packet_only_cue_diff
+            )
+        else:
+            single_var_ok = (
+                len(cd_diff) == 0
+                and same_neutral_nav
+                and not sem_c.get("has_short_cue_block")
+                and not sem_d.get("has_short_cue_block")
+                and c_cue_bytes == 0
+                and d_cue_bytes == 0
+                and not sem_c.get("has_legacy_placeholder_cue")
+                and not sem_d.get("has_legacy_placeholder_cue")
+                and first_packet_only_cue_diff
+            )
+
         diffs["C_vs_D"] = {
             "changed_fields": cd_diff,
-            "single_variable_short_cue_only": set(cd_diff.keys()) == expected_cd_keys,
+            "expects_visible_cue": expects_visible_cue,
+            "same_neutral_navigation": same_neutral_nav,
+            "c_cue_bytes": c_cue_bytes,
+            "d_cue_bytes": d_cue_bytes,
+            "first_packet_delta_bytes": first_packet_delta_bytes,
+            "first_packet_only_cue_diff": first_packet_only_cue_diff,
+            "single_variable_short_cue_only": single_var_ok,
         }
     if "B" in group_semantics and "C" in group_semantics:
         sem_b = group_semantics["B"]
@@ -451,11 +618,17 @@ def run_w9_3_matrix_for_path(
     extra_env = {ENV_W9_EVAL_TOKEN: token}
     case_results: list[dict] = []
     c_sample_bundle: dict | None = None
+    c_sample_report: dict | None = None
+    d_sample_bundle: dict | None = None
+    d_sample_report: dict | None = None
+    casual_c_sample: tuple[dict, dict] | None = None
+    casual_d_sample: tuple[dict, dict] | None = None
 
     with runner_mod.mock_upstream() as upstream:
         for spec in selected:
             per_group_reports: dict[str, dict] = {}
             per_group_semantics: dict[str, dict] = {}
+            per_group_first_packets: dict[str, str] = {}
             case_ok = True
 
             for grp in groups:
@@ -504,13 +677,33 @@ def run_w9_3_matrix_for_path(
                 rep["group"] = grp
                 rep["semantic"] = sem
                 if grp == "D":
-                    rep["short_cue_placeholder_only"] = True
+                    rep["short_cue_placeholder_only"] = False
+                    rep["d_cue_mode"] = "w9_4_scene_only"
+                    rep["d_cue_emitted"] = bool(sem["has_visible_cue"])
+                    rep["d_cue_bytes"] = int(sem["visible_cue_bytes"])
+                    rep["d_cue_source"] = sem["visible_cue_source"]
+                    rep["d_cue_counted_as_active_retrieval"] = bool(sem["d_cue_counted_as_active_retrieval"])
                 per_group_reports[grp] = rep
                 per_group_semantics[grp] = sem
+                main_recs = [r for r in (bundle.get("records") or []) if not r.get("is_rollup")]
+                if main_recs:
+                    per_group_first_packets[grp] = str(main_recs[0].get("text", ""))
                 if grp == "C" and spec["case_id"] == "cat5_old_fact_and_correction":
                     c_sample_bundle = bundle
+                    c_sample_report = rep
+                if grp == "D" and spec["case_id"] == "cat5_old_fact_and_correction":
+                    d_sample_bundle = bundle
+                    d_sample_report = rep
+                if grp == "C" and spec["case_id"] == "cat1_casual_chatter":
+                    casual_c_sample = (rep, bundle)
+                if grp == "D" and spec["case_id"] == "cat1_casual_chatter":
+                    casual_d_sample = (rep, bundle)
 
-            group_diffs = compare_group_semantics(per_group_semantics)
+            group_diffs = compare_group_semantics(
+                per_group_semantics,
+                expects_visible_cue=bool(spec.get("expects_visible_cue", False)),
+                first_packets=per_group_first_packets,
+            )
             if "C_vs_D" in group_diffs and not group_diffs["C_vs_D"]["single_variable_short_cue_only"]:
                 case_ok = False
 
@@ -534,6 +727,11 @@ def run_w9_3_matrix_for_path(
                 upstream=upstream,
                 token=token,
                 c_sample_bundle=c_sample_bundle,
+                c_sample_report=c_sample_report,
+                d_sample_bundle=d_sample_bundle,
+                d_sample_report=d_sample_report,
+                casual_c_sample=casual_c_sample,
+                casual_d_sample=casual_d_sample,
             )
 
     all_ok = all(c["status"] == "pass" for c in case_results) and all(n["status"] == "pass" for n in neg_controls)
@@ -774,8 +972,13 @@ def run_w9_3_negative_controls(
     upstream,
     token: str,
     c_sample_bundle: dict | None,
+    c_sample_report: dict | None = None,
+    d_sample_bundle: dict | None = None,
+    d_sample_report: dict | None = None,
+    casual_c_sample: tuple[dict, dict] | None = None,
+    casual_d_sample: tuple[dict, dict] | None = None,
 ) -> list[dict]:
-    """Run the 4 required W9-3 negative controls."""
+    """Run the 4 W9-3 negative controls + 3 W9-4 navigation/D-cue negative controls."""
     controls: list[dict] = []
     extra_env = {ENV_W9_EVAL_TOKEN: token}
     main_sid = meta["main_sid"]
@@ -925,6 +1128,75 @@ def run_w9_3_negative_controls(
                 "group_a_isolated": a_ok,
                 "group_c_isolated": c_ok,
                 "status": "pass" if (a_ok and c_ok) else "fail",
+            })
+
+    # 5. W9-4 negative control: Group D reverted to legacy W9-3 placeholder cue -> MUST fail.
+    if d_sample_bundle and d_sample_report and (d_sample_bundle.get("records") or []):
+        mut_d_bundle = copy.deepcopy(d_sample_bundle)
+        orig_d_text = str(mut_d_bundle["records"][0].get("text", ""))
+        reverted_d_text = _RE_SHORT_CUE_BLOCK.sub(
+            f"<recall_short_cue>\n{LEGACY_PLACEHOLDER_SHORT_CUE}\n</recall_short_cue>",
+            orig_d_text,
+            count=1,
+        )
+        mut_d_bundle["records"][0]["text"] = reverted_d_text
+        mut_d_sem = extract_semantic_snapshot(d_sample_report, mut_d_bundle)
+        mut_d_errs = validate_group_invariants("D", {"expects_visible_cue": True}, mut_d_sem)
+        ok_legacy = (
+            "group_d_reverted_to_legacy_placeholder_cue" in mut_d_errs
+            and "group_d_missing_visible_scene_cue" in mut_d_errs
+        )
+        controls.append({
+            "control_id": "w9_4_neg_d_reverted_to_legacy_placeholder",
+            "expected_failure": "group_d_reverted_to_legacy_placeholder_cue",
+            "observed_failures": mut_d_errs,
+            "status": "pass" if ok_legacy else "fail",
+        })
+
+    # 6. W9-4 negative control: C/D disconnected from <w9_navigation_guide> -> MUST fail.
+    if c_sample_bundle and c_sample_report and (c_sample_bundle.get("records") or []):
+        mut_c_bundle = copy.deepcopy(c_sample_bundle)
+        orig_c_text = str(mut_c_bundle["records"][0].get("text", ""))
+        mut_c_bundle["records"][0]["text"] = _RE_W9_NAV_GUIDE.sub("旧版通用工具说明", orig_c_text)
+        mut_c_sem = extract_semantic_snapshot(c_sample_report, mut_c_bundle)
+        mut_c_errs = validate_group_invariants("C", {"expects_visible_cue": True}, mut_c_sem)
+        ok_nav = "group_c_missing_w9_navigation_guide" in mut_c_errs
+        controls.append({
+            "control_id": "w9_4_neg_cd_disconnected_navigation",
+            "expected_failure": "group_c_missing_w9_navigation_guide",
+            "observed_failures": mut_c_errs,
+            "status": "pass" if ok_nav else "fail",
+        })
+
+    # 7. W9-4 negative control: casual chatter forced to emit a D-cue -> MUST fail.
+    if casual_c_sample and casual_d_sample:
+        cas_c_rep, cas_c_bundle = casual_c_sample
+        cas_d_rep, cas_d_bundle = casual_d_sample
+        if (cas_c_bundle.get("records") or []) and (cas_d_bundle.get("records") or []):
+            mut_cas_d_bundle = copy.deepcopy(cas_d_bundle)
+            forced_cue = '<recall_short_cue>\n<w9_visible_cue source="lore">强塞闲聊提醒</w9_visible_cue>\n</recall_short_cue>'
+            mut_cas_d_bundle["records"][0]["text"] = str(mut_cas_d_bundle["records"][0].get("text", "")) + "\n\n" + forced_cue
+            sem_cas_c = extract_semantic_snapshot(cas_c_rep, cas_c_bundle)
+            sem_cas_d = extract_semantic_snapshot(cas_d_rep, mut_cas_d_bundle)
+            cas_d_errs = validate_group_invariants("D", {"expects_visible_cue": False, "expect_zero_tools": True}, sem_cas_d)
+            cas_diffs = compare_group_semantics(
+                {"C": sem_cas_c, "D": sem_cas_d},
+                expects_visible_cue=False,
+                first_packets={
+                    "C": str(cas_c_bundle["records"][0].get("text", "")),
+                    "D": str(mut_cas_d_bundle["records"][0].get("text", "")),
+                },
+            )
+            ok_casual_forced = (
+                "group_d_unexpected_cue_in_casual_or_noclue" in cas_d_errs
+                and not cas_diffs["C_vs_D"]["single_variable_short_cue_only"]
+            )
+            controls.append({
+                "control_id": "w9_4_neg_casual_chatter_forced_cue",
+                "expected_failure": "group_d_unexpected_cue_in_casual_or_noclue",
+                "observed_failures": cas_d_errs,
+                "cd_contract_ok": cas_diffs["C_vs_D"]["single_variable_short_cue_only"],
+                "status": "pass" if ok_casual_forced else "fail",
             })
 
     return controls
