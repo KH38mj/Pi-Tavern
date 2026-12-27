@@ -6,9 +6,13 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"fmt"
+	"io"
+	"math"
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/pi-tavern/pi-tavern/internal/agent"
 )
@@ -20,22 +24,39 @@ const (
 	headerW9EvalControls = "X-Pi-Tavern-W9-Eval-Controls"
 	headerW9EvalBudget   = "X-Pi-Tavern-W9-Eval-Budget"
 	minW9EvalTokenLen    = 16
+	maxW9EvalBatchIDLen  = 128
+	maxW9EvalBatches     = 1024
 )
 
 type w9EvalBudgetSpec struct {
-	Caps  agent.W9BudgetCaps          `json:"caps"`
-	Price agent.W9SyntheticPriceTable `json:"price"`
-	Bound *agent.W9RequestUpperBound  `json:"bound,omitempty"`
+	BatchID string                      `json:"batch_id,omitempty"`
+	Caps    agent.W9BudgetCaps          `json:"caps"`
+	Price   agent.W9SyntheticPriceTable `json:"price"`
+	Bound   *agent.W9RequestUpperBound  `json:"bound,omitempty"`
+}
+
+type w9EvalBatchEntry struct {
+	batch *agent.W9BatchBudget
+	spec  w9EvalBudgetSpec
 }
 
 // w9EvalGate attaches per-turn RecallExperimentControls and optional W9-5
 // pre-send budget guards ONLY in explicit `-tags w9eval` builds, ONLY when
 // PI_TAVERN_W9_EVAL_TOKEN is configured at startup, and ONLY for loopback
 // requests presenting the matching token.
+//
+// Batch-scoped budgets are keyed by explicit `batch_id` within this in-memory
+// w9EvalGate instance (server/process lifetime, never persisted to disk). All
+// authenticated loopback requests presenting the same `batch_id` share atomic
+// pre-send reservation and settlement on the same *agent.W9BatchBudget; distinct
+// `batch_id` values are strictly isolated.
+//
 // Unsetting the env var immediately prevents child processes (e.g. bundled Pi)
 // from inheriting or reading the token.
 type w9EvalGate struct {
-	token string
+	token   string
+	mu      *sync.Mutex
+	batches map[string]*w9EvalBatchEntry
 }
 
 func newW9EvalGate() w9EvalGate {
@@ -46,45 +67,254 @@ func newW9EvalGate() w9EvalGate {
 	if len(tok) < minW9EvalTokenLen {
 		return w9EvalGate{}
 	}
-	return w9EvalGate{token: tok}
+	return w9EvalGate{
+		token:   tok,
+		mu:      &sync.Mutex{},
+		batches: make(map[string]*w9EvalBatchEntry),
+	}
 }
 
-func (g w9EvalGate) attachContext(ctx context.Context, r *http.Request) context.Context {
+func (g w9EvalGate) attachContext(ctx context.Context, r *http.Request) (context.Context, error) {
 	if g.token == "" || r == nil {
-		return ctx
+		return ctx, nil
 	}
 	if !operatorLoopback(r.RemoteAddr) {
-		return ctx
+		return ctx, nil
 	}
 	toks := r.Header.Values(headerW9EvalToken)
 	if len(toks) != 1 || subtle.ConstantTimeCompare([]byte(toks[0]), []byte(g.token)) != 1 {
-		return ctx
+		return ctx, nil
 	}
-	if rawCtrls := r.Header.Values(headerW9EvalControls); len(rawCtrls) == 1 && strings.TrimSpace(rawCtrls[0]) != "" {
-		var ctrl agent.RecallExperimentControls
-		if err := json.Unmarshal([]byte(rawCtrls[0]), &ctrl); err == nil {
-			// Never allow external JSON to inject callbacks, trusted turn
-			// navigation binding, permissions, cues, or answers.
-			ctrl.UseTurnNavigation = false
-			ctrl.ShortCue = ""
-			ctrl.NeutralNavigationOverride = ""
-			ctrl.NeutralToolDescriptionFunc = nil
-			ctrl.ShortCueProvider = nil
-			ctx = agent.WithRecallExperimentControls(ctx, ctrl)
-		} else {
-			return ctx
+
+	// Process recall experiment controls/group without ever returning early
+	// before budget header parsing/enforcement.
+	if rawCtrls := r.Header.Values(headerW9EvalControls); len(rawCtrls) > 0 {
+		if len(rawCtrls) == 1 && strings.TrimSpace(rawCtrls[0]) != "" {
+			var ctrl agent.RecallExperimentControls
+			if err := json.Unmarshal([]byte(rawCtrls[0]), &ctrl); err == nil {
+				// Never allow external JSON to inject callbacks, trusted turn
+				// navigation binding, permissions, cues, or answers.
+				ctrl.UseTurnNavigation = false
+				ctrl.ShortCue = ""
+				ctrl.NeutralNavigationOverride = ""
+				ctrl.NeutralToolDescriptionFunc = nil
+				ctrl.ShortCueProvider = nil
+				ctx = agent.WithRecallExperimentControls(ctx, ctrl)
+			}
 		}
 	} else if groups := r.Header.Values(headerW9EvalGroup); len(groups) == 1 {
 		if ctrl, ok := agent.ControlsForW9NavigationGroup(agent.RecallExperimentGroup(groups[0])); ok {
 			ctx = agent.WithRecallExperimentControls(ctx, ctrl)
 		}
 	}
-	if rawBudget := r.Header.Values(headerW9EvalBudget); len(rawBudget) == 1 && strings.TrimSpace(rawBudget[0]) != "" {
-		var spec w9EvalBudgetSpec
-		if err := json.Unmarshal([]byte(rawBudget[0]), &spec); err == nil {
-			batch := agent.NewW9BatchBudget(spec.Caps, spec.Price, spec.Bound)
-			ctx = agent.WithW9BudgetGuard(ctx, batch.NewQuestion(nil))
+
+	rawBudgets := r.Header.Values(headerW9EvalBudget)
+	if len(rawBudgets) == 0 {
+		return ctx, nil
+	}
+	if len(rawBudgets) > 1 {
+		return ctx, fmt.Errorf("w9_eval_budget_invalid: duplicate %s header", headerW9EvalBudget)
+	}
+	spec, err := parseW9EvalBudgetSpec(rawBudgets[0])
+	if err != nil {
+		return ctx, err
+	}
+
+	q, err := g.acquireBudgetQuestion(spec)
+	if err != nil {
+		return ctx, err
+	}
+	ctx = agent.WithW9BudgetGuard(ctx, q)
+	return ctx, nil
+}
+
+func parseW9EvalBudgetSpec(rawHeader string) (w9EvalBudgetSpec, error) {
+	raw := strings.TrimSpace(rawHeader)
+	if raw == "" {
+		return w9EvalBudgetSpec{}, fmt.Errorf("w9_eval_budget_invalid: empty %s header", headerW9EvalBudget)
+	}
+	if !strings.HasPrefix(raw, "{") {
+		return w9EvalBudgetSpec{}, fmt.Errorf("w9_eval_budget_invalid: budget header must be a JSON object")
+	}
+
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var spec w9EvalBudgetSpec
+	if err := dec.Decode(&spec); err != nil {
+		return w9EvalBudgetSpec{}, fmt.Errorf("w9_eval_budget_invalid: %w", err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return w9EvalBudgetSpec{}, fmt.Errorf("w9_eval_budget_invalid: trailing data after JSON object")
+	}
+
+	if err := validateW9EvalBudgetSpec(&spec); err != nil {
+		return w9EvalBudgetSpec{}, err
+	}
+	return spec, nil
+}
+
+func validOptionalNonNegFloat(v *float64) bool {
+	if v == nil {
+		return true
+	}
+	return !math.IsNaN(*v) && !math.IsInf(*v, 0) && *v >= 0
+}
+
+func validateW9EvalBudgetSpec(spec *w9EvalBudgetSpec) error {
+	if spec.BatchID != "" {
+		trimmed := strings.TrimSpace(spec.BatchID)
+		if trimmed == "" || trimmed != spec.BatchID {
+			return fmt.Errorf("w9_eval_budget_invalid: batch_id must not have leading/trailing whitespace or be blank")
+		}
+		if len(trimmed) > maxW9EvalBatchIDLen {
+			return fmt.Errorf("w9_eval_budget_invalid: batch_id exceeds max length %d", maxW9EvalBatchIDLen)
 		}
 	}
-	return ctx
+
+	c := spec.Caps
+	if c.MaxLogicalSteps < 0 ||
+		c.MaxSingleToolOutputBytes < 0 ||
+		c.MaxCumulativeToolOutputBytes < 0 ||
+		c.MaxInputTokens < 0 ||
+		c.MaxOutputTokens < 0 ||
+		c.MaxQuestionHTTPAttempts < 0 ||
+		c.MaxBatchHTTPAttempts < 0 {
+		return fmt.Errorf("w9_eval_budget_invalid: cap values must be non-negative")
+	}
+	if !validOptionalNonNegFloat(c.MaxQuestionSyntheticUSD) || !validOptionalNonNegFloat(c.MaxBatchSyntheticUSD) {
+		return fmt.Errorf("w9_eval_budget_invalid: USD cap values must be finite and non-negative")
+	}
+
+	p := spec.Price
+	if !validOptionalNonNegFloat(p.InputPerMillionUSD) ||
+		!validOptionalNonNegFloat(p.OutputPerMillionUSD) ||
+		!validOptionalNonNegFloat(p.CacheReadPerMillionUSD) ||
+		!validOptionalNonNegFloat(p.CacheWritePerMillionUSD) ||
+		!validOptionalNonNegFloat(p.SurchargeMaxUSD) {
+		return fmt.Errorf("w9_eval_budget_invalid: price table values must be finite and non-negative")
+	}
+
+	if spec.Bound != nil {
+		b := spec.Bound
+		if b.MaxInputTokens < 0 || b.MaxOutputTokens < 0 || b.MaxPrefixTokens < 0 {
+			return fmt.Errorf("w9_eval_budget_invalid: bound token values must be non-negative")
+		}
+		if !validOptionalNonNegFloat(b.MediaSurcharge) {
+			return fmt.Errorf("w9_eval_budget_invalid: bound media_surcharge_usd must be finite and non-negative")
+		}
+	}
+
+	hasBatchCap := c.MaxBatchHTTPAttempts > 0 || c.MaxBatchSyntheticUSD != nil
+	if hasBatchCap && spec.BatchID == "" {
+		return fmt.Errorf("w9_eval_budget_invalid: batch_id is required when max_batch_http_attempts or max_batch_synthetic_usd is configured")
+	}
+
+	hasAnyConstraint := c.MaxLogicalSteps > 0 ||
+		c.MaxSingleToolOutputBytes > 0 ||
+		c.MaxCumulativeToolOutputBytes > 0 ||
+		c.MaxInputTokens > 0 ||
+		c.MaxOutputTokens > 0 ||
+		c.MaxQuestionHTTPAttempts > 0 ||
+		c.MaxBatchHTTPAttempts > 0 ||
+		c.MaxQuestionSyntheticUSD != nil ||
+		c.MaxBatchSyntheticUSD != nil ||
+		p.RequireCostBound
+	if !hasAnyConstraint {
+		return fmt.Errorf("w9_eval_budget_invalid: budget header must configure at least one cap or require_cost_bound")
+	}
+	return nil
+}
+
+func (g w9EvalGate) acquireBudgetQuestion(spec w9EvalBudgetSpec) (*agent.W9QuestionBudget, error) {
+	if spec.BatchID == "" {
+		return agent.NewW9QuestionBudget(nil, spec.Caps, spec.Price, spec.Bound), nil
+	}
+	if g.mu == nil || g.batches == nil {
+		return nil, fmt.Errorf("w9_eval_budget_invalid: batch registry not initialized")
+	}
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if entry, ok := g.batches[spec.BatchID]; ok {
+		if !sameW9EvalBatchSpec(entry.spec, spec) {
+			return nil, fmt.Errorf("w9_eval_budget_invalid: conflicting batch budget specification for batch_id %q", spec.BatchID)
+		}
+		capsCopy := spec.Caps
+		return entry.batch.NewQuestion(&capsCopy), nil
+	}
+
+	if len(g.batches) >= maxW9EvalBatches {
+		return nil, fmt.Errorf("w9_eval_budget_invalid: in-process batch budget limit (%d) reached", maxW9EvalBatches)
+	}
+	batch := agent.NewW9BatchBudget(spec.Caps, spec.Price, spec.Bound)
+	g.batches[spec.BatchID] = &w9EvalBatchEntry{
+		batch: batch,
+		spec:  cloneW9EvalBudgetSpec(spec),
+	}
+	capsCopy := spec.Caps
+	return batch.NewQuestion(&capsCopy), nil
+}
+
+func cloneFloatPtr(v *float64) *float64 {
+	if v == nil {
+		return nil
+	}
+	c := *v
+	return &c
+}
+
+func equalFloatPtr(a, b *float64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func cloneW9EvalBudgetSpec(s w9EvalBudgetSpec) w9EvalBudgetSpec {
+	out := s
+	out.Caps.MaxQuestionSyntheticUSD = cloneFloatPtr(s.Caps.MaxQuestionSyntheticUSD)
+	out.Caps.MaxBatchSyntheticUSD = cloneFloatPtr(s.Caps.MaxBatchSyntheticUSD)
+	out.Price.InputPerMillionUSD = cloneFloatPtr(s.Price.InputPerMillionUSD)
+	out.Price.OutputPerMillionUSD = cloneFloatPtr(s.Price.OutputPerMillionUSD)
+	out.Price.CacheReadPerMillionUSD = cloneFloatPtr(s.Price.CacheReadPerMillionUSD)
+	out.Price.CacheWritePerMillionUSD = cloneFloatPtr(s.Price.CacheWritePerMillionUSD)
+	out.Price.SurchargeMaxUSD = cloneFloatPtr(s.Price.SurchargeMaxUSD)
+	if s.Bound != nil {
+		b := *s.Bound
+		b.MediaSurcharge = cloneFloatPtr(s.Bound.MediaSurcharge)
+		out.Bound = &b
+	}
+	return out
+}
+
+func sameW9EvalBatchSpec(a, b w9EvalBudgetSpec) bool {
+	if a.Caps.MaxBatchHTTPAttempts != b.Caps.MaxBatchHTTPAttempts ||
+		!equalFloatPtr(a.Caps.MaxBatchSyntheticUSD, b.Caps.MaxBatchSyntheticUSD) ||
+		a.Caps.MaxInputTokens != b.Caps.MaxInputTokens ||
+		a.Caps.MaxOutputTokens != b.Caps.MaxOutputTokens {
+		return false
+	}
+	if a.Price.Version != b.Price.Version ||
+		a.Price.RequireCostBound != b.Price.RequireCostBound ||
+		!equalFloatPtr(a.Price.InputPerMillionUSD, b.Price.InputPerMillionUSD) ||
+		!equalFloatPtr(a.Price.OutputPerMillionUSD, b.Price.OutputPerMillionUSD) ||
+		!equalFloatPtr(a.Price.CacheReadPerMillionUSD, b.Price.CacheReadPerMillionUSD) ||
+		!equalFloatPtr(a.Price.CacheWritePerMillionUSD, b.Price.CacheWritePerMillionUSD) ||
+		!equalFloatPtr(a.Price.SurchargeMaxUSD, b.Price.SurchargeMaxUSD) {
+		return false
+	}
+	if (a.Bound == nil) != (b.Bound == nil) {
+		return false
+	}
+	if a.Bound != nil {
+		if a.Bound.MaxInputTokens != b.Bound.MaxInputTokens ||
+			a.Bound.MaxOutputTokens != b.Bound.MaxOutputTokens ||
+			a.Bound.MaxPrefixTokens != b.Bound.MaxPrefixTokens ||
+			a.Bound.HasInlineMedia != b.Bound.HasInlineMedia ||
+			!equalFloatPtr(a.Bound.MediaSurcharge, b.Bound.MediaSurcharge) {
+			return false
+		}
+	}
+	return true
 }

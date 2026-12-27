@@ -40,11 +40,11 @@ func TestW9EvalGateNavigationGroupWiringAndUntrustedHeaderHardening(t *testing.T
 		if ctrl.ShortCue != "" {
 			t.Fatalf("group %s must not carry legacy placeholder ShortCue, got %q", grp, ctrl.ShortCue)
 		}
-		ctx := gate.attachContext(context.Background(), makeReq(map[string]string{
+		ctx, err := gate.attachContext(context.Background(), makeReq(map[string]string{
 			headerW9EvalGroup: string(grp),
 		}))
-		if ctx == context.Background() {
-			t.Fatalf("expected gate to attach controls for group %s", grp)
+		if err != nil || ctx == context.Background() {
+			t.Fatalf("expected gate to attach controls for group %s (err=%v)", grp, err)
 		}
 	}
 
@@ -59,9 +59,9 @@ func TestW9EvalGateNavigationGroupWiringAndUntrustedHeaderHardening(t *testing.T
 	forgedCtrlReq := makeReq(map[string]string{
 		headerW9EvalControls: `{"group":"D","shortCue":"INJECTED_ANSWER_SECRET","useTurnNavigation":true,"disableOptionalKeywords":true}`,
 	})
-	ctx := gate.attachContext(context.Background(), forgedCtrlReq)
-	if ctx == context.Background() {
-		t.Fatalf("expected valid loopback+token controls header to attach sanitized controls")
+	ctx, err := gate.attachContext(context.Background(), forgedCtrlReq)
+	if err != nil || ctx == context.Background() {
+		t.Fatalf("expected valid loopback+token controls header to attach sanitized controls (err=%v)", err)
 	}
 }
 
@@ -72,21 +72,21 @@ func TestW9EvalGateBudgetAndNavigationCombined(t *testing.T) {
 
 	budgetHeader := `{"caps":{"max_question_http_attempts":2,"max_single_tool_output_bytes":1024},"price":{"version":"synthetic-w9-v1","input_per_million_usd":2.0,"output_per_million_usd":8.0,"cache_read_per_million_usd":0.5,"cache_write_per_million_usd":2.5,"surcharge_max_usd":0.0,"require_cost_bound":true},"bound":{"max_input_tokens":120,"max_output_tokens":64}}`
 
-	// 1. Non-loopback or wrong-token requests MUST NOT attach W9-5 budget guard.
+	// 1. Non-loopback or wrong-token requests MUST NOT attach W9-5 budget guard (and must not error).
 	lanReq := httptest.NewRequest(http.MethodPost, "/api/chat/stream", strings.NewReader(`{"sessionId":"s1"}`))
 	lanReq.RemoteAddr = "192.168.1.99:54321"
 	lanReq.Header.Set(headerW9EvalToken, testTok)
 	lanReq.Header.Set(headerW9EvalBudget, budgetHeader)
-	if gate.attachContext(context.Background(), lanReq) != context.Background() {
-		t.Fatalf("non-loopback request must never attach W9-5 budget guard")
+	if c, err := gate.attachContext(context.Background(), lanReq); err != nil || c != context.Background() {
+		t.Fatalf("non-loopback request must never attach W9-5 budget guard (err=%v)", err)
 	}
 
 	wrongTokReq := httptest.NewRequest(http.MethodPost, "/api/chat/stream", strings.NewReader(`{"sessionId":"s1"}`))
 	wrongTokReq.RemoteAddr = "127.0.0.1:54321"
 	wrongTokReq.Header.Set(headerW9EvalToken, "wrong-token-0123456789abcdef")
 	wrongTokReq.Header.Set(headerW9EvalBudget, budgetHeader)
-	if gate.attachContext(context.Background(), wrongTokReq) != context.Background() {
-		t.Fatalf("wrong token must never attach W9-5 budget guard")
+	if c, err := gate.attachContext(context.Background(), wrongTokReq); err != nil || c != context.Background() {
+		t.Fatalf("wrong token must never attach W9-5 budget guard (err=%v)", err)
 	}
 
 	// 2. Budget-only authenticated loopback request attaches a W9-5 guard.
@@ -94,9 +94,9 @@ func TestW9EvalGateBudgetAndNavigationCombined(t *testing.T) {
 	budgetOnlyReq.RemoteAddr = "127.0.0.1:54321"
 	budgetOnlyReq.Header.Set(headerW9EvalToken, testTok)
 	budgetOnlyReq.Header.Set(headerW9EvalBudget, budgetHeader)
-	budgetOnlyCtx := gate.attachContext(context.Background(), budgetOnlyReq)
-	if budgetOnlyCtx == context.Background() {
-		t.Fatalf("expected valid loopback+token budget header to attach W9-5 budget guard")
+	budgetOnlyCtx, err := gate.attachContext(context.Background(), budgetOnlyReq)
+	if err != nil || budgetOnlyCtx == context.Background() {
+		t.Fatalf("expected valid loopback+token budget header to attach W9-5 budget guard (err=%v)", err)
 	}
 
 	// 3. Combined Group D navigation + W9-5 budget request attaches both contexts.
@@ -105,17 +105,18 @@ func TestW9EvalGateBudgetAndNavigationCombined(t *testing.T) {
 	combinedReq.Header.Set(headerW9EvalToken, testTok)
 	combinedReq.Header.Set(headerW9EvalGroup, string(agent.RecallGroupD))
 	combinedReq.Header.Set(headerW9EvalBudget, budgetHeader)
-	combinedCtx := gate.attachContext(context.Background(), combinedReq)
-	if combinedCtx == context.Background() {
-		t.Fatalf("expected combined Group D + budget request to attach controls and guard")
+	combinedCtx, err := gate.attachContext(context.Background(), combinedReq)
+	if err != nil || combinedCtx == context.Background() {
+		t.Fatalf("expected combined Group D + budget request to attach controls and guard (err=%v)", err)
 	}
 
-	// 4. Invalid budget JSON is ignored without panicking.
+	// 4. Explicitly provided invalid budget JSON MUST fail closed with an error
+	//    instead of silently degrading to uncapped execution.
 	invalidBudgetReq := httptest.NewRequest(http.MethodPost, "/api/chat/stream", strings.NewReader(`{"sessionId":"s1"}`))
 	invalidBudgetReq.RemoteAddr = "127.0.0.1:54321"
 	invalidBudgetReq.Header.Set(headerW9EvalToken, testTok)
 	invalidBudgetReq.Header.Set(headerW9EvalBudget, `{invalid`)
-	if gate.attachContext(context.Background(), invalidBudgetReq) != context.Background() {
-		t.Fatalf("invalid budget JSON must not attach budget guard")
+	if _, err := gate.attachContext(context.Background(), invalidBudgetReq); err == nil {
+		t.Fatalf("invalid budget JSON must fail closed with error, not silently degrade")
 	}
 }

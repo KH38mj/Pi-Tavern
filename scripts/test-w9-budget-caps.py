@@ -120,7 +120,7 @@ def main() -> int:
     all_ok = all_ok and results["pirpc_bridge_presend_gate_test"]["ok"]
 
     results["race_concurrency_direct_and_pirpc"] = run_step(
-        ["go", "test", "-race", "-count=1", "./internal/agent", "./internal/pirpc", "-run", "TestW9Budget"],
+        ["go", "test", "-race", "-tags", "w9eval", "-count=1", "./internal/agent", "./internal/pirpc", "./internal/webui", "-run", "TestW9Budget|TestW9EvalHTTPBudget"],
         env_extra={"PI_TAVERN_PI_RUNTIME": ""},
     )
     all_ok = all_ok and results["race_concurrency_direct_and_pirpc"]["ok"]
@@ -128,7 +128,7 @@ def main() -> int:
     runtime_dir = args.runtime.strip() or os.environ.get("PI_TAVERN_PI_RUNTIME", "").strip()
     if runtime_dir:
         results["bundled_pi_runtime_e2e"] = run_step(
-            ["go", "test", "-tags", "w9eval", "-count=1", "./internal/agent", "-run", "TestW9BudgetBundledPiContinuationBoundary"],
+            ["go", "test", "-tags", "w9eval", "-count=1", "./internal/agent", "./internal/webui", "-run", "TestW9BudgetBundledPiContinuationBoundary|TestW9EvalHTTPBudgetBundledPiEndToEnd"],
             env_extra={"CGO_ENABLED": "0", "PI_TAVERN_PI_RUNTIME": runtime_dir},
         )
         all_ok = all_ok and results["bundled_pi_runtime_e2e"]["ok"]
