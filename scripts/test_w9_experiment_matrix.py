@@ -2,6 +2,7 @@
 """Unit tests for W9-3 experiment matrix negative controls (bidirectional misclassification)."""
 from __future__ import annotations
 
+import copy
 from pathlib import Path
 import sys
 import unittest
@@ -1020,6 +1021,147 @@ class W9_4StructuredSegmentedPiFirstPacketTests(unittest.TestCase):
         self.assertFalse(cd_field["first_packet_only_cue_diff"])
         self.assertFalse(cd_field["single_variable_short_cue_only"])
         self.assertEqual(cd_field["first_packet_diff_reason"], "remaining_body_mismatch_after_cue_removal")
+
+    def test_standalone_system_cue_extra_outer_and_segment_fields_must_fail(self):
+        cue_block = f"<recall_short_cue>\n{self.CAT2_VISIBLE_CUE}\n</recall_short_cue>"
+
+        def _make_direct_pair(extra_system_msg: dict) -> tuple[dict, dict]:
+            body_c = {
+                "model": "w9-synth",
+                "stream": True,
+                "messages": [
+                    {"role": "system", "content": self.NAV_SYS},
+                    {"role": "user", "content": self.CAT2_USER_PROMPT},
+                ],
+                "tools": [{"type": "function", "function": {"name": "card_lore", "description": "neutral"}}],
+            }
+            body_d = {
+                "model": "w9-synth",
+                "stream": True,
+                "messages": [
+                    {"role": "system", "content": self.NAV_SYS},
+                    extra_system_msg,
+                    {"role": "user", "content": self.CAT2_USER_PROMPT},
+                ],
+                "tools": [{"type": "function", "function": {"name": "card_lore", "description": "neutral"}}],
+            }
+            rec_c = _make_record(text=self.NAV_SYS + "\n" + self.CAT2_USER_PROMPT, declared_tools=["card_lore"])
+            rec_c["request_body"] = body_c
+            rec_d = _make_record(text=self.NAV_SYS + "\n" + cue_block + "\n" + self.CAT2_USER_PROMPT, declared_tools=["card_lore"])
+            rec_d["request_body"] = body_d
+            return rec_c, rec_d
+
+        # Positive control 1: normal standalone string system cue message (only role + content)
+        rec_c_ok, rec_d_ok = _make_direct_pair({"role": "system", "content": cue_block})
+        cd_ok = self._run_cd_compare(rec_c_ok, rec_d_ok, expects_visible_cue=True)
+        self.assertTrue(cd_ok["first_packet_only_cue_diff"])
+        self.assertTrue(cd_ok["single_variable_short_cue_only"])
+        self.assertEqual(cd_ok["first_packet_cue_placement"], "system_tail_standalone")
+        self.assertEqual(cd_ok["first_packet_diff_reason"], "ok")
+
+        # Positive control 2: normal standalone single-segment system cue message (only role/content & type/text)
+        rec_c_seg_ok, rec_d_seg_ok = _make_direct_pair(
+            {"role": "system", "content": [{"type": "text", "text": cue_block}]}
+        )
+        cd_seg_ok = self._run_cd_compare(rec_c_seg_ok, rec_d_seg_ok, expects_visible_cue=True)
+        self.assertTrue(cd_seg_ok["first_packet_only_cue_diff"])
+        self.assertTrue(cd_seg_ok["single_variable_short_cue_only"])
+        self.assertEqual(cd_seg_ok["first_packet_cue_placement"], "system_tail_segment_standalone")
+        self.assertEqual(cd_seg_ok["first_packet_diff_reason"], "ok")
+
+        # Repro 1 (negative): standalone string system cue with extra outer field name="extra-context"
+        rec_c_name, rec_d_name = _make_direct_pair(
+            {"role": "system", "content": cue_block, "name": "extra-context"}
+        )
+        cd_name = self._run_cd_compare(rec_c_name, rec_d_name, expects_visible_cue=True)
+        self.assertFalse(cd_name["first_packet_only_cue_diff"])
+        self.assertFalse(cd_name["single_variable_short_cue_only"])
+        self.assertIn("extra_fields_in_standalone_cue_message", cd_name["first_packet_diff_reason"])
+
+        # Repro 2 (negative): standalone single-segment system cue with extra segment field cache_control
+        rec_c_cc, rec_d_cc = _make_direct_pair(
+            {
+                "role": "system",
+                "content": [
+                    {"type": "text", "text": cue_block, "cache_control": {"type": "ephemeral"}}
+                ],
+            }
+        )
+        cd_cc = self._run_cd_compare(rec_c_cc, rec_d_cc, expects_visible_cue=True)
+        self.assertFalse(cd_cc["first_packet_only_cue_diff"])
+        self.assertFalse(cd_cc["single_variable_short_cue_only"])
+        self.assertIn("extra_fields_in_standalone_cue_segment", cd_cc["first_packet_diff_reason"])
+
+        # Negative 3: standalone single-segment system cue with extra outer field name="extra-context"
+        rec_c_seg_outer, rec_d_seg_outer = _make_direct_pair(
+            {
+                "role": "system",
+                "name": "extra-context",
+                "content": [{"type": "text", "text": cue_block}],
+            }
+        )
+        cd_seg_outer = self._run_cd_compare(rec_c_seg_outer, rec_d_seg_outer, expects_visible_cue=True)
+        self.assertFalse(cd_seg_outer["first_packet_only_cue_diff"])
+        self.assertFalse(cd_seg_outer["single_variable_short_cue_only"])
+        self.assertIn("extra_fields_in_standalone_cue_message", cd_seg_outer["first_packet_diff_reason"])
+
+        # Negative 4: wrong segment type for Chat Completions messages ("input_text" instead of "text")
+        rec_c_bad_type, rec_d_bad_type = _make_direct_pair(
+            {"role": "system", "content": [{"type": "input_text", "text": cue_block}]}
+        )
+        cd_bad_type = self._run_cd_compare(rec_c_bad_type, rec_d_bad_type, expects_visible_cue=True)
+        self.assertFalse(cd_bad_type["first_packet_only_cue_diff"])
+        self.assertFalse(cd_bad_type["single_variable_short_cue_only"])
+        self.assertIn("invalid_type_in_standalone_cue_segment", cd_bad_type["first_packet_diff_reason"])
+
+        # Negative 5: segmented Pi popped user cue segment with extra cache_control field
+        fx_user_cc = w9mat.build_synthetic_segmented_pi_cd_fixture(
+            system_prompt=self.NAV_SYS,
+            user_prompt=self.CAT2_USER_PROMPT,
+            visible_cue=self.CAT2_VISIBLE_CUE,
+        )
+        fx_user_cc["D"]["request_body"]["messages"][-1]["content"][-1]["cache_control"] = {"type": "ephemeral"}
+        cd_user_cc = self._run_cd_compare(fx_user_cc["C"], fx_user_cc["D"], expects_visible_cue=True)
+        self.assertFalse(cd_user_cc["first_packet_only_cue_diff"])
+        self.assertFalse(cd_user_cc["single_variable_short_cue_only"])
+        self.assertIn("extra_fields_in_standalone_cue_segment", cd_user_cc["first_packet_diff_reason"])
+
+        # Negative 6: Responses API standalone system cue with extra outer/inner field or wrong segment type
+        body_resp_c = {
+            "instructions": self.NAV_SYS,
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": self.CAT2_USER_PROMPT}]}],
+            "tools": [{"type": "function", "name": "card_lore", "description": "neutral"}],
+        }
+        for bad_item, expected_reason in [
+            (
+                {"role": "system", "name": "extra-context", "content": [{"type": "input_text", "text": cue_block}]},
+                "extra_fields_in_standalone_cue_message",
+            ),
+            (
+                {"role": "system", "content": [{"type": "input_text", "text": cue_block, "cache_control": {"type": "ephemeral"}}]},
+                "extra_fields_in_standalone_cue_segment",
+            ),
+            (
+                {"role": "system", "content": [{"type": "text", "text": cue_block}]},
+                "invalid_type_in_standalone_cue_segment",
+            ),
+        ]:
+            body_resp_d = {
+                "instructions": self.NAV_SYS,
+                "input": [
+                    bad_item,
+                    {"role": "user", "content": [{"type": "input_text", "text": self.CAT2_USER_PROMPT}]},
+                ],
+                "tools": [{"type": "function", "name": "card_lore", "description": "neutral"}],
+            }
+            rc = _make_record(text=self.NAV_SYS + "\n" + self.CAT2_USER_PROMPT, declared_tools=["card_lore"])
+            rc["request_body"] = copy.deepcopy(body_resp_c)
+            rd = _make_record(text=self.NAV_SYS + "\n" + cue_block + "\n" + self.CAT2_USER_PROMPT, declared_tools=["card_lore"])
+            rd["request_body"] = body_resp_d
+            cd_resp = self._run_cd_compare(rc, rd, expects_visible_cue=True)
+            self.assertFalse(cd_resp["first_packet_only_cue_diff"])
+            self.assertFalse(cd_resp["single_variable_short_cue_only"])
+            self.assertIn(expected_reason, cd_resp["first_packet_diff_reason"])
 
 
 if __name__ == "__main__":

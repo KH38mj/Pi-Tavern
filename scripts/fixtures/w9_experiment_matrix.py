@@ -350,18 +350,67 @@ def _canonical_structured_utf8_bytes(pkt: dict) -> int:
     return len(json.dumps(pkt, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
+def _validate_standalone_cue_message(msg: dict, *, container_key: str) -> str | None:
+    """Strictly validate outer fields, types, and values of a standalone system cue message before deletion.
+
+    Direct HTTP Chat Completions ("messages") and Responses API ("input") host-emitted
+    standalone system cue messages carry ONLY {"role", "content"} with role == "system".
+    Any extra/unknown field (e.g. "name", "cache_control", "metadata") is rejected.
+    """
+    if not isinstance(msg, dict):
+        return "cue_in_non_dict_message"
+    allowed_keys = {"role", "content"}
+    actual_keys = set(msg.keys())
+    if actual_keys != allowed_keys:
+        extra = sorted(str(k) for k in actual_keys - allowed_keys)
+        if extra:
+            return f"extra_fields_in_standalone_cue_message:{','.join(extra)}"
+        missing = sorted(str(k) for k in allowed_keys - actual_keys)
+        return f"missing_fields_in_standalone_cue_message:{','.join(missing)}"
+    if type(msg.get("role")) is not str or msg.get("role") != "system":
+        return "invalid_role_in_standalone_cue_message"
+    return None
+
+
+def _validate_standalone_cue_segment(seg: dict, *, container_key: str) -> str | None:
+    """Strictly validate fields, types, and values of a standalone cue text segment before removal.
+
+    Chat Completions / segmented Pi ("messages") requires exact keys {"type", "text"}
+    with type == "text". Responses API ("input") requires exact keys {"type", "text"}
+    with type == "input_text". Any extra/unknown field (e.g. "cache_control") is rejected.
+    """
+    if not isinstance(seg, dict):
+        return "cue_in_non_dict_segment"
+    allowed_keys = {"type", "text"}
+    actual_keys = set(seg.keys())
+    if actual_keys != allowed_keys:
+        extra = sorted(str(k) for k in actual_keys - allowed_keys)
+        if extra:
+            return f"extra_fields_in_standalone_cue_segment:{','.join(extra)}"
+        missing = sorted(str(k) for k in allowed_keys - actual_keys)
+        return f"missing_fields_in_standalone_cue_segment:{','.join(missing)}"
+    expected_type = "input_text" if container_key == "input" else "text"
+    if type(seg.get("type")) is not str or seg.get("type") != expected_type:
+        return f"invalid_type_in_standalone_cue_segment:{seg.get('type')}"
+    if type(seg.get("text")) is not str:
+        return "invalid_text_type_in_standalone_cue_segment"
+    return None
+
+
 def _strip_single_allowed_host_cue_from_structured_packet(pkt: dict) -> tuple[dict | None, dict]:
     """Identify and remove the ONLY allowed host <recall_short_cue> block by role, segment, and position.
 
     Allowed host placements (zero global strip, zero whitespace folding):
     1. Direct HTTP budgetTail: role == "system" at tail position (immediately before final user
        message, or at end if no trailing user message; never messages[0] main system prompt).
-       - Standalone: content == cue_block -> remove entire system message.
+       - Standalone: exact keys {"role", "content"}, content == cue_block -> remove entire system message.
        - Appended: content ends with "\n\n" + cue_block (non-empty prefix) -> exact suffix slice.
-       - Segmented content list: last text/input_text segment only.
+       - Segmented content list: last text/input_text segment only; standalone single-segment
+         removal strictly checks outer {"role", "content"} and inner {"type", "text"}.
     2. Bundled Pi user tail: role == "user" at the final message (idx == len(msgs) - 1).
        - Segmented content list: ONLY last segment {"type": "text"|"input_text", "text": ...}:
-         * Dedicated cue segment: len(content) >= 2 and text == "\n\n" + cue_block -> pop last segment.
+         * Dedicated cue segment: len(content) >= 2 and text == "\n\n" + cue_block (exact keys
+           {"type", "text"} and protocol-matched type) -> pop last segment.
          * Appended to existing tailContext segment: text ends with "\n\n" + cue_block (non-empty prefix)
            -> exact suffix slice.
        - Plain string content: ends with "\n\n" + cue_block (non-empty prefix) -> exact suffix slice.
@@ -420,6 +469,9 @@ def _strip_single_allowed_host_cue_from_structured_packet(pkt: dict) -> tuple[di
                 return None, {"removed": False, "reason": "malformed_short_cue_block", "placement": "", "cue_block": ""}
             cue_block = m.group(0)
             if content == cue_block:
+                msg_err = _validate_standalone_cue_message(msg, container_key=container_key)
+                if msg_err:
+                    return None, {"removed": False, "reason": msg_err, "placement": "", "cue_block": ""}
                 del msgs[idx]
                 placement = "system_tail_standalone"
             elif content.endswith("\n\n" + cue_block) and len(content) > len("\n\n" + cue_block):
@@ -442,9 +494,18 @@ def _strip_single_allowed_host_cue_from_structured_packet(pkt: dict) -> tuple[di
                 return None, {"removed": False, "reason": "malformed_short_cue_block", "placement": "", "cue_block": ""}
             cue_block = m.group(0)
             if len(content) == 1 and seg_text == cue_block:
+                msg_err = _validate_standalone_cue_message(msg, container_key=container_key)
+                if msg_err:
+                    return None, {"removed": False, "reason": msg_err, "placement": "", "cue_block": ""}
+                seg_err = _validate_standalone_cue_segment(last_seg, container_key=container_key)
+                if seg_err:
+                    return None, {"removed": False, "reason": seg_err, "placement": "", "cue_block": ""}
                 del msgs[idx]
                 placement = "system_tail_segment_standalone"
-            elif len(content) >= 2 and seg_text == "\n\n" + cue_block and set(last_seg.keys()) <= {"type", "text"}:
+            elif len(content) >= 2 and seg_text == "\n\n" + cue_block:
+                seg_err = _validate_standalone_cue_segment(last_seg, container_key=container_key)
+                if seg_err:
+                    return None, {"removed": False, "reason": seg_err, "placement": "", "cue_block": ""}
                 content.pop()
                 placement = "system_tail_segment_popped"
             elif seg_text.endswith("\n\n" + cue_block) and len(seg_text) > len("\n\n" + cue_block):
@@ -470,7 +531,10 @@ def _strip_single_allowed_host_cue_from_structured_packet(pkt: dict) -> tuple[di
             if not m:
                 return None, {"removed": False, "reason": "malformed_short_cue_block", "placement": "", "cue_block": ""}
             cue_block = m.group(0)
-            if len(content) >= 2 and seg_text in ("\n\n" + cue_block, cue_block) and set(last_seg.keys()) <= {"type", "text"}:
+            if len(content) >= 2 and seg_text in ("\n\n" + cue_block, cue_block):
+                seg_err = _validate_standalone_cue_segment(last_seg, container_key=container_key)
+                if seg_err:
+                    return None, {"removed": False, "reason": seg_err, "placement": "", "cue_block": ""}
                 content.pop()
                 placement = "user_last_segment_standalone"
             elif seg_text.endswith("\n\n" + cue_block) and len(seg_text) > len("\n\n" + cue_block):
