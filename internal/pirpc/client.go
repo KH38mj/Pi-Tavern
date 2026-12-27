@@ -196,6 +196,7 @@ type TurnContext struct {
 	StrictView         bool     `json:"strictView,omitempty"`
 	ViewID             string   `json:"viewId,omitempty"`
 	StrictAllowedTools []string `json:"strictAllowedTools,omitempty"`
+	DisabledTools      []string `json:"disabledTools,omitempty"`
 }
 
 type ToolHandlers struct {
@@ -360,6 +361,7 @@ type TurnRequest struct {
 	StrictView         bool     `json:"strictView,omitempty"`
 	ViewID             string   `json:"viewId,omitempty"`
 	StrictAllowedTools []string `json:"strictAllowedTools,omitempty"`
+	DisabledTools      []string `json:"disabledTools,omitempty"`
 	CardID             string
 	CardVersion        string
 	SessionID          string
@@ -1495,6 +1497,7 @@ func buildActiveTurn(req TurnRequest, isolated bool, providerParams *ProviderPar
 		HasMVU:          req.HasMVU,
 		HasRecall:       req.HasRecall,
 		HasPresetTools:  req.HasPresetTools,
+		DisabledTools:   append([]string(nil), req.DisabledTools...),
 		ProviderParams:  providerParams,
 	}
 	if req.SingleBatchInput > 0 {
@@ -1541,6 +1544,37 @@ func buildActiveTurn(req TurnRequest, isolated bool, providerParams *ProviderPar
 				filtered.OnMemoryStoreCall = req.Handlers.OnMemoryStoreCall
 			}
 			tools = filtered
+		}
+	}
+	if len(tc.DisabledTools) > 0 {
+		disabled := make(map[string]bool, len(tc.DisabledTools))
+		for _, name := range tc.DisabledTools {
+			if trimmed := strings.TrimSpace(name); trimmed != "" {
+				disabled[trimmed] = true
+			}
+		}
+		if disabled[toolcontract.ToolCardLore] {
+			tc.HasCardLore = false
+			tools.OnCardLore = nil
+			tools.OnCardLoreCall = nil
+		}
+		if disabled[toolcontract.ToolRecallHistory] {
+			tc.HasRecall = false
+			tools.OnRecallHistory = nil
+			tools.OnRecallHistoryCall = nil
+		}
+		if disabled[toolcontract.ToolMemoryStore] {
+			tools.OnMemoryStore = nil
+			tools.OnMemoryStoreCall = nil
+		}
+		if disabled[toolcontract.ToolWorkspaceList] {
+			tools.OnWorkspaceListCall = nil
+		}
+		if disabled[toolcontract.ToolWorkspaceRead] {
+			tools.OnWorkspaceReadCall = nil
+		}
+		if disabled[toolcontract.ToolWorkspaceSearch] {
+			tools.OnWorkspaceSearchCall = nil
 		}
 	}
 	return tc, approval, tools

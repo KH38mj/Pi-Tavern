@@ -220,6 +220,30 @@ func IsWorkspaceToolName(name string) bool {
 	}
 }
 
+// IsRetrievalToolName reports whether name is one of the Tavern host retrieval
+// tools (worldbook, history recall, memory store, and read-only workspace tools).
+func IsRetrievalToolName(name string) bool {
+	switch name {
+	case ToolCardLore, ToolRecallHistory, ToolMemoryStore,
+		ToolWorkspaceList, ToolWorkspaceRead, ToolWorkspaceSearch:
+		return true
+	default:
+		return false
+	}
+}
+
+// RetrievalToolNames returns a fresh slice of all canonical host retrieval tool names.
+func RetrievalToolNames() []string {
+	return []string{
+		ToolCardLore,
+		ToolRecallHistory,
+		ToolMemoryStore,
+		ToolWorkspaceList,
+		ToolWorkspaceRead,
+		ToolWorkspaceSearch,
+	}
+}
+
 // IsStrictViewEligible reports whether a tool is on the host's read-only
 // strict-view retrieval allowlist. Derived directly from CanonicalSpecs so
 // tool declarations and runtime checks cannot drift.

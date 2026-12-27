@@ -575,14 +575,19 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		RNG:             macros.DeterministicRNG(sessionID, cfg.ActivePresetName),
 	}
 
+	evalCtrl := recallExperimentControlsFromContext(ctx)
 	triggerType := "normal"
 	if regenerate {
 		triggerType = "regenerate"
 	}
 	var wiRes worldinfo.Result
 	if strictView == nil {
+		scanEntries := parsedCard.LoreEntries
+		if evalCtrl.disableOptionalKeywords() {
+			scanEntries = filterConstantLoreEntries(parsedCard.LoreEntries)
+		}
 		wiRes = worldinfo.CheckWorldInfo(worldinfo.ScanInput{
-			Entries:              parsedCard.LoreEntries,
+			Entries:              scanEntries,
 			Messages:             chatTexts,
 			DefaultScanDepth:     4,
 			Recursive:            true,
@@ -648,7 +653,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	} else if isScratch {
 		sysPrompt = buildScratchSystemPrompt(parsedCard, sess.ScratchPrompt, cfg, wiRes, macroEnv, evalCtx)
 	} else {
-		sysPrompt = buildStableSystemPromptWithWorkspace(parsedCard, cfg, wiRes, macroEnv, evalCtx, wsState)
+		sysPrompt = buildStableSystemPromptWithWorkspaceControls(parsedCard, cfg, wiRes, macroEnv, evalCtx, wsState, evalCtrl)
 		if extra := strings.TrimSpace(sess.ScratchPrompt); extra != "" {
 			sysPrompt += "\n\n<session_scratch_note>\n" + strings.TrimSpace(macros.SubstituteParams(extra, macroEnv)) + "\n</session_scratch_note>"
 		}
@@ -684,6 +689,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	allowedTools := turnTxAllowedTools(presetToolRuntimes)
 	if strictView != nil {
 		allowedTools = append([]string(nil), strictView.allowedTools...)
+		allowedTools = filterAllowedToolsForExperiment(allowedTools, evalCtrl)
 		useTools = len(allowedTools) > 0
 		extraToolDefs = nil
 		extraToolRuntime = nil
@@ -693,6 +699,10 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		}
 		if len(extraToolDefs) > 0 {
 			useTools = true
+		}
+		if evalCtrl.disableRetrievalTools() {
+			allowedTools = filterAllowedToolsForExperiment(allowedTools, evalCtrl)
+			useTools = len(allowedTools) > 0
 		}
 	}
 	txKind := "send"
@@ -840,7 +850,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	// After a catch-up batch commits, retry with the chapter summaries, not
 	// raw excerpts from the history this send just paid to archive. Ordinary
 	// turns (including the first budget probe) still use normal flashbacks.
-	if coldCutIdx > 0 && (recovery == nil || !recovery.afterArchive) {
+	if coldCutIdx > 0 && (recovery == nil || !recovery.afterArchive) && !evalCtrl.disableFlashback() {
 		flashQuery := lastUserMsg
 		if lastCharMsg != "" {
 			runes := []rune(lastCharMsg)
@@ -871,7 +881,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	}
 	// Auto-recall long-term memories relevant to the current user message into the dynamic tail.
 	// This never touches the byte-stable system prefix and is audited as a tool trace.
-	if !isScratch && !store.IsEphemeralSession(sessionID) && strictView == nil {
+	if !isScratch && !store.IsEphemeralSession(sessionID) && strictView == nil && !evalCtrl.disableMemoryPrefetch() {
 		recallQuery := strings.TrimSpace(lastUserMsg)
 		if recallQuery != "" {
 			if mems, mErr := e.store.SearchMemoriesVisibleExcludingTurn(ctx, parsedCard.Summary.ID, sessionID, regenTurnID, recallQuery, 5); mErr == nil && len(mems) > 0 {
@@ -917,6 +927,31 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			dynamicContextBlock += "\n\n" + optBlock
 		} else {
 			dynamicContextBlock = optBlock
+		}
+	}
+	if evalCtrl != nil {
+		var present []string
+		if strictView != nil {
+			present = append([]string(nil), strictView.present...)
+		}
+		if cue := evalCtrl.resolveShortCue(txCtx, RecallCueInput{
+			SessionID:   sessionID,
+			CardID:      sess.CardID,
+			LastUserMsg: lastUserMsg,
+			StrictView:  strictView != nil,
+			Present:     present,
+		}); cue != "" {
+			cueBlock := "<recall_short_cue>\n" + cue + "\n</recall_short_cue>"
+			if strings.TrimSpace(dynamicContextBlock) != "" {
+				dynamicContextBlock += "\n\n" + cueBlock
+			} else {
+				dynamicContextBlock = cueBlock
+			}
+			if strings.TrimSpace(tail.required) != "" {
+				tail.required += "\n\n" + cueBlock
+			} else {
+				tail.required = cueBlock
+			}
 		}
 	}
 	if evalCtx.VarsChanged || macroEnv.VarsChanged {
@@ -1872,6 +1907,10 @@ func buildStableSystemPrompt(pc *card.ParsedCard, cfg store.AppSettings, wiRes w
 }
 
 func buildStableSystemPromptWithWorkspace(pc *card.ParsedCard, cfg store.AppSettings, wiRes worldinfo.Result, macroEnv *macros.Env, evalCtx *lorevm.EvalContext, ws turnWorkspaceState) string {
+	return buildStableSystemPromptWithWorkspaceControls(pc, cfg, wiRes, macroEnv, evalCtx, ws, nil)
+}
+
+func buildStableSystemPromptWithWorkspaceControls(pc *card.ParsedCard, cfg store.AppSettings, wiRes worldinfo.Result, macroEnv *macros.Env, evalCtx *lorevm.EvalContext, ws turnWorkspaceState, evalCtrl *RecallExperimentControls) string {
 	charName := pc.Summary.Name
 	userName := strings.TrimSpace(cfg.UserName)
 	if userName == "" {
@@ -1951,21 +1990,31 @@ func buildStableSystemPromptWithWorkspace(pc *card.ParsedCard, cfg store.AppSett
 		b.WriteString("\n</worldbook_constant>\n\n")
 	}
 	totalPinned := len(pinnedBefore) + len(pinnedAfter)
-	fmt.Fprintf(&b, "<agent_tools_guide>\n当前角色卡包含 %d 条世界书词条", len(pc.LoreEntries))
-	if len(deferredTitles) > 0 {
-		fmt.Fprintf(&b, "（大型设定如：%s 已转入按需检索库）", strings.Join(deferredTitles[:min(10, len(deferredTitles))], "、"))
-	} else if len(pc.LoreEntries) > totalPinned {
-		fmt.Fprintf(&b, "（其余 %d 条可按需检索）", len(pc.LoreEntries)-totalPinned)
-	}
-	b.WriteString("。遇到地名、人物、势力、规则或历史回忆时，可调用 `card_lore` 进一步查阅设定；当剧情导致角色好感、物品、金钱、状态数值变化时，调用 `update_vars` 结构化更新变量；重要事件用 `memory_store` 记录，续写前若涉及跨楼约定或人物关系可用 `memory_store` 的 search 动作检索长期记忆（系统也会按当前话题自动召回相关条目）。")
-	if ws.Active {
-		if ws.EffectiveMode == card.WorkspaceModeFirst {
-			b.WriteString("\n当前角色卡已启用只读工作区优先模式（workspace_first）：静态设定文档请优先使用 `workspace_list`、`workspace_read`、`workspace_search` 查阅（已迁移词条在 `card_lore` 中自动去重）；`workspace_*` 严格只读，跨回合可变剧情记忆与事实仍须 exclusively 通过 `memory_store` 事务写入。")
+	if !evalCtrl.disableRetrievalTools() {
+		if evalCtrl != nil && strings.TrimSpace(evalCtrl.NeutralNavigationOverride) != "" {
+			fmt.Fprintf(&b, "<agent_tools_guide>\n%s\n</agent_tools_guide>\n\n", strings.TrimSpace(evalCtrl.NeutralNavigationOverride))
 		} else {
-			b.WriteString("\n当前角色卡已启用只读工作区混合模式（hybrid）：可使用 `workspace_list`、`workspace_read`、`workspace_search` 查阅静态工作区文档，并与 `card_lore` 传统世界书共存；`workspace_*` 严格只读，跨回合可变剧情记忆仍须通过 `memory_store` 事务写入。")
+			fmt.Fprintf(&b, "<agent_tools_guide>\n当前角色卡包含 %d 条世界书词条", len(pc.LoreEntries))
+			if len(deferredTitles) > 0 && !evalCtrl.disableTitleNavigation() {
+				fmt.Fprintf(&b, "（大型设定如：%s 已转入按需检索库）", strings.Join(deferredTitles[:min(10, len(deferredTitles))], "、"))
+			} else if len(pc.LoreEntries) > totalPinned {
+				fmt.Fprintf(&b, "（其余 %d 条可按需检索）", len(pc.LoreEntries)-totalPinned)
+			}
+			if evalCtrl.disableMemoryPrefetch() {
+				b.WriteString("。遇到地名、人物、势力、规则或历史回忆时，可调用 `card_lore` 进一步查阅设定；当剧情导致角色好感、物品、金钱、状态数值变化时，调用 `update_vars` 结构化更新变量；重要事件用 `memory_store` 记录，续写前若涉及跨楼约定或人物关系可用 `memory_store` 的 search 动作检索长期记忆。")
+			} else {
+				b.WriteString("。遇到地名、人物、势力、规则或历史回忆时，可调用 `card_lore` 进一步查阅设定；当剧情导致角色好感、物品、金钱、状态数值变化时，调用 `update_vars` 结构化更新变量；重要事件用 `memory_store` 记录，续写前若涉及跨楼约定或人物关系可用 `memory_store` 的 search 动作检索长期记忆（系统也会按当前话题自动召回相关条目）。")
+			}
+			if ws.Active {
+				if ws.EffectiveMode == card.WorkspaceModeFirst {
+					b.WriteString("\n当前角色卡已启用只读工作区优先模式（workspace_first）：静态设定文档请优先使用 `workspace_list`、`workspace_read`、`workspace_search` 查阅（已迁移词条在 `card_lore` 中自动去重）；`workspace_*` 严格只读，跨回合可变剧情记忆与事实仍须 exclusively 通过 `memory_store` 事务写入。")
+				} else {
+					b.WriteString("\n当前角色卡已启用只读工作区混合模式（hybrid）：可使用 `workspace_list`、`workspace_read`、`workspace_search` 查阅静态工作区文档，并与 `card_lore` 传统世界书共存；`workspace_*` 严格只读，跨回合可变剧情记忆仍须通过 `memory_store` 事务写入。")
+				}
+			}
+			b.WriteString("\n</agent_tools_guide>\n\n")
 		}
 	}
-	b.WriteString("\n</agent_tools_guide>\n\n")
 	if phi := rep(pc.PostHistoryInstr); phi != "" {
 		fmt.Fprintf(&b, "<author_note>\n%s\n</author_note>\n", phi)
 	}

@@ -60,6 +60,11 @@ func checkTurnApproval(ctx context.Context) error {
 // durable call idempotency (runId+callId) and audit completion.
 func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *card.ParsedCard, allTurns []store.Turn, coldCutIdx int, currVarsJSON, lastUserMsg, userName string, tc toolCall, extraTools ...map[string]*presetToolRuntime) (string, TraceRecord, string) {
 	name := tc.Function.Name
+	if evalCtrl := recallExperimentControlsFromContext(ctx); evalCtrl.disableRetrievalTools() && toolcontract.IsRetrievalToolName(name) {
+		reason := "实验控制已禁用查档工具: " + name
+		out := "工具调用被拒绝: " + reason
+		return out, TraceRecord{ToolName: name, Title: "工具调用被拒绝 · " + name, Detail: reason}, ""
+	}
 	strictView := strictTurnViewFromContext(ctx)
 	if strictView != nil {
 		if err := toolcontract.ValidateStrictViewToolCall(name, []byte(tc.Function.Arguments), strictView.allowedTools); err != nil {

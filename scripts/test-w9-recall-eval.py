@@ -37,6 +37,7 @@ if str(FIXTURES_DIR) not in sys.path:
     sys.path.insert(0, str(FIXTURES_DIR))
 
 import w9_recall_synth as synth  # noqa: E402
+import w9_experiment_matrix as w9mat  # noqa: E402
 
 HOST = synth.HOST
 OPENER = synth.OPENER
@@ -534,13 +535,21 @@ def mock_upstream():
         srv.server_close()
 
 
-def post_chat_stream(app: synth.IsolatedTavern, payload: dict, timeout: float = 120.0) -> dict:
+def post_chat_stream(
+    app: synth.IsolatedTavern,
+    payload: dict,
+    timeout: float = 120.0,
+    extra_headers: dict[str, str] | None = None,
+) -> dict:
     """Call POST /api/chat/stream and capture SSE events, TTFT, and total duration."""
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if extra_headers:
+        headers.update(extra_headers)
     req = urllib.request.Request(
         f"{app.origin}/api/chat/stream",
         data=data,
-        headers={"Content-Type": "application/json"},
+        headers=headers,
         method="POST",
     )
     t0 = time.monotonic()
@@ -1014,11 +1023,14 @@ def run_isolated_case(
     required_tool_steps: list[dict] | None = None,
     expected_abort: dict | None = None,
     pre_hook=None,
+    extra_env: dict[str, str] | None = None,
+    extra_headers: dict[str, str] | None = None,
+    extra_payload: dict | None = None,
 ) -> tuple[dict, dict]:
     """Run one test case on a freshly cloned isolated --data-dir and return (report, raw_bundle)."""
     with tempfile.TemporaryDirectory(prefix=f"w9-case-{case_id}-") as tmp:
         case_root = synth.clone_isolated_data_dir(baseline_root, Path(tmp) / "work", anchor_recent=True)
-        with synth.IsolatedTavern(binary, case_root, runtime=runtime) as app:
+        with synth.IsolatedTavern(binary, case_root, runtime=runtime, extra_env=extra_env) as app:
             cfg_res = configure_isolated_app(app, mode, upstream.endpoint(), context_window=context_window)
             rb_root = cfg_res["readback"] or {}
             rb = rb_root.get("settings") or {}
@@ -1038,7 +1050,10 @@ def run_isolated_case(
             turns_before = app.api(f"sessions/detail?id={session_id}").get("turns", [])
 
             upstream.reset(script=script, reject_chat_require_responses=reject_chat_require_responses)
-            stream_res = post_chat_stream(app, {"sessionId": session_id, "content": user_prompt})
+            chat_payload = {"sessionId": session_id, "content": user_prompt}
+            if extra_payload:
+                chat_payload.update(extra_payload)
+            stream_res = post_chat_stream(app, chat_payload, extra_headers=extra_headers)
 
             records = upstream.snapshot()
             chapters_after = app.api(f"sessions/chapters?id={session_id}").get("chapters", [])
@@ -2336,12 +2351,39 @@ def resolve_binary(binary_arg: str):
         yield exe
 
 
+@contextmanager
+def resolve_eval_binary(eval_binary_arg: str):
+    if eval_binary_arg:
+        yield Path(eval_binary_arg).resolve(strict=True)
+        return
+    with tempfile.TemporaryDirectory(prefix="w9-build-eval-") as tmp:
+        yield w9mat.build_temp_binary(ROOT, Path(tmp), w9eval=True)
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="W9-1 isolated loopback recall evaluation suite")
-    parser.add_argument("--binary", default="", help="Path to newly built pi-tavern binary (builds temp binary if omitted)")
+    parser = argparse.ArgumentParser(description="W9 isolated loopback recall evaluation & W9-3 experiment control runner")
+    parser.add_argument("--binary", default="", help="Path to newly built normal (!w9eval) pi-tavern binary (builds temp binary if omitted)")
+    parser.add_argument("--eval-binary", default="", help="Path to newly built -tags w9eval pi-tavern binary (builds temp binary if omitted)")
     parser.add_argument("--runtime", default="", help="Path to isolated bundled Pi runtime directory (optional)")
     parser.add_argument("--seed", type=int, default=synth.DEFAULT_SEED, help="Deterministic synthetic fixture seed")
     parser.add_argument("--report", default="", help="Optional output path for sanitized JSON report")
+    parser.add_argument(
+        "--mode",
+        choices=("legacy", "single-case", "full-matrix", "eval-disabled"),
+        default="legacy",
+        help="Runner mode: legacy (original W9-1 no-arg suite), single-case, full-matrix, or eval-disabled",
+    )
+    parser.add_argument(
+        "--group",
+        choices=("A", "B", "C", "D", "all"),
+        default="all",
+        help="Experiment group selection for single-case or full-matrix mode",
+    )
+    parser.add_argument(
+        "--case",
+        default="cat5_old_fact_and_correction",
+        help="Case ID for --mode single-case",
+    )
     args = parser.parse_args()
 
     runtime_path: Path | None = None
@@ -2364,6 +2406,107 @@ def main() -> int:
         stage = "resolve_binary_and_fixture"
         with resolve_binary(args.binary) as binary, tempfile.TemporaryDirectory(prefix="w9-baseline-") as base_tmp:
             meta = synth.generate_baseline_fixture(binary, Path(base_tmp), seed=args.seed)
+
+            if args.mode in ("single-case", "full-matrix", "eval-disabled"):
+                groups = list(w9mat.W9_GROUPS) if args.group == "all" else [args.group]
+                with resolve_eval_binary(args.eval_binary) as eval_binary:
+                    runner_mod = sys.modules[__name__]
+                    path_results = []
+                    if args.mode == "eval-disabled":
+                        stage = "run_w9_3_eval_disabled_direct"
+                        path_results.append(w9mat.run_eval_disabled_equivalence(
+                            runner_mod=runner_mod,
+                            normal_binary=binary,
+                            eval_binary=eval_binary,
+                            baseline_root=Path(base_tmp),
+                            meta=meta,
+                            path_mode="direct",
+                            runtime=None,
+                        ))
+                        if runtime_path is not None:
+                            stage = "run_w9_3_eval_disabled_pi"
+                            path_results.append(w9mat.run_eval_disabled_equivalence(
+                                runner_mod=runner_mod,
+                                normal_binary=binary,
+                                eval_binary=eval_binary,
+                                baseline_root=Path(base_tmp),
+                                meta=meta,
+                                path_mode="pi_rpc",
+                                runtime=runtime_path,
+                            ))
+                        else:
+                            path_results.append({"path": "pi_rpc", "status": "unverified", "reason": pi_unverified_reason})
+                    else:
+                        case_filter = args.case if args.mode == "single-case" else None
+                        run_negs = args.mode == "full-matrix"
+                        stage = f"run_w9_3_{args.mode}_direct"
+                        path_results.append(w9mat.run_w9_3_matrix_for_path(
+                            runner_mod=runner_mod,
+                            eval_binary=eval_binary,
+                            baseline_root=Path(base_tmp),
+                            meta=meta,
+                            path_mode="direct",
+                            runtime=None,
+                            groups=groups,
+                            case_filter=case_filter,
+                            run_negative_controls=run_negs,
+                        ))
+                        if runtime_path is not None:
+                            stage = f"run_w9_3_{args.mode}_pi"
+                            path_results.append(w9mat.run_w9_3_matrix_for_path(
+                                runner_mod=runner_mod,
+                                eval_binary=eval_binary,
+                                baseline_root=Path(base_tmp),
+                                meta=meta,
+                                path_mode="pi_rpc",
+                                runtime=runtime_path,
+                                groups=groups,
+                                case_filter=case_filter,
+                                run_negative_controls=run_negs,
+                            ))
+                        else:
+                            path_results.append({"path": "pi_rpc", "status": "unverified", "reason": pi_unverified_reason})
+
+                has_failure = any(p["status"] == "fail" for p in path_results)
+                dual_path_verified = all(p["status"] == "pass" for p in path_results)
+                overall_status = "fail" if has_failure else ("pass" if dual_path_verified else "direct_pass_pi_unverified")
+                unverified_items = [
+                    {
+                        "item": "strict_view_http_desktop_operator",
+                        "status": "unverified",
+                        "reason": "requires_windows_webview2_desktop_operator_covered_in_process_by_go_test",
+                    },
+                ]
+                if runtime_path is None:
+                    unverified_items.insert(0, {
+                        "item": "pi_rpc_http_path",
+                        "status": "unverified",
+                        "reason": pi_unverified_reason,
+                    })
+                sanitized_report = {
+                    "ok": not has_failure,
+                    "mode": args.mode,
+                    "status": overall_status,
+                    "dual_path_verified": dual_path_verified,
+                    "external_model_requests": 0,
+                    "external_cost_usd": 0,
+                    "evaluation_scope": "w9_3_experiment_controls_transport_and_source_isolation_only_not_autonomous_recall",
+                    "fixture": {
+                        "seed": meta["seed"],
+                        "total_floors": synth.TOTAL_FLOORS,
+                        "chapter_count": meta["chapter_count"],
+                        "generation_model_requests": meta["generation_model_requests"],
+                        "volume": meta["volume"],
+                    },
+                    "unverified_items": unverified_items,
+                    "paths": path_results,
+                }
+                encoded = json.dumps(sanitized_report, ensure_ascii=False, indent=2)
+                if args.report:
+                    Path(args.report).write_text(encoded + "\n", encoding="utf-8")
+                print(encoded)
+                return 0 if not has_failure else 1
+
             stage = "run_direct_suite"
             direct_res = run_suite_for_path(
                 binary=binary,
