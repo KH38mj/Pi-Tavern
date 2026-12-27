@@ -459,7 +459,9 @@ func parseW9OpenAIPacket(raw string) (w9ParsedPacket, bool) {
 	}
 	var wire struct {
 		Tools []struct {
-			Function struct {
+			Name        string `json:"name"`
+			Description string `json:"description"`
+			Function    struct {
 				Name        string `json:"name"`
 				Description string `json:"description"`
 			} `json:"function"`
@@ -468,11 +470,13 @@ func parseW9OpenAIPacket(raw string) (w9ParsedPacket, bool) {
 			Role            string `json:"role"`
 			Content         any    `json:"content"`
 			ToolCallID      string `json:"tool_call_id"`
+			CallID          string `json:"call_id"`
 			ToolCallIDCamel string `json:"toolCallId"`
 			Name            string `json:"name"`
 			ToolName        string `json:"toolName"`
 			ToolCalls       []struct {
 				ID       string `json:"id"`
+				CallID   string `json:"call_id"`
 				Name     string `json:"name"`
 				Function struct {
 					Name string `json:"name"`
@@ -488,9 +492,17 @@ func parseW9OpenAIPacket(raw string) (w9ParsedPacket, bool) {
 		Messages: make([]w9ParsedMessage, 0, len(wire.Messages)),
 	}
 	for _, t := range wire.Tools {
+		name := strings.TrimSpace(t.Function.Name)
+		if name == "" {
+			name = strings.TrimSpace(t.Name)
+		}
+		desc := t.Function.Description
+		if desc == "" {
+			desc = t.Description
+		}
 		out.Tools = append(out.Tools, w9ParsedTool{
-			Name:        strings.TrimSpace(t.Function.Name),
-			Description: t.Function.Description,
+			Name:        name,
+			Description: desc,
 		})
 	}
 	for _, m := range wire.Messages {
@@ -498,6 +510,9 @@ func parseW9OpenAIPacket(raw string) (w9ParsedPacket, bool) {
 			Role:       strings.TrimSpace(m.Role),
 			ToolCallID: strings.TrimSpace(m.ToolCallID),
 			Name:       strings.TrimSpace(m.Name),
+		}
+		if pm.ToolCallID == "" {
+			pm.ToolCallID = strings.TrimSpace(m.CallID)
 		}
 		if pm.ToolCallID == "" {
 			pm.ToolCallID = strings.TrimSpace(m.ToolCallIDCamel)
@@ -516,12 +531,16 @@ func parseW9OpenAIPacket(raw string) (w9ParsedPacket, bool) {
 			}
 		}
 		for _, tc := range m.ToolCalls {
+			id := strings.TrimSpace(tc.ID)
+			if id == "" {
+				id = strings.TrimSpace(tc.CallID)
+			}
 			name := strings.TrimSpace(tc.Function.Name)
 			if name == "" {
 				name = strings.TrimSpace(tc.Name)
 			}
 			pm.ToolCalls = append(pm.ToolCalls, w9ParsedToolCall{
-				ID:   strings.TrimSpace(tc.ID),
+				ID:   id,
 				Name: name,
 			})
 		}

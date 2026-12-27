@@ -1420,11 +1420,35 @@ func TestW9_4NegativeControlsMustFail(t *testing.T) {
 		pktsA := basePackets()
 		pktsA[1].ToolDescriptions[0] += " 延后条目：" + w9_4DeferredTitle1
 		assertViolation(t, AuditW9Exchange(pktsA, baseExp()), "packet[1].tool_desc[0]_leaked_deferred_title")
-		// Case B: injected into subsequent packet captured RawPacket tools JSON
+		// Case B: injected into subsequent packet captured RawPacket tools[].function.description JSON
 		pktsB := basePackets()
 		leakedDesc := neutralDesc + " 延后条目：" + w9_4DeferredTitle1
 		pktsB[1].RawPacket = strings.Replace(pktsB[1].RawPacket, neutralDesc, leakedDesc, 1)
 		assertViolation(t, AuditW9Exchange(pktsB, baseExp()), "packet[1].raw_tool_desc[0]_leaked_deferred_title")
+		// Case C: injected into subsequent packet flat tools[].description JSON
+		pktsC := basePackets()
+		flatRaw, err := json.Marshal(map[string]any{
+			"model": "w9-4-synth",
+			"tools": []map[string]any{
+				{"type": "function", "name": toolcontract.ToolCardLore, "description": leakedDesc},
+			},
+			"messages": []map[string]any{
+				{"role": "system", "content": "<w9_navigation_guide>中性导航</w9_navigation_guide>"},
+				{"role": "user", "content": "玩家发言"},
+				{
+					"role": "assistant",
+					"tool_calls": []map[string]any{
+						{"call_id": "call_1", "name": toolcontract.ToolCardLore},
+					},
+				},
+				{"role": "toolResult", "call_id": "call_1", "toolName": toolcontract.ToolCardLore, "content": "工具返回 EVID-OK-1"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal flat packet: %v", err)
+		}
+		pktsC[1].RawPacket = string(flatRaw)
+		assertViolation(t, AuditW9Exchange(pktsC, baseExp()), "packet[1].raw_tool_desc[0]_leaked_deferred_title")
 	})
 
 	t.Run("tool_output_missing_from_immediate_next_packet_fails", func(t *testing.T) {
