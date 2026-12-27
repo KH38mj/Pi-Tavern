@@ -956,6 +956,71 @@ class W9_4StructuredSegmentedPiFirstPacketTests(unittest.TestCase):
         self.assertFalse(cd_c_cue["first_packet_only_cue_diff"])
         self.assertEqual(cd_c_cue["first_packet_diff_reason"], "group_c_contains_short_cue")
 
+    def test_string_user_content_positive_and_extra_or_missing_lf_must_fail(self):
+        cue_block = f"<recall_short_cue>\n{self.CAT2_VISIBLE_CUE}\n</recall_short_cue>"
+
+        def _make_str_pair(c_user: str, d_user: str) -> tuple[dict, dict]:
+            body_c = {
+                "model": "w9-synth",
+                "stream": True,
+                "messages": [
+                    {"role": "system", "content": self.NAV_SYS},
+                    {"role": "user", "content": c_user},
+                ],
+                "tools": [{"type": "function", "function": {"name": "card_lore", "description": "neutral"}}],
+            }
+            body_d = {
+                "model": "w9-synth",
+                "stream": True,
+                "messages": [
+                    {"role": "system", "content": self.NAV_SYS},
+                    {"role": "user", "content": d_user},
+                ],
+                "tools": [{"type": "function", "function": {"name": "card_lore", "description": "neutral"}}],
+            }
+            rec_c = _make_record(text=self.NAV_SYS + "\n" + c_user, declared_tools=["card_lore"])
+            rec_c["request_body"] = body_c
+            rec_d = _make_record(text=self.NAV_SYS + "\n" + d_user, declared_tools=["card_lore"])
+            rec_d["request_body"] = body_d
+            return rec_c, rec_d
+
+        # Positive: exact string user.content + "\n\n" + cue_block
+        rec_c, rec_d = _make_str_pair(self.CAT2_USER_PROMPT, self.CAT2_USER_PROMPT + "\n\n" + cue_block)
+        cd_ok = self._run_cd_compare(rec_c, rec_d, expects_visible_cue=True)
+        self.assertEqual(cd_ok["first_packet_compare_mode"], "structured")
+        self.assertEqual(cd_ok["first_packet_cue_placement"], "user_string_appended")
+        self.assertTrue(cd_ok["first_packet_only_cue_diff"])
+        self.assertTrue(cd_ok["single_variable_short_cue_only"])
+
+        # Negative 1: +1 extra LF in string user body
+        rec_c_extra, rec_d_extra = _make_str_pair(
+            self.CAT2_USER_PROMPT,
+            self.CAT2_USER_PROMPT + "\n" + "\n\n" + cue_block,
+        )
+        cd_extra = self._run_cd_compare(rec_c_extra, rec_d_extra, expects_visible_cue=True)
+        self.assertFalse(cd_extra["first_packet_only_cue_diff"])
+        self.assertFalse(cd_extra["single_variable_short_cue_only"])
+        self.assertEqual(cd_extra["first_packet_diff_reason"], "remaining_body_mismatch_after_cue_removal")
+
+        # Negative 2: -1 missing LF in string user body
+        rec_c_miss, rec_d_miss = _make_str_pair(
+            self.CAT2_USER_PROMPT + "\n",
+            self.CAT2_USER_PROMPT + "\n\n" + cue_block,
+        )
+        cd_miss = self._run_cd_compare(rec_c_miss, rec_d_miss, expects_visible_cue=True)
+        self.assertFalse(cd_miss["first_packet_only_cue_diff"])
+        self.assertFalse(cd_miss["single_variable_short_cue_only"])
+        self.assertEqual(cd_miss["first_packet_diff_reason"], "remaining_body_mismatch_after_cue_removal")
+
+        # Negative 3: Non-cue top-level request field differs (e.g. temperature)
+        rec_c_field, rec_d_field = _make_str_pair(self.CAT2_USER_PROMPT, self.CAT2_USER_PROMPT + "\n\n" + cue_block)
+        rec_c_field["request_body"]["temperature"] = 0.7
+        rec_d_field["request_body"]["temperature"] = 0.8
+        cd_field = self._run_cd_compare(rec_c_field, rec_d_field, expects_visible_cue=True)
+        self.assertFalse(cd_field["first_packet_only_cue_diff"])
+        self.assertFalse(cd_field["single_variable_short_cue_only"])
+        self.assertEqual(cd_field["first_packet_diff_reason"], "remaining_body_mismatch_after_cue_removal")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -343,11 +343,7 @@ def _extract_structured_packet(packet_or_record) -> dict | None:
         return None
     if not isinstance(body.get("messages"), list) and not isinstance(body.get("input"), list):
         return None
-    structured: dict = {}
-    for key in ("instructions", "messages", "input", "tools"):
-        if key in body:
-            structured[key] = copy.deepcopy(body[key])
-    return structured
+    return copy.deepcopy(body)
 
 
 def _canonical_structured_utf8_bytes(pkt: dict) -> int:
@@ -377,20 +373,20 @@ def _strip_single_allowed_host_cue_from_structured_packet(pkt: dict) -> tuple[di
     if opens != 1 or closes != 1:
         return None, {"removed": False, "reason": "duplicate_or_malformed_short_cue", "placement": "", "cue_block": ""}
 
-    for forbidden_field in ("instructions", "tools"):
-        if forbidden_field in working and _count_short_cue_markers(working[forbidden_field]) != (0, 0):
-            return None, {"removed": False, "reason": f"cue_in_forbidden_field:{forbidden_field}", "placement": "", "cue_block": ""}
-
     has_messages = isinstance(working.get("messages"), list)
     has_input = isinstance(working.get("input"), list)
     if has_messages:
         container_key = "messages"
-        if has_input and _count_short_cue_markers(working["input"]) != (0, 0):
-            return None, {"removed": False, "reason": "cue_in_secondary_container", "placement": "", "cue_block": ""}
     elif has_input:
         container_key = "input"
     else:
         return None, {"removed": False, "reason": "missing_message_list", "placement": "", "cue_block": ""}
+
+    for key, val in working.items():
+        if key == container_key:
+            continue
+        if _count_short_cue_markers(val) != (0, 0):
+            return None, {"removed": False, "reason": f"cue_in_forbidden_field:{key}", "placement": "", "cue_block": ""}
 
     msgs = working[container_key]
     if not msgs:
@@ -474,7 +470,7 @@ def _strip_single_allowed_host_cue_from_structured_packet(pkt: dict) -> tuple[di
             if not m:
                 return None, {"removed": False, "reason": "malformed_short_cue_block", "placement": "", "cue_block": ""}
             cue_block = m.group(0)
-            if len(content) >= 2 and seg_text == "\n\n" + cue_block and set(last_seg.keys()) <= {"type", "text"}:
+            if len(content) >= 2 and seg_text in ("\n\n" + cue_block, cue_block) and set(last_seg.keys()) <= {"type", "text"}:
                 content.pop()
                 placement = "user_last_segment_standalone"
             elif seg_text.endswith("\n\n" + cue_block) and len(seg_text) > len("\n\n" + cue_block):
