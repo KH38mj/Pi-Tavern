@@ -1004,6 +1004,26 @@ func (q *W9QuestionBudget) ReservePiSend(ctx context.Context, info pirpc.PreSend
 	return nil
 }
 
+// w9SanitizePiMeterUsage converts Pi adapter-defaulted zero cache counters to unknown (nil)
+// before W9-5 budget settlement. Pi's AssistantMessage.usage wire format always populates
+// numeric cacheRead=0 and cacheWrite=0 even when the upstream omits all cache fields,
+// without carrying upstream field-presence provenance. Because adapter zero-fill cannot
+// be distinguished from a provider-explicit zero, zero cacheRead/cacheWrite from Pi must
+// be treated as unknown so Settle holds any applicable cache-write or cache-read-premium
+// upper bound instead of treating it as free. Non-zero (>0) values are provably reported
+// and preserved; negative values are preserved so Settle treats them as invalid/unknown.
+func w9SanitizePiMeterUsage(u meter.Usage) meter.Usage {
+	var out meter.Usage
+	out.Merge(u)
+	if out.Read != nil && *out.Read == 0 {
+		out.Read = nil
+	}
+	if out.Write != nil && *out.Write == 0 {
+		out.Write = nil
+	}
+	return out
+}
+
 // ObservePiMeter merges Pi meter usage updates into the corresponding Pi reservation
 // and settles each request immediately upon MeterStageEnd so subsequent continuation
 // requests see both consumed and pending-reserved usage before sending.
@@ -1011,6 +1031,7 @@ func (q *W9QuestionBudget) ObservePiMeter(stage string, u meter.Usage) {
 	if q == nil {
 		return
 	}
+	sanitized := w9SanitizePiMeterUsage(u)
 	var toSettle *W9Reservation
 	var finalUsage meter.Usage
 	q.mu.Lock()
@@ -1023,13 +1044,13 @@ func (q *W9QuestionBudget) ObservePiMeter(stage string, u meter.Usage) {
 			// MeterStageEnd carries the authoritative normalized usage from streamMeter.finish;
 			// overwrite instead of Merge so a normalized nil cannot be shadowed by an earlier
 			// streaming placeholder 0 from MeterStageUpdate.
-			q.piCurrentUsage[idx] = u
+			q.piCurrentUsage[idx] = sanitized
 			if idx < len(q.piReservations) {
 				toSettle = q.piReservations[idx]
-				finalUsage = u
+				finalUsage = sanitized
 			}
 		} else {
-			q.piCurrentUsage[idx].Merge(u)
+			q.piCurrentUsage[idx].Merge(sanitized)
 		}
 	}
 	q.mu.Unlock()
@@ -1078,7 +1099,7 @@ func (q *W9QuestionBudget) FinishPiTurn(ctx context.Context, runErr error) {
 		}
 		var u meter.Usage
 		if i < len(usages) {
-			u = usages[i]
+			u = w9SanitizePiMeterUsage(usages[i])
 		}
 		resv.Settle(W9SendOutcome{Err: err, Usage: u})
 		if err != nil {

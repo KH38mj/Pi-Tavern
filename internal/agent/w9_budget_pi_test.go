@@ -103,12 +103,15 @@ func assertW9UpstreamWasPi(t *testing.T, userAgents []string, snap W9AccountingS
 type w9Step1UsageMode string
 
 const (
-	w9UsageComplete           w9Step1UsageMode = "complete"
-	w9UsageOmitAll            w9Step1UsageMode = "omit_all"
-	w9UsageMissingOutput      w9Step1UsageMode = "missing_output"
-	w9UsageMissingInput       w9Step1UsageMode = "missing_input"
-	w9UsageExplicitZeroOutput w9Step1UsageMode = "explicit_zero_output"
-	w9UsageExplicitZeroCache  w9Step1UsageMode = "explicit_zero_cache"
+	w9UsageComplete               w9Step1UsageMode = "complete"
+	w9UsageOmitAll                w9Step1UsageMode = "omit_all"
+	w9UsageMissingOutput          w9Step1UsageMode = "missing_output"
+	w9UsageMissingInput           w9Step1UsageMode = "missing_input"
+	w9UsageExplicitZeroOutput     w9Step1UsageMode = "explicit_zero_output"
+	w9UsageExplicitZeroCache      w9Step1UsageMode = "explicit_zero_cache"
+	w9UsageExplicitZeroCacheWrite w9Step1UsageMode = "explicit_zero_cache_write"
+	w9UsageNonZeroCacheWrite      w9Step1UsageMode = "nonzero_cache_write"
+	w9UsageNonZeroCacheRead       w9Step1UsageMode = "nonzero_cache_read"
 )
 
 func newW9ThreeStepPiUpstream(t *testing.T, inputs [3]int, outputs [3]int, omitUsageStep1 bool, onHit func(step int32)) (*httptest.Server, *atomic.Int32, func() []string) {
@@ -120,6 +123,14 @@ func newW9ThreeStepPiUpstream(t *testing.T, inputs [3]int, outputs [3]int, omitU
 }
 
 func newW9ThreeStepUsageModeUpstream(t *testing.T, inputs [3]int, outputs [3]int, step1Mode w9Step1UsageMode, step1EmptyStop bool, onHit func(step int32)) (*httptest.Server, *atomic.Int32, func() []string) {
+	return newW9ThreeStepUpstreamWithModes(t, inputs, outputs, [3]w9Step1UsageMode{step1Mode, w9UsageComplete, w9UsageComplete}, step1EmptyStop, onHit)
+}
+
+func newW9ThreeStepAllModeUpstream(t *testing.T, inputs [3]int, outputs [3]int, mode w9Step1UsageMode, onHit func(step int32)) (*httptest.Server, *atomic.Int32, func() []string) {
+	return newW9ThreeStepUpstreamWithModes(t, inputs, outputs, [3]w9Step1UsageMode{mode, mode, mode}, false, onHit)
+}
+
+func newW9ThreeStepUpstreamWithModes(t *testing.T, inputs [3]int, outputs [3]int, modes [3]w9Step1UsageMode, step1EmptyStop bool, onHit func(step int32)) (*httptest.Server, *atomic.Int32, func() []string) {
 	t.Helper()
 	var hits atomic.Int32
 	var uaMu sync.Mutex
@@ -136,6 +147,12 @@ func newW9ThreeStepUsageModeUpstream(t *testing.T, inputs [3]int, outputs [3]int
 			fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":%q}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":0}}\n", finishReason, inTok)
 		case w9UsageExplicitZeroCache:
 			fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":%q}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n", finishReason, inTok, outTok)
+		case w9UsageExplicitZeroCacheWrite:
+			fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":%q}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"prompt_tokens_details\":{\"cache_write_tokens\":0}}}\n", finishReason, inTok, outTok)
+		case w9UsageNonZeroCacheWrite:
+			fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":%q}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"prompt_tokens_details\":{\"cache_write_tokens\":10}}}\n", finishReason, inTok, outTok)
+		case w9UsageNonZeroCacheRead:
+			fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":%q}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"prompt_tokens_details\":{\"cached_tokens\":10}}}\n", finishReason, inTok, outTok)
 		default:
 			fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":%q}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d}}\n", finishReason, inTok, outTok)
 		}
@@ -156,7 +173,7 @@ func newW9ThreeStepUsageModeUpstream(t *testing.T, inputs [3]int, outputs [3]int
 		if n == 1 && step1EmptyStop {
 			fmt.Fprintln(w, `data: {"choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}`)
 			fmt.Fprintln(w)
-			writeUsageChunk(w, "stop", step1Mode, inputs[idx], outputs[idx])
+			writeUsageChunk(w, "stop", modes[idx], inputs[idx], outputs[idx])
 			fmt.Fprintln(w)
 			fmt.Fprintln(w, `data: [DONE]`)
 			fmt.Fprintln(w)
@@ -164,11 +181,7 @@ func newW9ThreeStepUsageModeUpstream(t *testing.T, inputs [3]int, outputs [3]int
 		}
 		if n <= 2 {
 			fmt.Fprintf(w, "data: {\"id\":\"pi-%d\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"pi_tc_%d\",\"type\":\"function\",\"function\":{\"name\":\"card_lore\",\"arguments\":\"{\\\"query\\\":\\\"北境档案\\\"}\"}}]}}]}\n\n", n, n)
-			mode := w9UsageComplete
-			if n == 1 {
-				mode = step1Mode
-			}
-			writeUsageChunk(w, "tool_calls", mode, inputs[idx], outputs[idx])
+			writeUsageChunk(w, "tool_calls", modes[idx], inputs[idx], outputs[idx])
 			fmt.Fprintln(w)
 			fmt.Fprintln(w, `data: [DONE]`)
 			fmt.Fprintln(w)
@@ -176,7 +189,7 @@ func newW9ThreeStepUsageModeUpstream(t *testing.T, inputs [3]int, outputs [3]int
 		}
 		fmt.Fprintln(w, `data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"随包 Pi 续轮完成。"}}]}`)
 		fmt.Fprintln(w)
-		writeUsageChunk(w, "stop", w9UsageComplete, inputs[idx], outputs[idx])
+		writeUsageChunk(w, "stop", modes[idx], inputs[idx], outputs[idx])
 		fmt.Fprintln(w)
 		fmt.Fprintln(w, `data: [DONE]`)
 		fmt.Fprintln(w)
@@ -681,6 +694,203 @@ func TestW9BudgetBundledPiContinuationBoundary(t *testing.T) {
 					t.Fatalf("bundled Pi %s committed turns delta=%d, want %d", tc.name, len(turnsAfter)-len(turnsBefore), tc.wantDeltaTrn)
 				}
 				if !tc.perQuestion && tc.wantErr {
+					q2 := batch.NewQuestion(nil)
+					err2 := env.eng.RunTurn(WithW9BudgetGuard(context.Background(), q2), sid, "", false, func(StreamEvent) {})
+					if !errors.Is(err2, ErrW9BudgetExceeded) || !errors.Is(err2, ErrW9CostCapExceed) {
+						t.Fatalf("bundled Pi %s batch Q2 expected ErrW9CostCapExceed, got %v", tc.name, err2)
+					}
+					if hits.Load() != tc.wantHits || q2.Snapshot().SenderReservedHTTP != 0 {
+						t.Fatalf("bundled Pi %s batch Q2 must send 0 packets, hits=%d q2Reserved=%d", tc.name, hits.Load(), q2.Snapshot().SenderReservedHTTP)
+					}
+				}
+			})
+		}
+	})
+
+	// Reviewer cache-write & cache-read-premium matrix on real bundled Pi:
+	// Pi's AssistantMessage.usage zero-fills cacheRead=0 and cacheWrite=0 without
+	// upstream field-presence provenance, so both omitted and ambiguous zero MUST hold
+	// the worst-case upper bound (0.001000) and block packet 2 before sending.
+	// Provably reported non-zero cacheRead (>0) settles exact cost and allows packet 2.
+	t.Run("cache_write_and_read_premium_matrix", func(t *testing.T) {
+		type cacheCase struct {
+			name        string
+			mode        w9Step1UsageMode
+			maxPrefix   int64
+			cacheWriteP float64
+			cacheReadP  float64
+			capUSD      float64
+			perQuestion bool
+			wantHits    int32
+			wantSettled float64
+			wantHeld    float64
+			wantUnknown int
+			wantReadTok int64
+		}
+		cases := []cacheCase{
+			// 1. Cache write omitted (per-question & batch) -> settled=0.000320, held=0.001000, blocks pkt 2.
+			{
+				name:        "cache_write_omitted_per_question_blocks_2nd",
+				mode:        w9UsageComplete,
+				maxPrefix:   100,
+				cacheWriteP: 10,
+				cacheReadP:  0.5,
+				capUSD:      0.0022,
+				perQuestion: true,
+				wantHits:    1,
+				wantSettled: 0.000320,
+				wantHeld:    0.001000,
+				wantUnknown: 1,
+			},
+			{
+				name:        "cache_write_omitted_batch_blocks_2nd",
+				mode:        w9UsageComplete,
+				maxPrefix:   100,
+				cacheWriteP: 10,
+				cacheReadP:  0.5,
+				capUSD:      0.0022,
+				perQuestion: false,
+				wantHits:    1,
+				wantSettled: 0.000320,
+				wantHeld:    0.001000,
+				wantUnknown: 1,
+			},
+			// Pi adapter cannot distinguish explicit cache_write_tokens=0 from omitted -> fail-closed hold.
+			{
+				name:        "cache_write_ambiguous_zero_per_question_holds_unknown",
+				mode:        w9UsageExplicitZeroCacheWrite,
+				maxPrefix:   100,
+				cacheWriteP: 10,
+				cacheReadP:  0.5,
+				capUSD:      0.0022,
+				perQuestion: true,
+				wantHits:    1,
+				wantSettled: 0.000320,
+				wantHeld:    0.001000,
+				wantUnknown: 1,
+			},
+			// 2. Cache read premium omitted (per-question & batch) -> settled=0.000320, held=0.001000, blocks pkt 2.
+			{
+				name:        "cache_read_premium_omitted_per_question_blocks_2nd",
+				mode:        w9UsageComplete,
+				maxPrefix:   0,
+				cacheWriteP: 2.5,
+				cacheReadP:  12,
+				capUSD:      0.0024,
+				perQuestion: true,
+				wantHits:    1,
+				wantSettled: 0.000320,
+				wantHeld:    0.001000,
+				wantUnknown: 1,
+			},
+			{
+				name:        "cache_read_premium_omitted_batch_blocks_2nd",
+				mode:        w9UsageComplete,
+				maxPrefix:   0,
+				cacheWriteP: 2.5,
+				cacheReadP:  12,
+				capUSD:      0.0024,
+				perQuestion: false,
+				wantHits:    1,
+				wantSettled: 0.000320,
+				wantHeld:    0.001000,
+				wantUnknown: 1,
+			},
+			// Pi adapter cannot distinguish explicit cached_tokens=0 from omitted -> fail-closed hold.
+			{
+				name:        "cache_read_premium_ambiguous_zero_per_question_holds_unknown",
+				mode:        w9UsageExplicitZeroCache,
+				maxPrefix:   0,
+				cacheWriteP: 2.5,
+				cacheReadP:  12,
+				capUSD:      0.0024,
+				perQuestion: true,
+				wantHits:    1,
+				wantSettled: 0.000320,
+				wantHeld:    0.001000,
+				wantUnknown: 1,
+			},
+			// Provably reported non-zero cached_tokens=10 -> settles 0.000420/pkt, allows pkt 2, blocks pkt 3.
+			{
+				name:        "cache_read_premium_nonzero_per_question_allows_2nd_blocks_3rd",
+				mode:        w9UsageNonZeroCacheRead,
+				maxPrefix:   0,
+				cacheWriteP: 2.5,
+				cacheReadP:  12,
+				capUSD:      0.0024,
+				perQuestion: true,
+				wantHits:    2,
+				wantSettled: 0.000840,
+				wantHeld:    0,
+				wantUnknown: 0,
+				wantReadTok: 20,
+			},
+			{
+				name:        "cache_read_premium_nonzero_batch_allows_2nd_blocks_3rd",
+				mode:        w9UsageNonZeroCacheRead,
+				maxPrefix:   0,
+				cacheWriteP: 2.5,
+				cacheReadP:  12,
+				capUSD:      0.0024,
+				perQuestion: false,
+				wantHits:    2,
+				wantSettled: 0.000840,
+				wantHeld:    0,
+				wantUnknown: 0,
+				wantReadTok: 20,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv, hits, getUA := newW9ThreeStepAllModeUpstream(t, [3]int{100, 100, 120}, [3]int{15, 15, 20}, tc.mode, nil)
+				env, sid, _ := setupW9BundledPiEnv(t, srv.URL)
+				turnsBefore, _ := env.st.ListTurns(context.Background(), sid)
+
+				price := w9SyntheticPrices()
+				price.CacheWritePerMillionUSD = w9FloatPtr(tc.cacheWriteP)
+				price.CacheReadPerMillionUSD = w9FloatPtr(tc.cacheReadP)
+				bound := w9VerifiedBound(120, 64)
+				bound.MaxPrefixTokens = tc.maxPrefix
+				caps := W9BudgetCaps{
+					MaxQuestionHTTPAttempts: 4,
+					MaxBatchHTTPAttempts:    4,
+					MaxLogicalSteps:         4,
+				}
+				if tc.perQuestion {
+					caps.MaxQuestionSyntheticUSD = w9FloatPtr(tc.capUSD)
+				} else {
+					caps.MaxBatchSyntheticUSD = w9FloatPtr(tc.capUSD)
+				}
+
+				batch := NewW9BatchBudget(caps, price, bound)
+				q := batch.NewQuestion(nil)
+				err := env.eng.RunTurn(WithW9BudgetGuard(context.Background(), q), sid, "", false, func(StreamEvent) {})
+				if !errors.Is(err, ErrW9BudgetExceeded) || !errors.Is(err, ErrW9CostCapExceed) {
+					t.Fatalf("bundled Pi %s expected ErrW9CostCapExceed, got %v", tc.name, err)
+				}
+				snap := q.Snapshot()
+				bSnap := batch.Snapshot()
+				if hits.Load() != tc.wantHits {
+					t.Fatalf("bundled Pi %s hits=%d, want %d", tc.name, hits.Load(), tc.wantHits)
+				}
+				assertW9UpstreamWasPi(t, getUA(), snap, hits.Load())
+				assertW9FloatClose(t, "q settled_usd", snap.MockReported.SettledSyntheticUSD, tc.wantSettled)
+				assertW9FloatClose(t, "q held_usd", snap.MockReported.HeldUnknownSyntheticUSD, tc.wantHeld)
+				assertW9FloatClose(t, "q pending_usd", snap.MockReported.PendingReservedSyntheticUSD, 0)
+				assertW9FloatClose(t, "batch settled_usd", bSnap.MockReported.SettledSyntheticUSD, tc.wantSettled)
+				assertW9FloatClose(t, "batch held_usd", bSnap.MockReported.HeldUnknownSyntheticUSD, tc.wantHeld)
+				assertW9FloatClose(t, "batch pending_usd", bSnap.MockReported.PendingReservedSyntheticUSD, 0)
+				if snap.MockReported.UnknownSettlementCount != tc.wantUnknown || bSnap.MockReported.UnknownSettlementCount != tc.wantUnknown {
+					t.Fatalf("bundled Pi %s unknown count q=%d b=%d want=%d", tc.name, snap.MockReported.UnknownSettlementCount, bSnap.MockReported.UnknownSettlementCount, tc.wantUnknown)
+				}
+				if snap.MockReported.CacheReadTokens != tc.wantReadTok {
+					t.Fatalf("bundled Pi %s cache_read_tokens=%d want=%d", tc.name, snap.MockReported.CacheReadTokens, tc.wantReadTok)
+				}
+				turnsAfter, _ := env.st.ListTurns(context.Background(), sid)
+				if len(turnsAfter) != len(turnsBefore) {
+					t.Fatalf("bundled Pi %s must commit 0 partial turns", tc.name)
+				}
+				if !tc.perQuestion {
 					q2 := batch.NewQuestion(nil)
 					err2 := env.eng.RunTurn(WithW9BudgetGuard(context.Background(), q2), sid, "", false, func(StreamEvent) {})
 					if !errors.Is(err2, ErrW9BudgetExceeded) || !errors.Is(err2, ErrW9CostCapExceed) {
@@ -1299,6 +1509,199 @@ func TestW9BudgetPiGuardReservationAndMeteringUnit(t *testing.T) {
 			})
 		}
 	})
+
+	// Direct unit regression of the exact ObservePiMeter -> Settle -> FinishPiTurn chain
+	// for Pi's zero-defaulted cacheRead/cacheWrite vs provably reported non-zero counters,
+	// across per-question-only and batch-only caps, plus abort-before-end and idempotency.
+	t.Run("pi_zero_defaulted_cache_counters_held_as_unknown_and_nonzero_settled", func(t *testing.T) {
+		type piCacheCase struct {
+			name         string
+			maxPrefix    int64
+			cacheWriteP  float64
+			cacheReadP   float64
+			capUSD       float64
+			perQuestion  bool
+			updateUsage  *meter.Usage
+			endUsage     *meter.Usage // nil simulates abort before MeterStageEnd (settled by FinishPiTurn)
+			wantSettled  float64
+			wantHeld     float64
+			wantUnknown  int
+			wantAllow2nd bool
+		}
+		cases := []piCacheCase{
+			{
+				name:         "cache_write_pi_zero_default_per_question_holds_0001_blocks_2nd",
+				maxPrefix:    100,
+				cacheWriteP:  10,
+				cacheReadP:   0.5,
+				capUSD:       0.0022,
+				perQuestion:  true,
+				updateUsage:  &meter.Usage{Input: w9Int64Ptr(100), Output: w9Int64Ptr(5), Read: w9Int64Ptr(0), Write: w9Int64Ptr(0)},
+				endUsage:     &meter.Usage{Input: w9Int64Ptr(100), Output: w9Int64Ptr(15), Read: w9Int64Ptr(0), Write: w9Int64Ptr(0)},
+				wantSettled:  0.000320,
+				wantHeld:     0.001000,
+				wantUnknown:  1,
+				wantAllow2nd: false,
+			},
+			{
+				name:         "cache_write_pi_zero_default_batch_holds_0001_blocks_2nd",
+				maxPrefix:    100,
+				cacheWriteP:  10,
+				cacheReadP:   0.5,
+				capUSD:       0.0022,
+				perQuestion:  false,
+				endUsage:     &meter.Usage{Input: w9Int64Ptr(100), Output: w9Int64Ptr(15), Read: w9Int64Ptr(0), Write: w9Int64Ptr(0)},
+				wantSettled:  0.000320,
+				wantHeld:     0.001000,
+				wantUnknown:  1,
+				wantAllow2nd: false,
+			},
+			{
+				name:         "cache_write_pi_nonzero_per_question_settles_exact_allows_2nd",
+				maxPrefix:    100,
+				cacheWriteP:  10,
+				cacheReadP:   0.5,
+				capUSD:       0.0022,
+				perQuestion:  true,
+				endUsage:     &meter.Usage{Input: w9Int64Ptr(100), Output: w9Int64Ptr(15), Read: w9Int64Ptr(0), Write: w9Int64Ptr(10)},
+				wantSettled:  0.000420,
+				wantHeld:     0,
+				wantUnknown:  0,
+				wantAllow2nd: true,
+			},
+			{
+				name:         "cache_read_premium_pi_zero_default_per_question_holds_0001_blocks_2nd",
+				maxPrefix:    0,
+				cacheWriteP:  2.5,
+				cacheReadP:   12,
+				capUSD:       0.0024,
+				perQuestion:  true,
+				updateUsage:  &meter.Usage{Input: w9Int64Ptr(100), Output: w9Int64Ptr(5), Read: w9Int64Ptr(0), Write: w9Int64Ptr(0)},
+				endUsage:     &meter.Usage{Input: w9Int64Ptr(100), Output: w9Int64Ptr(15), Read: w9Int64Ptr(0), Write: w9Int64Ptr(0)},
+				wantSettled:  0.000320,
+				wantHeld:     0.001000,
+				wantUnknown:  1,
+				wantAllow2nd: false,
+			},
+			{
+				name:         "cache_read_premium_pi_zero_default_batch_holds_0001_blocks_2nd",
+				maxPrefix:    0,
+				cacheWriteP:  2.5,
+				cacheReadP:   12,
+				capUSD:       0.0024,
+				perQuestion:  false,
+				endUsage:     &meter.Usage{Input: w9Int64Ptr(100), Output: w9Int64Ptr(15), Read: w9Int64Ptr(0), Write: w9Int64Ptr(0)},
+				wantSettled:  0.000320,
+				wantHeld:     0.001000,
+				wantUnknown:  1,
+				wantAllow2nd: false,
+			},
+			{
+				name:         "cache_read_premium_pi_nonzero_per_question_settles_exact_allows_2nd",
+				maxPrefix:    0,
+				cacheWriteP:  2.5,
+				cacheReadP:   12,
+				capUSD:       0.0024,
+				perQuestion:  true,
+				endUsage:     &meter.Usage{Input: w9Int64Ptr(100), Output: w9Int64Ptr(15), Read: w9Int64Ptr(10), Write: w9Int64Ptr(0)},
+				wantSettled:  0.000420,
+				wantHeld:     0,
+				wantUnknown:  0,
+				wantAllow2nd: true,
+			},
+			{
+				name:         "cache_read_premium_pi_abort_after_zero_update_still_holds_0001",
+				maxPrefix:    0,
+				cacheWriteP:  2.5,
+				cacheReadP:   12,
+				capUSD:       0.0024,
+				perQuestion:  true,
+				updateUsage:  &meter.Usage{Input: w9Int64Ptr(100), Output: w9Int64Ptr(15), Read: w9Int64Ptr(0), Write: w9Int64Ptr(0)},
+				endUsage:     nil,
+				wantSettled:  0.000320,
+				wantHeld:     0.001000,
+				wantUnknown:  1,
+				wantAllow2nd: false,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				price := w9SyntheticPrices()
+				price.CacheWritePerMillionUSD = w9FloatPtr(tc.cacheWriteP)
+				price.CacheReadPerMillionUSD = w9FloatPtr(tc.cacheReadP)
+				bound := w9VerifiedBound(120, 64)
+				bound.MaxPrefixTokens = tc.maxPrefix
+				caps := W9BudgetCaps{
+					MaxQuestionHTTPAttempts: 4,
+					MaxBatchHTTPAttempts:    4,
+					MaxLogicalSteps:         4,
+				}
+				if tc.perQuestion {
+					caps.MaxQuestionSyntheticUSD = w9FloatPtr(tc.capUSD)
+				} else {
+					caps.MaxBatchSyntheticUSD = w9FloatPtr(tc.capUSD)
+				}
+
+				batch := NewW9BatchBudget(caps, price, bound)
+				q := batch.NewQuestion(nil)
+				if err := q.ReservePiSend(context.Background(), pirpc.PreSendBudgetInfo{Attempt: 1, Bytes: 300, Reply: 64}); err != nil {
+					t.Fatalf("%s pkt1 reserve: %v", tc.name, err)
+				}
+				q.ObservePiMeter(pirpc.MeterStageStart, meter.Usage{})
+				if tc.updateUsage != nil {
+					q.ObservePiMeter(pirpc.MeterStageUpdate, *tc.updateUsage)
+				}
+				if tc.endUsage != nil {
+					// Duplicate MeterStageEnd must remain strictly idempotent.
+					q.ObservePiMeter(pirpc.MeterStageEnd, *tc.endUsage)
+					q.ObservePiMeter(pirpc.MeterStageEnd, *tc.endUsage)
+				} else {
+					q.FinishPiTurn(context.Background(), errors.New("stream aborted"))
+					q.FinishPiTurn(context.Background(), errors.New("stream aborted"))
+				}
+
+				snap1 := q.Snapshot()
+				bSnap1 := batch.Snapshot()
+				assertW9FloatClose(t, "q settled", snap1.MockReported.SettledSyntheticUSD, tc.wantSettled)
+				assertW9FloatClose(t, "q held", snap1.MockReported.HeldUnknownSyntheticUSD, tc.wantHeld)
+				assertW9FloatClose(t, "q pending", snap1.MockReported.PendingReservedSyntheticUSD, 0)
+				assertW9FloatClose(t, "batch settled", bSnap1.MockReported.SettledSyntheticUSD, tc.wantSettled)
+				assertW9FloatClose(t, "batch held", bSnap1.MockReported.HeldUnknownSyntheticUSD, tc.wantHeld)
+				if snap1.MockReported.UnknownSettlementCount != tc.wantUnknown || bSnap1.MockReported.UnknownSettlementCount != tc.wantUnknown {
+					t.Fatalf("%s unknown count q=%d b=%d want=%d", tc.name, snap1.MockReported.UnknownSettlementCount, bSnap1.MockReported.UnknownSettlementCount, tc.wantUnknown)
+				}
+
+				err2 := q.ReservePiSend(context.Background(), pirpc.PreSendBudgetInfo{Attempt: 2, Bytes: 300, Reply: 64})
+				if tc.wantAllow2nd {
+					if err2 != nil {
+						t.Fatalf("%s expected pkt2 allowed, got %v", tc.name, err2)
+					}
+					q.ObservePiMeter(pirpc.MeterStageEnd, *tc.endUsage)
+				} else {
+					if !errors.Is(err2, ErrW9BudgetExceeded) || !errors.Is(err2, ErrW9CostCapExceed) {
+						t.Fatalf("%s expected pkt2 blocked with ErrW9CostCapExceed, got %v", tc.name, err2)
+					}
+					if q.Snapshot().SenderReservedHTTP != 1 || batch.Snapshot().SenderReservedHTTP != 1 {
+						t.Fatalf("%s blocked pkt2 must not increment SenderReservedHTTP", tc.name)
+					}
+				}
+				// FinishPiTurn after MeterStageEnd must not double-settle.
+				q.FinishPiTurn(context.Background(), err2)
+				q.FinishPiTurn(context.Background(), err2)
+				if !tc.perQuestion && !tc.wantAllow2nd {
+					q2 := batch.NewQuestion(nil)
+					errQ2 := q2.ReservePiSend(context.Background(), pirpc.PreSendBudgetInfo{Attempt: 1, Bytes: 300, Reply: 64})
+					if !errors.Is(errQ2, ErrW9BudgetExceeded) || !errors.Is(errQ2, ErrW9CostCapExceed) {
+						t.Fatalf("%s batch Q2 expected ErrW9CostCapExceed, got %v", tc.name, errQ2)
+					}
+					if q2.Snapshot().SenderReservedHTTP != 0 || batch.Snapshot().SenderReservedHTTP != 1 {
+						t.Fatalf("%s blocked batch Q2 must not reserve", tc.name)
+					}
+				}
+			})
+		}
+	})
 }
 
 // TestW9BudgetSurchargeAndMultiItemSettlementControl verifies:
@@ -1648,4 +2051,259 @@ func TestW9BudgetSurchargeAndMultiItemSettlementControl(t *testing.T) {
 			})
 		}
 	})
+}
+
+// TestW9BudgetCacheWriteAndReadPremiumControl verifies Direct HTTP loopback controls for
+// cache-write (MaxPrefixTokens=100, CacheWritePerMillionUSD=10, cap=0.0022) and
+// cache-read-premium (CacheReadPerMillionUSD=12, cap=0.0024) across per-question-only
+// and batch-only caps, comparing:
+//   - omitted cache fields -> settled=0.000320, held=0.001000, blocks 2nd packet & batch Q2
+//   - provable explicit zero (prompt_tokens_details.cache_write_tokens=0 / cached_tokens=0)
+//     -> settles 0.000320/pkt, held=0, allows 2nd packet, blocks 3rd packet
+//   - non-zero reported (cache_write_tokens=10 / cached_tokens=10)
+//     -> settles 0.000420/pkt, held=0, allows 2nd packet, blocks 3rd packet
+func TestW9BudgetCacheWriteAndReadPremiumControl(t *testing.T) {
+	type directCacheCase struct {
+		name         string
+		mode         w9Step1UsageMode
+		maxPrefix    int64
+		cacheWriteP  float64
+		cacheReadP   float64
+		capUSD       float64
+		perQuestion  bool
+		wantHits     int32
+		wantSettled  float64
+		wantHeld     float64
+		wantUnknown  int
+		wantReadTok  int64
+		wantWriteTok int64
+	}
+	cases := []directCacheCase{
+		// Cache write: omitted vs provable explicit zero vs non-zero (per-question & batch).
+		{
+			name:        "cache_write_omitted_per_question_blocks_2nd",
+			mode:        w9UsageComplete,
+			maxPrefix:   100,
+			cacheWriteP: 10,
+			cacheReadP:  0.5,
+			capUSD:      0.0022,
+			perQuestion: true,
+			wantHits:    1,
+			wantSettled: 0.000320,
+			wantHeld:    0.001000,
+			wantUnknown: 1,
+		},
+		{
+			name:        "cache_write_omitted_batch_blocks_2nd",
+			mode:        w9UsageComplete,
+			maxPrefix:   100,
+			cacheWriteP: 10,
+			cacheReadP:  0.5,
+			capUSD:      0.0022,
+			perQuestion: false,
+			wantHits:    1,
+			wantSettled: 0.000320,
+			wantHeld:    0.001000,
+			wantUnknown: 1,
+		},
+		{
+			name:        "cache_write_explicit_zero_per_question_allows_2nd_blocks_3rd",
+			mode:        w9UsageExplicitZeroCacheWrite,
+			maxPrefix:   100,
+			cacheWriteP: 10,
+			cacheReadP:  0.5,
+			capUSD:      0.0022,
+			perQuestion: true,
+			wantHits:    2,
+			wantSettled: 0.000640,
+			wantHeld:    0,
+			wantUnknown: 0,
+		},
+		{
+			name:        "cache_write_explicit_zero_batch_allows_2nd_blocks_3rd",
+			mode:        w9UsageExplicitZeroCacheWrite,
+			maxPrefix:   100,
+			cacheWriteP: 10,
+			cacheReadP:  0.5,
+			capUSD:      0.0022,
+			perQuestion: false,
+			wantHits:    2,
+			wantSettled: 0.000640,
+			wantHeld:    0,
+			wantUnknown: 0,
+		},
+		{
+			name:         "cache_write_nonzero_per_question_allows_2nd_blocks_3rd",
+			mode:         w9UsageNonZeroCacheWrite,
+			maxPrefix:    100,
+			cacheWriteP:  10,
+			cacheReadP:   0.5,
+			capUSD:       0.0022,
+			perQuestion:  true,
+			wantHits:     2,
+			wantSettled:  0.000840,
+			wantHeld:     0,
+			wantUnknown:  0,
+			wantWriteTok: 20,
+		},
+		{
+			name:         "cache_write_nonzero_batch_allows_2nd_blocks_3rd",
+			mode:         w9UsageNonZeroCacheWrite,
+			maxPrefix:    100,
+			cacheWriteP:  10,
+			cacheReadP:   0.5,
+			capUSD:       0.0022,
+			perQuestion:  false,
+			wantHits:     2,
+			wantSettled:  0.000840,
+			wantHeld:     0,
+			wantUnknown:  0,
+			wantWriteTok: 20,
+		},
+		// Cache read premium: omitted vs provable explicit zero vs non-zero (per-question & batch).
+		{
+			name:        "cache_read_premium_omitted_per_question_blocks_2nd",
+			mode:        w9UsageComplete,
+			maxPrefix:   0,
+			cacheWriteP: 2.5,
+			cacheReadP:  12,
+			capUSD:      0.0024,
+			perQuestion: true,
+			wantHits:    1,
+			wantSettled: 0.000320,
+			wantHeld:    0.001000,
+			wantUnknown: 1,
+		},
+		{
+			name:        "cache_read_premium_omitted_batch_blocks_2nd",
+			mode:        w9UsageComplete,
+			maxPrefix:   0,
+			cacheWriteP: 2.5,
+			cacheReadP:  12,
+			capUSD:      0.0024,
+			perQuestion: false,
+			wantHits:    1,
+			wantSettled: 0.000320,
+			wantHeld:    0.001000,
+			wantUnknown: 1,
+		},
+		{
+			name:        "cache_read_premium_explicit_zero_per_question_allows_2nd_blocks_3rd",
+			mode:        w9UsageExplicitZeroCache,
+			maxPrefix:   0,
+			cacheWriteP: 2.5,
+			cacheReadP:  12,
+			capUSD:      0.0024,
+			perQuestion: true,
+			wantHits:    2,
+			wantSettled: 0.000640,
+			wantHeld:    0,
+			wantUnknown: 0,
+		},
+		{
+			name:        "cache_read_premium_explicit_zero_batch_allows_2nd_blocks_3rd",
+			mode:        w9UsageExplicitZeroCache,
+			maxPrefix:   0,
+			cacheWriteP: 2.5,
+			cacheReadP:  12,
+			capUSD:      0.0024,
+			perQuestion: false,
+			wantHits:    2,
+			wantSettled: 0.000640,
+			wantHeld:    0,
+			wantUnknown: 0,
+		},
+		{
+			name:        "cache_read_premium_nonzero_per_question_allows_2nd_blocks_3rd",
+			mode:        w9UsageNonZeroCacheRead,
+			maxPrefix:   0,
+			cacheWriteP: 2.5,
+			cacheReadP:  12,
+			capUSD:      0.0024,
+			perQuestion: true,
+			wantHits:    2,
+			wantSettled: 0.000840,
+			wantHeld:    0,
+			wantUnknown: 0,
+			wantReadTok: 20,
+		},
+		{
+			name:        "cache_read_premium_nonzero_batch_allows_2nd_blocks_3rd",
+			mode:        w9UsageNonZeroCacheRead,
+			maxPrefix:   0,
+			cacheWriteP: 2.5,
+			cacheReadP:  12,
+			capUSD:      0.0024,
+			perQuestion: false,
+			wantHits:    2,
+			wantSettled: 0.000840,
+			wantHeld:    0,
+			wantUnknown: 0,
+			wantReadTok: 20,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, hits, _ := newW9ThreeStepAllModeUpstream(t, [3]int{100, 100, 120}, [3]int{15, 15, 20}, tc.mode, nil)
+			env, sid := setupW9BudgetEnv(t, srv.URL, nil)
+			turnsBefore, _ := env.st.ListTurns(context.Background(), sid)
+
+			price := w9SyntheticPrices()
+			price.CacheWritePerMillionUSD = w9FloatPtr(tc.cacheWriteP)
+			price.CacheReadPerMillionUSD = w9FloatPtr(tc.cacheReadP)
+			bound := w9VerifiedBound(120, 64)
+			bound.MaxPrefixTokens = tc.maxPrefix
+			caps := W9BudgetCaps{
+				MaxQuestionHTTPAttempts: 4,
+				MaxBatchHTTPAttempts:    4,
+				MaxLogicalSteps:         4,
+			}
+			if tc.perQuestion {
+				caps.MaxQuestionSyntheticUSD = w9FloatPtr(tc.capUSD)
+			} else {
+				caps.MaxBatchSyntheticUSD = w9FloatPtr(tc.capUSD)
+			}
+
+			batch := NewW9BatchBudget(caps, price, bound)
+			q := batch.NewQuestion(nil)
+			err := env.eng.RunTurn(WithW9BudgetGuard(context.Background(), q), sid, "", false, func(StreamEvent) {})
+			if !errors.Is(err, ErrW9BudgetExceeded) || !errors.Is(err, ErrW9CostCapExceed) {
+				t.Fatalf("direct %s expected ErrW9CostCapExceed, got %v", tc.name, err)
+			}
+			snap := q.Snapshot()
+			bSnap := batch.Snapshot()
+			if hits.Load() != tc.wantHits || snap.SenderReservedHTTP != int(tc.wantHits) || bSnap.SenderReservedHTTP != int(tc.wantHits) {
+				t.Fatalf("direct %s hits/reserved mismatch: hits=%d q=%d b=%d want=%d",
+					tc.name, hits.Load(), snap.SenderReservedHTTP, bSnap.SenderReservedHTTP, tc.wantHits)
+			}
+			assertW9FloatClose(t, "q settled_usd", snap.MockReported.SettledSyntheticUSD, tc.wantSettled)
+			assertW9FloatClose(t, "q held_usd", snap.MockReported.HeldUnknownSyntheticUSD, tc.wantHeld)
+			assertW9FloatClose(t, "q pending_usd", snap.MockReported.PendingReservedSyntheticUSD, 0)
+			assertW9FloatClose(t, "batch settled_usd", bSnap.MockReported.SettledSyntheticUSD, tc.wantSettled)
+			assertW9FloatClose(t, "batch held_usd", bSnap.MockReported.HeldUnknownSyntheticUSD, tc.wantHeld)
+			assertW9FloatClose(t, "batch pending_usd", bSnap.MockReported.PendingReservedSyntheticUSD, 0)
+			if snap.MockReported.UnknownSettlementCount != tc.wantUnknown || bSnap.MockReported.UnknownSettlementCount != tc.wantUnknown {
+				t.Fatalf("direct %s unknown count q=%d b=%d want=%d", tc.name, snap.MockReported.UnknownSettlementCount, bSnap.MockReported.UnknownSettlementCount, tc.wantUnknown)
+			}
+			if snap.MockReported.CacheReadTokens != tc.wantReadTok || snap.MockReported.CacheWriteTokens != tc.wantWriteTok {
+				t.Fatalf("direct %s cache tokens read=%d(want %d) write=%d(want %d)",
+					tc.name, snap.MockReported.CacheReadTokens, tc.wantReadTok, snap.MockReported.CacheWriteTokens, tc.wantWriteTok)
+			}
+			turnsAfter, _ := env.st.ListTurns(context.Background(), sid)
+			if len(turnsAfter) != len(turnsBefore) {
+				t.Fatalf("direct %s must commit 0 partial turns", tc.name)
+			}
+			if !tc.perQuestion {
+				q2 := batch.NewQuestion(nil)
+				err2 := env.eng.RunTurn(WithW9BudgetGuard(context.Background(), q2), sid, "", false, func(StreamEvent) {})
+				if !errors.Is(err2, ErrW9BudgetExceeded) || !errors.Is(err2, ErrW9CostCapExceed) {
+					t.Fatalf("direct %s batch Q2 expected ErrW9CostCapExceed, got %v", tc.name, err2)
+				}
+				if hits.Load() != tc.wantHits || q2.Snapshot().SenderReservedHTTP != 0 {
+					t.Fatalf("direct %s batch Q2 must send 0 packets, hits=%d q2Reserved=%d", tc.name, hits.Load(), q2.Snapshot().SenderReservedHTTP)
+				}
+			}
+		})
+	}
 }

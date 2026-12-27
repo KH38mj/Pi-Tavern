@@ -619,6 +619,12 @@ func decodePiUsage(raw json.RawMessage) (meter.Usage, bool) {
 //   - output == 0 despite non-empty assistant text, thinking, or tool calls -> Output = nil
 //   - input == 0 despite a non-empty outbound prompt -> Input = nil
 //   - all-zero default envelope with no known input/output -> completely unknown (ok=false)
+//
+// Note: Pi's AssistantMessage.usage wire format always emits numeric cacheRead=0 and
+// cacheWrite=0 without upstream field-presence provenance; general metering keeps
+// those decoded values for existing protocol compatibility, while conservative cost
+// settlement (e.g. W9-5 ObservePiMeter) must treat Pi cacheRead==0 / cacheWrite==0
+// as unknown because adapter zero-fill cannot be distinguished from explicit zero.
 func normalizePiEndUsage(u meter.Usage, hasOutputContent, hasInputPayload bool) (meter.Usage, bool) {
 	if hasOutputContent && u.Output != nil && *u.Output == 0 {
 		u.Output = nil
