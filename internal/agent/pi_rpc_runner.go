@@ -65,6 +65,7 @@ func (e *Engine) runTurnViaPiRPC(
 		return false, fmt.Errorf("本机 Pi RPC 客户端未初始化")
 	}
 	strictView := strictTurnViewFromContext(ctx)
+	evalCtrl := recallExperimentControlsFromContext(ctx)
 
 	sysForPi := sysPrompt
 	if len(presetToolRuntimes) > 0 && strictView == nil {
@@ -466,10 +467,16 @@ func (e *Engine) runTurnViaPiRPC(
 		SystemPrompt:     sysForPi,
 		HistoryMessages:  history,
 		TailContext:      tailForPi,
-		HasCardLore:      len(parsedCard.LoreEntries) > 0,
+		HasCardLore:      len(parsedCard.LoreEntries) > 0 && !evalCtrl.disableRetrievalTools(),
 		HasMVU:           !isScratch,
-		HasRecall:        coldCutIdx > 0,
+		HasRecall:        coldCutIdx > 0 && !evalCtrl.disableRetrievalTools(),
 		HasPresetTools:   len(presetToolRuntimes) > 0,
+		DisabledTools:    func() []string {
+			if evalCtrl.disableRetrievalTools() {
+				return toolcontract.RetrievalToolNames()
+			}
+			return nil
+		}(),
 		CardID:           sess.CardID,
 		CardVersion:      cardVersion,
 		SessionID:        sess.ID,
@@ -515,6 +522,9 @@ func (e *Engine) runTurnViaPiRPC(
 					if err := w9Guard.ToolOutputErr(); err != nil {
 						return err
 					}
+				}
+				if evalCtrl.disableRetrievalTools() && toolcontract.IsRetrievalToolName(name) {
+					return fmt.Errorf("实验控制已禁用查档工具: %s", name)
 				}
 				if strictView != nil {
 					if err := strictView.verify(ctx, e.store, sess.ID); err != nil {

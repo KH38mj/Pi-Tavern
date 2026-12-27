@@ -766,11 +766,21 @@ func (r rpcBridgeRef) handleToolApproval(w http.ResponseWriter, req *http.Reques
 	strictView := r.activeTurn.StrictView
 	activeViewID := strings.TrimSpace(r.activeTurn.ViewID)
 	strictAllowed := append([]string(nil), r.activeTurn.StrictAllowedTools...)
+	disabledTools := append([]string(nil), r.activeTurn.DisabledTools...)
 	beforeTool := r.streamCB.OnBeforeTool
 	r.turnMu.RUnlock()
 	allowed := true
 	reason := ""
-	if strictView {
+	for _, dt := range disabledTools {
+		if dt == body.ToolName {
+			allowed = false
+			reason = "实验控制已禁用工具: " + body.ToolName
+			break
+		}
+	}
+	if !allowed {
+		// Already denied by per-turn disabledTools control.
+	} else if strictView {
 		if !active || activeViewID == "" || strings.TrimSpace(body.ViewID) != activeViewID {
 			allowed = false
 			reason = "严格视角标识无效或已过期"

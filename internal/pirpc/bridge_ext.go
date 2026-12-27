@@ -23,6 +23,7 @@ interface BridgeTurnContext {
 	strictView?: boolean;
 	viewId?: string;
 	strictAllowedTools?: string[];
+	disabledTools?: string[];
 	providerParams?: {
 		reasoningEffort?: string;
 		thinkingConfig?: Record<string, unknown>;
@@ -99,6 +100,69 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 		}
 		lines.push("</available_skills>");
 		return lines.join("\n");
+	}
+
+	function disabledToolSet(ctx: BridgeTurnContext | null): Set<string> {
+		const out = new Set<string>();
+		if (Array.isArray(ctx?.disabledTools)) {
+			for (const name of ctx.disabledTools) {
+				if (typeof name === "string" && name.length > 0) {
+					out.add(name);
+				}
+			}
+		}
+		return out;
+	}
+
+	function stripDisabledToolsOnTarget(target: any, disabledSet: Set<string>): boolean {
+		if (!target || typeof target !== "object" || disabledSet.size === 0) return true;
+		if (Array.isArray(target.tools)) {
+			const kept: any[] = [];
+			for (const item of target.tools) {
+				if (!item || typeof item !== "object") continue;
+				if (item.type === "function" && item.function && typeof item.function.name === "string") {
+					if (disabledSet.has(item.function.name)) continue;
+					kept.push(item);
+				} else if (item.type === "function" && typeof item.name === "string") {
+					if (disabledSet.has(item.name)) continue;
+					kept.push(item);
+				} else if (Array.isArray(item.functionDeclarations)) {
+					const decls = item.functionDeclarations.filter(
+						(d: any) => d && typeof d === "object" && typeof d.name === "string" && !disabledSet.has(d.name),
+					);
+					if (decls.length > 0) {
+						kept.push({ ...item, functionDeclarations: decls });
+					}
+				} else {
+					kept.push(item);
+				}
+			}
+			if (kept.length > 0) {
+				target.tools = kept;
+			} else {
+				delete target.tools;
+			}
+		}
+		if (Array.isArray(target.functionDeclarations)) {
+			const decls = target.functionDeclarations.filter(
+				(d: any) => d && typeof d === "object" && typeof d.name === "string" && !disabledSet.has(d.name),
+			);
+			if (decls.length > 0) {
+				target.functionDeclarations = decls;
+			} else {
+				delete target.functionDeclarations;
+			}
+		}
+		if (target.toolConfig && typeof target.toolConfig === "object") {
+			const fc = target.toolConfig.functionCallingConfig;
+			if (fc && Array.isArray(fc.allowedFunctionNames)) {
+				fc.allowedFunctionNames = fc.allowedFunctionNames.filter((n: any) => typeof n === "string" && !disabledSet.has(n));
+			}
+			if (!target.tools && !target.functionDeclarations) {
+				delete target.toolConfig;
+			}
+		}
+		return true;
 	}
 
 	function strictAllowedSet(ctx: BridgeTurnContext | null): Set<string> {
@@ -284,6 +348,9 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 			} else {
 				active.delete("skill_read");
 			}
+			for (const disabledName of disabledToolSet(ctx)) {
+				active.delete(disabledName);
+			}
 			// Single-batch catch-up turns must never open any tool.
 			const desired = singleBatch ? [] : Array.from(active);
 			const changed = desired.length !== currentTools.length || desired.some((name) => !currentTools.includes(name));
@@ -306,6 +373,13 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 	// tool (native MCP, skills, host tools, proxy tools). Checks fail closed and
 	// revocation is sticky for this turn. Tool results stay path-free.
 	pi.on("tool_call", async (event: any) => {
+		const disabledSet = disabledToolSet(cachedTurnCtx);
+		if (disabledSet.size > 0) {
+			const toolName = String(event?.toolName ?? "");
+			if (disabledSet.has(toolName)) {
+				return { block: true, reason: "实验控制已禁用工具: " + toolName, terminate: true };
+			}
+		}
 		if (cachedTurnCtx?.strictView === true) {
 			const allowedSet = strictAllowedSet(cachedTurnCtx);
 			const toolName = String(event?.toolName ?? "");
@@ -405,6 +479,18 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 			} catch (_err) {
 				extensionCtx.abort();
 				return payload;
+			}
+		} else {
+			const disabledSet = disabledToolSet(ctx);
+			if (disabledSet.size > 0) {
+				try {
+					for (const target of [payload, payload.config, payload.generationConfig]) {
+						stripDisabledToolsOnTarget(target, disabledSet);
+					}
+				} catch (_err) {
+					extensionCtx.abort();
+					return payload;
+				}
 			}
 		}
 		const params = ctx.providerParams;
