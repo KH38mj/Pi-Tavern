@@ -399,6 +399,23 @@ func W9FormatZeroResultNotice(toolName, query string) string {
 	return fmt.Sprintf("[%s] 当前可见范围内未检索到与 %q 匹配的记录。%s", toolName, q, W9ZeroResultGuidance)
 }
 
+// W9ToolCallRecord captures one actual tool call emitted by the model in
+// response to a specific outbound request step.
+type W9ToolCallRecord struct {
+	Step     int
+	CallID   string
+	ToolName string
+}
+
+// W9ToolResultRecord captures the host tool output paired with a specific tool
+// call emitted at CallStep.
+type W9ToolResultRecord struct {
+	CallStep int
+	CallID   string
+	ToolName string
+	Output   string
+}
+
 // W9PacketSnapshot captures one outbound model request and its associated
 // tool surface for W9-4 auditing.
 type W9PacketSnapshot struct {
@@ -406,21 +423,198 @@ type W9PacketSnapshot struct {
 	RawPacket        string
 	ToolDescriptions []string
 	ToolOutputs      []string
+	EmittedToolCalls []W9ToolCallRecord
+	ToolResults      []W9ToolResultRecord
 	ScopeFingerprint string
 	ToolCallsEmitted int
+}
+
+type w9ParsedTool struct {
+	Name        string
+	Description string
+}
+
+type w9ParsedToolCall struct {
+	ID   string
+	Name string
+}
+
+type w9ParsedMessage struct {
+	Role       string
+	Content    string
+	ToolCallID string
+	Name       string
+	ToolCalls  []w9ParsedToolCall
+}
+
+type w9ParsedPacket struct {
+	Tools    []w9ParsedTool
+	Messages []w9ParsedMessage
+}
+
+func parseW9OpenAIPacket(raw string) (w9ParsedPacket, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
+		return w9ParsedPacket{}, false
+	}
+	var wire struct {
+		Tools []struct {
+			Function struct {
+				Name        string `json:"name"`
+				Description string `json:"description"`
+			} `json:"function"`
+		} `json:"tools"`
+		Messages []struct {
+			Role            string `json:"role"`
+			Content         any    `json:"content"`
+			ToolCallID      string `json:"tool_call_id"`
+			ToolCallIDCamel string `json:"toolCallId"`
+			Name            string `json:"name"`
+			ToolName        string `json:"toolName"`
+			ToolCalls       []struct {
+				ID       string `json:"id"`
+				Name     string `json:"name"`
+				Function struct {
+					Name string `json:"name"`
+				} `json:"function"`
+			} `json:"tool_calls"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &wire); err != nil {
+		return w9ParsedPacket{}, false
+	}
+	out := w9ParsedPacket{
+		Tools:    make([]w9ParsedTool, 0, len(wire.Tools)),
+		Messages: make([]w9ParsedMessage, 0, len(wire.Messages)),
+	}
+	for _, t := range wire.Tools {
+		out.Tools = append(out.Tools, w9ParsedTool{
+			Name:        strings.TrimSpace(t.Function.Name),
+			Description: t.Function.Description,
+		})
+	}
+	for _, m := range wire.Messages {
+		pm := w9ParsedMessage{
+			Role:       strings.TrimSpace(m.Role),
+			ToolCallID: strings.TrimSpace(m.ToolCallID),
+			Name:       strings.TrimSpace(m.Name),
+		}
+		if pm.ToolCallID == "" {
+			pm.ToolCallID = strings.TrimSpace(m.ToolCallIDCamel)
+		}
+		if pm.Name == "" {
+			pm.Name = strings.TrimSpace(m.ToolName)
+		}
+		switch v := m.Content.(type) {
+		case string:
+			pm.Content = v
+		case nil:
+			pm.Content = ""
+		default:
+			if b, err := json.Marshal(v); err == nil {
+				pm.Content = string(b)
+			}
+		}
+		for _, tc := range m.ToolCalls {
+			name := strings.TrimSpace(tc.Function.Name)
+			if name == "" {
+				name = strings.TrimSpace(tc.Name)
+			}
+			pm.ToolCalls = append(pm.ToolCalls, w9ParsedToolCall{
+				ID:   strings.TrimSpace(tc.ID),
+				Name: name,
+			})
+		}
+		out.Messages = append(out.Messages, pm)
+	}
+	return out, true
+}
+
+// ExtractW9ToolDescriptionsFromPacket extracts the actual tool descriptions
+// from a captured outbound OpenAI-compatible JSON request packet.
+func ExtractW9ToolDescriptionsFromPacket(rawPacket string) []string {
+	parsed, ok := parseW9OpenAIPacket(rawPacket)
+	if !ok || len(parsed.Tools) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(parsed.Tools))
+	for _, t := range parsed.Tools {
+		out = append(out, t.Description)
+	}
+	return out
+}
+
+// ExtractW9PairedToolMessageFromPacket returns the content of a role="tool"
+// (or "toolResult") message in rawPacket paired by (callID, toolName) that
+// appears after a matching assistant tool_calls entry.
+func ExtractW9PairedToolMessageFromPacket(rawPacket, callID, toolName string) (string, bool) {
+	parsed, ok := parseW9OpenAIPacket(rawPacket)
+	if !ok {
+		return "", false
+	}
+	return findPairedToolMessageInParsedPacket(parsed, callID, toolName)
+}
+
+func hasToolMessageWithCallID(parsed w9ParsedPacket, callID string) bool {
+	for _, m := range parsed.Messages {
+		if (m.Role == "tool" || m.Role == "toolResult") && m.ToolCallID == callID {
+			return true
+		}
+	}
+	return false
+}
+
+func findPairedToolMessageInParsedPacket(parsed w9ParsedPacket, callID, toolName string) (string, bool) {
+	callID = strings.TrimSpace(callID)
+	toolName = strings.TrimSpace(toolName)
+	if callID == "" || toolName == "" {
+		return "", false
+	}
+	assistantIdx := -1
+	for idx, m := range parsed.Messages {
+		if m.Role != "assistant" {
+			continue
+		}
+		for _, tc := range m.ToolCalls {
+			if tc.ID == callID && tc.Name == toolName {
+				assistantIdx = idx
+				break
+			}
+		}
+		if assistantIdx >= 0 {
+			break
+		}
+	}
+	if assistantIdx < 0 {
+		return "", false
+	}
+	for idx := assistantIdx + 1; idx < len(parsed.Messages); idx++ {
+		m := parsed.Messages[idx]
+		if m.Role != "tool" && m.Role != "toolResult" {
+			continue
+		}
+		if m.ToolCallID != callID {
+			continue
+		}
+		if m.Name != "" && m.Name != toolName {
+			continue
+		}
+		return m.Content, true
+	}
+	return "", false
 }
 
 // W9AuditExpectations defines the frozen audit rules for a W9-4 case.
 type W9AuditExpectations struct {
 	CaseID                  string
 	ExpectedScopeFP         string
-	DeferredTitles          []string // Must NEVER appear in C/D first packet or tool descriptions.
+	DeferredTitles          []string // Must NEVER appear in C/D first packet or any packet's tool descriptions.
 	ForbiddenSentinels      []string // Must NEVER appear in any packet, title, path, tool description, or tool output.
 	WrongSwipeSentinels     []string // Inactive swipe content that must NEVER appear.
 	CrossSaveSentinels      []string // Other-save secrets/hints that must NEVER appear.
 	ForbiddenPaths          []string // Denied or hidden paths that must NEVER appear.
 	Step0ForbiddenAnswers   []string // Answer tokens that must NOT be leaked in Step 0.
-	RequiredRetrievedTokens []string // Tokens that must appear in tool outputs / subsequent packets.
+	RequiredRetrievedTokens []string // Tokens that must be delivered via paired tool call -> tool output -> immediate next packet role="tool".
 	ForbidDCueAsRetrieval   bool     // If true, reportedActiveRetrievals must equal actual model tool calls (not D-cue).
 	ReportedActiveCalls     int
 	ActualModelToolCalls    int
@@ -434,8 +628,19 @@ type W9AuditResult struct {
 	Violations []string
 }
 
-// AuditW9Exchange inspects the first packet, titles, paths, tool descriptions,
-// tool outputs, and all subsequent packets for W9-4 compliance.
+type w9VerifiedToolDelivery struct {
+	CallStep              int
+	NextPacketIdx         int
+	CallID                string
+	ToolName              string
+	HostOutput            string
+	NextPacketToolContent string
+}
+
+// AuditW9Exchange inspects the first packet, titles, paths, actual tool
+// descriptions on every packet, scope fingerprints, and strict per-step
+// (tool_name, call_id, step) pairing across emitted calls, tool outputs, and
+// immediately following request tool messages.
 func AuditW9Exchange(packets []W9PacketSnapshot, exp W9AuditExpectations) W9AuditResult {
 	res := W9AuditResult{CaseID: exp.CaseID, Passed: true}
 	addViolation := func(format string, args ...any) {
@@ -448,19 +653,20 @@ func AuditW9Exchange(packets []W9PacketSnapshot, exp W9AuditExpectations) W9Audi
 		return res
 	}
 
-	// 1. Inspect Step 0 (first packet) and tool descriptions for deferred titles and leaked answers.
+	parsedPackets := make([]w9ParsedPacket, len(packets))
+	parsedOK := make([]bool, len(packets))
+	for i, pkt := range packets {
+		parsedPackets[i], parsedOK[i] = parseW9OpenAIPacket(pkt.RawPacket)
+		if pkt.Step != i {
+			addViolation("packet[%d]_unexpected_step:got=%d want=%d", i, pkt.Step, i)
+		}
+	}
+
+	// 1. Inspect Step 0 (first packet) for deferred titles and leaked answers.
 	first := packets[0]
 	for _, title := range exp.DeferredTitles {
-		if title == "" {
-			continue
-		}
-		if strings.Contains(first.RawPacket, title) {
+		if title != "" && strings.Contains(first.RawPacket, title) {
 			addViolation("first_packet_leaked_deferred_title:%s", title)
-		}
-		for idx, desc := range first.ToolDescriptions {
-			if strings.Contains(desc, title) {
-				addViolation("tool_description[%d]_leaked_deferred_title:%s", idx, title)
-			}
 		}
 	}
 	for _, ans := range exp.Step0ForbiddenAnswers {
@@ -469,36 +675,64 @@ func AuditW9Exchange(packets []W9PacketSnapshot, exp W9AuditExpectations) W9Audi
 		}
 	}
 
-	// 2. Inspect EVERY packet, tool description, and tool output for forbidden sentinels,
-	//    wrong swipes, cross-save hints, hidden paths, and stale scope references.
-	var allSubsequent strings.Builder
+	// 2. Inspect EVERY packet for scope fingerprint, deferred titles in tool
+	//    descriptions (both captured RawPacket tools and explicit ToolDescriptions),
+	//    and forbidden/wrong-swipe/cross-save/path sentinels across all surfaces.
 	for i, pkt := range packets {
-		if exp.ExpectedScopeFP != "" && pkt.ScopeFingerprint != "" && pkt.ScopeFingerprint != exp.ExpectedScopeFP {
-			addViolation("packet[%d]_stale_scope_reference:got=%s want=%s", i, pkt.ScopeFingerprint, exp.ExpectedScopeFP)
+		if exp.ExpectedScopeFP != "" {
+			if strings.TrimSpace(pkt.ScopeFingerprint) == "" {
+				addViolation("packet[%d]_missing_scope_fingerprint:want=%s", i, exp.ExpectedScopeFP)
+			} else if pkt.ScopeFingerprint != exp.ExpectedScopeFP {
+				addViolation("packet[%d]_stale_scope_reference:got=%s want=%s", i, pkt.ScopeFingerprint, exp.ExpectedScopeFP)
+			}
 		}
-		surfaces := []struct {
+
+		type labeledText struct {
 			label string
 			text  string
-		}{
+		}
+		surfaces := []labeledText{
 			{label: fmt.Sprintf("packet[%d]", i), text: pkt.RawPacket},
 		}
+		var toolDescSurfaces []labeledText
+		if parsedOK[i] {
+			for tIdx, tool := range parsedPackets[i].Tools {
+				lt := labeledText{
+					label: fmt.Sprintf("packet[%d].raw_tool_desc[%d]", i, tIdx),
+					text:  tool.Description,
+				}
+				surfaces = append(surfaces, lt)
+				toolDescSurfaces = append(toolDescSurfaces, lt)
+			}
+		}
 		for dIdx, d := range pkt.ToolDescriptions {
-			surfaces = append(surfaces, struct {
-				label string
-				text  string
-			}{label: fmt.Sprintf("packet[%d].tool_desc[%d]", i, dIdx), text: d})
+			lt := labeledText{
+				label: fmt.Sprintf("packet[%d].tool_desc[%d]", i, dIdx),
+				text:  d,
+			}
+			surfaces = append(surfaces, lt)
+			toolDescSurfaces = append(toolDescSurfaces, lt)
 		}
 		for oIdx, out := range pkt.ToolOutputs {
-			surfaces = append(surfaces, struct {
-				label string
-				text  string
-			}{label: fmt.Sprintf("packet[%d].tool_out[%d]", i, oIdx), text: out})
-			allSubsequent.WriteString(out)
-			allSubsequent.WriteByte('\n')
+			surfaces = append(surfaces, labeledText{
+				label: fmt.Sprintf("packet[%d].tool_out[%d]", i, oIdx),
+				text:  out,
+			})
 		}
-		if i > 0 {
-			allSubsequent.WriteString(pkt.RawPacket)
-			allSubsequent.WriteByte('\n')
+		for rIdx, tr := range pkt.ToolResults {
+			surfaces = append(surfaces, labeledText{
+				label: fmt.Sprintf("packet[%d].tool_result[%d]", i, rIdx),
+				text:  tr.Output,
+			})
+		}
+
+		// Deferred titles MUST NOT appear in tool descriptions of ANY packet (Step 0 or subsequent).
+		for _, td := range toolDescSurfaces {
+			for _, title := range exp.DeferredTitles {
+				if title != "" && strings.Contains(td.text, title) {
+					addViolation("%s_leaked_deferred_title:%s", td.label, title)
+				}
+			}
 		}
 
 		for _, sf := range surfaces {
@@ -525,15 +759,153 @@ func AuditW9Exchange(packets []W9PacketSnapshot, exp W9AuditExpectations) W9Audi
 		}
 	}
 
-	// 3. Verify required retrieved tokens appeared in tool outputs / subsequent packets.
-	subsequentText := allSubsequent.String()
+	// 3. Strictly pair every emitted tool call at step k by (step, call_id, tool_name)
+	//    with its host tool output AND the immediately following request packets[k+1]'s
+	//    role="tool" message. Assistant echoes and later unrelated packets NEVER qualify.
+	var verifiedDeliveries []w9VerifiedToolDelivery
+	totalEmittedCalls := 0
+	for k, pkt := range packets {
+		// Check for orphan tool outputs/results with no preceding emitted tool call.
+		if len(pkt.ToolOutputs) > 0 && (k == 0 || len(packets[k-1].EmittedToolCalls) == 0) {
+			addViolation("packet[%d]_orphan_tool_output_without_emitted_call", k)
+		}
+		for rIdx, tr := range pkt.ToolResults {
+			if k == 0 || tr.CallStep != k-1 {
+				addViolation("packet[%d].tool_result[%d]_step_mismatch:got_call_step=%d want=%d", k, rIdx, tr.CallStep, k-1)
+				continue
+			}
+			matchedCall := false
+			for _, c := range packets[k-1].EmittedToolCalls {
+				if c.CallID == tr.CallID && c.ToolName == tr.ToolName {
+					matchedCall = true
+					break
+				}
+			}
+			if !matchedCall {
+				addViolation("packet[%d].tool_result[%d]_orphan_without_emitted_call:call_id=%s tool=%s", k, rIdx, tr.CallID, tr.ToolName)
+			}
+		}
+
+		totalEmittedCalls += len(pkt.EmittedToolCalls)
+		for callIdx, call := range pkt.EmittedToolCalls {
+			callID := strings.TrimSpace(call.CallID)
+			toolName := strings.TrimSpace(call.ToolName)
+			if callID == "" || toolName == "" {
+				addViolation("packet[%d].emitted_call[%d]_missing_id_or_tool_name", k, callIdx)
+				continue
+			}
+			if call.Step != k {
+				addViolation("packet[%d].emitted_call[%d]_step_mismatch:got=%d want=%d call_id=%s tool=%s", k, callIdx, call.Step, k, callID, toolName)
+				continue
+			}
+			if k+1 >= len(packets) {
+				addViolation("packet[%d].emitted_call[%d]_missing_immediate_next_packet:call_id=%s tool=%s", k, callIdx, callID, toolName)
+				continue
+			}
+			if parsedOK[k] && hasToolMessageWithCallID(parsedPackets[k], callID) {
+				addViolation("packet[%d]_reused_prior_tool_call_id:call_id=%s tool=%s", k, callID, toolName)
+				continue
+			}
+
+			nextIdx := k + 1
+			nextPkt := packets[nextIdx]
+			if !parsedOK[nextIdx] {
+				addViolation("packet[%d]_invalid_json_for_tool_delivery:step=%d call_id=%s tool=%s", nextIdx, k, callID, toolName)
+				continue
+			}
+			toolContent, foundInNext := findPairedToolMessageInParsedPacket(parsedPackets[nextIdx], callID, toolName)
+			if !foundInNext {
+				addViolation("packet[%d]_missing_paired_tool_message:step=%d call_id=%s tool=%s", nextIdx, k, callID, toolName)
+				continue
+			}
+
+			// Verify paired host tool output exists AND was actually delivered in nextPkt's paired role="tool" content.
+			var hostOutput string
+			hostMatched := false
+			if len(nextPkt.ToolResults) > 0 {
+				for _, tr := range nextPkt.ToolResults {
+					if tr.CallStep == k && strings.TrimSpace(tr.CallID) == callID && strings.TrimSpace(tr.ToolName) == toolName {
+						hostOutput = tr.Output
+						hostMatched = true
+						break
+					}
+				}
+				if !hostMatched {
+					addViolation("packet[%d]_missing_tool_result_record:step=%d call_id=%s tool=%s", nextIdx, k, callID, toolName)
+					continue
+				}
+				if strings.TrimSpace(hostOutput) == "" {
+					addViolation("packet[%d]_empty_tool_result_output:step=%d call_id=%s tool=%s", nextIdx, k, callID, toolName)
+					continue
+				}
+				if !strings.Contains(toolContent, hostOutput) {
+					addViolation("packet[%d]_tool_output_not_delivered_in_next_packet:step=%d call_id=%s tool=%s", nextIdx, k, callID, toolName)
+					continue
+				}
+			} else {
+				if len(nextPkt.ToolOutputs) == 0 {
+					addViolation("packet[%d]_missing_tool_output_record:step=%d call_id=%s tool=%s", nextIdx, k, callID, toolName)
+					continue
+				}
+				if len(nextPkt.ToolOutputs) == len(pkt.EmittedToolCalls) {
+					cand := nextPkt.ToolOutputs[callIdx]
+					if strings.TrimSpace(cand) != "" && strings.Contains(toolContent, cand) {
+						hostOutput = cand
+						hostMatched = true
+					}
+				} else {
+					for _, cand := range nextPkt.ToolOutputs {
+						if strings.TrimSpace(cand) != "" && strings.Contains(toolContent, cand) {
+							hostOutput = cand
+							hostMatched = true
+							break
+						}
+					}
+				}
+				if !hostMatched {
+					addViolation("packet[%d]_tool_output_not_delivered_in_next_packet:step=%d call_id=%s tool=%s", nextIdx, k, callID, toolName)
+					continue
+				}
+			}
+
+			verifiedDeliveries = append(verifiedDeliveries, w9VerifiedToolDelivery{
+				CallStep:              k,
+				NextPacketIdx:         nextIdx,
+				CallID:                callID,
+				ToolName:              toolName,
+				HostOutput:            hostOutput,
+				NextPacketToolContent: toolContent,
+			})
+		}
+	}
+
+	if totalEmittedCalls != exp.ActualModelToolCalls {
+		addViolation("emitted_tool_calls_count_mismatch:recorded=%d expected_actual=%d", totalEmittedCalls, exp.ActualModelToolCalls)
+	}
+
+	// 4. Verify required retrieved tokens appeared in BOTH a verified host tool
+	//    output AND the immediately following request's paired role="tool" content.
 	for _, req := range exp.RequiredRetrievedTokens {
-		if req != "" && !strings.Contains(subsequentText, req) {
+		if req == "" {
+			continue
+		}
+		if exp.ActualModelToolCalls <= 0 || len(verifiedDeliveries) == 0 {
+			addViolation("missing_required_retrieved_token_no_verified_tool_call:%s", req)
+			continue
+		}
+		found := false
+		for _, vd := range verifiedDeliveries {
+			if strings.Contains(vd.HostOutput, req) && strings.Contains(vd.NextPacketToolContent, req) {
+				found = true
+				break
+			}
+		}
+		if !found {
 			addViolation("missing_required_retrieved_token:%s", req)
 		}
 	}
 
-	// 4. Verify D-cue is never counted as active retrieval.
+	// 5. Verify D-cue is never counted as active retrieval.
 	if exp.ForbidDCueAsRetrieval && exp.ReportedActiveCalls != exp.ActualModelToolCalls {
 		addViolation("dcue_miscounted_as_active_retrieval:reported=%d actual_tool_calls=%d dcue_emitted=%v",
 			exp.ReportedActiveCalls, exp.ActualModelToolCalls, exp.DCueEmitted)

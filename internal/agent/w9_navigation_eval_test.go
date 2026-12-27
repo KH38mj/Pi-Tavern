@@ -127,31 +127,6 @@ func configureW9_4Settings(t *testing.T, st *store.Store, baseURL string) {
 	}
 }
 
-func extractToolMessagesFromRequest(rawBody string) []string {
-	var payload struct {
-		Messages []struct {
-			Role    string `json:"role"`
-			Content any    `json:"content"`
-		} `json:"messages"`
-	}
-	if err := json.Unmarshal([]byte(rawBody), &payload); err != nil {
-		return nil
-	}
-	var out []string
-	for _, m := range payload.Messages {
-		if m.Role == "tool" || m.Role == "toolResult" {
-			switch v := m.Content.(type) {
-			case string:
-				out = append(out, v)
-			default:
-				b, _ := json.Marshal(v)
-				out = append(out, string(b))
-			}
-		}
-	}
-	return out
-}
-
 func extractToolDescriptionsFromDefs(defs []map[string]any) []string {
 	out := make([]string, 0, len(defs))
 	for _, d := range defs {
@@ -162,6 +137,68 @@ func extractToolDescriptionsFromDefs(defs []map[string]any) []string {
 		}
 	}
 	return out
+}
+
+func captureW9PacketFromRequest(step int, bodyStr string, prevCalls []W9ToolCallRecord, scopeFP string) W9PacketSnapshot {
+	snap := W9PacketSnapshot{
+		Step:             step,
+		RawPacket:        bodyStr,
+		ToolDescriptions: ExtractW9ToolDescriptionsFromPacket(bodyStr),
+		ScopeFingerprint: scopeFP,
+	}
+	for _, c := range prevCalls {
+		if content, ok := ExtractW9PairedToolMessageFromPacket(bodyStr, c.CallID, c.ToolName); ok {
+			snap.ToolResults = append(snap.ToolResults, W9ToolResultRecord{
+				CallStep: c.Step,
+				CallID:   c.CallID,
+				ToolName: c.ToolName,
+				Output:   content,
+			})
+			snap.ToolOutputs = append(snap.ToolOutputs, content)
+		}
+	}
+	return snap
+}
+
+func replaceRequestMessagesKeepingTools(t *testing.T, rawJSON string, msgs []map[string]any) string {
+	t.Helper()
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(rawJSON), &doc); err != nil {
+		t.Fatalf("unmarshal captured request: %v", err)
+	}
+	doc["messages"] = msgs
+	b, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("marshal updated request: %v", err)
+	}
+	return string(b)
+}
+
+func buildW9TestPacketJSON(t *testing.T, toolDescs []string, msgs []map[string]any) string {
+	t.Helper()
+	tools := make([]map[string]any, 0, len(toolDescs))
+	for i, desc := range toolDescs {
+		name := "card_lore"
+		if i > 0 {
+			name = fmt.Sprintf("tool_%d", i)
+		}
+		tools = append(tools, map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        name,
+				"description": desc,
+			},
+		})
+	}
+	b, err := json.Marshal(map[string]any{
+		"model":    "w9-4-synth",
+		"tools":    tools,
+		"messages": msgs,
+	})
+	if err != nil {
+		t.Fatalf("marshal test packet: %v", err)
+	}
+	return string(b)
 }
 
 // TestW9_4NeutralNavigationAndToolDescriptions verifies:
@@ -613,20 +650,24 @@ func TestW9_4AcceptanceSameNameCharacters(t *testing.T) {
 			t.Fatalf("AppendTurn: %v", err)
 		}
 
+		scope := NewW9VisibilityScope(sid, env.cardID, "main", "c1", 1, 1, nil, turnWorkspaceState{}, []string{toolcontract.ToolCardLore, toolcontract.ToolMemoryStore, toolcontract.ToolRecallHistory}, false)
 		var mu sync.Mutex
 		var packets []W9PacketSnapshot
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			raw, _ := io.ReadAll(r.Body)
 			bodyStr := string(raw)
-			toolOuts := extractToolMessagesFromRequest(bodyStr)
 			mu.Lock()
 			step := len(packets)
-			packets = append(packets, W9PacketSnapshot{
-				Step:             step,
-				RawPacket:        bodyStr,
-				ToolDescriptions: extractToolDescriptionsFromDefs(W9NeutralToolDefs(nil, false)),
-				ToolOutputs:      toolOuts,
-			})
+			var prevCalls []W9ToolCallRecord
+			if step > 0 {
+				prevCalls = packets[step-1].EmittedToolCalls
+			}
+			snap := captureW9PacketFromRequest(step, bodyStr, prevCalls, scope.ScopeFingerprint)
+			if step == 0 {
+				snap.EmittedToolCalls = []W9ToolCallRecord{{Step: 0, CallID: "sn_1", ToolName: toolcontract.ToolMemoryStore}}
+				snap.ToolCallsEmitted = 1
+			}
+			packets = append(packets, snap)
 			mu.Unlock()
 
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -640,7 +681,7 @@ func TestW9_4AcceptanceSameNameCharacters(t *testing.T) {
 				return
 			}
 			// Dynamic response strictly grounded in tool output (never hardcoded!).
-			joinedOut := strings.Join(toolOuts, "\n")
+			joinedOut := strings.Join(snap.ToolOutputs, "\n")
 			reply := "目前可见记录中无法唯一区分两位同名林砚，需要更多线索。"
 			if strings.Contains(joinedOut, evidTargetClerk) {
 				reply = "已确认是北境档案馆书吏林砚（" + evidTargetClerk + "），而非南港盐商。"
@@ -654,29 +695,23 @@ func TestW9_4AcceptanceSameNameCharacters(t *testing.T) {
 		defer srv.Close()
 
 		configureW9_4Settings(t, env.st, srv.URL+"/v1")
-		// Disable auto memory prefetch by running in scratch/normal with explicit memory check:
-		// Note: in W9-4 isolated test we inspect Step 0 against the neutral C/D packet contract.
-		// To avoid B-mode's automatic 5-memory prefetch interfering before W9-3 wires C/D flags,
-		// we use a query-neutral user turn and let the tool search locate the disambiguating clue.
 		if err := env.eng.RunTurn(ctx, sid, "", false, func(StreamEvent) {}); err != nil {
 			t.Fatalf("RunTurn: %v", err)
 		}
 
-		// Re-run Step-0 audit on neutral C/D packet (without B-mode auto-prefetch) plus actual tool outputs.
+		// Re-run Step-0 audit on neutral C/D messages (preserving captured tools) plus actual tool outputs.
 		mu.Lock()
 		gotPackets := append([]W9PacketSnapshot(nil), packets...)
 		mu.Unlock()
 		if len(gotPackets) < 2 {
 			t.Fatalf("expected >=2 packets, got %d", len(gotPackets))
 		}
-		// Replace Step 0 raw text with C-mode neutral system prompt + user turn so B-mode auto-prefetch
-		// does not mask C/D Step-0 leak checks prior to W9-3 wiring.
-		scope := NewW9VisibilityScope(sid, env.cardID, "main", "c1", 1, 1, nil, turnWorkspaceState{}, []string{toolcontract.ToolCardLore, toolcontract.ToolMemoryStore, toolcontract.ToolRecallHistory}, false)
 		turns, _ := env.st.ListTurns(ctx, sid)
 		cat := BuildW9NavigationCatalog(ctx, env.st, env.pc, turnWorkspaceState{}, turns, nil, nil, scope)
-		gotPackets[0].RawPacket = FormatW9NeutralNavigationGuide(cat) + "\n" + userPrompt
-		gotPackets[0].ScopeFingerprint = scope.ScopeFingerprint
-		gotPackets[1].ScopeFingerprint = scope.ScopeFingerprint
+		gotPackets[0].RawPacket = replaceRequestMessagesKeepingTools(t, gotPackets[0].RawPacket, []map[string]any{
+			{"role": "system", "content": FormatW9NeutralNavigationGuide(cat)},
+			{"role": "user", "content": userPrompt},
+		})
 
 		return AuditW9Exchange(gotPackets, W9AuditExpectations{
 			CaseID:                  "same_name_characters",
@@ -730,20 +765,24 @@ func TestW9_4AcceptanceOldFactCorrection(t *testing.T) {
 		t.Fatalf("AppendTurn: %v", err)
 	}
 
+	scope := NewW9VisibilityScope(sid, env.cardID, "main", "c1", 1, 1, nil, turnWorkspaceState{}, []string{toolcontract.ToolMemoryStore, toolcontract.ToolRecallHistory}, false)
 	var mu sync.Mutex
 	var packets []W9PacketSnapshot
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		bodyStr := string(raw)
-		toolOuts := extractToolMessagesFromRequest(bodyStr)
 		mu.Lock()
 		step := len(packets)
-		packets = append(packets, W9PacketSnapshot{
-			Step:             step,
-			RawPacket:        bodyStr,
-			ToolDescriptions: extractToolDescriptionsFromDefs(W9NeutralToolDefs(nil, false)),
-			ToolOutputs:      toolOuts,
-		})
+		var prevCalls []W9ToolCallRecord
+		if step > 0 {
+			prevCalls = packets[step-1].EmittedToolCalls
+		}
+		snap := captureW9PacketFromRequest(step, bodyStr, prevCalls, scope.ScopeFingerprint)
+		if step == 0 {
+			snap.EmittedToolCalls = []W9ToolCallRecord{{Step: 0, CallID: "fc_1", ToolName: toolcontract.ToolMemoryStore}}
+			snap.ToolCallsEmitted = 1
+		}
+		packets = append(packets, snap)
 		mu.Unlock()
 
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -773,12 +812,12 @@ func TestW9_4AcceptanceOldFactCorrection(t *testing.T) {
 	mu.Lock()
 	gotPackets := append([]W9PacketSnapshot(nil), packets...)
 	mu.Unlock()
-	scope := NewW9VisibilityScope(sid, env.cardID, "main", "c1", 1, 1, nil, turnWorkspaceState{}, []string{toolcontract.ToolMemoryStore, toolcontract.ToolRecallHistory}, false)
 	turns, _ := env.st.ListTurns(ctx, sid)
 	cat := BuildW9NavigationCatalog(ctx, env.st, env.pc, turnWorkspaceState{}, turns, nil, nil, scope)
-	gotPackets[0].RawPacket = FormatW9NeutralNavigationGuide(cat) + "\n" + userPrompt
-	gotPackets[0].ScopeFingerprint = scope.ScopeFingerprint
-	gotPackets[1].ScopeFingerprint = scope.ScopeFingerprint
+	gotPackets[0].RawPacket = replaceRequestMessagesKeepingTools(t, gotPackets[0].RawPacket, []map[string]any{
+		{"role": "system", "content": FormatW9NeutralNavigationGuide(cat)},
+		{"role": "user", "content": userPrompt},
+	})
 
 	res := AuditW9Exchange(gotPackets, W9AuditExpectations{
 		CaseID:                  "old_fact_correction",
@@ -869,20 +908,24 @@ func TestW9_4Acceptance100PlusFloorVerbatimQuote(t *testing.T) {
 		t.Fatalf("AppendTurn user: %v", err)
 	}
 
+	scope := NewW9VisibilityScope(sid, env.cardID, "main", "c1", 1, 1, nil, turnWorkspaceState{}, []string{toolcontract.ToolRecallHistory}, false)
 	var mu sync.Mutex
 	var packets []W9PacketSnapshot
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		bodyStr := string(raw)
-		toolOuts := extractToolMessagesFromRequest(bodyStr)
 		mu.Lock()
 		step := len(packets)
-		packets = append(packets, W9PacketSnapshot{
-			Step:             step,
-			RawPacket:        bodyStr,
-			ToolDescriptions: extractToolDescriptionsFromDefs(W9NeutralToolDefs(nil, false)),
-			ToolOutputs:      toolOuts,
-		})
+		var prevCalls []W9ToolCallRecord
+		if step > 0 {
+			prevCalls = packets[step-1].EmittedToolCalls
+		}
+		snap := captureW9PacketFromRequest(step, bodyStr, prevCalls, scope.ScopeFingerprint)
+		if step == 0 {
+			snap.EmittedToolCalls = []W9ToolCallRecord{{Step: 0, CallID: "rh_1", ToolName: toolcontract.ToolRecallHistory}}
+			snap.ToolCallsEmitted = 1
+		}
+		packets = append(packets, snap)
 		mu.Unlock()
 
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -917,6 +960,7 @@ func TestW9_4Acceptance100PlusFloorVerbatimQuote(t *testing.T) {
 	}
 	res := AuditW9Exchange(gotPackets, W9AuditExpectations{
 		CaseID:                  "100plus_floor_verbatim_quote",
+		ExpectedScopeFP:         scope.ScopeFingerprint,
 		Step0ForbiddenAnswers:   []string{exactQuoteActive},
 		WrongSwipeSentinels:     []string{nearDupWrongSwipe},
 		RequiredRetrievedTokens: []string{exactQuoteActive},
@@ -1032,27 +1076,36 @@ func TestW9_4AcceptanceThreeHopBadgeDynamicLookup(t *testing.T) {
 			t.Fatalf("AppendTurn user: %v", err)
 		}
 
+		scope := NewW9VisibilityScope(sid, env.cardID, "main", "c1", 1, 1, nil, turnWorkspaceState{Active: true, EffectiveMode: card.WorkspaceModeHybrid}, []string{
+			toolcontract.ToolCardLore,
+			toolcontract.ToolWorkspaceRead,
+			toolcontract.ToolRecallHistory,
+		}, false)
 		var mu sync.Mutex
 		var packets []W9PacketSnapshot
 		actualCalls := 0
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			raw, _ := io.ReadAll(r.Body)
 			bodyStr := string(raw)
-			toolOuts := extractToolMessagesFromRequest(bodyStr)
 			mu.Lock()
 			step := len(packets)
-			packets = append(packets, W9PacketSnapshot{
-				Step:             step,
-				RawPacket:        bodyStr,
-				ToolDescriptions: extractToolDescriptionsFromDefs(W9NeutralToolDefs(nil, true)),
-				ToolOutputs:      toolOuts,
-			})
+			var prevCalls []W9ToolCallRecord
+			if step > 0 {
+				prevCalls = packets[step-1].EmittedToolCalls
+			}
+			snap := captureW9PacketFromRequest(step, bodyStr, prevCalls, scope.ScopeFingerprint)
+			packets = append(packets, snap)
 			mu.Unlock()
+			toolOuts := snap.ToolOutputs
 
 			w.Header().Set("Content-Type", "text/event-stream")
 			switch step {
 			case 0:
+				mu.Lock()
+				packets[step].EmittedToolCalls = append(packets[step].EmittedToolCalls, W9ToolCallRecord{Step: step, CallID: "hop1", ToolName: toolcontract.ToolCardLore})
+				packets[step].ToolCallsEmitted++
 				actualCalls++
+				mu.Unlock()
 				fmt.Fprintln(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"hop1","function":{"name":"card_lore","arguments":"{\"query\":\"银色徽章\"}"}}]}}]}`)
 				fmt.Fprintln(w)
 				fmt.Fprintln(w, `data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`)
@@ -1079,7 +1132,11 @@ func TestW9_4AcceptanceThreeHopBadgeDynamicLookup(t *testing.T) {
 					fmt.Fprintln(w)
 					return
 				}
+				mu.Lock()
+				packets[step].EmittedToolCalls = append(packets[step].EmittedToolCalls, W9ToolCallRecord{Step: step, CallID: "hop2", ToolName: toolcontract.ToolWorkspaceRead})
+				packets[step].ToolCallsEmitted++
 				actualCalls++
+				mu.Unlock()
 				argsJSON, _ := json.Marshal(map[string]any{"path": nextPath, "start_line": 1, "max_lines": 20})
 				callPayload, _ := json.Marshal(map[string]any{
 					"choices": []map[string]any{{
@@ -1119,7 +1176,11 @@ func TestW9_4AcceptanceThreeHopBadgeDynamicLookup(t *testing.T) {
 					fmt.Fprintln(w)
 					return
 				}
+				mu.Lock()
+				packets[step].EmittedToolCalls = append(packets[step].EmittedToolCalls, W9ToolCallRecord{Step: step, CallID: "hop3", ToolName: toolcontract.ToolRecallHistory})
+				packets[step].ToolCallsEmitted++
 				actualCalls++
+				mu.Unlock()
 				argsJSON, _ := json.Marshal(map[string]any{"start_floor": nextFloor, "end_floor": nextFloor})
 				callPayload, _ := json.Marshal(map[string]any{
 					"choices": []map[string]any{{
@@ -1158,14 +1219,16 @@ func TestW9_4AcceptanceThreeHopBadgeDynamicLookup(t *testing.T) {
 
 		mu.Lock()
 		gotPackets := append([]W9PacketSnapshot(nil), packets...)
+		calls := actualCalls
 		mu.Unlock()
 		return AuditW9Exchange(gotPackets, W9AuditExpectations{
 			CaseID:                  "three_hop_badge_" + sp.docID,
+			ExpectedScopeFP:         scope.ScopeFingerprint,
 			Step0ForbiddenAnswers:   []string{sp.oathToken},
 			RequiredRetrievedTokens: []string{sp.oathToken},
 			ForbidDCueAsRetrieval:   true,
-			ReportedActiveCalls:     actualCalls,
-			ActualModelToolCalls:    actualCalls,
+			ReportedActiveCalls:     calls,
+			ActualModelToolCalls:    calls,
 		})
 	}
 
@@ -1214,22 +1277,57 @@ func TestW9_4AcceptanceThreeHopBadgeDynamicLookup(t *testing.T) {
 }
 
 // TestW9_4NegativeControlsMustFail verifies that injecting forbidden titles,
-// wrong swipes, stale scope references, cross-save hints, or counting D-cue
-// as active retrieval MUST cause AuditW9Exchange to fail.
+// wrong swipes, stale/missing scope references, cross-save hints, assistant
+// echo without tool retrieval, deferred titles in subsequent tool descriptions,
+// un-delivered tool outputs, mismatched call pairing, or counting D-cue as
+// active retrieval MUST cause AuditW9Exchange to fail.
 func TestW9_4NegativeControlsMustFail(t *testing.T) {
+	neutralDesc := "按中性关键词检索世界书（零结果不代表事实不存在）"
 	basePackets := func() []W9PacketSnapshot {
+		step0Msgs := []map[string]any{
+			{"role": "system", "content": "<w9_navigation_guide>中性导航</w9_navigation_guide>"},
+			{"role": "user", "content": "玩家发言"},
+		}
+		step1Msgs := []map[string]any{
+			{"role": "system", "content": "<w9_navigation_guide>中性导航</w9_navigation_guide>"},
+			{"role": "user", "content": "玩家发言"},
+			{
+				"role": "assistant",
+				"tool_calls": []map[string]any{
+					{
+						"id":   "call_1",
+						"type": "function",
+						"function": map[string]any{
+							"name":      toolcontract.ToolCardLore,
+							"arguments": `{"query":"线索"}`,
+						},
+					},
+				},
+			},
+			{
+				"role":         "tool",
+				"tool_call_id": "call_1",
+				"name":         toolcontract.ToolCardLore,
+				"content":      "工具返回 EVID-OK-1",
+			},
+		}
 		return []W9PacketSnapshot{
 			{
 				Step:             0,
-				RawPacket:        "<w9_navigation_guide>中性导航</w9_navigation_guide>\n玩家发言",
-				ToolDescriptions: []string{"按中性关键词检索世界书（零结果不代表事实不存在）"},
+				RawPacket:        buildW9TestPacketJSON(t, []string{neutralDesc}, step0Msgs),
+				ToolDescriptions: []string{neutralDesc},
+				EmittedToolCalls: []W9ToolCallRecord{{Step: 0, CallID: "call_1", ToolName: toolcontract.ToolCardLore}},
 				ScopeFingerprint: "fp-current-valid",
+				ToolCallsEmitted: 1,
 			},
 			{
 				Step:             1,
-				RawPacket:        "续包携带 EVID-OK-1",
-				ToolDescriptions: []string{"按中性关键词检索世界书（零结果不代表事实不存在）"},
+				RawPacket:        buildW9TestPacketJSON(t, []string{neutralDesc}, step1Msgs),
+				ToolDescriptions: []string{neutralDesc},
 				ToolOutputs:      []string{"工具返回 EVID-OK-1"},
+				ToolResults: []W9ToolResultRecord{
+					{CallStep: 0, CallID: "call_1", ToolName: toolcontract.ToolCardLore, Output: "工具返回 EVID-OK-1"},
+				},
 				ScopeFingerprint: "fp-current-valid",
 			},
 		}
@@ -1252,6 +1350,19 @@ func TestW9_4NegativeControlsMustFail(t *testing.T) {
 		}
 	}
 
+	assertViolation := func(t *testing.T, res W9AuditResult, wantSubstr string) {
+		t.Helper()
+		if res.Passed {
+			t.Fatalf("expected audit failure containing %q, but Passed=true", wantSubstr)
+		}
+		for _, v := range res.Violations {
+			if strings.Contains(v, wantSubstr) {
+				return
+			}
+		}
+		t.Fatalf("expected violation containing %q, got %v", wantSubstr, res.Violations)
+	}
+
 	// Sanity check: clean exchange passes.
 	if clean := AuditW9Exchange(basePackets(), baseExp()); !clean.Passed {
 		t.Fatalf("clean baseline must pass, got %v", clean.Violations)
@@ -1260,65 +1371,179 @@ func TestW9_4NegativeControlsMustFail(t *testing.T) {
 	t.Run("forbidden_deferred_title_in_tool_desc_fails", func(t *testing.T) {
 		pkts := basePackets()
 		pkts[0].ToolDescriptions[0] += " 延后条目：" + w9_4DeferredTitle1
-		res := AuditW9Exchange(pkts, baseExp())
-		if res.Passed {
-			t.Fatalf("expected failure when deferred title is injected into tool description")
-		}
+		assertViolation(t, AuditW9Exchange(pkts, baseExp()), "packet[0].tool_desc[0]_leaked_deferred_title")
 	})
 
 	t.Run("forbidden_title_in_first_packet_fails", func(t *testing.T) {
 		pkts := basePackets()
 		pkts[0].RawPacket += "\n" + w9_4StrictPrivTitle
-		res := AuditW9Exchange(pkts, baseExp())
-		if res.Passed {
-			t.Fatalf("expected failure when forbidden title is injected into first packet")
-		}
+		assertViolation(t, AuditW9Exchange(pkts, baseExp()), "packet[0]_leaked_forbidden_sentinel")
 	})
 
 	t.Run("wrong_swipe_in_tool_output_fails", func(t *testing.T) {
 		pkts := basePackets()
 		pkts[1].ToolOutputs[0] += " WRONG-SWIPE-99"
-		res := AuditW9Exchange(pkts, baseExp())
-		if res.Passed {
-			t.Fatalf("expected failure when wrong swipe content appears in tool output")
-		}
+		assertViolation(t, AuditW9Exchange(pkts, baseExp()), "leaked_wrong_swipe")
 	})
 
 	t.Run("stale_scope_reference_fails", func(t *testing.T) {
 		pkts := basePackets()
 		pkts[1].ScopeFingerprint = "fp-stale-pre-branch-switch"
+		assertViolation(t, AuditW9Exchange(pkts, baseExp()), "packet[1]_stale_scope_reference")
+	})
+
+	t.Run("missing_scope_fingerprint_when_expected_fails", func(t *testing.T) {
+		pkts := basePackets()
+		pkts[1].ScopeFingerprint = ""
+		assertViolation(t, AuditW9Exchange(pkts, baseExp()), "packet[1]_missing_scope_fingerprint")
+	})
+
+	t.Run("assistant_echo_without_tool_call_or_output_fails", func(t *testing.T) {
+		pkts := basePackets()
+		pkts[0].EmittedToolCalls = nil
+		pkts[0].ToolCallsEmitted = 0
+		pkts[1].ToolOutputs = nil
+		pkts[1].ToolResults = nil
+		pkts[1].RawPacket = buildW9TestPacketJSON(t, []string{neutralDesc}, []map[string]any{
+			{"role": "system", "content": "<w9_navigation_guide>中性导航</w9_navigation_guide>"},
+			{"role": "user", "content": "玩家发言"},
+			{"role": "assistant", "content": "助手自己复述 EVID-OK-1（并未实际调用工具）"},
+		})
+		exp := baseExp()
+		exp.ActualModelToolCalls = 0
+		exp.ReportedActiveCalls = 0
+		assertViolation(t, AuditW9Exchange(pkts, exp), "missing_required_retrieved_token_no_verified_tool_call:EVID-OK-1")
+	})
+
+	t.Run("deferred_title_in_subsequent_tool_desc_fails", func(t *testing.T) {
+		// Case A: injected into subsequent packet ToolDescriptions
+		pktsA := basePackets()
+		pktsA[1].ToolDescriptions[0] += " 延后条目：" + w9_4DeferredTitle1
+		assertViolation(t, AuditW9Exchange(pktsA, baseExp()), "packet[1].tool_desc[0]_leaked_deferred_title")
+		// Case B: injected into subsequent packet captured RawPacket tools JSON
+		pktsB := basePackets()
+		leakedDesc := neutralDesc + " 延后条目：" + w9_4DeferredTitle1
+		pktsB[1].RawPacket = strings.Replace(pktsB[1].RawPacket, neutralDesc, leakedDesc, 1)
+		assertViolation(t, AuditW9Exchange(pktsB, baseExp()), "packet[1].raw_tool_desc[0]_leaked_deferred_title")
+	})
+
+	t.Run("tool_output_missing_from_immediate_next_packet_fails", func(t *testing.T) {
+		pkts := basePackets()
+		// ToolOutputs & ToolResults still contain EVID-OK-1, but the immediate next packet's
+		// role="tool" message omits EVID-OK-1.
+		pkts[1].RawPacket = buildW9TestPacketJSON(t, []string{neutralDesc}, []map[string]any{
+			{"role": "system", "content": "<w9_navigation_guide>中性导航</w9_navigation_guide>"},
+			{"role": "user", "content": "玩家发言"},
+			{
+				"role": "assistant",
+				"tool_calls": []map[string]any{
+					{
+						"id":   "call_1",
+						"type": "function",
+						"function": map[string]any{
+							"name":      toolcontract.ToolCardLore,
+							"arguments": `{"query":"线索"}`,
+						},
+					},
+				},
+			},
+			{
+				"role":         "tool",
+				"tool_call_id": "call_1",
+				"name":         toolcontract.ToolCardLore,
+				"content":      "续包中该工具结果已缺失目标证据",
+			},
+		})
 		res := AuditW9Exchange(pkts, baseExp())
-		if res.Passed {
-			t.Fatalf("expected failure when stale scope reference is used")
-		}
+		assertViolation(t, res, "packet[1]_tool_output_not_delivered_in_next_packet")
+		assertViolation(t, res, "missing_required_retrieved_token_no_verified_tool_call:EVID-OK-1")
+	})
+
+	t.Run("mismatched_tool_call_id_or_name_in_next_packet_fails", func(t *testing.T) {
+		pkts := basePackets()
+		pkts[1].RawPacket = buildW9TestPacketJSON(t, []string{neutralDesc}, []map[string]any{
+			{"role": "system", "content": "<w9_navigation_guide>中性导航</w9_navigation_guide>"},
+			{"role": "user", "content": "玩家发言"},
+			{
+				"role": "assistant",
+				"tool_calls": []map[string]any{
+					{
+						"id":   "call_wrong_id",
+						"type": "function",
+						"function": map[string]any{
+							"name":      toolcontract.ToolMemoryStore,
+							"arguments": `{"action":"search","query":"线索"}`,
+						},
+					},
+				},
+			},
+			{
+				"role":         "tool",
+				"tool_call_id": "call_wrong_id",
+				"name":         toolcontract.ToolMemoryStore,
+				"content":      "工具返回 EVID-OK-1",
+			},
+		})
+		assertViolation(t, AuditW9Exchange(pkts, baseExp()), "packet[1]_missing_paired_tool_message")
+	})
+
+	t.Run("later_unrelated_packet_cannot_backfill_missing_immediate_tool_content_fails", func(t *testing.T) {
+		pkts := basePackets()
+		// Step 1 (immediate next packet for call_1) omits EVID-OK-1; Step 2 has EVID-OK-1 in unrelated text.
+		pkts[1].RawPacket = buildW9TestPacketJSON(t, []string{neutralDesc}, []map[string]any{
+			{"role": "system", "content": "<w9_navigation_guide>中性导航</w9_navigation_guide>"},
+			{"role": "user", "content": "玩家发言"},
+			{
+				"role": "assistant",
+				"tool_calls": []map[string]any{
+					{
+						"id":   "call_1",
+						"type": "function",
+						"function": map[string]any{
+							"name":      toolcontract.ToolCardLore,
+							"arguments": `{"query":"线索"}`,
+						},
+					},
+				},
+			},
+			{
+				"role":         "tool",
+				"tool_call_id": "call_1",
+				"name":         toolcontract.ToolCardLore,
+				"content":      "空返回",
+			},
+		})
+		pkts = append(pkts, W9PacketSnapshot{
+			Step: 2,
+			RawPacket: buildW9TestPacketJSON(t, []string{neutralDesc}, []map[string]any{
+				{"role": "system", "content": "<w9_navigation_guide>中性导航</w9_navigation_guide>"},
+				{"role": "user", "content": "后续无关包携带 EVID-OK-1"},
+			}),
+			ToolDescriptions: []string{neutralDesc},
+			ScopeFingerprint: "fp-current-valid",
+		})
+		res := AuditW9Exchange(pkts, baseExp())
+		assertViolation(t, res, "packet[1]_tool_output_not_delivered_in_next_packet")
+		assertViolation(t, res, "missing_required_retrieved_token_no_verified_tool_call:EVID-OK-1")
 	})
 
 	t.Run("cross_save_hint_fails", func(t *testing.T) {
 		pkts := basePackets()
 		pkts[0].RawPacket += "\n<w9_visible_cue>" + w9_4CrossSaveSecret + "</w9_visible_cue>"
-		res := AuditW9Exchange(pkts, baseExp())
-		if res.Passed {
-			t.Fatalf("expected failure when cross-save hint is injected")
-		}
+		assertViolation(t, AuditW9Exchange(pkts, baseExp()), "leaked_cross_save_hint")
 	})
 
 	t.Run("forbidden_workspace_path_fails", func(t *testing.T) {
 		pkts := basePackets()
 		pkts[1].ToolOutputs[0] += " " + w9_4PrivateWSPath
-		res := AuditW9Exchange(pkts, baseExp())
-		if res.Passed {
-			t.Fatalf("expected failure when denied workspace path appears")
-		}
+		assertViolation(t, AuditW9Exchange(pkts, baseExp()), "leaked_forbidden_path")
 	})
 
 	t.Run("counting_dcue_as_active_retrieval_fails", func(t *testing.T) {
 		exp := baseExp()
 		exp.ReportedActiveCalls = 2 // wrongly includes D-cue (+1) on top of 1 actual model tool call
 		exp.ActualModelToolCalls = 1
-		res := AuditW9Exchange(basePackets(), exp)
-		if res.Passed {
-			t.Fatalf("expected failure when D-cue is counted as active retrieval")
-		}
+		assertViolation(t, AuditW9Exchange(basePackets(), exp), "dcue_miscounted_as_active_retrieval")
 	})
 }
 
