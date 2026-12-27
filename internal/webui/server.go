@@ -339,6 +339,7 @@ func projectSessionVarsForView(ctx context.Context, st *store.Store, sess *store
 
 // NewHandlerWithOptions wires embedded static UI + JSON API endpoints + native OS dialogs & drag-drop import.
 func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
+	evalGate := newW9EvalGate()
 	eng := agent.NewEngine(st)
 	if opts.DataDir != "" {
 		eng.SetDataDir(opts.DataDir)
@@ -1139,6 +1140,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		}
 
 		turnCtx := r.Context()
+		turnCtx = evalGate.attachContext(turnCtx, r)
 		if req.StrictView {
 			if !opts.Operator.Allows(r) {
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": "denied"})
