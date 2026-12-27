@@ -19,13 +19,15 @@
 
 ## 下一批任务｜Stitch Loop
 
-**先做两条独立 PR，允许并行开发，按下列顺序集成。** [任务书与验收方法](LOOP_TASKS.md)以公开主线 `b9a3980` 为起点。W8 继续独立验收；W9 先验证机制，不决定产品默认行为。
+**当前：W9-3～5 隔离实验，与 W8 本地验收并行。** 见 [Loop 任务书、合入顺序与验收](LOOP_TASKS.md)。只跑合成回环，外部模型请求和费用预算均为 0，不切产品默认行为。
 
-- [ ] **W9-1 · 自主召回测试基线**：程序生成 601 楼，不逐楼调用模型。先用本地模拟上游证明资料从哪里来、下一次请求里有没有、撤权后能否消失。只加测试，不改产品。
-- [ ] **PERF-1 · 直连协议回退**：同一回合内复用已成功的协议。固定四步场景从 8 次 HTTP 尝试降至 5 次，保留失败与取消语义。先取旧基线，再合优化。
-- [ ] **后续待确认**：能否让 Loop 内的 Gemini 在看不到答案的情况下自主查档？先说明隔离与计费条件，再决定是否试跑。真实模型 A/B/C/D 对照、费用和产品取舍均未授权。
+- [x] W9-1 / PERF-1：`154b78c`、`ef39820`。双路径合成题 24/24；同一存档四步回退由 8 次 HTTP 降至 5 次，工具返回与最终正文一致。不是自主召回率或费用结论。
+- [x] W9-2 可行性评审：Loop 无法保证答题隔离和计费边界，不启动 Gemini 盲测。
+- [ ] W9-3：同一快照的 A 关键词、B 当前版、C 自主查阅、D 自主加提醒，测试专用控制与逐包归因。
+- [ ] W9-4：中性目录、受权短提醒与多跳查阅，验证标题、路径和跨档泄题反例。
+- [ ] W9-5：双路径逐次发包前预扣、工具与 Token 限额、并发及撤权验证。
 
-设计依据：[自主召回提案](AGENTIC_RECALL.md) · [独立评审](AGENTIC_RECALL_REVIEW.md)。本批不以 Linux 结果替代 Windows 桌面验收。
+设计依据：[自主召回提案](AGENTIC_RECALL.md) · [独立评审](AGENTIC_RECALL_REVIEW.md)。真实模型、费用和默认策略另议。
 
 ## 已有项目路线与接手规则
 
@@ -85,9 +87,6 @@
 
 以下事项仅整理现状观察与待讨论方向，**未确认优先级、未立项、不构成已决路线**，也不改变 W8 验收标准与公开发行暂缓状态，须由维护者决定是否排期与取舍：
 
-- **W9 自主召回实验前置技术观察（详见[自主召回提案评审](AGENTIC_RECALL_REVIEW.md)）**：
-  - **现状**：`buildStableSystemPromptWithWorkspace` 会把最多 10 条 `deferredTitles` 拼入 `<agent_tools_guide>`，存在提前透露线索的风险；`POST /api/chat/stream` 尚未接入 `agent.TurnView.AllowRetrieval`；直连 HTTP 硬编码 `for step := 0; step < 4; step++` 循环上限，而随包 Pi RPC 侧暂无宿主步数硬上限。
-  - **待讨论方案**：优先用隔离夹具与仅测试可见控制点完成机制验证，不预设修改生产 HTTP API 或放宽权限；是否引入中性 `<agent_tools_guide>` 开关、双路径统一最大步数上限 $S_{\max}$ 或实验阶段控制点，待维护者审阅[独立评审文档](AGENTIC_RECALL_REVIEW.md)后决定。
 - **公测准备与发布自动化（对应 REL-1 / REL-2 / REL-3 细化建议）**：
   - 版权与许可核查线索：按 `c6b2f9c` 净室重写核对 `docs/THIRD_PARTY.md`（`internal/macros/rule_pipeline.go`、`internal/worldinfo/keyword.go`）、核查 `internal/worldinfo/worldinfo.go` 中 `1:1 with WI_TIMED_EFFECTS` 来源、锁定 `zod-yaml.min.js` 版本并补齐 `internal/webui/static/vendor/` 其余随包 JS 库的独立许可文件。
   - 示范包缺口：`examples/` 目前仅含纯文本 `examples/cards/fog-harbor.json` 与 `examples/palettes/harbor.ptui`，是否补充原创交互面板示范卡、W5–W7 世界状态示范卡及独立世界书待讨论。
