@@ -2546,6 +2546,9 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		Handler: protectBrowserAPI(auth.middleware(mux)),
 		closeFn: func() error {
 			eng.Close()
+			if piCli != nil {
+				piCli.Close()
+			}
 			return nil
 		},
 	}

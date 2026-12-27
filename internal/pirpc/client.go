@@ -451,6 +451,8 @@ type Client struct {
 	policyEpoch    uint64
 	closed         bool
 	workerSeq      atomic.Int64
+	spawnWG        sync.WaitGroup
+	procWG         sync.WaitGroup
 
 	// Legacy process/pending fields for white-box tests.
 	procMu      sync.Mutex
@@ -1046,34 +1048,38 @@ func (c *Client) acquireWorker(ctx context.Context, scope ResourceScope, turn *T
 
 		if len(c.workers)+c.inFlightSpawns < c.poolLimit() {
 			c.inFlightSpawns++
+			c.spawnWG.Add(1)
 			c.poolMu.Unlock()
-			for _, sw := range staleToStop {
-				c.unregisterWorkerToken(sw)
-			}
-			stopWorkersConcurrently(staleToStop, "pi rpc process restarted: runtime resources changed")
+			return func() (*rpcWorker, error) {
+				defer c.spawnWG.Done()
+				for _, sw := range staleToStop {
+					c.unregisterWorkerToken(sw)
+				}
+				stopWorkersConcurrently(staleToStop, "pi rpc process restarted: runtime resources changed")
 
-			w, spawnErr := c.spawnWorker(ctx, src, agentDir, resources, fp, epoch, scope)
-			c.poolMu.Lock()
-			c.inFlightSpawns--
-			if spawnErr != nil {
-				c.notifyWaiterLocked()
+				w, spawnErr := c.spawnWorker(ctx, src, agentDir, resources, fp, epoch, scope)
+				c.poolMu.Lock()
+				c.inFlightSpawns--
+				if spawnErr != nil {
+					c.notifyWaiterLocked()
+					c.poolMu.Unlock()
+					c.setLastErr(spawnErr.Error())
+					return nil, spawnErr
+				}
+				if c.closed || c.policyEpoch != epoch {
+					c.notifyWaiterLocked()
+					c.poolMu.Unlock()
+					c.unregisterWorkerToken(w)
+					w.close("pi rpc process restarted: runtime source policy changed")
+					return nil, errors.New("pi rpc process restarted: runtime source policy changed")
+				}
+				w.busy = true
+				c.workers = append(c.workers, w)
+				c.mirrorPrimaryCmdLocked()
 				c.poolMu.Unlock()
-				c.setLastErr(spawnErr.Error())
-				return nil, spawnErr
-			}
-			if c.closed || c.policyEpoch != epoch {
-				c.notifyWaiterLocked()
-				c.poolMu.Unlock()
-				c.unregisterWorkerToken(w)
-				w.close("pi rpc process restarted: runtime source policy changed")
-				return nil, errors.New("pi rpc process restarted: runtime source policy changed")
-			}
-			w.busy = true
-			c.workers = append(c.workers, w)
-			c.mirrorPrimaryCmdLocked()
-			c.poolMu.Unlock()
-			c.setLastErr("")
-			return w, nil
+				c.setLastErr("")
+				return w, nil
+			}()
 		}
 
 		waitCh := make(chan struct{}, 1)
@@ -1114,6 +1120,7 @@ func (c *Client) spawnWorker(ctx context.Context, src PiSource, agentDir string,
 		pendingResp: make(map[string]chan rpcResponse),
 		uiPending:   make(map[string]uint64),
 		onExit:      c.onWorkerExited,
+		procWG:      &c.procWG,
 	}
 	// Register token before cmd.Start() so the subprocess can call the bridge
 	// immediately upon startup.
@@ -1192,6 +1199,8 @@ func (c *Client) Close() {
 		c.unregisterWorkerToken(w)
 	}
 	stopWorkersConcurrently(toStop, "pi rpc client closed")
+	c.spawnWG.Wait()
+	c.procWG.Wait()
 
 	c.invalidateStatusMeta()
 	if c.bridgeSrv != nil {

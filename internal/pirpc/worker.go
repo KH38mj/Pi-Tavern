@@ -77,6 +77,7 @@ type rpcWorker struct {
 	reqSeq      atomic.Int64
 
 	onExit func(w *rpcWorker, errText string)
+	procWG *sync.WaitGroup
 }
 
 // rpcBridgeRef points to the per-worker turn, UI, and process fields so that
@@ -179,12 +180,18 @@ func (w *rpcWorker) start(dataDir, extPath, bridgeURL string, src PiSource, agen
 	w.lastErr = ""
 	w.procMu.Unlock()
 	w.alive.Store(true)
+	if w.procWG != nil {
+		w.procWG.Add(1)
+	}
 
 	go w.readLoop(stdout, cmd, stderrBuf, done)
 	return nil
 }
 
 func (w *rpcWorker) readLoop(stdout io.Reader, cmd *exec.Cmd, stderrBuf *boundedBuffer, done chan struct{}) {
+	if w.procWG != nil {
+		defer w.procWG.Done()
+	}
 	errText := w.ref().runReadLoop(stdout, cmd, stderrBuf, done, w.bridgeToken, func(errText string) {
 		w.alive.Store(false)
 		w.procMu.Lock()

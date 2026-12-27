@@ -11,6 +11,7 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 
@@ -136,6 +137,9 @@ func parseW9EvalBudgetSpec(rawHeader string) (w9EvalBudgetSpec, error) {
 	if !strings.HasPrefix(raw, "{") {
 		return w9EvalBudgetSpec{}, fmt.Errorf("w9_eval_budget_invalid: budget header must be a JSON object")
 	}
+	if err := validateStrictW9BudgetJSON(raw); err != nil {
+		return w9EvalBudgetSpec{}, err
+	}
 
 	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.DisallowUnknownFields()
@@ -151,6 +155,162 @@ func parseW9EvalBudgetSpec(rawHeader string) (w9EvalBudgetSpec, error) {
 		return w9EvalBudgetSpec{}, err
 	}
 	return spec, nil
+}
+
+const maxW9EvalBudgetJSONDepth = 16
+
+// validateStrictW9BudgetJSON validates the raw JSON token stream before struct
+// binding. It rejects:
+//   - duplicate keys at any nesting depth (including JSON escape-equivalent keys
+//     such as "\u0063aps" and "caps", which json.Decoder.Token unescapes before
+//     comparison),
+//   - case-insensitive or Unicode case-fold aliases (such as "CAPS",
+//     "Max_Question_Http_Attempts", or "cap\u017f") that encoding/json would
+//     otherwise bind via strings.EqualFold,
+//   - unknown fields and trailing tokens.
+func validateStrictW9BudgetJSON(raw string) error {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+
+	tok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("w9_eval_budget_invalid: %w", err)
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return fmt.Errorf("w9_eval_budget_invalid: budget header must be a JSON object")
+	}
+	if err := validateStrictJSONObject(dec, reflect.TypeOf(w9EvalBudgetSpec{}), 0); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return fmt.Errorf("w9_eval_budget_invalid: trailing data after JSON object")
+	}
+	return nil
+}
+
+func strictStructJSONFields(typ reflect.Type) map[string]reflect.Type {
+	if typ == nil {
+		return nil
+	}
+	for typ.Kind() == reflect.Ptr {
+		typ = typ.Elem()
+	}
+	if typ.Kind() != reflect.Struct {
+		return nil
+	}
+	fields := make(map[string]reflect.Type, typ.NumField())
+	for i := 0; i < typ.NumField(); i++ {
+		f := typ.Field(i)
+		if !f.IsExported() {
+			continue
+		}
+		tag := f.Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
+		name := strings.Split(tag, ",")[0]
+		if name == "" {
+			name = f.Name
+		}
+		fields[name] = f.Type
+	}
+	return fields
+}
+
+func validateStrictJSONObject(dec *json.Decoder, typ reflect.Type, depth int) error {
+	if depth > maxW9EvalBudgetJSONDepth {
+		return fmt.Errorf("w9_eval_budget_invalid: JSON nesting depth exceeds %d", maxW9EvalBudgetJSONDepth)
+	}
+	allowed := strictStructJSONFields(typ)
+	seenExact := make(map[string]struct{})
+	seenKeys := make([]string, 0)
+
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return fmt.Errorf("w9_eval_budget_invalid: %w", err)
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return fmt.Errorf("w9_eval_budget_invalid: expected JSON object key string")
+		}
+		if _, dup := seenExact[key]; dup {
+			return fmt.Errorf("w9_eval_budget_invalid: duplicate JSON key %q", key)
+		}
+		for _, prev := range seenKeys {
+			if strings.EqualFold(prev, key) {
+				return fmt.Errorf("w9_eval_budget_invalid: ambiguous duplicate JSON key %q conflicts with %q", key, prev)
+			}
+		}
+		seenExact[key] = struct{}{}
+		seenKeys = append(seenKeys, key)
+
+		var fieldType reflect.Type
+		if allowed != nil {
+			ft, exists := allowed[key]
+			if !exists {
+				for canonical := range allowed {
+					if strings.EqualFold(canonical, key) {
+						return fmt.Errorf("w9_eval_budget_invalid: non-canonical JSON key %q (must match %q exactly)", key, canonical)
+					}
+				}
+				return fmt.Errorf("w9_eval_budget_invalid: unknown JSON field %q", key)
+			}
+			fieldType = ft
+		}
+
+		valTok, err := dec.Token()
+		if err != nil {
+			return fmt.Errorf("w9_eval_budget_invalid: %w", err)
+		}
+		if err := validateStrictJSONValue(dec, valTok, fieldType, depth+1); err != nil {
+			return err
+		}
+	}
+
+	endTok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("w9_eval_budget_invalid: %w", err)
+	}
+	if d, ok := endTok.(json.Delim); !ok || d != '}' {
+		return fmt.Errorf("w9_eval_budget_invalid: expected closing object delimiter")
+	}
+	return nil
+}
+
+func validateStrictJSONValue(dec *json.Decoder, tok json.Token, typ reflect.Type, depth int) error {
+	if depth > maxW9EvalBudgetJSONDepth {
+		return fmt.Errorf("w9_eval_budget_invalid: JSON nesting depth exceeds %d", maxW9EvalBudgetJSONDepth)
+	}
+	d, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch d {
+	case '{':
+		return validateStrictJSONObject(dec, typ, depth)
+	case '[':
+		for dec.More() {
+			elemTok, err := dec.Token()
+			if err != nil {
+				return fmt.Errorf("w9_eval_budget_invalid: %w", err)
+			}
+			if err := validateStrictJSONValue(dec, elemTok, nil, depth+1); err != nil {
+				return err
+			}
+		}
+		endTok, err := dec.Token()
+		if err != nil {
+			return fmt.Errorf("w9_eval_budget_invalid: %w", err)
+		}
+		if ed, ok := endTok.(json.Delim); !ok || ed != ']' {
+			return fmt.Errorf("w9_eval_budget_invalid: expected closing array delimiter")
+		}
+		return nil
+	default:
+		return fmt.Errorf("w9_eval_budget_invalid: unexpected JSON delimiter %q", d)
+	}
 }
 
 func validOptionalNonNegFloat(v *float64) bool {

@@ -12,7 +12,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -163,11 +166,17 @@ func setupW9HTTPDirectEnv(t *testing.T, upstreamURL string, token string) (*stor
 	}
 
 	t.Setenv(envW9EvalToken, token)
-	srv := httptest.NewServer(NewHandlerWithOptions(st, Options{
+	handler := NewHandlerWithOptions(st, Options{
 		DataDir:               "",
 		AllowLoopbackUpstream: true,
-	}))
-	t.Cleanup(srv.Close)
+	})
+	srv := httptest.NewServer(handler)
+	t.Cleanup(func() {
+		srv.Close()
+		if closer, ok := handler.(io.Closer); ok {
+			_ = closer.Close()
+		}
+	})
 	return st, srv, summaries[0].ID
 }
 
@@ -294,6 +303,112 @@ func TestW9EvalHTTPBudgetDirectEndToEnd(t *testing.T) {
 					t.Fatalf("%s: expected 0 turns committed, before=(%d,%d) after=(%d,%d)", tc.name, beforeTotal, beforeAsst, afterTotal, afterAsst)
 				}
 			})
+		}
+	})
+
+	t.Run("ambiguous_duplicate_escaped_and_case_alias_budget_json_rejected_zero_packets", func(t *testing.T) {
+		scriptMode.Store(0)
+		ambiguousCases := []struct {
+			name string
+			raw  string
+		}{
+			{
+				name: "dup_nested_max_question_http_attempts",
+				raw:  `{"caps":{"max_question_http_attempts":1,"max_question_http_attempts":2}}`,
+			},
+			{
+				name: "dup_top_level_caps",
+				raw:  `{"caps":{"max_question_http_attempts":1},"caps":{"max_question_http_attempts":2}}`,
+			},
+			{
+				name: "dup_nested_usd_null_override",
+				raw:  `{"caps":{"max_question_http_attempts":2,"max_question_synthetic_usd":0.001,"max_question_synthetic_usd":null}}`,
+			},
+			{
+				name: "escaped_equiv_top_level_caps",
+				raw:  `{"\u0063aps":{"max_question_http_attempts":1},"caps":{"max_question_http_attempts":2}}`,
+			},
+			{
+				name: "escaped_equiv_nested_key",
+				raw:  `{"caps":{"max_question_http_attempts":1,"max_question_http_\u0061ttempts":2}}`,
+			},
+			{
+				name: "case_alias_dup_top_level",
+				raw:  `{"caps":{"max_question_http_attempts":1},"CAPS":{"max_question_http_attempts":2}}`,
+			},
+			{
+				name: "case_alias_dup_nested",
+				raw:  `{"caps":{"max_question_http_attempts":1,"MAX_QUESTION_HTTP_ATTEMPTS":2}}`,
+			},
+			{
+				name: "case_alias_single_top_level",
+				raw:  `{"CAPS":{"max_question_http_attempts":1}}`,
+			},
+			{
+				name: "case_alias_single_nested",
+				raw:  `{"caps":{"Max_Question_Http_Attempts":1}}`,
+			},
+			{
+				name: "unicode_fold_alias_caps",
+				raw:  `{"cap\u017f":{"max_question_http_attempts":1}}`,
+			},
+			{
+				name: "dup_batch_id",
+				raw:  `{"batch_id":"batch-ambig-a","batch_id":"batch-ambig-b","caps":{"max_batch_http_attempts":2}}`,
+			},
+			{
+				name: "dup_price_key",
+				raw:  `{"caps":{"max_question_http_attempts":2},"price":{"input_per_million_usd":1,"input_per_million_usd":2}}`,
+			},
+			{
+				name: "dup_bound_key",
+				raw:  `{"caps":{"max_question_http_attempts":2},"bound":{"max_input_tokens":100,"max_input_tokens":200,"max_output_tokens":64}}`,
+			},
+			{
+				name: "ambiguous_existing_batch_must_not_occupy_or_mutate",
+				raw:  `{"batch_id":"batch-ambig-untouched","caps":{"max_batch_http_attempts":1,"max_batch_http_attempts":99}}`,
+			},
+		}
+		for _, tc := range ambiguousCases {
+			t.Run(tc.name, func(t *testing.T) {
+				hits.Store(0)
+				sid := newSession("s_ambig_" + tc.name)
+				beforeTotal, beforeAsst := countAssistantTurns(t, st, sid)
+				res := postW9ChatStream(t, srv.URL,
+					map[string]any{"sessionId": sid, "content": "查一下北境徽章的别名", "model": "mock-model"},
+					map[string][]string{
+						headerW9EvalToken:  {evalToken},
+						headerW9EvalGroup:  {string(agent.RecallGroupD)},
+						headerW9EvalBudget: {tc.raw},
+					},
+				)
+				if res.StatusCode != http.StatusBadRequest {
+					t.Fatalf("%s: expected HTTP 400, got %d (hasDone=%v hasError=%v body=%q)", tc.name, res.StatusCode, res.HasDone, res.HasError, res.Body)
+				}
+				if got := hits.Load(); got != 0 {
+					t.Fatalf("%s: expected 0 upstream packets, got %d", tc.name, got)
+				}
+				afterTotal, afterAsst := countAssistantTurns(t, st, sid)
+				if afterTotal != beforeTotal || afterAsst != beforeAsst {
+					t.Fatalf("%s: expected 0 turns committed, before=(%d,%d) after=(%d,%d)", tc.name, beforeTotal, beforeAsst, afterTotal, afterAsst)
+				}
+			})
+		}
+
+		// Verify the rejected ambiguous request referencing "batch-ambig-untouched"
+		// did NOT register, occupy, or alter that batch_id.
+		hits.Store(0)
+		sidClean := newSession("s_ambig_batch_clean")
+		resClean := postW9ChatStream(t, srv.URL,
+			map[string]any{"sessionId": sidClean, "content": "查一下北境徽章", "model": "mock-model"},
+			map[string][]string{
+				headerW9EvalToken:  {evalToken},
+				headerW9EvalGroup:  {string(agent.RecallGroupD)},
+				headerW9EvalBudget: {`{"batch_id":"batch-ambig-untouched","caps":{"max_batch_http_attempts":2}}`},
+			},
+		)
+		if resClean.StatusCode != http.StatusOK || !resClean.HasDone || resClean.HasError || hits.Load() != 2 {
+			t.Fatalf("batch-ambig-untouched should remain clean after rejected ambiguous request, got status=%d done=%v err=%v hits=%d", resClean.StatusCode, resClean.HasDone, resClean.HasError, hits.Load())
 		}
 	})
 
@@ -752,11 +867,17 @@ func TestW9EvalHTTPBudgetBundledPiEndToEnd(t *testing.T) {
 	}
 
 	t.Setenv(envW9EvalToken, evalToken)
-	srv := httptest.NewServer(NewHandlerWithOptions(st, Options{
+	handler := NewHandlerWithOptions(st, Options{
 		DataDir:               dataDir,
 		AllowLoopbackUpstream: true,
-	}))
-	defer srv.Close()
+	})
+	srv := httptest.NewServer(handler)
+	defer func() {
+		srv.Close()
+		if closer, ok := handler.(io.Closer); ok {
+			_ = closer.Close()
+		}
+	}()
 
 	newSession := func(id string) string {
 		sess, err := st.CreateSession(ctx, id, summaries[0].ID, "W9随包Pi会话", "开场白。", `{}`)
@@ -798,6 +919,69 @@ func TestW9EvalHTTPBudgetBundledPiEndToEnd(t *testing.T) {
 	aTotal, aAsst := countAssistantTurns(t, st, sidInv)
 	if aTotal != bTotal || aAsst != bAsst {
 		t.Fatalf("Pi invalid budget expected 0 turns committed, got (%d,%d)->(%d,%d)", bTotal, bAsst, aTotal, aAsst)
+	}
+
+	// 1b. Ambiguous / duplicate / escaped-equivalent / case-alias budget JSON -> HTTP 400, 0 packets, 0 turns, no batch mutation.
+	piAmbiguousCases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "dup_nested_max_question_http_attempts",
+			raw:  `{"caps":{"max_question_http_attempts":1,"max_question_http_attempts":2}}`,
+		},
+		{
+			name: "dup_top_level_caps",
+			raw:  `{"caps":{"max_question_http_attempts":1},"caps":{"max_question_http_attempts":2}}`,
+		},
+		{
+			name: "dup_nested_usd_null_override",
+			raw:  `{"caps":{"max_question_http_attempts":2,"max_question_synthetic_usd":0.001,"max_question_synthetic_usd":null}}`,
+		},
+		{
+			name: "escaped_equiv_top_level_caps",
+			raw:  `{"\u0063aps":{"max_question_http_attempts":1},"caps":{"max_question_http_attempts":2}}`,
+		},
+		{
+			name: "escaped_equiv_nested_key",
+			raw:  `{"caps":{"max_question_http_attempts":1,"max_question_http_\u0061ttempts":2}}`,
+		},
+		{
+			name: "case_alias_dup_top_level",
+			raw:  `{"caps":{"max_question_http_attempts":1},"CAPS":{"max_question_http_attempts":2}}`,
+		},
+		{
+			name: "case_alias_single_nested",
+			raw:  `{"caps":{"Max_Question_Http_Attempts":1}}`,
+		},
+		{
+			name: "unicode_fold_alias_caps",
+			raw:  `{"cap\u017f":{"max_question_http_attempts":1}}`,
+		},
+		{
+			name: "ambiguous_batch_must_not_occupy",
+			raw:  `{"batch_id":"pi-batch-a","caps":{"max_batch_http_attempts":2,"max_batch_http_attempts":99}}`,
+		},
+	}
+	for _, tc := range piAmbiguousCases {
+		hits.Store(0)
+		sidAmb := newSession("pi_s_ambig_" + tc.name)
+		bTot, bAs := countAssistantTurns(t, st, sidAmb)
+		resAmb := postW9ChatStream(t, srv.URL,
+			map[string]any{"sessionId": sidAmb, "content": "查一下北境徽章的别名", "model": "mock-model"},
+			map[string][]string{
+				headerW9EvalToken:  {evalToken},
+				headerW9EvalGroup:  {string(agent.RecallGroupD)},
+				headerW9EvalBudget: {tc.raw},
+			},
+		)
+		if resAmb.StatusCode != http.StatusBadRequest || hits.Load() != 0 {
+			t.Fatalf("Pi ambiguous budget %s expected HTTP 400 and 0 packets, got status=%d done=%v hits=%d body=%q", tc.name, resAmb.StatusCode, resAmb.HasDone, hits.Load(), resAmb.Body)
+		}
+		aTot, aAs := countAssistantTurns(t, st, sidAmb)
+		if aTot != bTot || aAs != bAs {
+			t.Fatalf("Pi ambiguous budget %s expected 0 turns committed, got (%d,%d)->(%d,%d)", tc.name, bTot, bAs, aTot, aAs)
+		}
 	}
 
 	// 2. Single-question cap 1 -> 1 packet, 2nd blocked, 0 assistant turns committed.
@@ -921,5 +1105,141 @@ func TestW9EvalHTTPBudgetBundledPiEndToEnd(t *testing.T) {
 	}
 	if winners != 1 {
 		t.Fatalf("Pi concurrent contention expected exactly 1 winner, got %d", winners)
+	}
+}
+
+func TestNewHandlerCloseTerminatesPiRPCWorkerBeforeTempDirCleanup(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available in PATH")
+	}
+
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll data: %v", err)
+	}
+	pidFile := filepath.Join(tmp, "mock_pi_worker.pid")
+	cwdFile := filepath.Join(tmp, "mock_pi_worker.cwd")
+
+	mockJS := filepath.Join(tmp, "mock_pi.js")
+	jsBody := `
+const fs = require("node:fs");
+const readline = require("node:readline");
+fs.writeFileSync(process.env.MOCK_PI_PID_FILE, String(process.pid));
+fs.writeFileSync(process.env.MOCK_PI_CWD_FILE, process.cwd());
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const s = line.trim();
+  if (!s) return;
+  let req;
+  try { req = JSON.parse(s); } catch { return; }
+  if (req.type === "get_available_models") {
+    process.stdout.write(JSON.stringify({ id: req.id, type: "response", command: "get_available_models", success: true, data: { models: [] } }) + "\n");
+  } else if (req.type === "get_state") {
+    process.stdout.write(JSON.stringify({ id: req.id, type: "response", command: "get_state", success: true, data: {} }) + "\n");
+  } else {
+    process.stdout.write(JSON.stringify({ id: req.id, type: "response", command: req.type || "", success: true, data: {} }) + "\n");
+  }
+});
+rl.on("close", () => {
+  process.exit(0);
+});
+`
+	if err := os.WriteFile(mockJS, []byte(jsBody), 0o644); err != nil {
+		t.Fatalf("write mock_pi.js: %v", err)
+	}
+
+	var launcherPath string
+	if runtime.GOOS == "windows" {
+		launcherPath = filepath.Join(tmp, "mock_pi.cmd")
+		cmdBody := fmt.Sprintf("@echo off\r\n\"%s\" \"%s\" %%*\r\n", nodeBin, mockJS)
+		if err := os.WriteFile(launcherPath, []byte(cmdBody), 0o755); err != nil {
+			t.Fatalf("write mock_pi.cmd: %v", err)
+		}
+	} else {
+		launcherPath = filepath.Join(tmp, "mock_pi.sh")
+		shBody := fmt.Sprintf("#!/bin/sh\nexec %q %q \"$@\"\n", nodeBin, mockJS)
+		if err := os.WriteFile(launcherPath, []byte(shBody), 0o755); err != nil {
+			t.Fatalf("write mock_pi.sh: %v", err)
+		}
+	}
+
+	t.Setenv("PI_TAVERN_PI_RUNTIME", "")
+	t.Setenv("PI_TAVERN_PI_BIN", launcherPath)
+	t.Setenv("MOCK_PI_PID_FILE", pidFile)
+	t.Setenv("MOCK_PI_CWD_FILE", cwdFile)
+
+	st, err := store.Open(filepath.Join(dataDir, "close_test.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	handler := NewHandlerWithOptions(st, Options{
+		DataDir:               dataDir,
+		AllowLoopbackUpstream: true,
+	})
+	srv := httptest.NewServer(handler)
+
+	// Trigger Pi RPC worker spawn via /api/pi/models.
+	resp, err := http.Get(srv.URL + "/api/pi/models")
+	if err != nil {
+		srv.Close()
+		t.Fatalf("GET /api/pi/models: %v", err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		srv.Close()
+		t.Fatalf("GET /api/pi/models status=%d", resp.StatusCode)
+	}
+
+	rawPID, err := os.ReadFile(pidFile)
+	if err != nil {
+		srv.Close()
+		t.Fatalf("expected mock Pi worker to write PID file: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+	if err != nil || pid <= 0 {
+		srv.Close()
+		t.Fatalf("invalid worker PID %q: %v", string(rawPID), err)
+	}
+	t.Cleanup(func() {
+		if p, pErr := os.FindProcess(pid); pErr == nil {
+			_ = p.Kill()
+		}
+	})
+
+	rawCWD, err := os.ReadFile(cwdFile)
+	if err != nil {
+		srv.Close()
+		t.Fatalf("expected mock Pi worker to write CWD file: %v", err)
+	}
+	expectedCWD := filepath.Join(dataDir, "pi-rpc-cwd")
+	if filepath.Clean(strings.TrimSpace(string(rawCWD))) != filepath.Clean(expectedCWD) {
+		srv.Close()
+		t.Fatalf("worker cwd=%q, want %q", strings.TrimSpace(string(rawCWD)), expectedCWD)
+	}
+
+	// Shut down HTTP server and handler in the exact teardown order.
+	srv.Close()
+	closer, ok := handler.(io.Closer)
+	if !ok {
+		t.Fatalf("expected NewHandlerWithOptions to implement io.Closer")
+	}
+	if err := closer.Close(); err != nil {
+		t.Fatalf("handler.Close(): %v", err)
+	}
+
+	// After handler.Close() returns, the Pi worker process holding pi-rpc-cwd
+	// MUST already have exited and been reaped.
+	if runtime.GOOS != "windows" {
+		if exec.Command("kill", "-0", strconv.Itoa(pid)).Run() == nil {
+			t.Fatalf("Pi RPC worker PID %d is still alive after srv.Close() + handler.Close() (would lock %s on Windows)", pid, expectedCWD)
+		}
+	}
+	if err := os.Remove(expectedCWD); err != nil {
+		t.Fatalf("expected %s to be removable immediately after handler.Close(): %v", expectedCWD, err)
 	}
 }
