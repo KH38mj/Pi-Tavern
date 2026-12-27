@@ -77,6 +77,7 @@ type rpcWorker struct {
 	reqSeq      atomic.Int64
 
 	onExit func(w *rpcWorker, errText string)
+	procWG *sync.WaitGroup
 }
 
 // rpcBridgeRef points to the per-worker turn, UI, and process fields so that
@@ -179,12 +180,18 @@ func (w *rpcWorker) start(dataDir, extPath, bridgeURL string, src PiSource, agen
 	w.lastErr = ""
 	w.procMu.Unlock()
 	w.alive.Store(true)
+	if w.procWG != nil {
+		w.procWG.Add(1)
+	}
 
 	go w.readLoop(stdout, cmd, stderrBuf, done)
 	return nil
 }
 
 func (w *rpcWorker) readLoop(stdout io.Reader, cmd *exec.Cmd, stderrBuf *boundedBuffer, done chan struct{}) {
+	if w.procWG != nil {
+		defer w.procWG.Done()
+	}
 	errText := w.ref().runReadLoop(stdout, cmd, stderrBuf, done, w.bridgeToken, func(errText string) {
 		w.alive.Store(false)
 		w.procMu.Lock()
@@ -673,6 +680,10 @@ func (r rpcBridgeRef) handleBudget(w http.ResponseWriter, req *http.Request) {
 	}
 	st.mu.Lock()
 	st.estimates = append(st.estimates, est)
+	st.budgetAttempts++
+	attemptNum := st.budgetAttempts
+	isRetry := st.pendingRetry
+	st.pendingRetry = false
 	if singleBatch {
 		badMeter := v.Reply <= 0 || v.Tools || !maxOutSet || maxOut <= 0 || v.Reply != maxOut
 		if st.singleBatchConsumed || badMeter || est.Input > active.SingleBatchInput {
@@ -685,6 +696,24 @@ func (r rpcBridgeRef) handleBudget(w http.ResponseWriter, req *http.Request) {
 	st.overBudget = st.overBudget || est.Exceeded()
 	allow := !st.overBudget
 	st.mu.Unlock()
+	if allow && cb.PreSendBudget != nil {
+		if err := cb.PreSendBudget(PreSendBudgetInfo{
+			Turn:        v.Turn,
+			Attempt:     attemptNum,
+			Bytes:       v.Bytes,
+			Reply:       v.Reply,
+			Tools:       v.Tools,
+			SingleBatch: singleBatch,
+			IsRetry:     isRetry,
+			Estimate:    est,
+		}); err != nil {
+			allow = false
+			st.mu.Lock()
+			st.overBudget = true
+			st.preSendErr = err
+			st.mu.Unlock()
+		}
+	}
 	if singleBatch {
 		if allow && (cb.ReserveBatch == nil || cb.ReserveBatch() != nil) {
 			allow = false
@@ -1140,8 +1169,12 @@ func (r rpcBridgeRef) silenceStreamCallbacks(settledCh chan struct{}) {
 	if *r.settledCh == settledCh {
 		// Text/tool callbacks are muted after cancel, but metering must still be
 		// able to close the in-flight request as unknown rather than drop it, and
-		// the pre-execution gate must keep gating late tool calls.
-		*r.streamCB = StreamCallbacks{OnMeter: r.streamCB.OnMeter, OnBeforeTool: r.streamCB.OnBeforeTool}
+		// pre-send/pre-execution gates must keep gating late requests and tool calls.
+		*r.streamCB = StreamCallbacks{
+			OnMeter:       r.streamCB.OnMeter,
+			OnBeforeTool:  r.streamCB.OnBeforeTool,
+			PreSendBudget: r.streamCB.PreSendBudget,
+		}
 	}
 	r.turnMu.Unlock()
 }
@@ -1408,10 +1441,15 @@ func (r rpcBridgeRef) dispatchLine(raw []byte) {
 				endUsage, hasEndUsage := decodePiUsage(ev.Message.Usage)
 				var authoritative strings.Builder
 				hasToolCalls := false
+				hasThinking := false
 				for _, part := range ev.Message.Content {
 					switch part.Type {
 					case "text":
 						authoritative.WriteString(part.Text)
+					case "thinking":
+						if part.Thinking != "" {
+							hasThinking = true
+						}
 					case "toolCall", "tool_call", "toolUse":
 						hasToolCalls = true
 					}
@@ -1423,6 +1461,15 @@ func (r rpcBridgeRef) dispatchLine(raw []byte) {
 					success = true
 				}
 				st.mu.Lock()
+				txt := authoritative.String()
+				if txt == "" {
+					txt = st.currentMsgText.String()
+				}
+				hasOutputContent := hasToolCalls || txt != "" || hasThinking || st.thinkingBuf.Len() > 0
+				hasInputPayload := budgetExpected || st.budgetAttempts > 0 || len(st.estimates) > 0 || active
+				if hasEndUsage {
+					endUsage, hasEndUsage = normalizePiEndUsage(endUsage, hasOutputContent, hasInputPayload)
+				}
 				if hasEndUsage {
 					if endUsage.Input != nil {
 						st.promptTokens = int(*endUsage.Input)
@@ -1433,10 +1480,6 @@ func (r rpcBridgeRef) dispatchLine(raw []byte) {
 					if endUsage.Output != nil {
 						st.completionTokens = int(*endUsage.Output)
 					}
-				}
-				txt := authoritative.String()
-				if txt == "" {
-					txt = st.currentMsgText.String()
 				}
 				committed := false
 				if success {
@@ -1483,7 +1526,7 @@ func (r rpcBridgeRef) dispatchLine(raw []byte) {
 				if hasEndUsage {
 					endMeterUsage = &endUsage
 				}
-				emitted, finalUsage := st.meter.finish(cb, endMeterUsage, !budgetExpected)
+				emitted, finalUsage := st.meter.finishAuthoritative(cb, endMeterUsage, hasInputPayload, hasOutputContent, !budgetExpected)
 				if emitted && cb.OnUsage != nil {
 					pTok := usageCountOrZero(finalUsage.Input)
 					oTok := usageCountOrZero(finalUsage.Output)
@@ -1544,6 +1587,7 @@ func (r rpcBridgeRef) dispatchLine(raw []byte) {
 		st.errMsg = ""
 		st.recoveryArmed = false
 		st.recoveryReady = false
+		st.pendingRetry = true
 		st.currentMsgText.Reset()
 		st.thinkingBuf.Reset()
 		st.mu.Unlock()

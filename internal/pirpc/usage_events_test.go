@@ -368,3 +368,89 @@ func TestMeterFailureAbortAndRetryKeepUnknownNotZero(t *testing.T) {
 		assertKnownUsage(t, "end", events[2].usage, 10, 1, 0, 2)
 	})
 }
+
+func TestMeterPiNormalizedZeroDefaultsBecomeUnknown(t *testing.T) {
+	t.Run("missing-completion-normalized-to-zero-with-toolCall-becomes-nil", func(t *testing.T) {
+		c, err := NewClient(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(c.Close)
+		_, _, rec := armMeterStream(c, 1, 4096)
+		if !postBudget(t, c, 1, 600, 64, true) {
+			t.Fatal("budget rejected in-window request")
+		}
+		// Simulate bundled Pi emitting placeholder output=0 during update and end when
+		// upstream reported prompt_tokens=100 and omitted completion_tokens.
+		c.dispatchLine([]byte(`{"type":"message_start","message":{"role":"assistant"}}`))
+		c.dispatchLine([]byte(`{"type":"message_update","usage":{"input":100,"output":0,"cacheRead":0,"cacheWrite":0},"assistantMessageEvent":{"type":"text_delta","delta":""}}`))
+		c.dispatchLine([]byte(`{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","usage":{"input":100,"output":0,"cacheRead":0,"cacheWrite":0},"content":[{"type":"toolCall","id":"tc-1","name":"card_lore","arguments":{"query":"北境档案"}}]}}`))
+		events := rec.snapshot()
+		endEv := events[len(events)-1]
+		if endEv.stage != MeterStageEnd {
+			t.Fatalf("last stage = %s, want end", endEv.stage)
+		}
+		if endEv.usage.Input == nil || *endEv.usage.Input != 100 {
+			t.Fatalf("end input = %v, want 100", endEv.usage.Input)
+		}
+		if endEv.usage.Output != nil {
+			t.Fatalf("end output must be nil (unknown) when toolCall produced output=0, got %d", *endEv.usage.Output)
+		}
+	})
+
+	t.Run("missing-prompt-normalized-to-zero-becomes-nil", func(t *testing.T) {
+		c, err := NewClient(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(c.Close)
+		_, _, rec := armMeterStream(c, 1, 4096)
+		if !postBudget(t, c, 1, 600, 64, false) {
+			t.Fatal("budget rejected in-window request")
+		}
+		c.dispatchLine([]byte(`{"type":"message_start","message":{"role":"assistant"}}`))
+		c.dispatchLine([]byte(`{"type":"message_end","message":{"role":"assistant","stopReason":"stop","usage":{"input":0,"output":15,"cacheRead":0,"cacheWrite":0},"content":[{"type":"text","text":"ok"}]}}`))
+		events := rec.snapshot()
+		endEv := events[len(events)-1]
+		if endEv.usage.Input != nil {
+			t.Fatalf("end input must be nil (unknown) when non-empty prompt reported input=0, got %d", *endEv.usage.Input)
+		}
+		if endEv.usage.Output == nil || *endEv.usage.Output != 15 {
+			t.Fatalf("end output = %v, want 15", endEv.usage.Output)
+		}
+	})
+
+	t.Run("all-zero-default-envelope-with-content-becomes-completely-unknown", func(t *testing.T) {
+		c, err := NewClient(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(c.Close)
+		_, _, rec := armMeterStream(c, 1, 4096)
+		if !postBudget(t, c, 1, 600, 64, false) {
+			t.Fatal("budget rejected in-window request")
+		}
+		c.dispatchLine([]byte(`{"type":"message_start","message":{"role":"assistant"}}`))
+		c.dispatchLine([]byte(`{"type":"message_end","message":{"role":"assistant","stopReason":"stop","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"content":[{"type":"text","text":"reply"}]}}`))
+		events := rec.snapshot()
+		endEv := events[len(events)-1]
+		assertUnknownUsage(t, "end", endEv.usage)
+	})
+
+	t.Run("explicit-zero-output-with-empty-content-stays-known-zero", func(t *testing.T) {
+		c, err := NewClient(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(c.Close)
+		_, _, rec := armMeterStream(c, 1, 4096)
+		if !postBudget(t, c, 1, 600, 64, false) {
+			t.Fatal("budget rejected in-window request")
+		}
+		c.dispatchLine([]byte(`{"type":"message_start","message":{"role":"assistant"}}`))
+		c.dispatchLine([]byte(`{"type":"message_end","message":{"role":"assistant","stopReason":"stop","usage":{"input":100,"output":0,"cacheRead":0,"cacheWrite":0},"content":[]}}`))
+		events := rec.snapshot()
+		endEv := events[len(events)-1]
+		assertKnownUsage(t, "end", endEv.usage, 100, 0, 0, 0)
+	})
+}

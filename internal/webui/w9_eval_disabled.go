@@ -15,6 +15,6 @@ func newW9EvalGate() w9EvalGate {
 	return w9EvalGate{}
 }
 
-func (w9EvalGate) attachContext(ctx context.Context, _ *http.Request) context.Context {
-	return ctx
+func (w9EvalGate) attachContext(ctx context.Context, _ *http.Request) (context.Context, error) {
+	return ctx, nil
 }

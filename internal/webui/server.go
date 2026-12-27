@@ -1140,7 +1140,12 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		}
 
 		turnCtx := r.Context()
-		turnCtx = evalGate.attachContext(turnCtx, r)
+		var evalErr error
+		turnCtx, evalErr = evalGate.attachContext(turnCtx, r)
+		if evalErr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": evalErr.Error()})
+			return
+		}
 		if req.StrictView {
 			if !opts.Operator.Allows(r) {
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": "denied"})
@@ -2541,6 +2546,9 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		Handler: protectBrowserAPI(auth.middleware(mux)),
 		closeFn: func() error {
 			eng.Close()
+			if piCli != nil {
+				piCli.Close()
+			}
 			return nil
 		},
 	}

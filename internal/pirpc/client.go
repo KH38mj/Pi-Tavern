@@ -257,11 +257,25 @@ const (
 	MeterStageEnd    = "end"
 )
 
+type PreSendBudgetInfo struct {
+	Turn        uint64
+	Attempt     int
+	Bytes       int
+	Reply       int
+	Tools       bool
+	SingleBatch bool
+	IsRetry     bool
+	Estimate    contextbudget.Estimate
+}
+
 type StreamCallbacks struct {
 	// ReserveBatch is required only for single-batch archives. It atomically
 	// reserves quota after the final payload checks. Do not reenter Client:
 	// the turn remains read-locked until the metering handoff is complete.
-	ReserveBatch    func() error
+	ReserveBatch func() error
+	// PreSendBudget is an optional test/w9eval-only pre-send reservation hook
+	// invoked by handleBudget before approving each outbound provider request.
+	PreSendBudget   func(PreSendBudgetInfo) error
 	OnTextDelta     func(delta string)
 	OnThinkingDelta func(delta string)
 	OnToolStart     func(callID, name string, args map[string]any)
@@ -437,6 +451,8 @@ type Client struct {
 	policyEpoch    uint64
 	closed         bool
 	workerSeq      atomic.Int64
+	spawnWG        sync.WaitGroup
+	procWG         sync.WaitGroup
 
 	// Legacy process/pending fields for white-box tests.
 	procMu      sync.Mutex
@@ -544,6 +560,10 @@ func (m *streamMeter) update(cb StreamCallbacks, u meter.Usage) {
 }
 
 func (m *streamMeter) finish(cb StreamCallbacks, u *meter.Usage, allowOrphanStart bool) (bool, meter.Usage) {
+	return m.finishAuthoritative(cb, u, false, false, allowOrphanStart)
+}
+
+func (m *streamMeter) finishAuthoritative(cb StreamCallbacks, u *meter.Usage, clearZeroInput, clearZeroOutput, allowOrphanStart bool) (bool, meter.Usage) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !m.open {
@@ -555,6 +575,17 @@ func (m *streamMeter) finish(cb StreamCallbacks, u *meter.Usage, allowOrphanStar
 		if cb.OnMeter != nil {
 			cb.OnMeter(MeterStageStart, meter.Usage{})
 		}
+	}
+	if clearZeroInput && m.accumulated.Input != nil && *m.accumulated.Input == 0 {
+		m.accumulated.Input = nil
+	}
+	if clearZeroOutput && m.accumulated.Output != nil && *m.accumulated.Output == 0 {
+		m.accumulated.Output = nil
+	}
+	if m.accumulated.Input == nil && m.accumulated.Output == nil &&
+		(m.accumulated.Read == nil || *m.accumulated.Read == 0) &&
+		(m.accumulated.Write == nil || *m.accumulated.Write == 0) {
+		m.accumulated = meter.Usage{}
 	}
 	if u != nil {
 		m.accumulated.Merge(*u)
@@ -584,6 +615,33 @@ func decodePiUsage(raw json.RawMessage) (meter.Usage, bool) {
 	return meter.Decode("pi", raw)
 }
 
+// normalizePiEndUsage converts Pi's zero-defaulted missing fields back to unknown (nil)
+// when the completed assistant message proves that a zero counter is a provider-adapter
+// placeholder rather than a legitimate explicit zero:
+//   - output == 0 despite non-empty assistant text, thinking, or tool calls -> Output = nil
+//   - input == 0 despite a non-empty outbound prompt -> Input = nil
+//   - all-zero default envelope with no known input/output -> completely unknown (ok=false)
+//
+// Note: Pi's AssistantMessage.usage wire format always emits numeric cacheRead=0 and
+// cacheWrite=0 without upstream field-presence provenance; general metering keeps
+// those decoded values for existing protocol compatibility, while conservative cost
+// settlement (e.g. W9-5 ObservePiMeter) must treat Pi cacheRead==0 / cacheWrite==0
+// as unknown because adapter zero-fill cannot be distinguished from explicit zero.
+func normalizePiEndUsage(u meter.Usage, hasOutputContent, hasInputPayload bool) (meter.Usage, bool) {
+	if hasOutputContent && u.Output != nil && *u.Output == 0 {
+		u.Output = nil
+	}
+	if hasInputPayload && u.Input != nil && *u.Input == 0 {
+		u.Input = nil
+	}
+	if u.Input == nil && u.Output == nil &&
+		(u.Read == nil || *u.Read == 0) &&
+		(u.Write == nil || *u.Write == 0) {
+		return meter.Usage{}, false
+	}
+	return u, hasUsage(u)
+}
+
 type runStreamState struct {
 	estimates           []contextbudget.Estimate
 	started, overBudget bool
@@ -599,6 +657,9 @@ type runStreamState struct {
 	recoveryArmed       bool
 	recoveryReady       bool
 	singleBatchConsumed bool
+	budgetAttempts      int
+	pendingRetry        bool
+	preSendErr          error
 }
 
 func NewClient(dataDir string) (*Client, error) {
@@ -987,34 +1048,38 @@ func (c *Client) acquireWorker(ctx context.Context, scope ResourceScope, turn *T
 
 		if len(c.workers)+c.inFlightSpawns < c.poolLimit() {
 			c.inFlightSpawns++
+			c.spawnWG.Add(1)
 			c.poolMu.Unlock()
-			for _, sw := range staleToStop {
-				c.unregisterWorkerToken(sw)
-			}
-			stopWorkersConcurrently(staleToStop, "pi rpc process restarted: runtime resources changed")
+			return func() (*rpcWorker, error) {
+				defer c.spawnWG.Done()
+				for _, sw := range staleToStop {
+					c.unregisterWorkerToken(sw)
+				}
+				stopWorkersConcurrently(staleToStop, "pi rpc process restarted: runtime resources changed")
 
-			w, spawnErr := c.spawnWorker(ctx, src, agentDir, resources, fp, epoch, scope)
-			c.poolMu.Lock()
-			c.inFlightSpawns--
-			if spawnErr != nil {
-				c.notifyWaiterLocked()
+				w, spawnErr := c.spawnWorker(ctx, src, agentDir, resources, fp, epoch, scope)
+				c.poolMu.Lock()
+				c.inFlightSpawns--
+				if spawnErr != nil {
+					c.notifyWaiterLocked()
+					c.poolMu.Unlock()
+					c.setLastErr(spawnErr.Error())
+					return nil, spawnErr
+				}
+				if c.closed || c.policyEpoch != epoch {
+					c.notifyWaiterLocked()
+					c.poolMu.Unlock()
+					c.unregisterWorkerToken(w)
+					w.close("pi rpc process restarted: runtime source policy changed")
+					return nil, errors.New("pi rpc process restarted: runtime source policy changed")
+				}
+				w.busy = true
+				c.workers = append(c.workers, w)
+				c.mirrorPrimaryCmdLocked()
 				c.poolMu.Unlock()
-				c.setLastErr(spawnErr.Error())
-				return nil, spawnErr
-			}
-			if c.closed || c.policyEpoch != epoch {
-				c.notifyWaiterLocked()
-				c.poolMu.Unlock()
-				c.unregisterWorkerToken(w)
-				w.close("pi rpc process restarted: runtime source policy changed")
-				return nil, errors.New("pi rpc process restarted: runtime source policy changed")
-			}
-			w.busy = true
-			c.workers = append(c.workers, w)
-			c.mirrorPrimaryCmdLocked()
-			c.poolMu.Unlock()
-			c.setLastErr("")
-			return w, nil
+				c.setLastErr("")
+				return w, nil
+			}()
 		}
 
 		waitCh := make(chan struct{}, 1)
@@ -1055,6 +1120,7 @@ func (c *Client) spawnWorker(ctx context.Context, src PiSource, agentDir string,
 		pendingResp: make(map[string]chan rpcResponse),
 		uiPending:   make(map[string]uint64),
 		onExit:      c.onWorkerExited,
+		procWG:      &c.procWG,
 	}
 	// Register token before cmd.Start() so the subprocess can call the bridge
 	// immediately upon startup.
@@ -1133,6 +1199,8 @@ func (c *Client) Close() {
 		c.unregisterWorkerToken(w)
 	}
 	stopWorkersConcurrently(toStop, "pi rpc client closed")
+	c.spawnWG.Wait()
+	c.procWG.Wait()
 
 	c.invalidateStatusMeta()
 	if c.bridgeSrv != nil {
@@ -1507,7 +1575,7 @@ func buildActiveTurn(req TurnRequest, isolated bool, providerParams *ProviderPar
 		// Pi may set a 16K output default even for an explicitly smaller window.
 		tc.DefaultReplyLimit = req.ContextWindow
 	}
-	if isolated || req.ContextWindow > 0 || req.SingleBatchInput > 0 {
+	if isolated || req.ContextWindow > 0 || req.SingleBatchInput > 0 || req.Callbacks.PreSendBudget != nil {
 		tc.BudgetTurn = turnGen
 		tc.window = req.ContextWindow
 	}
@@ -1766,12 +1834,16 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 	st.mu.Lock()
 	estimates := append([]contextbudget.Estimate(nil), st.estimates...)
 	blocked := st.overBudget
+	preSendErr := st.preSendErr
 	safe := !st.started && st.currentMsgText.Len() == 0 && st.finalAssistant == "" && st.thinkingBuf.Len() == 0 && len(estimates) == 1 && src.Isolated
 	st.mu.Unlock()
 	if req.OnEstimate != nil {
 		for _, est := range estimates {
 			req.OnEstimate(est)
 		}
+	}
+	if preSendErr != nil {
+		return result, preSendErr
 	}
 	if blocked {
 		if safe {

@@ -11,6 +11,7 @@ import (
 	"github.com/pi-tavern/pi-tavern/internal/card"
 	"github.com/pi-tavern/pi-tavern/internal/contextbudget"
 	"github.com/pi-tavern/pi-tavern/internal/gateway"
+	"github.com/pi-tavern/pi-tavern/internal/meter"
 	"github.com/pi-tavern/pi-tavern/internal/pirpc"
 	"github.com/pi-tavern/pi-tavern/internal/store"
 	"github.com/pi-tavern/pi-tavern/internal/toolcontract"
@@ -228,6 +229,9 @@ func (e *Engine) runTurnViaPiRPC(
 		if cfg.EnableZhuyinCodec {
 			out = gateway.EncodeNaturalText(out)
 		}
+		if err := w9RecordToolOutput(ctx, "card_lore", len(out)); err != nil {
+			return "", err
+		}
 		return out, nil
 	}
 	handleUpdateVars := func(callID string, updates map[string]any) (string, error) {
@@ -250,6 +254,16 @@ func (e *Engine) runTurnViaPiRPC(
 			Function: toolFunction{Name: "update_vars", Arguments: string(rawArgs)},
 		})
 		observeHostTool(resolvedCallID, "update_vars", out)
+		if cfg.EnableZhuyinCodec {
+			out = gateway.EncodeNaturalText(out)
+		}
+		if err := w9RecordToolOutput(ctx, "update_vars", len(out)); err != nil {
+			stateMu.Lock()
+			*traces = append(*traces, tr)
+			stateMu.Unlock()
+			emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+			return "", err
+		}
 		stateMu.Lock()
 		if nextVars != "" && nextVars != *currVarsJSON {
 			*currVarsJSON = nextVars
@@ -258,9 +272,6 @@ func (e *Engine) runTurnViaPiRPC(
 		*traces = append(*traces, tr)
 		stateMu.Unlock()
 		emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
-		if cfg.EnableZhuyinCodec {
-			out = gateway.EncodeNaturalText(out)
-		}
 		return out, nil
 	}
 	handleMemoryStore := func(callID, action, query, category, content string, id int64, importance int, confidence float64) (string, error) {
@@ -293,6 +304,9 @@ func (e *Engine) runTurnViaPiRPC(
 		emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
 		if cfg.EnableZhuyinCodec {
 			out = gateway.EncodeNaturalText(out)
+		}
+		if err := w9RecordToolOutput(ctx, "memory_store", len(out)); err != nil {
+			return "", err
 		}
 		return out, nil
 	}
@@ -329,6 +343,9 @@ func (e *Engine) runTurnViaPiRPC(
 		if strings.HasPrefix(out, "工具调用被拒绝") {
 			return "", fmt.Errorf("%s", out)
 		}
+		if err := w9RecordToolOutput(ctx, name, len(out)); err != nil {
+			return "", err
+		}
 		return out, nil
 	}
 	handleRecallHistory := func(callID string, startFloor, endFloor int, query string) (string, error) {
@@ -352,6 +369,9 @@ func (e *Engine) runTurnViaPiRPC(
 		emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
 		if cfg.EnableZhuyinCodec {
 			out = gateway.EncodeNaturalText(out)
+		}
+		if err := w9RecordToolOutput(ctx, "recall_history", len(out)); err != nil {
+			return "", err
 		}
 		return out, nil
 	}
@@ -380,6 +400,9 @@ func (e *Engine) runTurnViaPiRPC(
 		if cfg.EnableZhuyinCodec {
 			out = gateway.EncodeNaturalText(out)
 		}
+		if err := w9RecordToolOutput(ctx, toolWorkspaceList, len(out)); err != nil {
+			return "", err
+		}
 		return out, nil
 	}
 	handleWorkspaceRead := func(callID string, req workspace.ReadRequest) (string, error) {
@@ -407,6 +430,9 @@ func (e *Engine) runTurnViaPiRPC(
 		if cfg.EnableZhuyinCodec {
 			out = gateway.EncodeNaturalText(out)
 		}
+		if err := w9RecordToolOutput(ctx, toolWorkspaceRead, len(out)); err != nil {
+			return "", err
+		}
 		return out, nil
 	}
 	handleWorkspaceSearch := func(callID string, req workspace.SearchRequest) (string, error) {
@@ -433,6 +459,9 @@ func (e *Engine) runTurnViaPiRPC(
 		}
 		if cfg.EnableZhuyinCodec {
 			out = gateway.EncodeNaturalText(out)
+		}
+		if err := w9RecordToolOutput(ctx, toolWorkspaceSearch, len(out)); err != nil {
+			return "", err
 		}
 		return out, nil
 	}
@@ -523,6 +552,11 @@ func (e *Engine) runTurnViaPiRPC(
 				if err := ctx.Err(); err != nil {
 					return err
 				}
+				if w9Guard := w9BudgetGuardFromContext(ctx); w9Guard != nil {
+					if err := w9Guard.ToolOutputErr(); err != nil {
+						return err
+					}
+				}
 				if evalCtrl.disableRetrievalTools() && toolcontract.IsRetrievalToolName(name) {
 					return fmt.Errorf("实验控制已禁用查档工具: %s", name)
 				}
@@ -565,6 +599,9 @@ func (e *Engine) runTurnViaPiRPC(
 			OnToolEnd: func(callID, name, resultText string, isErr bool) {
 				if ctx.Err() != nil || isHostToolName(name) {
 					return
+				}
+				if name != "preset_tool" {
+					_ = w9RecordToolOutput(ctx, name, len(resultText))
 				}
 				stateMu.Lock()
 				bound, dispatched := externalCalls[callID]
@@ -681,9 +718,36 @@ func (e *Engine) runTurnViaPiRPC(
 			piReq.ResourceApproval = turnResourceApprovalFromContext(ctx)
 		}
 	}
+	if w9Guard := w9BudgetGuardFromContext(ctx); w9Guard != nil {
+		piReq.Callbacks.PreSendBudget = func(info pirpc.PreSendBudgetInfo) error {
+			return w9Guard.ReservePiSend(ctx, info)
+		}
+		origMeter := piReq.Callbacks.OnMeter
+		piReq.Callbacks.OnMeter = func(stage string, u meter.Usage) {
+			if origMeter != nil {
+				origMeter(stage, u)
+			}
+			w9Guard.ObservePiMeter(stage, u)
+		}
+		origRollback := piReq.Callbacks.OnRollback
+		piReq.Callbacks.OnRollback = func() {
+			w9Guard.ObservePiFailure()
+			if origRollback != nil {
+				origRollback()
+			}
+		}
+	}
 	res, err := e.piClient.RunTurn(ctx, piReq)
 
 	account(ctx).piFinish(ctx, err)
+	if w9Guard := w9BudgetGuardFromContext(ctx); w9Guard != nil {
+		w9Guard.FinishPiTurn(ctx, err)
+		if err == nil {
+			if toolErr := w9Guard.ToolOutputErr(); toolErr != nil {
+				return false, toolErr
+			}
+		}
+	}
 	if err != nil {
 		return false, err
 	}
