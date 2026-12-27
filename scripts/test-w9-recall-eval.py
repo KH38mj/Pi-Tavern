@@ -1726,7 +1726,7 @@ def run_counterexample_direct_4step_responses_fallback(
     meta: dict,
     upstream: W9MockUpstream,
 ) -> dict:
-    """Reproduce Counterexample 2 (b9a3980 baseline): exact 4 Chat + 4 Responses = 8 HTTP attempts."""
+    """Verify Counterexample 2 with PERF-1 intra-turn protocol reuse: exact 1 Chat + 4 Responses = 5 HTTP attempts (reduced from 4 Chat + 4 Responses = 8 on b9a3980)."""
     sid = meta["main_sid"]
     script = [
         {"type": "tool_calls", "calls": [{"id": "rc_1", "name": "card_lore", "arguments": {"query": "银色徽章"}}]},
@@ -1740,7 +1740,7 @@ def run_counterexample_direct_4step_responses_fallback(
         runtime=None,
         mode="direct",
         upstream=upstream,
-        case_id="counterexample_direct_4step_responses_fallback_b9a3980",
+        case_id="counterexample_direct_4step_responses_fallback_perf1",
         category="counting_counterexample",
         session_id=sid,
         user_prompt="请依次核对银色徽章、旧钟楼约定与第三项核验记录。",
@@ -1757,12 +1757,13 @@ def run_counterexample_direct_4step_responses_fallback(
         ],
     )
     counts = report["counts"]
-    # Exact b9a3980 baseline assertion: 4 Chat + 4 Responses = 8 HTTP attempts (NEVER "5 or 8").
+    # Exact PERF-1 intra-turn protocol reuse assertion: 1 Chat + 4 Responses = 5 HTTP attempts
+    # (reduced from 4 Chat + 4 Responses = 8 on b9a3980; NEVER "5 or 8").
     exact_ok = (
         report["status"] == "pass"
-        and counts["chat_attempts"] == 4
+        and counts["chat_attempts"] == 1
         and counts["responses_attempts"] == 4
-        and counts["http_attempts"] == 8
+        and counts["http_attempts"] == 5
         and counts["logical_steps"] == 4
         and counts["tool_calls"] == 3
         and report["commit_result"] == "committed"
@@ -1770,9 +1771,9 @@ def run_counterexample_direct_4step_responses_fallback(
     if not exact_ok:
         report["status"] = "fail"
         report["failures"].append(
-            f"expected_exact_4chat_4responses_8total_got_{counts['chat_attempts']}_{counts['responses_attempts']}_{counts['http_attempts']}"
+            f"expected_exact_1chat_4responses_5total_got_{counts['chat_attempts']}_{counts['responses_attempts']}_{counts['http_attempts']}"
         )
-    report["baseline_contract"] = "b9a3980_exact_4_chat_plus_4_responses_equals_8_http_attempts"
+    report["baseline_contract"] = "perf1_exact_1_chat_plus_4_responses_equals_5_http_attempts"
     return report
 
 
@@ -1816,17 +1817,17 @@ def run_counterexample_presend_budget_stop(
             )
 
             # Unit check of PreSendBudgetGuard class (explicitly NOT claiming HTTP continuation interception).
-            guard = PreSendBudgetGuard(max_http_attempts=7)
-            for _ in range(7):
+            guard = PreSendBudgetGuard(max_http_attempts=4)
+            for _ in range(4):
                 guard.reserve(1)
-            guard_blocked_8th = False
+            guard_blocked_5th = False
             try:
                 guard.reserve(1)
             except PreSendBudgetExceeded:
-                guard_blocked_8th = True
+                guard_blocked_5th = True
             guard_unit_ok = (
-                guard.reserved == 7
-                and guard_blocked_8th
+                guard.reserved == 4
+                and guard_blocked_5th
                 and guard.intercepted_before_send == 1
             )
 
@@ -1858,7 +1859,7 @@ def run_counterexample_presend_budget_stop(
                 "runner_presend_guard_unit": {
                     "scope": "unit_test_of_PreSendBudgetGuard_only_not_http_continuation_interception",
                     "ok": guard_unit_ok,
-                    "cap": 7,
+                    "cap": 4,
                     "reserved": guard.reserved,
                     "intercepted_before_send": guard.intercepted_before_send,
                 },
@@ -1867,7 +1868,7 @@ def run_counterexample_presend_budget_stop(
                     "reason": (
                         "missing_production_control_point: POST /api/chat/stream runs continuation turns "
                         "inside pi-tavern without an external per-attempt pre-send hook or attempt cap; "
-                        "verified in-process by Go TestW9PreSendPerAttemptBudgetGuardFourStepFallback (cap=7/8)"
+                        "verified in-process by Go TestW9PreSendPerAttemptBudgetGuardFourStepFallback (cap=4/5)"
                     ),
                 },
                 "post_send_upstream_400_not_counted_as_presend": {

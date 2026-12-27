@@ -343,9 +343,10 @@ func TestW9StrictViewRevocationAndNoPartialCommit(t *testing.T) {
 	}
 }
 
-// TestW9DirectFourStepResponsesFallbackBaseline reproduces the exact b9a3980 baseline:
-// Chat Completions rejected with /v1/responses hint -> Responses issues 3 read-only tool
-// calls (steps 1-3) and final text (step 4) -> exact 4 Chat + 4 Responses = 8 HTTP attempts.
+// TestW9DirectFourStepResponsesFallbackBaseline verifies the exact PERF-1 intra-turn
+// protocol reuse count on the 4-step fallback loop (reduced from 4 Chat + 4 Responses = 8
+// on b9a3980): step 0 Chat Completions rejected with /v1/responses hint -> steps 0-3 use
+// Responses (3 read-only tool calls + final text) -> exact 1 Chat + 4 Responses = 5 HTTP attempts.
 func TestW9DirectFourStepResponsesFallbackBaseline(t *testing.T) {
 	ctx := context.Background()
 	var chatAttempts atomic.Int32
@@ -416,9 +417,10 @@ func TestW9DirectFourStepResponsesFallbackBaseline(t *testing.T) {
 		t.Fatalf("RunTurn 4-step fallback: %v", err)
 	}
 
-	// Preserve exact b9a3980 baseline: 4 Chat + 4 Responses = 8 HTTP attempts (do NOT accept 5 or 8).
-	if chatAttempts.Load() != 4 || responsesAttempts.Load() != 4 || totalAttempts.Load() != 8 {
-		t.Fatalf("expected exact b9a3980 baseline 4 chat + 4 responses = 8 HTTP attempts, got chat=%d responses=%d total=%d",
+	// Exact PERF-1 intra-turn protocol reuse assertion: 1 Chat + 4 Responses = 5 HTTP attempts
+	// (reduced from 4 Chat + 4 Responses = 8 on b9a3980; NEVER accept "5 or 8").
+	if chatAttempts.Load() != 1 || responsesAttempts.Load() != 4 || totalAttempts.Load() != 5 {
+		t.Fatalf("expected exact PERF-1 1 chat + 4 responses = 5 HTTP attempts, got chat=%d responses=%d total=%d",
 			chatAttempts.Load(), responsesAttempts.Load(), totalAttempts.Load())
 	}
 	if toolTraceCount != 3 {
@@ -512,12 +514,12 @@ func (tr *w9PreSendBudgetTransport) RoundTrip(req *http.Request) (*http.Response
 }
 
 // TestW9PreSendPerAttemptBudgetGuardFourStepFallback verifies per-attempt pre-send
-// reservation on the 4-step Chat->Responses fallback loop in pure test scope (zero
-// production code changes):
-//   - cap=7: exactly 7 HTTP attempts reach upstream (4 Chat + 3 Responses), the 8th
-//     attempt is intercepted BEFORE send, and NO assistant turn is committed.
-//   - cap=8: exact b9a3980 baseline 4 Chat + 4 Responses = 8 HTTP attempts, 3 tool
-//     calls, 0 interceptions, and 1 normal commit.
+// reservation on the 4-step Chat->Responses fallback loop with PERF-1 intra-turn
+// protocol reuse (reduced from b9a3980 cap=7/8 to exact PERF-1 boundary cap=4/5):
+//   - cap=4: exactly 4 HTTP attempts reach upstream (1 Chat + 3 Responses), the 5th
+//     attempt is intercepted BEFORE send (intercepted=1), and NO assistant turn is committed.
+//   - cap=5: exact PERF-1 1 Chat + 4 Responses = 5 HTTP attempts, 3 tool calls,
+//     0 interceptions, and 1 normal commit.
 func TestW9PreSendPerAttemptBudgetGuardFourStepFallback(t *testing.T) {
 	runCase := func(t *testing.T, capAttempts int32, wantErr bool, wantChat, wantResp, wantTotal, wantIntercepted int32, wantCommitDelta int) {
 		t.Helper()
@@ -614,7 +616,7 @@ func TestW9PreSendPerAttemptBudgetGuardFourStepFallback(t *testing.T) {
 				capAttempts, guard.reserved.Load(), guard.intercepted.Load(), wantTotal, wantIntercepted)
 		}
 		if toolTraceCount != 3 {
-			t.Fatalf("cap=%d: expected 3 tool executions before 8th attempt, got %d", capAttempts, toolTraceCount)
+			t.Fatalf("cap=%d: expected 3 tool executions before 5th attempt, got %d", capAttempts, toolTraceCount)
 		}
 		turnsAfter, _ := env.st.ListTurns(ctx, sid)
 		if len(turnsAfter)-len(turnsBefore) != wantCommitDelta {
@@ -622,10 +624,10 @@ func TestW9PreSendPerAttemptBudgetGuardFourStepFallback(t *testing.T) {
 		}
 	}
 
-	t.Run("cap_7_intercepts_8th_before_send_no_extra_commit", func(t *testing.T) {
-		runCase(t, 7, true, 4, 3, 7, 1, 0)
+	t.Run("cap_4_intercepts_5th_before_send_no_extra_commit", func(t *testing.T) {
+		runCase(t, 4, true, 1, 3, 4, 1, 0)
 	})
-	t.Run("cap_8_sufficient_allows_exact_4chat_4responses", func(t *testing.T) {
-		runCase(t, 8, false, 4, 4, 8, 0, 1)
+	t.Run("cap_5_sufficient_allows_exact_1chat_4responses", func(t *testing.T) {
+		runCase(t, 5, false, 1, 4, 5, 0, 1)
 	})
 }
