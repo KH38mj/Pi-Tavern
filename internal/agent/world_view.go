@@ -175,10 +175,44 @@ func activeOpenAIToolDefs(ctx context.Context, extraTools []map[string]any) []ma
 		if len(sv.allowedTools) == 0 || evalCtrl.disableRetrievalTools() {
 			return nil
 		}
-		return toolcontract.StrictViewOpenAIToolDefs()
+		return applyNeutralToolDescriptionsForExperiment(toolcontract.StrictViewOpenAIToolDefs(), true, evalCtrl)
 	}
 	defs := append(openAIToolDefs(), extraTools...)
-	return filterOpenAIToolDefsForExperiment(defs, evalCtrl)
+	defs = filterOpenAIToolDefsForExperiment(defs, evalCtrl)
+	return applyNeutralToolDescriptionsForExperiment(defs, false, evalCtrl)
+}
+
+func applyNeutralToolDescriptionsForExperiment(defs []map[string]any, strict bool, ctrl *RecallExperimentControls) []map[string]any {
+	if ctrl == nil || ctrl.NeutralToolDescriptionFunc == nil || ctrl.disableRetrievalTools() || len(defs) == 0 {
+		return defs
+	}
+	out := make([]map[string]any, 0, len(defs))
+	for _, td := range defs {
+		fn, ok := td["function"].(map[string]any)
+		if !ok {
+			out = append(out, td)
+			continue
+		}
+		name, _ := fn["name"].(string)
+		fallback, _ := fn["description"].(string)
+		nextDesc := ctrl.NeutralToolDescriptionFunc(name, strict, fallback)
+		if nextDesc == fallback {
+			out = append(out, td)
+			continue
+		}
+		clonedTD := make(map[string]any, len(td))
+		for k, v := range td {
+			clonedTD[k] = v
+		}
+		clonedFn := make(map[string]any, len(fn))
+		for k, v := range fn {
+			clonedFn[k] = v
+		}
+		clonedFn["description"] = nextDesc
+		clonedTD["function"] = clonedFn
+		out = append(out, clonedTD)
+	}
+	return out
 }
 
 var reLegacyIdentityMacro = regexp.MustCompile(`(?i)<(?:user|bot|char|group|charifnotgroup)>`)

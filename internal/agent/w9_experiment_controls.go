@@ -66,11 +66,46 @@ type RecallExperimentControls struct {
 
 	// W9-4 extension hooks (unexported from JSON so external HTTP headers cannot
 	// inject arbitrary code; wired in-process by W9-4).
-	NeutralNavigationOverride string                                          `json:"-"`
-	ShortCueProvider          func(ctx context.Context, in RecallCueInput) string `json:"-"`
+	UseTurnNavigation          bool                                                   `json:"-"`
+	NeutralNavigationOverride  string                                                 `json:"-"`
+	NeutralToolDescriptionFunc func(name string, strict bool, fallback string) string `json:"-"`
+	ShortCueProvider           func(ctx context.Context, in RecallCueInput) string    `json:"-"`
 }
 
-type recallExperimentControlsKey struct{}
+// W9HostToolReturnEvidence captures an independent host-side tool execution
+// return value directly at the host execution return site (before continuation
+// packet assembly / outForModel). Only active in test or `-tags w9eval` builds.
+type W9HostToolReturnEvidence struct {
+	TurnID   string
+	Step     int
+	CallID   string
+	ToolName string
+	Output   string
+}
+
+type (
+	recallExperimentControlsKey struct{}
+	w9HostToolObserverKey       struct{}
+)
+
+// WithW9HostToolObserver attaches a test/eval-only callback invoked directly at
+// host tool execution return sites. Strict no-op in production (!w9eval) builds.
+func WithW9HostToolObserver(ctx context.Context, fn func(W9HostToolReturnEvidence)) context.Context {
+	if !w9EvalControlsAllowed() || fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, w9HostToolObserverKey{}, fn)
+}
+
+func observeW9HostToolReturn(ctx context.Context, ev W9HostToolReturnEvidence) {
+	if !w9EvalControlsAllowed() || ctx == nil {
+		return
+	}
+	fn, _ := ctx.Value(w9HostToolObserverKey{}).(func(W9HostToolReturnEvidence))
+	if fn != nil {
+		fn(ev)
+	}
+}
 
 // ControlsForGroup returns the canonical per-turn RecallExperimentControls for
 // groups A, B, C, and D. Unknown group names return (zero, false).
