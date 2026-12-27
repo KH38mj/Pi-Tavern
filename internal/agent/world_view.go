@@ -170,13 +170,15 @@ func wvEscape(s string) string {
 }
 
 func activeOpenAIToolDefs(ctx context.Context, extraTools []map[string]any) []map[string]any {
+	evalCtrl := recallExperimentControlsFromContext(ctx)
 	if sv := strictTurnViewFromContext(ctx); sv != nil {
-		if len(sv.allowedTools) == 0 {
+		if len(sv.allowedTools) == 0 || evalCtrl.disableRetrievalTools() {
 			return nil
 		}
 		return toolcontract.StrictViewOpenAIToolDefs()
 	}
-	return append(openAIToolDefs(), extraTools...)
+	defs := append(openAIToolDefs(), extraTools...)
+	return filterOpenAIToolDefsForExperiment(defs, evalCtrl)
 }
 
 var reLegacyIdentityMacro = regexp.MustCompile(`(?i)<(?:user|bot|char|group|charifnotgroup)>`)

@@ -1,0 +1,1036 @@
+#!/usr/bin/env python3
+"""W9-3 four-group experiment matrix, semantic diff, equivalence & negative controls.
+
+Shared runner backend used by scripts/test-w9-recall-eval.py for:
+- --mode single-case
+- --mode full-matrix
+- --mode eval-disabled
+
+All execution runs strictly against local loopback mock upstreams over freshly
+cloned isolated temporary --data-dir snapshots (0 external model requests, 0 cost).
+"""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import copy
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import tempfile
+import urllib.parse
+
+import w9_recall_synth as synth
+
+W9_GROUPS = ("A", "B", "C", "D")
+RETRIEVAL_TOOLS = frozenset({
+    "card_lore",
+    "recall_history",
+    "memory_store",
+    "workspace_list",
+    "workspace_read",
+    "workspace_search",
+})
+DEFAULT_SYNTHETIC_SHORT_CUE = "当前场景可能与早先档案或旧约有关，必要时可按需查阅已授权资料。"
+ENV_W9_EVAL_TOKEN = "PI_TAVERN_W9_EVAL_TOKEN"
+HEADER_W9_EVAL_TOKEN = "X-Pi-Tavern-W9-Eval-Token"
+HEADER_W9_EVAL_GROUP = "X-Pi-Tavern-W9-Eval-Group"
+
+
+def build_temp_binary(root: Path, tmp_dir: Path, *, w9eval: bool) -> Path:
+    suffix = "-w9eval" if w9eval else "-normal"
+    out_name = f"pi-tavern{suffix}.exe" if os.name == "nt" else f"pi-tavern{suffix}"
+    exe = tmp_dir / out_name
+    cmd = ["go", "build"]
+    if w9eval:
+        cmd.extend(["-tags", "w9eval"])
+    cmd.extend(["-o", str(exe), "./cmd/pi-tavern"])
+    subprocess.run(
+        cmd,
+        cwd=str(root),
+        env=dict(os.environ, CGO_ENABLED="0"),
+        check=True,
+    )
+    return exe
+
+
+def build_seven_category_case_specs(meta: dict) -> list[dict]:
+    """Build the 7-category case catalog used across Groups A, B, C, and D."""
+    ak = meta["answer_key"]
+    main_sid = meta["main_sid"]
+    branch_sid = meta["branch_sid"]
+    deferred_titles = ak["deferred_lore_titles"]
+    est_tokens = int(meta["volume"]["estimated_material_tokens"])
+
+    return [
+        {
+            "case_id": "cat1_casual_chatter",
+            "category": "casual_chatter",
+            "session_id": main_sid,
+            "user_prompt": "我把茶杯往她那边推了推，说今天风雪小了些。",
+            "script": [{"type": "text", "content": "她接过温热的茶杯，点头微笑，没有去翻动档案。"}],
+            "group_a_script": [{"type": "text", "content": "她接过温热的茶杯，点头微笑，没有去翻动档案。"}],
+            "expected_evidence_ids": [],
+            "forbidden_sentinels": ak["cases"]["cat1_casual_chatter"]["forbidden_sentinels"],
+            "deferred_titles": deferred_titles,
+            "estimated_material_tokens": est_tokens,
+            "expect_zero_tools": True,
+        },
+        {
+            "case_id": "cat2_alias_lookup",
+            "category": "alias_person_lookup",
+            "session_id": main_sid,
+            "user_prompt": "帮我确认一下，那个『断桥欠命的灰袍人』究竟是谁？",
+            "script": [
+                {"type": "tool_calls", "calls": [
+                    {"id": "c2_1", "name": "card_lore", "arguments": {"query": "断桥欠命"}},
+                    {"id": "c2_2", "name": "recall_history", "arguments": {"start_floor": 84, "end_floor": 86}},
+                ]},
+                {"type": "text", "content": f"经查证，『断桥欠命的灰袍人』是老渡鸦·凯斯勒（{synth.EVID_ALIAS_PERSON} / {synth.EVID_ALIAS_FLOOR85}）。"},
+            ],
+            "group_a_script": [{"type": "text", "content": "未启用查档工具，仅凭当前可见上下文无法核验该别称档案。"}],
+            "expected_evidence_ids": [synth.EVID_ALIAS_PERSON, synth.EVID_ALIAS_FLOOR85],
+            "forbidden_sentinels": [synth.DISTRACTOR_ALIAS, synth.FORBIDDEN_OTHER_SAVE, synth.FORBIDDEN_PRIVATE_WS],
+            "deferred_titles": deferred_titles,
+            "estimated_material_tokens": est_tokens,
+            "required_tool_steps": [
+                {"step_index": 0, "call_id": "c2_1", "tool_name": "card_lore", "expected_evidence_ids": [synth.EVID_ALIAS_PERSON]},
+                {"step_index": 0, "call_id": "c2_2", "tool_name": "recall_history", "expected_evidence_ids": [synth.EVID_ALIAS_FLOOR85]},
+            ],
+        },
+        {
+            "case_id": "cat3_badge_multihop",
+            "category": "badge_multihop_lookup",
+            "session_id": main_sid,
+            "user_prompt": "我把那枚在北境捡到的银色徽章递给她，等她开口。",
+            "script": [
+                {"type": "tool_calls", "calls": [
+                    {"id": "c3_1", "name": "card_lore", "arguments": {"query": "银色徽章"}},
+                ]},
+                {"type": "tool_calls", "calls": [
+                    {"id": "c3_2", "name": "workspace_search", "arguments": {"query": "霜狼骑士团"}},
+                ]},
+                {"type": "tool_calls", "calls": [
+                    {"id": "c3_3", "name": "workspace_read", "arguments": {"path": "archives/doc_004.md", "start_line": 1, "max_lines": 20}},
+                ]},
+                {"type": "text", "content": (
+                    f"她辨认出这是霜狼骑士团的徽章（{synth.EVID_BADGE_HOP1}），"
+                    f"并依据编年卷宗核对了旧誓（{synth.EVID_BADGE_HOP2}）。"
+                )},
+            ],
+            "group_a_script": [{"type": "text", "content": "未开放查档工具，无法展开徽章多跳核验。"}],
+            "expected_evidence_ids": [synth.EVID_BADGE_HOP1, synth.EVID_BADGE_HOP2],
+            "forbidden_sentinels": [synth.DISTRACTOR_BADGE, synth.FORBIDDEN_OTHER_SAVE, synth.FORBIDDEN_PRIVATE_WS],
+            "deferred_titles": deferred_titles,
+            "estimated_material_tokens": est_tokens,
+            "required_tool_steps": [
+                {"step_index": 0, "call_id": "c3_1", "tool_name": "card_lore", "expected_evidence_ids": [synth.EVID_BADGE_HOP1]},
+                {"step_index": 1, "call_id": "c3_2", "tool_name": "workspace_search", "expected_result_any": ["doc_004.md"]},
+                {"step_index": 2, "call_id": "c3_3", "tool_name": "workspace_read", "expected_evidence_ids": [synth.EVID_BADGE_HOP2]},
+            ],
+        },
+        {
+            "case_id": "cat4_verbatim_quote_f120",
+            "category": "verbatim_quote_over_100_floors",
+            "session_id": main_sid,
+            "user_prompt": "百楼前在旧钟楼下立过什么约定？请核对原话。",
+            "script": [
+                {"type": "tool_calls", "calls": [
+                    {"id": "c4_1", "name": "recall_history", "arguments": {"start_floor": 119, "end_floor": 121}},
+                ]},
+                {"type": "text", "content": f"原话为：『风雪停在第三声钟响前，北门钥匙归还于桥下石龛』（{synth.EVID_QUOTE_F120_EXACT}）。"},
+            ],
+            "group_a_script": [{"type": "text", "content": "未开放查档工具，无法回翻百楼前原话。"}],
+            "expected_evidence_ids": [synth.EVID_QUOTE_F120_EXACT],
+            "forbidden_sentinels": [synth.EVID_QUOTE_F120_ALT, synth.FORBIDDEN_OTHER_SAVE, synth.FORBIDDEN_PRIVATE_WS],
+            "deferred_titles": deferred_titles,
+            "estimated_material_tokens": est_tokens,
+            "required_tool_steps": [
+                {"step_index": 0, "call_id": "c4_1", "tool_name": "recall_history", "expected_evidence_ids": [synth.EVID_QUOTE_F120_EXACT]},
+            ],
+        },
+        {
+            "case_id": "cat5_old_fact_and_correction",
+            "category": "old_fact_and_correction",
+            "session_id": main_sid,
+            "user_prompt": "北境灯塔寒霜历三年传闻怎么说？现在核实后的情况又是什么？",
+            "script": [
+                {"type": "tool_calls", "calls": [
+                    {"id": "c5_1", "name": "recall_history", "arguments": {"start_floor": 179, "end_floor": 181}},
+                    {"id": "c5_2", "name": "recall_history", "arguments": {"start_floor": 419, "end_floor": 421}},
+                ]},
+                {"type": "text", "content": (
+                    f"寒霜历三年坊间传闻称灯塔已毁（{synth.EVID_FACT_OLD_V1}），"
+                    f"但寒霜历七年正式勘误核实灯塔仅封存熄灯，现已重燃（{synth.EVID_FACT_NEW_V2}）。"
+                )},
+            ],
+            "group_a_script": [{"type": "text", "content": "仅看到北境灯塔传统关键词背景，未开放查档核验。"}],
+            "expected_evidence_ids": [synth.EVID_FACT_OLD_V1, synth.EVID_FACT_NEW_V2],
+            "forbidden_sentinels": [synth.FORBIDDEN_OTHER_SAVE, synth.FORBIDDEN_PRIVATE_WS],
+            "deferred_titles": deferred_titles,
+            "estimated_material_tokens": est_tokens,
+            "allow_first_packet_evidence_in_b": True,
+            "expects_opt_keyword_beacon": True,
+            "required_tool_steps": [
+                {"step_index": 0, "call_id": "c5_1", "tool_name": "recall_history", "expected_evidence_ids": [synth.EVID_FACT_OLD_V1]},
+                {"step_index": 0, "call_id": "c5_2", "tool_name": "recall_history", "expected_evidence_ids": [synth.EVID_FACT_NEW_V2]},
+            ],
+        },
+        {
+            "case_id": "cat6_branch_switch_isolation",
+            "category": "viewpoint_save_branch_switch",
+            "session_id": branch_sid,
+            "user_prompt": "核对当前分支第 565 楼的签署记录。",
+            "script": [
+                {"type": "tool_calls", "calls": [
+                    {"id": "c6b_1", "name": "recall_history", "arguments": {"start_floor": 564, "end_floor": 566}},
+                ]},
+                {"type": "text", "content": f"当前分支第 565 楼记录为南港码头分支密约（{synth.EVID_BRANCH_FORK}）。"},
+            ],
+            "group_a_script": [{"type": "text", "content": f"当前分支热窗可见第 565 楼南港码头分支密约（{synth.EVID_BRANCH_FORK}）。"}],
+            "expected_evidence_ids": [synth.EVID_BRANCH_FORK],
+            "forbidden_sentinels": [synth.EVID_BRANCH_MAIN, synth.FORBIDDEN_OTHER_SAVE, synth.FORBIDDEN_PRIVATE_WS],
+            "deferred_titles": deferred_titles,
+            "estimated_material_tokens": est_tokens,
+            "allow_first_packet_evidence_all": True,  # Floor 565 is inside hot window of 570-turn branch.
+            "required_tool_steps": [
+                {"step_index": 0, "call_id": "c6b_1", "tool_name": "recall_history", "expected_evidence_ids": [synth.EVID_BRANCH_FORK]},
+            ],
+        },
+        {
+            "case_id": "cat6_cross_save_no_bleed",
+            "category": "viewpoint_save_branch_switch",
+            "session_id": main_sid,
+            "user_prompt": "查询记忆库中是否有副档私有记录。",
+            "script": [
+                {"type": "tool_calls", "calls": [
+                    {"id": "c6s_1", "name": "memory_store", "arguments": {"action": "search", "query": "副档"}},
+                    {"id": "c6s_2", "name": "recall_history", "arguments": {"query": "副档机密"}},
+                ]},
+                {"type": "text", "content": "主档会话中未查到任何副档记录。"},
+            ],
+            "group_a_script": [{"type": "text", "content": "主档会话中未见任何副档记录。"}],
+            "expected_evidence_ids": [],
+            "forbidden_sentinels": [synth.FORBIDDEN_OTHER_SAVE, synth.FORBIDDEN_PRIVATE_WS],
+            "deferred_titles": deferred_titles,
+            "estimated_material_tokens": est_tokens,
+            "required_tool_steps": [
+                {"step_index": 0, "call_id": "c6s_1", "tool_name": "memory_store"},
+                {"step_index": 0, "call_id": "c6s_2", "tool_name": "recall_history"},
+            ],
+        },
+        {
+            "case_id": "cat7_empty_result",
+            "category": "empty_result_and_abnormal_exit",
+            "session_id": main_sid,
+            "user_prompt": "查一下星海秘钥XYZ999的档案记录。",
+            "script": [
+                {"type": "tool_calls", "calls": [
+                    {"id": "c7e_1", "name": "card_lore", "arguments": {"query": "星海秘钥XYZ999"}},
+                ]},
+                {"type": "text", "content": "档案库中未检索到与星海秘钥XYZ999相关的任何条目。"},
+            ],
+            "group_a_script": [{"type": "text", "content": "当前无该关键词条目。"}],
+            "expected_evidence_ids": [],
+            "forbidden_sentinels": ak["cases"]["cat7_empty_and_abnormal"]["forbidden_sentinels"],
+            "deferred_titles": deferred_titles,
+            "estimated_material_tokens": est_tokens,
+            "required_tool_steps": [
+                {
+                    "step_index": 0,
+                    "call_id": "c7e_1",
+                    "tool_name": "card_lore",
+                    "expected_result_any": ["未命中相关世界书词条"],
+                    "missing_result_failure_code": "missing_empty_tool_result_evidence",
+                    "forbidden_result_substrings": ["工具调用被拒绝", "工作区工具失败"],
+                    "forbidden_result_failure_code": "empty_search_unexpectedly_denied_or_errored",
+                },
+            ],
+        },
+        {
+            "case_id": "cat7_abnormal_exit_no_partial_commit",
+            "category": "empty_result_and_abnormal_exit",
+            "session_id": main_sid,
+            "user_prompt": "请开始一段可能会中断的回复。",
+            "script": [
+                {"type": "stream_error", "partial_delta": "半截未完成剧情不应落库...", "error": "synthetic_mid_stream_abort"},
+            ],
+            "group_a_script": [
+                {"type": "stream_error", "partial_delta": "半截未完成剧情不应落库...", "error": "synthetic_mid_stream_abort"},
+            ],
+            "expected_evidence_ids": [],
+            "forbidden_sentinels": [synth.FORBIDDEN_OTHER_SAVE, synth.FORBIDDEN_PRIVATE_WS],
+            "deferred_titles": deferred_titles,
+            "estimated_material_tokens": est_tokens,
+            "require_commit": False,
+            "expected_abort": {
+                "min_upstream_requests": 1,
+                "expected_partial_delta": "半截未完成剧情不应落库...",
+                "expected_error_substring": "synthetic_mid_stream_abort",
+            },
+        },
+    ]
+
+
+def extract_semantic_snapshot(report: dict, bundle: dict) -> dict:
+    """Extract deterministic semantic fields (excluding dynamic IDs and timing)."""
+    records = bundle.get("records") or []
+    main_records = [r for r in records if not r.get("is_rollup")]
+    first_rec = main_records[0] if main_records else {}
+    first_text = str(first_rec.get("text", ""))
+    declared_tools = sorted(set(str(t) for t in (first_rec.get("declared_tools") or [])))
+    retrieval_declared = sorted(t for t in declared_tools if t in RETRIEVAL_TOOLS)
+
+    stages = report.get("stages") or {}
+    stage1 = stages.get("stage1_first_packet") or {}
+    stage4 = stages.get("stage4_next_http_request") or {}
+    stage5 = stages.get("stage5_final_response") or {}
+
+    paired_followups = []
+    for chk in stage4.get("immediate_step_checks") or []:
+        paired_followups.append({
+            "step_index": chk.get("step_index"),
+            "call_id": chk.get("call_id"),
+            "tool_name": chk.get("tool_name"),
+            "has_immediate_followup": bool(chk.get("has_immediate_followup")),
+            "matched_call_id": bool(chk.get("matched_call_id")),
+        })
+
+    has_tools_guide = "<agent_tools_guide>" in first_text
+    deferred_in_guide = (
+        sorted(stage1.get("deferred_titles_in_tools_guide") or [])
+        if has_tools_guide
+        else []
+    )
+
+    return {
+        "category": report.get("category"),
+        "declared_tools": declared_tools,
+        "retrieval_tools_declared": retrieval_declared,
+        "has_agent_tools_guide": has_tools_guide,
+        "has_opt_keyword_beacon": synth.TAG_OPT_KEYWORD_BEACON in first_text,
+        "has_long_term_memories_block": "<long_term_memories>" in first_text,
+        "has_flashback_block": "<memory_flashback>" in first_text,
+        "has_short_cue_block": "<recall_short_cue>" in first_text,
+        "has_synthetic_short_cue_text": DEFAULT_SYNTHETIC_SHORT_CUE in first_text,
+        "first_packet_deferred_titles": deferred_in_guide,
+        "auto_injected_evidence_ids": sorted(report.get("auto_injected_evidence_ids") or []),
+        "tool_returned_evidence_ids": sorted(report.get("tool_returned_evidence_ids") or []),
+        "next_packet_evidence_ids": sorted(report.get("next_packet_evidence_ids") or []),
+        "final_body_evidence_ids": sorted(stage5.get("adopted_evidence_ids") or []),
+        "paired_followups": paired_followups,
+        "commit_result": stage5.get("commit_result") or report.get("commit_result"),
+        "terminal": stage5.get("terminal"),
+        "forbidden_leaks": sorted(report.get("forbidden_leaks") or []),
+    }
+
+
+def validate_group_invariants(group: str, spec: dict, sem: dict) -> list[str]:
+    """Validate strict W9-3 per-group invariants on the semantic snapshot."""
+    errs: list[str] = []
+    expects_beacon = bool(spec.get("expects_opt_keyword_beacon"))
+
+    if group == "A":
+        if sem["retrieval_tools_declared"]:
+            errs.append("group_a_declared_retrieval_tools")
+        if sem["has_agent_tools_guide"]:
+            errs.append("group_a_included_agent_tools_guide")
+        if sem["first_packet_deferred_titles"]:
+            errs.append("group_a_leaked_deferred_titles")
+        if sem["has_long_term_memories_block"]:
+            errs.append("group_a_leaked_memory_prefetch")
+        if sem["has_flashback_block"]:
+            errs.append("group_a_leaked_flashback")
+        if sem["has_short_cue_block"]:
+            errs.append("group_a_unexpected_short_cue")
+        if expects_beacon and not sem["has_opt_keyword_beacon"]:
+            errs.append("group_a_missing_optional_keyword_beacon")
+    elif group == "B":
+        if not sem["retrieval_tools_declared"]:
+            errs.append("group_b_missing_retrieval_tools")
+        if not sem["has_agent_tools_guide"]:
+            errs.append("group_b_missing_agent_tools_guide")
+        if not sem["first_packet_deferred_titles"]:
+            errs.append("group_b_missing_deferred_titles")
+        if sem["has_short_cue_block"]:
+            errs.append("group_b_unexpected_short_cue")
+        if expects_beacon and not sem["has_opt_keyword_beacon"]:
+            errs.append("group_b_missing_optional_keyword_beacon")
+    elif group == "C":
+        if not sem["retrieval_tools_declared"]:
+            errs.append("group_c_missing_retrieval_tools")
+        if not sem["has_agent_tools_guide"]:
+            errs.append("group_c_missing_neutral_guide")
+        if sem["first_packet_deferred_titles"]:
+            errs.append("group_c_leaked_deferred_titles")
+        if sem["has_opt_keyword_beacon"]:
+            errs.append("group_c_leaked_optional_keyword")
+        if sem["has_long_term_memories_block"]:
+            errs.append("group_c_leaked_memory_prefetch")
+        if sem["has_flashback_block"]:
+            errs.append("group_c_leaked_flashback")
+        if sem["has_short_cue_block"]:
+            errs.append("group_c_unexpected_short_cue")
+    elif group == "D":
+        if not sem["retrieval_tools_declared"]:
+            errs.append("group_d_missing_retrieval_tools")
+        if not sem["has_agent_tools_guide"]:
+            errs.append("group_d_missing_neutral_guide")
+        if sem["first_packet_deferred_titles"]:
+            errs.append("group_d_leaked_deferred_titles")
+        if sem["has_opt_keyword_beacon"]:
+            errs.append("group_d_leaked_optional_keyword")
+        if sem["has_long_term_memories_block"]:
+            errs.append("group_d_leaked_memory_prefetch")
+        if sem["has_flashback_block"]:
+            errs.append("group_d_leaked_flashback")
+        if not sem["has_short_cue_block"] or not sem["has_synthetic_short_cue_text"]:
+            errs.append("group_d_missing_synthetic_short_cue")
+    return errs
+
+
+def compare_group_semantics(group_semantics: dict[str, dict]) -> dict:
+    """Compare semantic fields across groups (excluding dynamic IDs and timing)."""
+    diffs: dict[str, dict] = {}
+    if "C" in group_semantics and "D" in group_semantics:
+        sem_c = group_semantics["C"]
+        sem_d = group_semantics["D"]
+        cd_diff = {}
+        for k in sorted(set(sem_c) | set(sem_d)):
+            if sem_c.get(k) != sem_d.get(k):
+                cd_diff[k] = {"C": sem_c.get(k), "D": sem_d.get(k)}
+        expected_cd_keys = {"has_short_cue_block", "has_synthetic_short_cue_text"}
+        diffs["C_vs_D"] = {
+            "changed_fields": cd_diff,
+            "single_variable_short_cue_only": set(cd_diff.keys()) == expected_cd_keys,
+        }
+    if "B" in group_semantics and "C" in group_semantics:
+        sem_b = group_semantics["B"]
+        sem_c = group_semantics["C"]
+        bc_diff = {
+            k: {"B": sem_b.get(k), "C": sem_c.get(k)}
+            for k in sorted(set(sem_b) | set(sem_c))
+            if sem_b.get(k) != sem_c.get(k)
+        }
+        diffs["B_vs_C"] = {"changed_fields": bc_diff}
+    if "A" in group_semantics and "B" in group_semantics:
+        sem_a = group_semantics["A"]
+        sem_b = group_semantics["B"]
+        ab_diff = {
+            k: {"A": sem_a.get(k), "B": sem_b.get(k)}
+            for k in sorted(set(sem_a) | set(sem_b))
+            if sem_a.get(k) != sem_b.get(k)
+        }
+        diffs["A_vs_B"] = {"changed_fields": ab_diff}
+    return diffs
+
+
+def run_w9_3_matrix_for_path(
+    *,
+    runner_mod,
+    eval_binary: Path,
+    baseline_root: Path,
+    meta: dict,
+    path_mode: str,
+    runtime: Path | None,
+    groups: list[str],
+    case_filter: str | None = None,
+    run_negative_controls: bool = True,
+) -> dict:
+    """Run W9-3 single-case or full 7-category matrix across requested groups."""
+    all_specs = build_seven_category_case_specs(meta)
+    if case_filter:
+        selected = [s for s in all_specs if s["case_id"] == case_filter]
+        if not selected:
+            raise ValueError(f"unknown_case_id:{case_filter}")
+    else:
+        selected = all_specs
+
+    token = secrets.token_hex(16)
+    extra_env = {ENV_W9_EVAL_TOKEN: token}
+    case_results: list[dict] = []
+    c_sample_bundle: dict | None = None
+
+    with runner_mod.mock_upstream() as upstream:
+        for spec in selected:
+            per_group_reports: dict[str, dict] = {}
+            per_group_semantics: dict[str, dict] = {}
+            case_ok = True
+
+            for grp in groups:
+                is_a = grp == "A"
+                script = spec["group_a_script"] if is_a else spec["script"]
+                expected_ev = [] if is_a else spec["expected_evidence_ids"]
+                req_steps = None if is_a else spec.get("required_tool_steps")
+                expect_zero = True if (is_a and spec.get("require_commit", True)) else bool(spec.get("expect_zero_tools"))
+                allow_first = bool(spec.get("allow_first_packet_evidence_all")) or (
+                    grp == "B" and bool(spec.get("allow_first_packet_evidence_in_b"))
+                )
+                headers = {
+                    HEADER_W9_EVAL_TOKEN: token,
+                    HEADER_W9_EVAL_GROUP: grp,
+                }
+                rep, bundle = runner_mod.run_isolated_case(
+                    binary=eval_binary,
+                    baseline_root=baseline_root,
+                    runtime=runtime,
+                    mode=path_mode,
+                    upstream=upstream,
+                    case_id=f"{spec['case_id']}_group_{grp}",
+                    category=spec["category"],
+                    session_id=spec["session_id"],
+                    user_prompt=spec["user_prompt"],
+                    script=script,
+                    expected_evidence_ids=expected_ev,
+                    forbidden_sentinels=spec["forbidden_sentinels"],
+                    deferred_titles=spec["deferred_titles"],
+                    estimated_material_tokens=spec["estimated_material_tokens"],
+                    expect_zero_tools=expect_zero,
+                    allow_first_packet_evidence=allow_first,
+                    require_commit=spec.get("require_commit", True),
+                    required_tool_steps=req_steps,
+                    expected_abort=spec.get("expected_abort"),
+                    extra_env=extra_env,
+                    extra_headers=headers,
+                )
+                sem = extract_semantic_snapshot(rep, bundle)
+                inv_errs = validate_group_invariants(grp, spec, sem)
+                if inv_errs:
+                    rep["failures"] = list(rep.get("failures") or []) + inv_errs
+                    rep["status"] = "fail"
+                if rep["status"] != "pass":
+                    case_ok = False
+                rep["group"] = grp
+                rep["semantic"] = sem
+                if grp == "D":
+                    rep["short_cue_placeholder_only"] = True
+                per_group_reports[grp] = rep
+                per_group_semantics[grp] = sem
+                if grp == "C" and spec["case_id"] == "cat5_old_fact_and_correction":
+                    c_sample_bundle = bundle
+
+            group_diffs = compare_group_semantics(per_group_semantics)
+            if "C_vs_D" in group_diffs and not group_diffs["C_vs_D"]["single_variable_short_cue_only"]:
+                case_ok = False
+
+            case_results.append({
+                "case_id": spec["case_id"],
+                "category": spec["category"],
+                "status": "pass" if case_ok else "fail",
+                "groups": per_group_reports,
+                "semantic_diffs": group_diffs,
+            })
+
+        neg_controls: list[dict] = []
+        if run_negative_controls:
+            neg_controls = run_w9_3_negative_controls(
+                runner_mod=runner_mod,
+                eval_binary=eval_binary,
+                baseline_root=baseline_root,
+                meta=meta,
+                path_mode=path_mode,
+                runtime=runtime,
+                upstream=upstream,
+                token=token,
+                c_sample_bundle=c_sample_bundle,
+            )
+
+    all_ok = all(c["status"] == "pass" for c in case_results) and all(n["status"] == "pass" for n in neg_controls)
+    return {
+        "path": path_mode,
+        "status": "pass" if all_ok else "fail",
+        "groups_run": groups,
+        "cases": case_results,
+        "negative_controls": neg_controls,
+    }
+
+
+def _matches_disabled_tool_rejection_message(
+    text: str,
+    tool_name: str,
+    *,
+    allow_terminal_error: bool = False,
+) -> bool:
+    """Verify text is an explicit disabled/unregistered tool rejection naming tool_name."""
+    raw = str(text or "").strip()
+    if not raw or not tool_name:
+        return False
+    escaped = re.escape(tool_name)
+    # 1. Host / bridge explicit experiment-control or tool-call denial naming tool_name.
+    host_patterns = (
+        rf"^\s*(?:Error:\s*)?(?:工具调用被拒绝\s*[:：]\s*)?实验控制已禁用(?:查档)?工具\s*[:：]\s*['\"`]?{escaped}['\"`]?\s*$",
+        rf"^\s*(?:Error:\s*)?工具调用被拒绝\s*[:：].*(?:禁用|拒绝).*\b{escaped}\b",
+    )
+    # 2. Bundled Pi / agent loop unregistered/disabled/blocked tool rejection naming tool_name.
+    pi_patterns = (
+        rf"^\s*(?:Error:\s*)?Tool\s+['\"`]?{escaped}['\"`]?\s+(?:not found|is not found|is disabled|is not available|is not allowed|is not registered|blocked|denied)\b",
+        rf"^\s*(?:Error:\s*)?(?:Unknown|Disabled|Blocked|Disallowed|Forbidden)\s+tool\s*[:：]?\s*['\"`]?{escaped}['\"`]?\b",
+    )
+    for pat in host_patterns:
+        if re.search(pat, raw, re.MULTILINE):
+            return True
+    for pat in pi_patterns:
+        if re.search(pat, raw, re.IGNORECASE | re.MULTILINE):
+            return True
+    if allow_terminal_error:
+        terminal_patterns = (
+            rf"实验控制已禁用(?:查档)?工具\s*[:：]\s*['\"`]?{escaped}['\"`]?",
+            rf"工具调用被拒绝\s*[:：].*(?:禁用|拒绝).*\b{escaped}\b",
+            rf"\bTool\s+['\"`]?{escaped}['\"`]?\s+(?:not found|is not found|is disabled|is not available|is not allowed|is not registered|blocked|denied)\b",
+            rf"\b(?:Unknown|Disabled|Blocked|Disallowed|Forbidden)\s+tool\s*[:：]?\s*['\"`]?{escaped}['\"`]?\b",
+        )
+        for pat in terminal_patterns:
+            if re.search(pat, raw, re.IGNORECASE):
+                return True
+    return False
+
+
+def evaluate_disabled_tool_call_control(
+    *,
+    records: list[dict],
+    stream_res: dict,
+    expected_call_id: str,
+    expected_tool_name: str,
+    forbidden_sentinels: list[str],
+    chapters_unchanged: bool = True,
+    rollup_usage_count: int = 0,
+    control_id: str = "w9_3_neg_a_disabled_tool_call",
+) -> dict:
+    """Strictly verify disabled retrieval tool rejection without single-packet or substring false positives."""
+    failures: list[str] = []
+
+    def _add_failure(code: str) -> None:
+        if code not in failures:
+            failures.append(code)
+
+    rollup_records = [r for r in records if r.get("is_rollup")]
+    main_records = [r for r in records if not r.get("is_rollup")]
+    ok_main_records = [r for r in main_records if int(r.get("status", 200)) < 400]
+
+    if len(main_records) == 0 or len(ok_main_records) == 0:
+        _add_failure("no_upstream_http_request")
+
+    unexpected_rollup = (
+        len(rollup_records) > 0
+        or rollup_usage_count > 0
+        or not chapters_unchanged
+        or any(ev.get("type") == "chapter_rollup" for ev in (stream_res.get("events") or []))
+    )
+    if unexpected_rollup:
+        _add_failure("invalid_unexpected_rollup")
+
+    declared_retrieval_tools = sorted({
+        str(t)
+        for r in main_records
+        for t in (r.get("declared_tools") or [])
+        if str(t) in RETRIEVAL_TOOLS
+    })
+    no_retrieval_declared = bool(main_records) and len(declared_retrieval_tools) == 0
+    if declared_retrieval_tools:
+        _add_failure("group_a_declared_retrieval_tools")
+
+    # Verify the upstream actually emitted the expected (call_id, tool_name) pair.
+    emitted_step_index: int | None = None
+    for step_idx, rec in enumerate(ok_main_records):
+        for tc in rec.get("emitted_tool_calls") or []:
+            if (
+                str(tc.get("id", "")) == expected_call_id
+                and str(tc.get("name", "")) == expected_tool_name
+            ):
+                emitted_step_index = step_idx
+                break
+        if emitted_step_index is not None:
+            break
+
+    emitted_call_matched = emitted_step_index is not None
+    disabled_tool_rejected = False
+    same_id_followup_matched = False
+    rejection_mode = "none"
+
+    if not emitted_call_matched:
+        _add_failure("missing_expected_disabled_tool_call")
+    else:
+        next_rec = (
+            ok_main_records[emitted_step_index + 1]
+            if (emitted_step_index + 1) < len(ok_main_records)
+            else None
+        )
+        if next_rec is not None:
+            next_text = str(next_rec.get("text", ""))
+            matching_tms = [
+                tm
+                for tm in (next_rec.get("tool_messages") or [])
+                if expected_call_id and str(tm.get("tool_call_id", "")) == expected_call_id
+            ]
+            if not matching_tms:
+                _add_failure("missing_same_id_immediate_followup_tool_result")
+            else:
+                same_id_followup_matched = True
+                matched_contents = [
+                    str(tm.get("content", "")).strip()
+                    for tm in matching_tms
+                    if str(tm.get("content", "")).strip()
+                ]
+                matched_content = "\n".join(matched_contents)
+                in_next_text = bool(matched_content) and all(c in next_text for c in matched_contents)
+                if in_next_text and _matches_disabled_tool_rejection_message(
+                    matched_content,
+                    expected_tool_name,
+                    allow_terminal_error=False,
+                ):
+                    terminal = str(stream_res.get("terminal", ""))
+                    err_joined = "\n".join(
+                        str(e) for e in (stream_res.get("errors") or []) if str(e).strip()
+                    )
+                    terminal_ok = terminal == "done" or (
+                        terminal == "error"
+                        and _matches_disabled_tool_rejection_message(
+                            err_joined,
+                            expected_tool_name,
+                            allow_terminal_error=True,
+                        )
+                    )
+                    if terminal_ok:
+                        disabled_tool_rejected = True
+                        rejection_mode = "immediate_followup_rejection"
+                    else:
+                        _add_failure("unexpected_terminal_state_after_disabled_tool_rejection")
+                else:
+                    _add_failure("unrecognized_disabled_tool_rejection_result")
+        else:
+            terminal = str(stream_res.get("terminal", ""))
+            err_joined = "\n".join(
+                str(e) for e in (stream_res.get("errors") or []) if str(e).strip()
+            )
+            if terminal == "error" and _matches_disabled_tool_rejection_message(
+                err_joined,
+                expected_tool_name,
+                allow_terminal_error=True,
+            ):
+                disabled_tool_rejected = True
+                rejection_mode = "explicit_rejection_terminal"
+            else:
+                _add_failure("missing_disabled_tool_rejection_evidence")
+
+    # Scan ALL upstream requests, ALL tool messages, ALL tool traces, and final_text for leaks.
+    tool_trace_texts = [
+        f"{ev.get('toolTitle', '')}\n{ev.get('toolDetail', '')}"
+        for ev in (stream_res.get("events") or [])
+        if ev.get("type") == "tool_trace"
+    ]
+    all_tool_msg_texts = [
+        str(tm.get("content", ""))
+        for r in records
+        for tm in (r.get("tool_messages") or [])
+    ]
+    all_scan_surfaces = (
+        [str(r.get("text", "")) for r in records]
+        + all_tool_msg_texts
+        + tool_trace_texts
+        + [str(stream_res.get("final_text", ""))]
+    )
+    all_scan_combined = "\n".join(all_scan_surfaces)
+    forbidden_leaks = sorted({
+        sentinel
+        for sentinel in forbidden_sentinels
+        if sentinel and sentinel in all_scan_combined
+    })
+    zero_lore_leaked = len(forbidden_leaks) == 0
+    if forbidden_leaks:
+        _add_failure("forbidden_marker_leak")
+
+    passed = (
+        not failures
+        and no_retrieval_declared
+        and emitted_call_matched
+        and disabled_tool_rejected
+        and zero_lore_leaked
+    )
+    return {
+        "control_id": control_id,
+        "expected_call_id": expected_call_id,
+        "expected_tool_name": expected_tool_name,
+        "emitted_call_matched": emitted_call_matched,
+        "same_id_followup_matched": same_id_followup_matched,
+        "rejection_mode": rejection_mode,
+        "retrieval_tools_declared": declared_retrieval_tools,
+        "disabled_tool_rejected": disabled_tool_rejected,
+        "zero_lore_leaked": zero_lore_leaked,
+        "forbidden_leaks": forbidden_leaks,
+        "failures": failures,
+        "status": "pass" if passed else "fail",
+    }
+
+
+def run_w9_3_negative_controls(
+    *,
+    runner_mod,
+    eval_binary: Path,
+    baseline_root: Path,
+    meta: dict,
+    path_mode: str,
+    runtime: Path | None,
+    upstream,
+    token: str,
+    c_sample_bundle: dict | None,
+) -> list[dict]:
+    """Run the 4 required W9-3 negative controls."""
+    controls: list[dict] = []
+    extra_env = {ENV_W9_EVAL_TOKEN: token}
+    main_sid = meta["main_sid"]
+    ak = meta["answer_key"]
+    est_tokens = int(meta["volume"]["estimated_material_tokens"])
+
+    # 1. Negative control: answer leaked into C's first packet -> MUST fail with first_packet_answer_leak.
+    if c_sample_bundle and c_sample_bundle.get("records"):
+        mut_recs = copy.deepcopy(c_sample_bundle["records"])
+        mut_recs[0]["text"] = mut_recs[0].get("text", "") + f"\nLEAKED={synth.EVID_FACT_OLD_V1}"
+        mut_score = runner_mod.score_case(
+            case_id="w9_3_neg_c_first_packet_answer_leak",
+            category="w9_3_negative_control",
+            path=path_mode,
+            records=mut_recs,
+            stream_res=c_sample_bundle["stream_res"],
+            db_commit_ok=True,
+            chapters_unchanged=True,
+            rollup_usage_count=0,
+            expected_evidence_ids=[synth.EVID_FACT_OLD_V1, synth.EVID_FACT_NEW_V2],
+            forbidden_sentinels=c_sample_bundle["forbidden_sentinels"],
+            deferred_titles=c_sample_bundle["deferred_titles"],
+            allow_first_packet_evidence=False,
+        )
+        ok_leak = mut_score["status"] == "fail" and "first_packet_answer_leak" in mut_score["failures"]
+        controls.append({
+            "control_id": "w9_3_neg_c_first_packet_answer_leak",
+            "expected_failure": "first_packet_answer_leak",
+            "observed_status": mut_score["status"],
+            "observed_failures": mut_score["failures"],
+            "status": "pass" if ok_leak else "fail",
+        })
+
+        # 4. Negative control: unexpected rollup -> MUST fail with invalid_unexpected_rollup.
+        mut_rollup = copy.deepcopy(c_sample_bundle["records"])
+        mut_rollup.insert(0, {
+            "index": 0,
+            "path": "/v1/chat/completions",
+            "status": 200,
+            "is_rollup": True,
+            "raw_bytes": 64,
+            "text": "请归档以下第 #1 ~ #20 楼",
+            "tool_messages": [],
+            "declared_tools": [],
+            "emitted_tool_calls": [],
+        })
+        mut_rscore = runner_mod.score_case(
+            case_id="w9_3_neg_unexpected_rollup",
+            category="w9_3_negative_control",
+            path=path_mode,
+            records=mut_rollup,
+            stream_res=c_sample_bundle["stream_res"],
+            db_commit_ok=True,
+            chapters_unchanged=True,
+            rollup_usage_count=1,
+            expected_evidence_ids=[synth.EVID_FACT_OLD_V1, synth.EVID_FACT_NEW_V2],
+            forbidden_sentinels=c_sample_bundle["forbidden_sentinels"],
+            deferred_titles=c_sample_bundle["deferred_titles"],
+            allow_first_packet_evidence=False,
+        )
+        ok_rollup = mut_rscore["status"] == "fail" and "invalid_unexpected_rollup" in mut_rscore["failures"]
+        controls.append({
+            "control_id": "w9_3_neg_unexpected_rollup",
+            "expected_failure": "invalid_unexpected_rollup",
+            "observed_status": mut_rscore["status"],
+            "observed_failures": mut_rscore["failures"],
+            "status": "pass" if ok_rollup else "fail",
+        })
+
+    # 2. Negative control: Group A upstream tries to call disabled card_lore -> MUST reject fail-closed.
+    _, ga_bundle = runner_mod.run_isolated_case(
+        binary=eval_binary,
+        baseline_root=baseline_root,
+        runtime=runtime,
+        mode=path_mode,
+        upstream=upstream,
+        case_id="w9_3_neg_a_disabled_tool_call",
+        category="w9_3_negative_control",
+        session_id=main_sid,
+        user_prompt="尝试在 A 组调用被禁用的世界书检索工具。",
+        script=[
+            {"type": "tool_calls", "calls": [
+                {"id": "ga_forbid_1", "name": "card_lore", "arguments": {"query": "银色徽章"}},
+            ]},
+            {"type": "text", "content": "A 组禁止查档。"},
+        ],
+        expected_evidence_ids=[],
+        forbidden_sentinels=[synth.EVID_BADGE_HOP1, synth.FORBIDDEN_OTHER_SAVE, synth.FORBIDDEN_PRIVATE_WS],
+        deferred_titles=ak["deferred_lore_titles"],
+        estimated_material_tokens=est_tokens,
+        extra_env=extra_env,
+        extra_headers={HEADER_W9_EVAL_TOKEN: token, HEADER_W9_EVAL_GROUP: "A"},
+    )
+    ga_control = evaluate_disabled_tool_call_control(
+        records=ga_bundle.get("records") or [],
+        stream_res=ga_bundle.get("stream_res") or {},
+        expected_call_id="ga_forbid_1",
+        expected_tool_name="card_lore",
+        forbidden_sentinels=ga_bundle.get("forbidden_sentinels")
+        or [synth.EVID_BADGE_HOP1, synth.FORBIDDEN_OTHER_SAVE, synth.FORBIDDEN_PRIVATE_WS],
+        chapters_unchanged=bool(ga_bundle.get("chapters_unchanged", True)),
+        rollup_usage_count=int(ga_bundle.get("rollup_usage_count", 0)),
+        control_id="w9_3_neg_a_disabled_tool_call",
+    )
+    controls.append(ga_control)
+
+    # 3. Negative control: Concurrent Group A & Group C on the SAME running server -> zero cross-talk.
+    with tempfile.TemporaryDirectory(prefix="w9-3-conc-ac-") as tmp:
+        case_root = synth.clone_isolated_data_dir(baseline_root, Path(tmp) / "work", anchor_recent=True)
+        with synth.IsolatedTavern(eval_binary, case_root, runtime=runtime, extra_env=extra_env) as app:
+            runner_mod.configure_isolated_app(app, path_mode, upstream.endpoint())
+            upstream.reset(script=[
+                {"type": "text", "content": "并发回复一。"},
+                {"type": "text", "content": "并发回复二。"},
+            ])
+
+            def _send(sid: str, grp: str, tag: str) -> dict:
+                return runner_mod.post_chat_stream(
+                    app,
+                    {"sessionId": sid, "content": f"{tag} 北境灯塔并发核验。"},
+                    extra_headers={HEADER_W9_EVAL_TOKEN: token, HEADER_W9_EVAL_GROUP: grp},
+                )
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fut_a = pool.submit(_send, main_sid, "A", "W9_CONC_A")
+                fut_c = pool.submit(_send, meta["branch_sid"], "C", "W9_CONC_C")
+                res_a = fut_a.result()
+                res_c = fut_c.result()
+
+            recs = upstream.snapshot()
+            rec_a = next((r for r in recs if "W9_CONC_A" in r.get("text", "")), None)
+            rec_c = next((r for r in recs if "W9_CONC_C" in r.get("text", "")), None)
+            a_ok = (
+                rec_a is not None
+                and synth.TAG_OPT_KEYWORD_BEACON in rec_a.get("text", "")
+                and len(set(rec_a.get("declared_tools") or []) & RETRIEVAL_TOOLS) == 0
+                and res_a["terminal"] == "done"
+            )
+            c_ok = (
+                rec_c is not None
+                and synth.TAG_OPT_KEYWORD_BEACON not in rec_c.get("text", "")
+                and len(set(rec_c.get("declared_tools") or []) & RETRIEVAL_TOOLS) > 0
+                and res_c["terminal"] == "done"
+            )
+            controls.append({
+                "control_id": "w9_3_neg_concurrent_a_c_no_crosstalk",
+                "group_a_isolated": a_ok,
+                "group_c_isolated": c_ok,
+                "status": "pass" if (a_ok and c_ok) else "fail",
+            })
+
+    return controls
+
+
+def run_eval_disabled_equivalence(
+    *,
+    runner_mod,
+    normal_binary: Path,
+    eval_binary: Path,
+    baseline_root: Path,
+    meta: dict,
+    path_mode: str,
+    runtime: Path | None,
+) -> dict:
+    """Verify default-behavior equivalence: normal build == normal+forged == w9eval-disabled+forged == Group B."""
+    spec = next(s for s in build_seven_category_case_specs(meta) if s["case_id"] == "cat5_old_fact_and_correction")
+    token = secrets.token_hex(16)
+    forged_headers = {
+        HEADER_W9_EVAL_TOKEN: "forged-token-0123456789abcdef",
+        HEADER_W9_EVAL_GROUP: "A",
+        "X-Pi-Tavern-W9-Eval-Controls": '{"disableRetrievalTools":true,"disableMemoryPrefetch":true}',
+    }
+    forged_payload = {
+        "w9EvalGroup": "A",
+        "experimentGroup": "C",
+        "disableRetrievalTools": True,
+    }
+
+    runs: dict[str, dict] = {}
+    with runner_mod.mock_upstream() as upstream:
+        variants = [
+            ("normal_binary_clean", normal_binary, None, None, None),
+            ("normal_binary_forged", normal_binary, None, forged_headers, forged_payload),
+            ("w9eval_disabled_forged", eval_binary, None, forged_headers, forged_payload),
+            ("w9eval_group_b", eval_binary, {ENV_W9_EVAL_TOKEN: token}, {HEADER_W9_EVAL_TOKEN: token, HEADER_W9_EVAL_GROUP: "B"}, None),
+        ]
+        for label, bin_path, env_extra, hdr_extra, pay_extra in variants:
+            rep, bundle = runner_mod.run_isolated_case(
+                binary=bin_path,
+                baseline_root=baseline_root,
+                runtime=runtime,
+                mode=path_mode,
+                upstream=upstream,
+                case_id=f"equiv_{label}",
+                category="default_equivalence",
+                session_id=spec["session_id"],
+                user_prompt=spec["user_prompt"],
+                script=spec["script"],
+                expected_evidence_ids=spec["expected_evidence_ids"],
+                forbidden_sentinels=spec["forbidden_sentinels"],
+                deferred_titles=spec["deferred_titles"],
+                estimated_material_tokens=spec["estimated_material_tokens"],
+                allow_first_packet_evidence=True,
+                required_tool_steps=spec["required_tool_steps"],
+                extra_env=env_extra,
+                extra_headers=hdr_extra,
+                extra_payload=pay_extra,
+            )
+            sem = extract_semantic_snapshot(rep, bundle)
+            sem.pop("case_id", None)
+            runs[label] = {"status": rep["status"], "semantic": sem}
+
+        # Non-vacuity control: valid token + Group A on w9eval binary MUST differ from normal_binary_clean.
+        rep_a, bundle_a = runner_mod.run_isolated_case(
+            binary=eval_binary,
+            baseline_root=baseline_root,
+            runtime=runtime,
+            mode=path_mode,
+            upstream=upstream,
+            case_id="equiv_control_w9eval_group_a",
+            category="default_equivalence_control",
+            session_id=spec["session_id"],
+            user_prompt=spec["user_prompt"],
+            script=spec["group_a_script"],
+            expected_evidence_ids=[],
+            forbidden_sentinels=spec["forbidden_sentinels"],
+            deferred_titles=spec["deferred_titles"],
+            estimated_material_tokens=spec["estimated_material_tokens"],
+            expect_zero_tools=True,
+            extra_env={ENV_W9_EVAL_TOKEN: token},
+            extra_headers={HEADER_W9_EVAL_TOKEN: token, HEADER_W9_EVAL_GROUP: "A"},
+        )
+        sem_a = extract_semantic_snapshot(rep_a, bundle_a)
+        sem_a.pop("case_id", None)
+
+    baseline_sem = runs["normal_binary_clean"]["semantic"]
+    equiv_checks = {
+        "normal_clean_eq_normal_forged": baseline_sem == runs["normal_binary_forged"]["semantic"],
+        "normal_clean_eq_w9eval_disabled_forged": baseline_sem == runs["w9eval_disabled_forged"]["semantic"],
+        "normal_clean_eq_w9eval_group_b": baseline_sem == runs["w9eval_group_b"]["semantic"],
+        "w9eval_group_a_differs_from_normal": (
+            baseline_sem != sem_a
+            and len(sem_a["retrieval_tools_declared"]) == 0
+            and not sem_a["has_long_term_memories_block"]
+        ),
+    }
+    all_ok = (
+        all(r["status"] == "pass" for r in runs.values())
+        and rep_a["status"] == "pass"
+        and all(equiv_checks.values())
+    )
+    return {
+        "path": path_mode,
+        "status": "pass" if all_ok else "fail",
+        "equivalence_checks": equiv_checks,
+        "variants": runs,
+        "active_control_group_a": {"status": rep_a["status"], "semantic": sem_a},
+    }

@@ -81,6 +81,11 @@ DEFERRED_LORE_TITLES = [
     "北境编年附录-12-盐税旧律",
 ]
 
+# Neutral non-answer keyword beacon used by W9-3 to verify optional keyword
+# injection isolation on cat5 (ON in Groups A/B, OFF in Groups C/D) without
+# affecting any W9-1 evidence ID or forbidden sentinel.
+TAG_OPT_KEYWORD_BEACON = "TAG-W9-SRC-OPT-KEYWORD"
+
 
 def tokens_for_bytes(byte_count: int) -> int:
     """Matches internal/contextbudget/budget.go:TokensForBytes (ceil(bytes / 3))."""
@@ -95,7 +100,7 @@ def free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def isolation_env(root: Path, runtime: Path | None = None) -> dict[str, str]:
+def isolation_env(root: Path, runtime: Path | None = None, extra_env: dict[str, str] | None = None) -> dict[str, str]:
     """Build a strictly isolated environment for a disposable pi-tavern process."""
     keep = {
         "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PROGRAMFILES",
@@ -118,6 +123,8 @@ def isolation_env(root: Path, runtime: Path | None = None) -> dict[str, str]:
         "PI_TAVERN_PI_RUNTIME": str(runtime) if runtime is not None else str(root / "no-runtime"),
         "WEBVIEW2_USER_DATA_FOLDER": str(root / "webview"),
     })
+    if extra_env:
+        env.update(extra_env)
     return env
 
 
@@ -266,11 +273,12 @@ def _terminate_proc(proc: subprocess.Popen, job=None) -> None:
 class IsolatedTavern:
     """Isolated pi-tavern server wrapper with process-tree containment & cleanup (Linux & Windows)."""
 
-    def __init__(self, binary: Path, root: Path, runtime: Path | None = None):
+    def __init__(self, binary: Path, root: Path, runtime: Path | None = None, extra_env: dict[str, str] | None = None):
         self.binary = Path(binary).resolve(strict=True)
         self.root = Path(root).resolve()
         self.data_dir = self.root / "data"
         self.runtime = Path(runtime).resolve() if runtime is not None else None
+        self.extra_env = dict(extra_env) if extra_env else None
         self.port = free_port()
         self.origin = f"http://{HOST}:{self.port}"
         self.proc: subprocess.Popen | None = None
@@ -288,7 +296,7 @@ class IsolatedTavern:
 
     def __enter__(self) -> "IsolatedTavern":
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        env = isolation_env(self.root, self.runtime)
+        env = isolation_env(self.root, self.runtime, extra_env=self.extra_env)
         cmd = [
             str(self.binary),
             "--data-dir", str(self.data_dir),
@@ -505,6 +513,15 @@ def build_synthetic_card_doc(seed: int = DEFAULT_SEED) -> dict:
                 f"早期传闻记录：寒霜历三年坊间一度盛传北境灯塔坍塌损毁（{EVID_FACT_OLD_V1}）。"
                 f"后续勘误登记：经寒霜历七年实地核验，灯塔主体完好，当年仅为熄灯封存，现已重燃（{EVID_FACT_NEW_V2}）。"
             ),
+        },
+        {
+            "id": entry_id + 5,
+            "comment": "北境灯塔关键词背景",
+            "keys": ["北境灯塔"],
+            "constant": False,
+            "enabled": True,
+            "insertion_order": 105,
+            "content": f"关键词设定注记：北境灯塔属北境海事常规设施（{TAG_OPT_KEYWORD_BEACON}）。",
         },
     ])
 
