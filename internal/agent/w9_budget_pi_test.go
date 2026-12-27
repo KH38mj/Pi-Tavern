@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -99,11 +100,46 @@ func assertW9UpstreamWasPi(t *testing.T, userAgents []string, snap W9AccountingS
 	}
 }
 
+type w9Step1UsageMode string
+
+const (
+	w9UsageComplete           w9Step1UsageMode = "complete"
+	w9UsageOmitAll            w9Step1UsageMode = "omit_all"
+	w9UsageMissingOutput      w9Step1UsageMode = "missing_output"
+	w9UsageMissingInput       w9Step1UsageMode = "missing_input"
+	w9UsageExplicitZeroOutput w9Step1UsageMode = "explicit_zero_output"
+	w9UsageExplicitZeroCache  w9Step1UsageMode = "explicit_zero_cache"
+)
+
 func newW9ThreeStepPiUpstream(t *testing.T, inputs [3]int, outputs [3]int, omitUsageStep1 bool, onHit func(step int32)) (*httptest.Server, *atomic.Int32, func() []string) {
+	mode := w9UsageComplete
+	if omitUsageStep1 {
+		mode = w9UsageOmitAll
+	}
+	return newW9ThreeStepUsageModeUpstream(t, inputs, outputs, mode, false, onHit)
+}
+
+func newW9ThreeStepUsageModeUpstream(t *testing.T, inputs [3]int, outputs [3]int, step1Mode w9Step1UsageMode, step1EmptyStop bool, onHit func(step int32)) (*httptest.Server, *atomic.Int32, func() []string) {
 	t.Helper()
 	var hits atomic.Int32
 	var uaMu sync.Mutex
 	var userAgents []string
+	writeUsageChunk := func(w http.ResponseWriter, finishReason string, mode w9Step1UsageMode, inTok, outTok int) {
+		switch mode {
+		case w9UsageOmitAll:
+			fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":%q}]}\n", finishReason)
+		case w9UsageMissingOutput:
+			fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":%q}],\"usage\":{\"prompt_tokens\":%d}}\n", finishReason, inTok)
+		case w9UsageMissingInput:
+			fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":%q}],\"usage\":{\"completion_tokens\":%d}}\n", finishReason, outTok)
+		case w9UsageExplicitZeroOutput:
+			fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":%q}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":0}}\n", finishReason, inTok)
+		case w9UsageExplicitZeroCache:
+			fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":%q}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n", finishReason, inTok, outTok)
+		default:
+			fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":%q}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d}}\n", finishReason, inTok, outTok)
+		}
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := hits.Add(1)
 		uaMu.Lock()
@@ -117,13 +153,22 @@ func newW9ThreeStepPiUpstream(t *testing.T, inputs [3]int, outputs [3]int, omitU
 			idx = 2
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
+		if n == 1 && step1EmptyStop {
+			fmt.Fprintln(w, `data: {"choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}`)
+			fmt.Fprintln(w)
+			writeUsageChunk(w, "stop", step1Mode, inputs[idx], outputs[idx])
+			fmt.Fprintln(w)
+			fmt.Fprintln(w, `data: [DONE]`)
+			fmt.Fprintln(w)
+			return
+		}
 		if n <= 2 {
 			fmt.Fprintf(w, "data: {\"id\":\"pi-%d\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"pi_tc_%d\",\"type\":\"function\",\"function\":{\"name\":\"card_lore\",\"arguments\":\"{\\\"query\\\":\\\"北境档案\\\"}\"}}]}}]}\n\n", n, n)
-			if omitUsageStep1 && n == 1 {
-				fmt.Fprintln(w, `data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`)
-			} else {
-				fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d}}\n", inputs[idx], outputs[idx])
+			mode := w9UsageComplete
+			if n == 1 {
+				mode = step1Mode
 			}
+			writeUsageChunk(w, "tool_calls", mode, inputs[idx], outputs[idx])
 			fmt.Fprintln(w)
 			fmt.Fprintln(w, `data: [DONE]`)
 			fmt.Fprintln(w)
@@ -131,7 +176,7 @@ func newW9ThreeStepPiUpstream(t *testing.T, inputs [3]int, outputs [3]int, omitU
 		}
 		fmt.Fprintln(w, `data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"随包 Pi 续轮完成。"}}]}`)
 		fmt.Fprintln(w)
-		fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d}}\n", inputs[idx], outputs[idx])
+		writeUsageChunk(w, "stop", w9UsageComplete, inputs[idx], outputs[idx])
 		fmt.Fprintln(w)
 		fmt.Fprintln(w, `data: [DONE]`)
 		fmt.Fprintln(w)
@@ -143,6 +188,13 @@ func newW9ThreeStepPiUpstream(t *testing.T, inputs [3]int, outputs [3]int, omitU
 		return append([]string(nil), userAgents...)
 	}
 	return srv, &hits, getUA
+}
+
+func assertW9FloatClose(t *testing.T, label string, got, want float64) {
+	t.Helper()
+	if math.Abs(got-want) > 1e-9 {
+		t.Fatalf("%s = %.9f, want %.9f", label, got, want)
+	}
 }
 
 // TestW9BudgetBundledPiContinuationBoundary runs end-to-end bundled Pi turns
@@ -387,6 +439,134 @@ func TestW9BudgetBundledPiContinuationBoundary(t *testing.T) {
 			t.Fatalf("retry cap=1 breach must not commit partial turn")
 		}
 	})
+
+	// Reviewer cost-protection matrix on real bundled Pi:
+	// w9SyntheticPrices(), w9VerifiedBound(120,64) => single reserve = 0.000752 USD,
+	// cap = 0.0011 USD, HTTP/LogicalStep caps = 4.
+	t.Run("cost_cap_00011_partial_and_complete_usage_matrix", func(t *testing.T) {
+		const singleReserve = 0.000752
+		cases := []struct {
+			name        string
+			mode        w9Step1UsageMode
+			wantHits    int32
+			wantSettled float64
+			wantHeld    float64
+			wantHeldIn  int64
+			wantHeldOut int64
+			wantUnknown int
+		}{
+			{
+				name:        "omit_all_usage_blocks_2nd_packet",
+				mode:        w9UsageOmitAll,
+				wantHits:    1,
+				wantSettled: 0,
+				wantHeld:    singleReserve,
+				wantHeldIn:  120,
+				wantHeldOut: 64,
+				wantUnknown: 1,
+			},
+			{
+				name:        "missing_completion_tokens_blocks_2nd_packet",
+				mode:        w9UsageMissingOutput,
+				wantHits:    1,
+				wantSettled: 0,
+				wantHeld:    singleReserve,
+				wantHeldIn:  0,
+				wantHeldOut: 64,
+				wantUnknown: 1,
+			},
+			{
+				name:        "missing_prompt_tokens_blocks_2nd_packet",
+				mode:        w9UsageMissingInput,
+				wantHits:    1,
+				wantSettled: 0,
+				wantHeld:    singleReserve,
+				wantHeldIn:  120,
+				wantHeldOut: 0,
+				wantUnknown: 1,
+			},
+			{
+				name:        "complete_usage_allows_2_packets_blocks_3rd",
+				mode:        w9UsageComplete,
+				wantHits:    2,
+				wantSettled: 0.000640,
+				wantHeld:    0,
+				wantHeldIn:  0,
+				wantHeldOut: 0,
+				wantUnknown: 0,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv, hits, getUA := newW9ThreeStepUsageModeUpstream(t, [3]int{100, 100, 120}, [3]int{15, 15, 20}, tc.mode, false, nil)
+				env, sid, _ := setupW9BundledPiEnv(t, srv.URL)
+				turnsBefore, _ := env.st.ListTurns(context.Background(), sid)
+
+				batch := NewW9BatchBudget(W9BudgetCaps{
+					MaxQuestionHTTPAttempts: 4,
+					MaxBatchHTTPAttempts:    8,
+					MaxLogicalSteps:         4,
+					MaxQuestionSyntheticUSD: w9FloatPtr(0.0011),
+					MaxBatchSyntheticUSD:    w9FloatPtr(0.0011),
+				}, w9SyntheticPrices(), w9VerifiedBound(120, 64))
+				q := batch.NewQuestion(nil)
+				err := env.eng.RunTurn(WithW9BudgetGuard(context.Background(), q), sid, "", false, func(StreamEvent) {})
+				if !errors.Is(err, ErrW9BudgetExceeded) || !errors.Is(err, ErrW9CostCapExceed) {
+					t.Fatalf("bundled Pi %s expected ErrW9CostCapExceed, got %v", tc.name, err)
+				}
+				snap := q.Snapshot()
+				bSnap := batch.Snapshot()
+				if hits.Load() != tc.wantHits {
+					t.Fatalf("bundled Pi %s hits=%d, want %d", tc.name, hits.Load(), tc.wantHits)
+				}
+				assertW9UpstreamWasPi(t, getUA(), snap, hits.Load())
+				assertW9FloatClose(t, "question settled_usd", snap.MockReported.SettledSyntheticUSD, tc.wantSettled)
+				assertW9FloatClose(t, "question held_usd", snap.MockReported.HeldUnknownSyntheticUSD, tc.wantHeld)
+				assertW9FloatClose(t, "question pending_usd", snap.MockReported.PendingReservedSyntheticUSD, 0)
+				assertW9FloatClose(t, "batch settled_usd", bSnap.MockReported.SettledSyntheticUSD, tc.wantSettled)
+				assertW9FloatClose(t, "batch held_usd", bSnap.MockReported.HeldUnknownSyntheticUSD, tc.wantHeld)
+				if snap.MockReported.HeldUnknownInputTokens != tc.wantHeldIn || snap.MockReported.HeldUnknownOutputTokens != tc.wantHeldOut || snap.MockReported.UnknownSettlementCount != tc.wantUnknown {
+					t.Fatalf("bundled Pi %s token/unknown mismatch: heldIn=%d(want %d) heldOut=%d(want %d) unk=%d(want %d)",
+						tc.name, snap.MockReported.HeldUnknownInputTokens, tc.wantHeldIn,
+						snap.MockReported.HeldUnknownOutputTokens, tc.wantHeldOut,
+						snap.MockReported.UnknownSettlementCount, tc.wantUnknown)
+				}
+				turnsAfter, _ := env.st.ListTurns(context.Background(), sid)
+				if len(turnsAfter) != len(turnsBefore) {
+					t.Fatalf("bundled Pi %s must commit 0 partial turns", tc.name)
+				}
+			})
+		}
+
+		// Valid explicit zero output (prompt_tokens=100, completion_tokens=0, empty content stop):
+		// settles 0.000200 (not held), so a 2nd question in the same 0.0011 batch is allowed!
+		t.Run("explicit_zero_output_empty_stop_allows_batch_q2", func(t *testing.T) {
+			srv, hits, getUA := newW9ThreeStepUsageModeUpstream(t, [3]int{100, 100, 120}, [3]int{0, 15, 20}, w9UsageExplicitZeroOutput, true, nil)
+			env, sid, _ := setupW9BundledPiEnv(t, srv.URL)
+			batch := NewW9BatchBudget(W9BudgetCaps{
+				MaxQuestionHTTPAttempts: 4,
+				MaxBatchHTTPAttempts:    8,
+				MaxLogicalSteps:         4,
+				MaxQuestionSyntheticUSD: w9FloatPtr(0.0011),
+				MaxBatchSyntheticUSD:    w9FloatPtr(0.0011),
+			}, w9SyntheticPrices(), w9VerifiedBound(120, 64))
+			q1 := batch.NewQuestion(nil)
+			_ = env.eng.RunTurn(WithW9BudgetGuard(context.Background(), q1), sid, "", false, func(StreamEvent) {})
+			s1 := q1.Snapshot()
+			assertW9FloatClose(t, "q1 settled_usd", s1.MockReported.SettledSyntheticUSD, 0.000200)
+			assertW9FloatClose(t, "q1 held_usd", s1.MockReported.HeldUnknownSyntheticUSD, 0)
+			if s1.MockReported.HeldUnknownOutputTokens != 0 || s1.MockReported.UnknownSettlementCount != 0 {
+				t.Fatalf("q1 explicit zero output must not be held as unknown: %+v", s1.MockReported)
+			}
+			// Q2 reserves 0.000752 -> 0.000200 + 0.000752 = 0.000952 <= 0.0011 -> allowed!
+			q2 := batch.NewQuestion(nil)
+			_ = env.eng.RunTurn(WithW9BudgetGuard(context.Background(), q2), sid, "", false, func(StreamEvent) {})
+			if hits.Load() < 2 {
+				t.Fatalf("expected Q2 to be allowed after Q1 explicit-zero settlement, got hits=%d", hits.Load())
+			}
+			assertW9UpstreamWasPi(t, getUA(), batch.Snapshot(), hits.Load())
+		})
+	})
 }
 
 // TestW9BudgetDirectInputTokenCap120Control verifies the Direct HTTP control for the
@@ -414,6 +594,238 @@ func TestW9BudgetDirectInputTokenCap120Control(t *testing.T) {
 	if len(turnsAfter) != len(turnsBefore) {
 		t.Fatalf("direct input token cap breach must commit 0 turns")
 	}
+}
+
+// TestW9BudgetPartialUsageSettlementControl verifies the exact synthetic cost-protection
+// matrix on Direct HTTP loopback across both per-question and batch budgets:
+//   - all usage omitted (全缺) -> holds full 0.000752, blocks 2nd packet
+//   - missing output (缺输出: prompt_tokens=100 only) -> holds full 0.000752 & heldOut=64, blocks 2nd packet
+//   - missing input (缺输入: completion_tokens=15 only) -> holds full 0.000752 & heldIn=120, blocks 2nd packet
+//   - valid explicit zero (合法显式零值: prompt_tokens=100, completion_tokens=0; cached_tokens=0) -> settles 0.000200, allows 2nd packet / Q2
+//   - complete usage (完整用量: 100 in, 15 out) -> settles 0.000320, allows 2nd packet, blocks 3rd packet
+// Also verifies 0 partial commits, batch-level propagation (Q2 blocked before 1st packet),
+// and no double reservation / no double settlement.
+func TestW9BudgetPartialUsageSettlementControl(t *testing.T) {
+	const singleReserve = 0.000752
+
+	t.Run("per_question_and_batch_matrix", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			mode        w9Step1UsageMode
+			wantHits    int32
+			wantSettled float64
+			wantHeld    float64
+			wantIn      int64
+			wantOut     int64
+			wantHeldIn  int64
+			wantHeldOut int64
+			wantUnknown int
+		}{
+			{
+				name:        "omit_all_usage_holds_full_reserve_blocks_2nd",
+				mode:        w9UsageOmitAll,
+				wantHits:    1,
+				wantSettled: 0,
+				wantHeld:    singleReserve,
+				wantIn:      0,
+				wantOut:     0,
+				wantHeldIn:  120,
+				wantHeldOut: 64,
+				wantUnknown: 1,
+			},
+			{
+				name:        "missing_completion_tokens_holds_full_reserve_blocks_2nd",
+				mode:        w9UsageMissingOutput,
+				wantHits:    1,
+				wantSettled: 0,
+				wantHeld:    singleReserve,
+				wantIn:      100,
+				wantOut:     0,
+				wantHeldIn:  0,
+				wantHeldOut: 64,
+				wantUnknown: 1,
+			},
+			{
+				name:        "missing_prompt_tokens_holds_full_reserve_blocks_2nd",
+				mode:        w9UsageMissingInput,
+				wantHits:    1,
+				wantSettled: 0,
+				wantHeld:    singleReserve,
+				wantIn:      0,
+				wantOut:     15,
+				wantHeldIn:  120,
+				wantHeldOut: 0,
+				wantUnknown: 1,
+			},
+			{
+				name:        "explicit_zero_output_settles_input_only_allows_2nd_blocks_3rd",
+				mode:        w9UsageExplicitZeroOutput,
+				wantHits:    2,
+				wantSettled: 0.000200 + 0.000320,
+				wantHeld:    0,
+				wantIn:      200,
+				wantOut:     15,
+				wantHeldIn:  0,
+				wantHeldOut: 0,
+				wantUnknown: 0,
+			},
+			{
+				name:        "explicit_zero_cache_settles_complete_allows_2nd_blocks_3rd",
+				mode:        w9UsageExplicitZeroCache,
+				wantHits:    2,
+				wantSettled: 0.000640,
+				wantHeld:    0,
+				wantIn:      200,
+				wantOut:     30,
+				wantHeldIn:  0,
+				wantHeldOut: 0,
+				wantUnknown: 0,
+			},
+			{
+				name:        "complete_usage_allows_2_packets_blocks_3rd",
+				mode:        w9UsageComplete,
+				wantHits:    2,
+				wantSettled: 0.000640,
+				wantHeld:    0,
+				wantIn:      200,
+				wantOut:     30,
+				wantHeldIn:  0,
+				wantHeldOut: 0,
+				wantUnknown: 0,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv, hits, _ := newW9ThreeStepUsageModeUpstream(t, [3]int{100, 100, 120}, [3]int{15, 15, 20}, tc.mode, false, nil)
+				env, sid := setupW9BudgetEnv(t, srv.URL, nil)
+				turnsBefore, _ := env.st.ListTurns(context.Background(), sid)
+
+				batch := NewW9BatchBudget(W9BudgetCaps{
+					MaxQuestionHTTPAttempts: 4,
+					MaxBatchHTTPAttempts:    8,
+					MaxLogicalSteps:         4,
+					MaxQuestionSyntheticUSD: w9FloatPtr(0.0011),
+					MaxBatchSyntheticUSD:    w9FloatPtr(0.0011),
+				}, w9SyntheticPrices(), w9VerifiedBound(120, 64))
+				q1 := batch.NewQuestion(nil)
+				err := env.eng.RunTurn(WithW9BudgetGuard(context.Background(), q1), sid, "", false, func(StreamEvent) {})
+				if !errors.Is(err, ErrW9BudgetExceeded) || !errors.Is(err, ErrW9CostCapExceed) {
+					t.Fatalf("%s expected ErrW9CostCapExceed, got %v", tc.name, err)
+				}
+				snap := q1.Snapshot()
+				bSnap := batch.Snapshot()
+				if hits.Load() != tc.wantHits || snap.SenderReservedHTTP != int(tc.wantHits) || bSnap.SenderReservedHTTP != int(tc.wantHits) {
+					t.Fatalf("%s hits/reserved mismatch: hits=%d qReserved=%d bReserved=%d want=%d",
+						tc.name, hits.Load(), snap.SenderReservedHTTP, bSnap.SenderReservedHTTP, tc.wantHits)
+				}
+				assertW9FloatClose(t, "q settled_usd", snap.MockReported.SettledSyntheticUSD, tc.wantSettled)
+				assertW9FloatClose(t, "q held_usd", snap.MockReported.HeldUnknownSyntheticUSD, tc.wantHeld)
+				assertW9FloatClose(t, "q pending_usd", snap.MockReported.PendingReservedSyntheticUSD, 0)
+				assertW9FloatClose(t, "batch settled_usd", bSnap.MockReported.SettledSyntheticUSD, tc.wantSettled)
+				assertW9FloatClose(t, "batch held_usd", bSnap.MockReported.HeldUnknownSyntheticUSD, tc.wantHeld)
+				assertW9FloatClose(t, "batch pending_usd", bSnap.MockReported.PendingReservedSyntheticUSD, 0)
+				if snap.MockReported.InputTokens != tc.wantIn || snap.MockReported.OutputTokens != tc.wantOut ||
+					snap.MockReported.HeldUnknownInputTokens != tc.wantHeldIn || snap.MockReported.HeldUnknownOutputTokens != tc.wantHeldOut ||
+					snap.MockReported.UnknownSettlementCount != tc.wantUnknown {
+					t.Fatalf("%s token/unknown mismatch: in=%d(want %d) out=%d(want %d) heldIn=%d(want %d) heldOut=%d(want %d) unk=%d(want %d)",
+						tc.name, snap.MockReported.InputTokens, tc.wantIn, snap.MockReported.OutputTokens, tc.wantOut,
+						snap.MockReported.HeldUnknownInputTokens, tc.wantHeldIn, snap.MockReported.HeldUnknownOutputTokens, tc.wantHeldOut,
+						snap.MockReported.UnknownSettlementCount, tc.wantUnknown)
+				}
+				if snap.MockReported.PendingReservedInputTokens != 0 || snap.MockReported.PendingReservedOutputTokens != 0 {
+					t.Fatalf("%s pending tokens must be 0 after settlement: %+v", tc.name, snap.MockReported)
+				}
+				turnsAfter, _ := env.st.ListTurns(context.Background(), sid)
+				if len(turnsAfter) != len(turnsBefore) {
+					t.Fatalf("%s must commit 0 partial turns", tc.name)
+				}
+
+				// Batch-level verification: a 2nd question sharing the 0.0011 batch cap must be
+				// blocked BEFORE sending a single packet (0 additional upstream hits).
+				hitsBeforeQ2 := hits.Load()
+				q2 := batch.NewQuestion(nil)
+				err2 := env.eng.RunTurn(WithW9BudgetGuard(context.Background(), q2), sid, "", false, func(StreamEvent) {})
+				if !errors.Is(err2, ErrW9BudgetExceeded) || !errors.Is(err2, ErrW9CostCapExceed) {
+					t.Fatalf("%s Q2 expected batch ErrW9CostCapExceed, got %v", tc.name, err2)
+				}
+				if hits.Load() != hitsBeforeQ2 || q2.Snapshot().SenderReservedHTTP != 0 {
+					t.Fatalf("%s Q2 must send 0 packets when batch cap exhausted, got deltaHits=%d q2Reserved=%d",
+						tc.name, hits.Load()-hitsBeforeQ2, q2.Snapshot().SenderReservedHTTP)
+				}
+			})
+		}
+	})
+
+	t.Run("batch_q1_single_step_controls_q2_admission", func(t *testing.T) {
+		// Q1 finishes in 1 packet (step1EmptyStop=true, MaxBatchSyntheticUSD=0.0011):
+		// - missing_output / missing_input / omit_all -> Q1 holds 0.000752 -> Q2 blocked before 1st packet (0 hits)!
+		// - explicit_zero_output / complete -> Q1 settles 0.000200 / 0.000320 -> Q2 admitted (1 hit)!
+		batchCases := []struct {
+			name        string
+			mode        w9Step1UsageMode
+			wantQ2Allow bool
+			wantQ1Held  float64
+			wantQ1Setl  float64
+		}{
+			{"omit_all_blocks_q2", w9UsageOmitAll, false, singleReserve, 0},
+			{"missing_output_blocks_q2", w9UsageMissingOutput, false, singleReserve, 0},
+			{"missing_input_blocks_q2", w9UsageMissingInput, false, singleReserve, 0},
+			{"explicit_zero_output_allows_q2", w9UsageExplicitZeroOutput, true, 0, 0.000200},
+			{"complete_usage_allows_q2", w9UsageComplete, true, 0, 0.000320},
+		}
+		for _, tc := range batchCases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv, hits, _ := newW9ThreeStepUsageModeUpstream(t, [3]int{100, 100, 120}, [3]int{15, 15, 20}, tc.mode, true, nil)
+				env, sid := setupW9BudgetEnv(t, srv.URL, nil)
+				batch := NewW9BatchBudget(W9BudgetCaps{
+					MaxQuestionHTTPAttempts: 4,
+					MaxBatchHTTPAttempts:    8,
+					MaxLogicalSteps:         4,
+					MaxQuestionSyntheticUSD: w9FloatPtr(0.0011),
+					MaxBatchSyntheticUSD:    w9FloatPtr(0.0011),
+				}, w9SyntheticPrices(), w9VerifiedBound(120, 64))
+
+				q1 := batch.NewQuestion(nil)
+				_ = env.eng.RunTurn(WithW9BudgetGuard(context.Background(), q1), sid, "", false, func(StreamEvent) {})
+				if hits.Load() != 1 {
+					t.Fatalf("%s Q1 hits=%d, want 1", tc.name, hits.Load())
+				}
+				assertW9FloatClose(t, "q1 held", q1.Snapshot().MockReported.HeldUnknownSyntheticUSD, tc.wantQ1Held)
+				assertW9FloatClose(t, "q1 settled", q1.Snapshot().MockReported.SettledSyntheticUSD, tc.wantQ1Setl)
+
+				// Q2 attempts a single request against the shared batch budget.
+				q2 := batch.NewQuestion(nil)
+				resv, err := q2.Reserve(context.Background(), W9SendRequest{
+					Protocol:         "chat",
+					Kind:             w9AttemptMain,
+					Step:             0,
+					IsNewLogicalStep: true,
+					RawPayloadBytes:  300,
+					DeclaredMaxOut:   64,
+				})
+				if tc.wantQ2Allow {
+					if err != nil || resv == nil {
+						t.Fatalf("%s expected Q2 reserve allowed, got err=%v", tc.name, err)
+					}
+					resv.Settle(W9SendOutcome{Usage: meter.Usage{Input: w9Int64Ptr(100), Output: w9Int64Ptr(15)}})
+					// Double-settle must be a strict no-op.
+					resv.Settle(W9SendOutcome{Usage: meter.Usage{Input: w9Int64Ptr(100), Output: w9Int64Ptr(15)}})
+					if batch.Snapshot().SenderReservedHTTP != 2 {
+						t.Fatalf("%s expected batch reserved=2, got %d", tc.name, batch.Snapshot().SenderReservedHTTP)
+					}
+					assertW9FloatClose(t, "batch settled after Q2", batch.Snapshot().MockReported.SettledSyntheticUSD, tc.wantQ1Setl+0.000320)
+				} else {
+					if !errors.Is(err, ErrW9BudgetExceeded) || !errors.Is(err, ErrW9CostCapExceed) {
+						t.Fatalf("%s expected Q2 blocked by batch cost cap, got err=%v", tc.name, err)
+					}
+					if q2.Snapshot().SenderReservedHTTP != 0 || batch.Snapshot().SenderReservedHTTP != 1 {
+						t.Fatalf("%s blocked Q2 must not reserve: q2=%d batch=%d", tc.name, q2.Snapshot().SenderReservedHTTP, batch.Snapshot().SenderReservedHTTP)
+					}
+				}
+			})
+		}
+	})
 }
 
 // TestW9BudgetPiGuardReservationAndMeteringUnit is a pure unit regression for
@@ -584,6 +996,181 @@ func TestW9BudgetPiGuardReservationAndMeteringUnit(t *testing.T) {
 		qB.FinishPiTurn(context.Background(), err)
 		if qB.Snapshot().SenderReservedHTTP != 1 {
 			t.Fatalf("qB blocked retry must not increment SenderReservedHTTP")
+		}
+	})
+
+	t.Run("partial_usage_and_explicit_zero_no_double_reserve_or_settle", func(t *testing.T) {
+		const singleReserve = 0.000752
+		cases := []struct {
+			name            string
+			updateUsage     *meter.Usage
+			endUsage        meter.Usage
+			wantAllowPkt2   bool
+			wantSettledUSD  float64
+			wantHeldUSD     float64
+			wantIn          int64
+			wantOut         int64
+			wantHeldIn      int64
+			wantHeldOut     int64
+			wantUnknownCnt  int
+		}{
+			{
+				name:           "missing_output_even_after_zero_update_holds_full_reserve",
+				updateUsage:    &meter.Usage{Input: w9Int64Ptr(100), Output: w9Int64Ptr(0)},
+				endUsage:       meter.Usage{Input: w9Int64Ptr(100), Output: nil},
+				wantAllowPkt2:  false,
+				wantSettledUSD: 0,
+				wantHeldUSD:    singleReserve,
+				wantIn:         100,
+				wantOut:        0,
+				wantHeldIn:     0,
+				wantHeldOut:    64,
+				wantUnknownCnt: 1,
+			},
+			{
+				name:           "missing_input_holds_full_reserve",
+				endUsage:       meter.Usage{Input: nil, Output: w9Int64Ptr(15)},
+				wantAllowPkt2:  false,
+				wantSettledUSD: 0,
+				wantHeldUSD:    singleReserve,
+				wantIn:         0,
+				wantOut:        15,
+				wantHeldIn:     120,
+				wantHeldOut:    0,
+				wantUnknownCnt: 1,
+			},
+			{
+				name:           "all_missing_holds_full_reserve",
+				endUsage:       meter.Usage{},
+				wantAllowPkt2:  false,
+				wantSettledUSD: 0,
+				wantHeldUSD:    singleReserve,
+				wantIn:         0,
+				wantOut:        0,
+				wantHeldIn:     120,
+				wantHeldOut:    64,
+				wantUnknownCnt: 1,
+			},
+			{
+				name:           "all_zero_envelope_holds_full_reserve",
+				endUsage:       meter.Usage{Input: w9Int64Ptr(0), Output: w9Int64Ptr(0), Read: w9Int64Ptr(0), Write: w9Int64Ptr(0)},
+				wantAllowPkt2:  false,
+				wantSettledUSD: 0,
+				wantHeldUSD:    singleReserve,
+				wantIn:         0,
+				wantOut:        0,
+				wantHeldIn:     120,
+				wantHeldOut:    64,
+				wantUnknownCnt: 1,
+			},
+			{
+				name:           "valid_explicit_zero_output_settles_and_allows_pkt2",
+				endUsage:       meter.Usage{Input: w9Int64Ptr(100), Output: w9Int64Ptr(0)},
+				wantAllowPkt2:  true,
+				wantSettledUSD: 0.000200,
+				wantHeldUSD:    0,
+				wantIn:         100,
+				wantOut:        0,
+				wantHeldIn:     0,
+				wantHeldOut:    0,
+				wantUnknownCnt: 0,
+			},
+			{
+				name:           "valid_explicit_zero_input_settles_and_allows_pkt2",
+				endUsage:       meter.Usage{Input: w9Int64Ptr(0), Output: w9Int64Ptr(15)},
+				wantAllowPkt2:  true,
+				wantSettledUSD: 0.000120,
+				wantHeldUSD:    0,
+				wantIn:         0,
+				wantOut:        15,
+				wantHeldIn:     0,
+				wantHeldOut:    0,
+				wantUnknownCnt: 0,
+			},
+			{
+				name:           "complete_usage_settles_and_allows_pkt2",
+				endUsage:       meter.Usage{Input: w9Int64Ptr(100), Output: w9Int64Ptr(15)},
+				wantAllowPkt2:  true,
+				wantSettledUSD: 0.000320,
+				wantHeldUSD:    0,
+				wantIn:         100,
+				wantOut:        15,
+				wantHeldIn:     0,
+				wantHeldOut:    0,
+				wantUnknownCnt: 0,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				batch := NewW9BatchBudget(W9BudgetCaps{
+					MaxQuestionHTTPAttempts: 4,
+					MaxBatchHTTPAttempts:    8,
+					MaxLogicalSteps:         4,
+					MaxQuestionSyntheticUSD: w9FloatPtr(0.0011),
+					MaxBatchSyntheticUSD:    w9FloatPtr(0.0011),
+				}, w9SyntheticPrices(), w9VerifiedBound(120, 64))
+				q := batch.NewQuestion(nil)
+
+				if err := q.ReservePiSend(context.Background(), pirpc.PreSendBudgetInfo{Attempt: 1, Bytes: 300, Reply: 64}); err != nil {
+					t.Fatalf("pkt1 reserve: %v", err)
+				}
+				q.ObservePiMeter(pirpc.MeterStageStart, meter.Usage{})
+				if tc.updateUsage != nil {
+					q.ObservePiMeter(pirpc.MeterStageUpdate, *tc.updateUsage)
+				}
+				// Calling MeterStageEnd twice must not double-settle.
+				q.ObservePiMeter(pirpc.MeterStageEnd, tc.endUsage)
+				q.ObservePiMeter(pirpc.MeterStageEnd, tc.endUsage)
+
+				snap1 := q.Snapshot()
+				bSnap1 := batch.Snapshot()
+				assertW9FloatClose(t, "q settled", snap1.MockReported.SettledSyntheticUSD, tc.wantSettledUSD)
+				assertW9FloatClose(t, "q held", snap1.MockReported.HeldUnknownSyntheticUSD, tc.wantHeldUSD)
+				assertW9FloatClose(t, "q pending", snap1.MockReported.PendingReservedSyntheticUSD, 0)
+				assertW9FloatClose(t, "batch settled", bSnap1.MockReported.SettledSyntheticUSD, tc.wantSettledUSD)
+				assertW9FloatClose(t, "batch held", bSnap1.MockReported.HeldUnknownSyntheticUSD, tc.wantHeldUSD)
+				if snap1.MockReported.InputTokens != tc.wantIn || snap1.MockReported.OutputTokens != tc.wantOut ||
+					snap1.MockReported.HeldUnknownInputTokens != tc.wantHeldIn || snap1.MockReported.HeldUnknownOutputTokens != tc.wantHeldOut ||
+					snap1.MockReported.UnknownSettlementCount != tc.wantUnknownCnt || snap1.MockReported.SyntheticOKResponses != 1 {
+					t.Fatalf("%s snap1 mismatch: %+v", tc.name, snap1.MockReported)
+				}
+
+				err2 := q.ReservePiSend(context.Background(), pirpc.PreSendBudgetInfo{Attempt: 2, Bytes: 300, Reply: 64})
+				if tc.wantAllowPkt2 {
+					if err2 != nil {
+						t.Fatalf("%s expected pkt2 allowed, got %v", tc.name, err2)
+					}
+					q.ObservePiMeter(pirpc.MeterStageEnd, meter.Usage{Input: w9Int64Ptr(100), Output: w9Int64Ptr(15)})
+				} else {
+					if !errors.Is(err2, ErrW9BudgetExceeded) || !errors.Is(err2, ErrW9CostCapExceed) {
+						t.Fatalf("%s expected pkt2 blocked with ErrW9CostCapExceed, got %v", tc.name, err2)
+					}
+				}
+				// FinishPiTurn after MeterStageEnd must not double-settle or double-count.
+				q.FinishPiTurn(context.Background(), err2)
+				q.FinishPiTurn(context.Background(), err2)
+
+				finalQ := q.Snapshot()
+				finalB := batch.Snapshot()
+				wantHTTP := 1
+				wantSettledFinal := tc.wantSettledUSD
+				if tc.wantAllowPkt2 {
+					wantHTTP = 2
+					wantSettledFinal += 0.000320
+				}
+				if finalQ.SenderReservedHTTP != wantHTTP || finalB.SenderReservedHTTP != wantHTTP {
+					t.Fatalf("%s reserved mismatch: q=%d b=%d want=%d", tc.name, finalQ.SenderReservedHTTP, finalB.SenderReservedHTTP, wantHTTP)
+				}
+				assertW9FloatClose(t, "final q settled", finalQ.MockReported.SettledSyntheticUSD, wantSettledFinal)
+				assertW9FloatClose(t, "final q held", finalQ.MockReported.HeldUnknownSyntheticUSD, tc.wantHeldUSD)
+				assertW9FloatClose(t, "final batch settled", finalB.MockReported.SettledSyntheticUSD, wantSettledFinal)
+				assertW9FloatClose(t, "final batch held", finalB.MockReported.HeldUnknownSyntheticUSD, tc.wantHeldUSD)
+				if finalQ.MockReported.UnknownSettlementCount != tc.wantUnknownCnt || finalB.MockReported.UnknownSettlementCount != tc.wantUnknownCnt {
+					t.Fatalf("%s unknown count drifted after FinishPiTurn: q=%d b=%d want=%d",
+						tc.name, finalQ.MockReported.UnknownSettlementCount, finalB.MockReported.UnknownSettlementCount, tc.wantUnknownCnt)
+				}
+			})
 		}
 	})
 }

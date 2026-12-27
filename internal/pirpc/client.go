@@ -558,6 +558,10 @@ func (m *streamMeter) update(cb StreamCallbacks, u meter.Usage) {
 }
 
 func (m *streamMeter) finish(cb StreamCallbacks, u *meter.Usage, allowOrphanStart bool) (bool, meter.Usage) {
+	return m.finishAuthoritative(cb, u, false, false, allowOrphanStart)
+}
+
+func (m *streamMeter) finishAuthoritative(cb StreamCallbacks, u *meter.Usage, clearZeroInput, clearZeroOutput, allowOrphanStart bool) (bool, meter.Usage) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !m.open {
@@ -569,6 +573,17 @@ func (m *streamMeter) finish(cb StreamCallbacks, u *meter.Usage, allowOrphanStar
 		if cb.OnMeter != nil {
 			cb.OnMeter(MeterStageStart, meter.Usage{})
 		}
+	}
+	if clearZeroInput && m.accumulated.Input != nil && *m.accumulated.Input == 0 {
+		m.accumulated.Input = nil
+	}
+	if clearZeroOutput && m.accumulated.Output != nil && *m.accumulated.Output == 0 {
+		m.accumulated.Output = nil
+	}
+	if m.accumulated.Input == nil && m.accumulated.Output == nil &&
+		(m.accumulated.Read == nil || *m.accumulated.Read == 0) &&
+		(m.accumulated.Write == nil || *m.accumulated.Write == 0) {
+		m.accumulated = meter.Usage{}
 	}
 	if u != nil {
 		m.accumulated.Merge(*u)
@@ -596,6 +611,27 @@ func decodePiUsage(raw json.RawMessage) (meter.Usage, bool) {
 		return meter.Usage{}, false
 	}
 	return meter.Decode("pi", raw)
+}
+
+// normalizePiEndUsage converts Pi's zero-defaulted missing fields back to unknown (nil)
+// when the completed assistant message proves that a zero counter is a provider-adapter
+// placeholder rather than a legitimate explicit zero:
+//   - output == 0 despite non-empty assistant text, thinking, or tool calls -> Output = nil
+//   - input == 0 despite a non-empty outbound prompt -> Input = nil
+//   - all-zero default envelope with no known input/output -> completely unknown (ok=false)
+func normalizePiEndUsage(u meter.Usage, hasOutputContent, hasInputPayload bool) (meter.Usage, bool) {
+	if hasOutputContent && u.Output != nil && *u.Output == 0 {
+		u.Output = nil
+	}
+	if hasInputPayload && u.Input != nil && *u.Input == 0 {
+		u.Input = nil
+	}
+	if u.Input == nil && u.Output == nil &&
+		(u.Read == nil || *u.Read == 0) &&
+		(u.Write == nil || *u.Write == 0) {
+		return meter.Usage{}, false
+	}
+	return u, hasUsage(u)
 }
 
 type runStreamState struct {

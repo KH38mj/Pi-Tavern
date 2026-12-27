@@ -625,11 +625,11 @@ func (r *W9Reservation) Settle(outcome W9SendOutcome) {
 	}
 	r.settled = true
 
-	inTok, outTok, readTok, writeTok, usageKnown := extractKnownUsage(outcome.Usage)
+	eu := extractKnownUsage(outcome.Usage)
 	var actualCost float64
 	costKnown := false
-	if r.hasCost && usageKnown {
-		if c, ok := computeSyntheticCost(q.price, inTok, outTok, readTok, writeTok); ok {
+	if r.hasCost && eu.complete {
+		if c, ok := computeSyntheticCost(q.price, eu.inTok, eu.outTok, eu.readTok, eu.writeTok); ok {
 			actualCost = c
 			costKnown = true
 		}
@@ -649,20 +649,19 @@ func (r *W9Reservation) Settle(outcome W9SendOutcome) {
 		if s.MockReported.PendingReservedOutputTokens < 0 {
 			s.MockReported.PendingReservedOutputTokens = 0
 		}
-		if usageKnown {
-			s.MockReported.InputTokens += inTok
-			s.MockReported.OutputTokens += outTok
-			s.MockReported.CacheReadTokens += readTok
-			s.MockReported.CacheWriteTokens += writeTok
-			if outcome.Usage.Input == nil && r.inUpper > 0 {
-				s.MockReported.HeldUnknownInputTokens += r.inUpper
-			}
-			if outcome.Usage.Output == nil && r.outUpper > 0 {
-				s.MockReported.HeldUnknownOutputTokens += r.outUpper
-			}
+		if eu.hasInput {
+			s.MockReported.InputTokens += eu.inTok
 		} else {
 			s.MockReported.HeldUnknownInputTokens += r.inUpper
+		}
+		if eu.hasOutput {
+			s.MockReported.OutputTokens += eu.outTok
+		} else {
 			s.MockReported.HeldUnknownOutputTokens += r.outUpper
+		}
+		if eu.hasInput || eu.hasOutput || eu.readTok > 0 || eu.writeTok > 0 {
+			s.MockReported.CacheReadTokens += eu.readTok
+			s.MockReported.CacheWriteTokens += eu.writeTok
 		}
 		if r.hasCost {
 			s.MockReported.PendingReservedSyntheticUSD -= r.costUpper
@@ -672,12 +671,13 @@ func (r *W9Reservation) Settle(outcome W9SendOutcome) {
 			if costKnown {
 				s.MockReported.SettledSyntheticUSD += actualCost
 			} else {
-				// Unknown settlement (missing usage, 4xx/5xx without usage, timeout, cancel):
-				// keep full reservation held — NEVER refund as free!
+				// Unknown or partial settlement (missing usage, missing input or output,
+				// all-zero envelope, 4xx/5xx without complete usage, timeout, cancel):
+				// keep full reservation held — NEVER refund missing dimensions as free!
 				s.MockReported.HeldUnknownSyntheticUSD += r.costUpper
 				s.MockReported.UnknownSettlementCount++
 			}
-		} else if !usageKnown {
+		} else if !eu.complete {
 			s.MockReported.UnknownSettlementCount++
 		}
 	}
@@ -715,27 +715,41 @@ func (r *W9Reservation) MarkFailed() {
 	}
 }
 
-func extractKnownUsage(u meter.Usage) (inTok, outTok, readTok, writeTok int64, known bool) {
+type w9ExtractedUsage struct {
+	inTok     int64
+	outTok    int64
+	readTok   int64
+	writeTok  int64
+	hasInput  bool
+	hasOutput bool
+	complete  bool
+}
+
+func extractKnownUsage(u meter.Usage) w9ExtractedUsage {
 	if u.Input == nil && u.Output == nil && u.Read == nil && u.Write == nil {
-		return 0, 0, 0, 0, false
+		return w9ExtractedUsage{}
 	}
+	var out w9ExtractedUsage
 	if u.Input != nil {
-		inTok = *u.Input
+		out.inTok = *u.Input
+		out.hasInput = true
 	}
 	if u.Output != nil {
-		outTok = *u.Output
+		out.outTok = *u.Output
+		out.hasOutput = true
 	}
 	if u.Read != nil {
-		readTok = *u.Read
+		out.readTok = *u.Read
 	}
 	if u.Write != nil {
-		writeTok = *u.Write
+		out.writeTok = *u.Write
 	}
 	// All-zero envelope is not evidence that a request was free.
-	if inTok == 0 && outTok == 0 && readTok == 0 && writeTok == 0 {
-		return 0, 0, 0, 0, false
+	if out.inTok == 0 && out.outTok == 0 && out.readTok == 0 && out.writeTok == 0 {
+		return w9ExtractedUsage{}
 	}
-	return inTok, outTok, readTok, writeTok, true
+	out.complete = out.hasInput && out.hasOutput
+	return out
 }
 
 func computeSyntheticCost(p W9SyntheticPriceTable, inTok, outTok, readTok, writeTok int64) (float64, bool) {
@@ -879,10 +893,17 @@ func (q *W9QuestionBudget) ObservePiMeter(stage string, u meter.Usage) {
 	}
 	idx := len(q.piCurrentUsage) - 1
 	if idx >= 0 {
-		q.piCurrentUsage[idx].Merge(u)
-		if stage == pirpc.MeterStageEnd && idx < len(q.piReservations) {
-			toSettle = q.piReservations[idx]
-			finalUsage = q.piCurrentUsage[idx]
+		if stage == pirpc.MeterStageEnd {
+			// MeterStageEnd carries the authoritative normalized usage from streamMeter.finish;
+			// overwrite instead of Merge so a normalized nil cannot be shadowed by an earlier
+			// streaming placeholder 0 from MeterStageUpdate.
+			q.piCurrentUsage[idx] = u
+			if idx < len(q.piReservations) {
+				toSettle = q.piReservations[idx]
+				finalUsage = u
+			}
+		} else {
+			q.piCurrentUsage[idx].Merge(u)
 		}
 	}
 	q.mu.Unlock()

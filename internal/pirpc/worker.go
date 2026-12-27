@@ -1434,10 +1434,15 @@ func (r rpcBridgeRef) dispatchLine(raw []byte) {
 				endUsage, hasEndUsage := decodePiUsage(ev.Message.Usage)
 				var authoritative strings.Builder
 				hasToolCalls := false
+				hasThinking := false
 				for _, part := range ev.Message.Content {
 					switch part.Type {
 					case "text":
 						authoritative.WriteString(part.Text)
+					case "thinking":
+						if part.Thinking != "" {
+							hasThinking = true
+						}
 					case "toolCall", "tool_call", "toolUse":
 						hasToolCalls = true
 					}
@@ -1449,6 +1454,15 @@ func (r rpcBridgeRef) dispatchLine(raw []byte) {
 					success = true
 				}
 				st.mu.Lock()
+				txt := authoritative.String()
+				if txt == "" {
+					txt = st.currentMsgText.String()
+				}
+				hasOutputContent := hasToolCalls || txt != "" || hasThinking || st.thinkingBuf.Len() > 0
+				hasInputPayload := budgetExpected || st.budgetAttempts > 0 || len(st.estimates) > 0 || active
+				if hasEndUsage {
+					endUsage, hasEndUsage = normalizePiEndUsage(endUsage, hasOutputContent, hasInputPayload)
+				}
 				if hasEndUsage {
 					if endUsage.Input != nil {
 						st.promptTokens = int(*endUsage.Input)
@@ -1459,10 +1473,6 @@ func (r rpcBridgeRef) dispatchLine(raw []byte) {
 					if endUsage.Output != nil {
 						st.completionTokens = int(*endUsage.Output)
 					}
-				}
-				txt := authoritative.String()
-				if txt == "" {
-					txt = st.currentMsgText.String()
 				}
 				committed := false
 				if success {
@@ -1509,7 +1519,7 @@ func (r rpcBridgeRef) dispatchLine(raw []byte) {
 				if hasEndUsage {
 					endMeterUsage = &endUsage
 				}
-				emitted, finalUsage := st.meter.finish(cb, endMeterUsage, !budgetExpected)
+				emitted, finalUsage := st.meter.finishAuthoritative(cb, endMeterUsage, hasInputPayload, hasOutputContent, !budgetExpected)
 				if emitted && cb.OnUsage != nil {
 					pTok := usageCountOrZero(finalUsage.Input)
 					oTok := usageCountOrZero(finalUsage.Output)
