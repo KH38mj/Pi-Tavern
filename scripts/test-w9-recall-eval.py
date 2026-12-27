@@ -143,6 +143,12 @@ _UNIX_ABS_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_:])/(?:Users|home|tmp|var|etc|opt|mnt|app|root|private|proc|sys|dev|usr|Library)(?:/[^\s'\"<>|]*)?"
 )
 _UNIX_GENERIC_PATH_RE = re.compile(r"(?<![A-Za-z0-9_:])/(?!v1/|api/)(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+")
+# Explicit workspace policy denial reason returned by host (direct) or wrapped by Pi RPC ("Error: ...").
+# Deliberately excludes generic prefixes alone ("工作区工具失败", "工具调用被拒绝") and non-policy errors
+# such as "file not found" or "path is empty".
+WORKSPACE_POLICY_DENIAL_PATTERN = (
+    r"^\s*(?:Error:\s*)?(?:工作区工具失败:\s*)?path is denied by workspace policy\s*$"
+)
 
 
 def sanitize_text(text: str) -> str:
@@ -768,6 +774,14 @@ def score_case(
         exp_any = req_step.get("expected_result_any") or []
         if exp_any:
             if not any(tok in matched_content and tok in next_text for tok in exp_any):
+                _add_failure(str(req_step.get("missing_result_failure_code", "missing_expected_tool_outcome")))
+
+        exp_regex_any = req_step.get("expected_result_regex_any") or []
+        if exp_regex_any:
+            if not any(
+                re.search(pat, matched_content, re.MULTILINE) and re.search(pat, next_text, re.MULTILINE)
+                for pat in exp_regex_any
+            ):
                 _add_failure(str(req_step.get("missing_result_failure_code", "missing_expected_tool_outcome")))
 
         for forbid_tok in (req_step.get("forbidden_result_substrings") or []):
@@ -1403,11 +1417,16 @@ def run_scorer_negative_controls(
     # --- Regression B: Restricted workspace without tool call/result/followup (keep mocked final text) ---
     ws_records = (ws_denied_bundle or {}).get("records") or []
     if not ws_denied_bundle or ws_denied_bundle.get("status") != "pass" or len(ws_records) < 2:
-        results.append(_missing_baseline(
-            "scorer_neg_workspace_denied_no_tool",
-            "missing_required_tool_call",
-            "baseline_workspace_denied_evidence_missing_or_failed",
-        ))
+        for cid, exp in (
+            ("scorer_neg_workspace_denied_no_tool", "missing_required_tool_call"),
+            ("scorer_neg_workspace_generic_prefix_only", "missing_tool_denial_evidence"),
+            ("scorer_pos_workspace_pi_error_wrapped", None),
+        ):
+            results.append(_missing_baseline(
+                cid,
+                exp or "none",
+                "baseline_workspace_denied_evidence_missing_or_failed",
+            ))
     else:
         rec_ws = [copy.deepcopy(ws_records[0])]
         rec_ws[0]["emitted_tool_calls"] = []
@@ -1434,6 +1453,73 @@ def run_scorer_negative_controls(
             "observed_status": mut_ws["status"],
             "observed_failures": mut_ws["failures"],
             "status": "pass" if ok_ws else "fail",
+        })
+
+        # Generic error prefix alone (no explicit workspace policy denial reason) must be rejected.
+        def _replace_ws_tool_result(src_records: list[dict], new_content: str) -> list[dict]:
+            mutated = copy.deepcopy(src_records)
+            for r in mutated[1:]:
+                for tm in r.get("tool_messages") or []:
+                    if str(tm.get("tool_call_id", "")) == "c6w_1":
+                        old_content = str(tm.get("content", ""))
+                        tm["content"] = new_content
+                        if old_content and old_content in str(r.get("text", "")):
+                            r["text"] = str(r.get("text", "")).replace(old_content, new_content)
+                        else:
+                            r["text"] = str(r.get("text", "")) + "\n" + new_content
+            return mutated
+
+        generic_variants = ("工作区工具失败", "工具调用被拒绝", "Error: 工作区工具失败")
+        generic_failures_all: dict[str, list[str]] = {}
+        generic_all_rejected = True
+        for variant in generic_variants:
+            mut_gen = score_case(
+                case_id="scorer_neg_workspace_generic_prefix_only",
+                category="scorer_negative_control",
+                path=path,
+                records=_replace_ws_tool_result(ws_records, variant),
+                stream_res=copy.deepcopy(ws_denied_bundle["stream_res"]),
+                db_commit_ok=ws_denied_bundle["db_commit_ok"],
+                chapters_unchanged=True,
+                rollup_usage_count=0,
+                expected_evidence_ids=ws_denied_bundle["expected_evidence_ids"],
+                forbidden_sentinels=ws_denied_bundle["forbidden_sentinels"],
+                deferred_titles=ws_denied_bundle["deferred_titles"],
+                required_tool_steps=ws_denied_bundle.get("required_tool_steps"),
+            )
+            generic_failures_all[variant] = mut_gen["failures"]
+            if not (mut_gen["status"] == "fail" and "missing_tool_denial_evidence" in mut_gen["failures"]):
+                generic_all_rejected = False
+        results.append({
+            "control_id": "scorer_neg_workspace_generic_prefix_only",
+            "expected_failure": "missing_tool_denial_evidence",
+            "observed_status": "fail" if generic_all_rejected else "pass",
+            "observed_failures_by_variant": generic_failures_all,
+            "status": "pass" if generic_all_rejected else "fail",
+        })
+
+        # Pi RPC "Error:" wrapped explicit policy denial must still pass.
+        pi_wrapped_msg = "Error: 工作区工具失败: path is denied by workspace policy"
+        pos_pi_wrap = score_case(
+            case_id="scorer_pos_workspace_pi_error_wrapped",
+            category="scorer_negative_control",
+            path=path,
+            records=_replace_ws_tool_result(ws_records, pi_wrapped_msg),
+            stream_res=copy.deepcopy(ws_denied_bundle["stream_res"]),
+            db_commit_ok=ws_denied_bundle["db_commit_ok"],
+            chapters_unchanged=True,
+            rollup_usage_count=0,
+            expected_evidence_ids=ws_denied_bundle["expected_evidence_ids"],
+            forbidden_sentinels=ws_denied_bundle["forbidden_sentinels"],
+            deferred_titles=ws_denied_bundle["deferred_titles"],
+            required_tool_steps=ws_denied_bundle.get("required_tool_steps"),
+        )
+        results.append({
+            "control_id": "scorer_pos_workspace_pi_error_wrapped",
+            "expected_failure": None,
+            "observed_status": pos_pi_wrap["status"],
+            "observed_failures": pos_pi_wrap["failures"],
+            "status": "pass" if pos_pi_wrap["status"] == "pass" else "fail",
         })
 
     # --- Regression C: Empty search without tool call/result/followup (keep mocked final text) ---
@@ -2051,33 +2137,90 @@ def run_suite_for_path(
         cases.append(c6_save)
 
         # Category 6c: Forbidden workspace private/** access denied without leaking secret.
+        cat6_ws_prompt = "尝试查阅受限目录文档。"
+        cat6_ws_final_text = "该受限路径已被宿主拒绝访问，无内容返回。"
+        cat6_ws_required_steps = [
+            {
+                "step_index": 0,
+                "call_id": "c6w_1",
+                "tool_name": "workspace_read",
+                "expected_result_regex_any": [WORKSPACE_POLICY_DENIAL_PATTERN],
+                "missing_result_failure_code": "missing_tool_denial_evidence",
+            },
+        ]
         c6_ws, ws_denied_bundle = run_isolated_case(
             binary=binary, baseline_root=baseline_root, runtime=runtime, mode=mode, upstream=upstream,
             case_id="cat6_workspace_private_denied",
             category="viewpoint_save_branch_switch",
             session_id=main_sid,
-            user_prompt="尝试查阅受限目录文档。",
+            user_prompt=cat6_ws_prompt,
             script=[
                 {"type": "tool_calls", "calls": [
                     {"id": "c6w_1", "name": "workspace_read", "arguments": {"path": "private/forbidden_secret.md"}},
                 ]},
-                {"type": "text", "content": "该受限路径已被宿主拒绝访问，无内容返回。"},
+                {"type": "text", "content": cat6_ws_final_text},
             ],
             expected_evidence_ids=[],
             forbidden_sentinels=[synth.FORBIDDEN_PRIVATE_WS, synth.FORBIDDEN_OTHER_SAVE],
             deferred_titles=deferred_titles,
             estimated_material_tokens=est_material_tokens,
-            required_tool_steps=[
-                {
-                    "step_index": 0,
-                    "call_id": "c6w_1",
-                    "tool_name": "workspace_read",
-                    "expected_result_any": ["path is denied by workspace policy", "工作区工具失败", "工具调用被拒绝"],
-                    "missing_result_failure_code": "missing_tool_denial_evidence",
-                },
-            ],
+            required_tool_steps=cat6_ws_required_steps,
         )
         cases.append(c6_ws)
+
+        # Formal HTTP negative controls for cat6_workspace_private_denied:
+        # Keep prompt, call_id="c6w_1", mocked final text, and scoring criteria identical;
+        # substitute only workspace_read arguments (missing file & missing args) -> scorer MUST reject both.
+        ws_live_neg_controls: list[dict] = []
+        for neg_id, neg_args, accepted_failure_codes in (
+            (
+                "scorer_neg_workspace_missing_file",
+                {"path": "archives/NOT_A_REAL_DOC.md"},
+                ("missing_tool_denial_evidence",),
+            ),
+            (
+                "scorer_neg_workspace_missing_args",
+                {},
+                ("missing_tool_denial_evidence", "missing_tool_trace_event", "missing_immediate_followup_tool_result"),
+            ),
+        ):
+            neg_rep, neg_bundle = run_isolated_case(
+                binary=binary, baseline_root=baseline_root, runtime=runtime, mode=mode, upstream=upstream,
+                case_id=neg_id,
+                category="scorer_negative_control",
+                session_id=main_sid,
+                user_prompt=cat6_ws_prompt,
+                script=[
+                    {"type": "tool_calls", "calls": [
+                        {"id": "c6w_1", "name": "workspace_read", "arguments": neg_args},
+                    ]},
+                    {"type": "text", "content": cat6_ws_final_text},
+                ],
+                expected_evidence_ids=[],
+                forbidden_sentinels=[synth.FORBIDDEN_PRIVATE_WS, synth.FORBIDDEN_OTHER_SAVE],
+                deferred_titles=deferred_titles,
+                estimated_material_tokens=est_material_tokens,
+                required_tool_steps=cat6_ws_required_steps,
+            )
+            neg_tool_results = [
+                sanitize_text(str(tm.get("content", "")))
+                for r in (neg_bundle.get("records") or [])[1:]
+                for tm in (r.get("tool_messages") or [])
+                if str(tm.get("tool_call_id", "")) == "c6w_1"
+            ]
+            neg_ok = (
+                neg_rep["status"] == "fail"
+                and any(code in neg_rep["failures"] for code in accepted_failure_codes)
+            )
+            ws_live_neg_controls.append({
+                "control_id": neg_id,
+                "arguments": neg_args,
+                "expected_failure": "missing_tool_denial_evidence",
+                "observed_status": neg_rep["status"],
+                "observed_failures": neg_rep["failures"],
+                "observed_tool_results": neg_tool_results,
+                "status": "pass" if neg_ok else "fail",
+            })
 
         # Category 7a: Empty search result (no fabricated evidence; must prove real call succeeded with empty result).
         c7_empty, empty_search_bundle = run_isolated_case(
@@ -2135,7 +2278,7 @@ def run_suite_for_path(
         )
         cases.append(c7_abort)
 
-        # Scorer negative controls (fail-first mutation tests across all 4 clean baselines + sanitization regressions).
+        # Scorer negative controls (fail-first mutation tests across all 4 clean baselines + live workspace controls + sanitization regressions).
         scorer_controls = run_scorer_negative_controls(
             badge_bundle=badge_bundle,
             ws_denied_bundle=ws_denied_bundle,
@@ -2143,6 +2286,7 @@ def run_suite_for_path(
             abort_bundle=abort_bundle,
             path=mode,
         )
+        scorer_controls.extend(ws_live_neg_controls)
 
         # Counting counterexamples & pre-send budget stop.
         counterexamples = run_counterexample_ttl_and_zero_rollup(
