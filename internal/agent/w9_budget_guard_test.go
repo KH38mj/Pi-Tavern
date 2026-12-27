@@ -425,8 +425,23 @@ func TestW9BudgetUnknownPriceBoundAndSettlement(t *testing.T) {
 			},
 			{
 				name:  "nil_surcharge_bound",
-				price: W9SyntheticPriceTable{InputPerMillionUSD: w9FloatPtr(2), OutputPerMillionUSD: w9FloatPtr(8), RequireCostBound: true},
+				price: W9SyntheticPriceTable{InputPerMillionUSD: w9FloatPtr(2), OutputPerMillionUSD: w9FloatPtr(8), CacheReadPerMillionUSD: w9FloatPtr(0.5), RequireCostBound: true},
 				bound: w9VerifiedBound(1000, 256),
+			},
+			{
+				name:  "nil_cache_read_price",
+				price: W9SyntheticPriceTable{InputPerMillionUSD: w9FloatPtr(2), OutputPerMillionUSD: w9FloatPtr(8), SurchargeMaxUSD: w9FloatPtr(0), RequireCostBound: true},
+				bound: w9VerifiedBound(1000, 256),
+			},
+			{
+				name:  "nil_cache_write_price_with_prefix_bound",
+				price: W9SyntheticPriceTable{InputPerMillionUSD: w9FloatPtr(2), OutputPerMillionUSD: w9FloatPtr(8), CacheReadPerMillionUSD: w9FloatPtr(0.5), SurchargeMaxUSD: w9FloatPtr(0), RequireCostBound: true},
+				bound: &W9RequestUpperBound{MaxInputTokens: 1000, MaxOutputTokens: 256, MaxPrefixTokens: 100},
+			},
+			{
+				name:  "nil_media_surcharge_with_inline_media",
+				price: w9SyntheticPrices(),
+				bound: &W9RequestUpperBound{MaxInputTokens: 1000, MaxOutputTokens: 256, HasInlineMedia: true},
 			},
 			{
 				name:  "missing_verified_bound_heuristic_not_allowed",

@@ -60,35 +60,70 @@ type W9RequestUpperBound struct {
 	MediaSurcharge  *float64 `json:"media_surcharge_usd,omitempty"`
 }
 
+// w9CostUpperBreakdown records the per-item provable upper bound in synthetic USD
+// reserved before sending so settlement can settle known items once and hold the
+// exact reserved upper bound for any unconfirmed/unknown item.
+type w9CostUpperBreakdown struct {
+	inputUSD      float64
+	outputUSD     float64
+	cacheWriteUSD float64
+	mediaUSD      float64
+	surchargeUSD  float64
+	totalUSD      float64
+}
+
+func (b W9RequestUpperBound) costUpperBreakdown(p W9SyntheticPriceTable) (w9CostUpperBreakdown, error) {
+	if b.MaxInputTokens <= 0 || b.MaxOutputTokens <= 0 || b.MaxPrefixTokens < 0 {
+		return w9CostUpperBreakdown{}, fmt.Errorf("%w: %w: verified max input/output tokens must be positive (heuristic TokensForBytes is not a bound)", ErrW9BudgetExceeded, ErrW9UnknownPriceOrBound)
+	}
+	if !validNonNegFloat(p.InputPerMillionUSD) || !validNonNegFloat(p.OutputPerMillionUSD) ||
+		!validNonNegFloat(p.CacheReadPerMillionUSD) || !validNonNegFloat(p.SurchargeMaxUSD) {
+		return w9CostUpperBreakdown{}, fmt.Errorf("%w: %w: unit price or surcharge upper bound is unknown", ErrW9BudgetExceeded, ErrW9UnknownPriceOrBound)
+	}
+	if p.CacheWritePerMillionUSD != nil && !validNonNegFloat(p.CacheWritePerMillionUSD) {
+		return w9CostUpperBreakdown{}, fmt.Errorf("%w: %w: cache write unit price is invalid", ErrW9BudgetExceeded, ErrW9UnknownPriceOrBound)
+	}
+	if b.MaxPrefixTokens > 0 && !validNonNegFloat(p.CacheWritePerMillionUSD) {
+		return w9CostUpperBreakdown{}, fmt.Errorf("%w: %w: cache write unit price is unknown for non-zero prefix bound", ErrW9BudgetExceeded, ErrW9UnknownPriceOrBound)
+	}
+	if b.MediaSurcharge != nil && !validNonNegFloat(b.MediaSurcharge) {
+		return w9CostUpperBreakdown{}, fmt.Errorf("%w: %w: inline media surcharge upper bound is invalid", ErrW9BudgetExceeded, ErrW9UnknownPriceOrBound)
+	}
+	if b.HasInlineMedia && !validNonNegFloat(b.MediaSurcharge) {
+		return w9CostUpperBreakdown{}, fmt.Errorf("%w: %w: inline media surcharge upper bound is unknown", ErrW9BudgetExceeded, ErrW9UnknownPriceOrBound)
+	}
+
+	inRate := *p.InputPerMillionUSD
+	if *p.CacheReadPerMillionUSD > inRate {
+		inRate = *p.CacheReadPerMillionUSD
+	}
+	bd := w9CostUpperBreakdown{
+		inputUSD:     (float64(b.MaxInputTokens) / 1e6) * inRate,
+		outputUSD:    (float64(b.MaxOutputTokens) / 1e6) * (*p.OutputPerMillionUSD),
+		surchargeUSD: *p.SurchargeMaxUSD,
+	}
+	if b.MaxPrefixTokens > 0 {
+		bd.cacheWriteUSD = (float64(b.MaxPrefixTokens) / 1e6) * (*p.CacheWritePerMillionUSD)
+	}
+	if b.HasInlineMedia && b.MediaSurcharge != nil {
+		bd.mediaUSD = *b.MediaSurcharge
+	}
+	bd.totalUSD = bd.inputUSD + bd.outputUSD + bd.cacheWriteUSD + bd.mediaUSD + bd.surchargeUSD
+	if math.IsNaN(bd.totalUSD) || math.IsInf(bd.totalUSD, 0) || bd.totalUSD < 0 {
+		return w9CostUpperBreakdown{}, fmt.Errorf("%w: %w: computed cost upper bound is invalid", ErrW9BudgetExceeded, ErrW9UnknownPriceOrBound)
+	}
+	return bd, nil
+}
+
 // CostUpperUSD computes the provable per-request upper bound in synthetic USD
 // following AGENTIC_RECALL_REVIEW.md §3.3.6. Returns ErrW9UnknownPriceOrBound
 // whenever any required unit price or token/surcharge bound is unknown.
 func (b W9RequestUpperBound) CostUpperUSD(p W9SyntheticPriceTable) (float64, error) {
-	if b.MaxInputTokens <= 0 || b.MaxOutputTokens <= 0 || b.MaxPrefixTokens < 0 {
-		return 0, fmt.Errorf("%w: %w: verified max input/output tokens must be positive (heuristic TokensForBytes is not a bound)", ErrW9BudgetExceeded, ErrW9UnknownPriceOrBound)
+	bd, err := b.costUpperBreakdown(p)
+	if err != nil {
+		return 0, err
 	}
-	if !validNonNegFloat(p.InputPerMillionUSD) || !validNonNegFloat(p.OutputPerMillionUSD) || !validNonNegFloat(p.SurchargeMaxUSD) {
-		return 0, fmt.Errorf("%w: %w: unit price or surcharge upper bound is unknown", ErrW9BudgetExceeded, ErrW9UnknownPriceOrBound)
-	}
-	if b.MaxPrefixTokens > 0 && !validNonNegFloat(p.CacheWritePerMillionUSD) {
-		return 0, fmt.Errorf("%w: %w: cache write unit price is unknown for non-zero prefix bound", ErrW9BudgetExceeded, ErrW9UnknownPriceOrBound)
-	}
-	if b.HasInlineMedia && !validNonNegFloat(b.MediaSurcharge) {
-		return 0, fmt.Errorf("%w: %w: inline media surcharge upper bound is unknown", ErrW9BudgetExceeded, ErrW9UnknownPriceOrBound)
-	}
-	cost := (float64(b.MaxInputTokens)/1e6)*(*p.InputPerMillionUSD) +
-		(float64(b.MaxOutputTokens)/1e6)*(*p.OutputPerMillionUSD) +
-		(*p.SurchargeMaxUSD)
-	if b.MaxPrefixTokens > 0 {
-		cost += (float64(b.MaxPrefixTokens) / 1e6) * (*p.CacheWritePerMillionUSD)
-	}
-	if b.HasInlineMedia && b.MediaSurcharge != nil {
-		cost += *b.MediaSurcharge
-	}
-	if math.IsNaN(cost) || math.IsInf(cost, 0) || cost < 0 {
-		return 0, fmt.Errorf("%w: %w: computed cost upper bound is invalid", ErrW9BudgetExceeded, ErrW9UnknownPriceOrBound)
-	}
-	return cost, nil
+	return bd.totalUSD, nil
 }
 
 func validNonNegFloat(v *float64) bool {
@@ -332,9 +367,13 @@ type W9SendRequest struct {
 }
 
 // W9SendOutcome describes the final result of an outbound provider request.
+// Nil surcharge pointers mean the provider did not confirm that fee (unknown),
+// whereas a pointer to 0 means the fee was explicitly confirmed as $0.
 type W9SendOutcome struct {
-	Err   error
-	Usage meter.Usage
+	Err               error
+	Usage             meter.Usage
+	MediaSurchargeUSD *float64
+	SurchargeUSD      *float64
 }
 
 // W9Reservation represents one atomically reserved outbound request slot.
@@ -343,6 +382,7 @@ type W9Reservation struct {
 	inUpper   int64
 	outUpper  int64
 	costUpper float64
+	costBound w9CostUpperBreakdown
 	hasCost   bool
 	settled   bool
 	failed    bool
@@ -511,6 +551,7 @@ func (q *W9QuestionBudget) Reserve(ctx context.Context, req W9SendRequest) (*W9R
 	// 5. Synthetic cost upper-bound reservation (refuse if price/bound is unknown when cost control is active).
 	needCostCheck := q.price.RequireCostBound || q.caps.MaxQuestionSyntheticUSD != nil || (q.batch != nil && q.batch.caps.MaxBatchSyntheticUSD != nil)
 	var costUpper float64
+	var costBound w9CostUpperBreakdown
 	if needCostCheck {
 		if q.bound == nil {
 			q.recordInterceptionLocked(W9InterceptionRecord{
@@ -523,7 +564,7 @@ func (q *W9QuestionBudget) Reserve(ctx context.Context, req W9SendRequest) (*W9R
 			return nil, fmt.Errorf("%w: %w: missing verified per-request upper bound", ErrW9BudgetExceeded, ErrW9UnknownPriceOrBound)
 		}
 		var err error
-		costUpper, err = q.bound.CostUpperUSD(q.price)
+		costBound, err = q.bound.costUpperBreakdown(q.price)
 		if err != nil {
 			q.recordInterceptionLocked(W9InterceptionRecord{
 				Dimension: "unknown_price_or_bound",
@@ -534,6 +575,7 @@ func (q *W9QuestionBudget) Reserve(ctx context.Context, req W9SendRequest) (*W9R
 			})
 			return nil, err
 		}
+		costUpper = costBound.totalUSD
 		const eps = 1e-12
 		if q.caps.MaxQuestionSyntheticUSD != nil {
 			qCommitted := q.snap.MockReported.SettledSyntheticUSD + q.snap.MockReported.HeldUnknownSyntheticUSD + q.snap.MockReported.PendingReservedSyntheticUSD
@@ -605,14 +647,17 @@ func (q *W9QuestionBudget) Reserve(ctx context.Context, req W9SendRequest) (*W9R
 		inUpper:   resvIn,
 		outUpper:  resvOut,
 		costUpper: costUpper,
+		costBound: costBound,
 		hasCost:   needCostCheck,
 	}, nil
 }
 
 // Settle finalizes a previously reserved outbound request.
 // It is idempotent and NEVER rolls back SenderReservedHTTP or already-incurred usage.
-// When usage or settlement cost is unknown (missing usage, error, timeout, cancel),
-// the full reserved costUpper remains held in HeldUnknownSyntheticUSD (never refunded as free).
+// Each billing component (input, output, cache read, cache write, inline media surcharge,
+// other surcharge) is reconciled item-by-item: confirmed items settle once into
+// SettledSyntheticUSD, while unconfirmed/unknown items keep their reserved upper bound
+// held in HeldUnknownSyntheticUSD (never refunded as free).
 func (r *W9Reservation) Settle(outcome W9SendOutcome) {
 	if r == nil || r.q == nil {
 		return
@@ -626,13 +671,9 @@ func (r *W9Reservation) Settle(outcome W9SendOutcome) {
 	r.settled = true
 
 	eu := extractKnownUsage(outcome.Usage)
-	var actualCost float64
-	costKnown := false
-	if r.hasCost && eu.complete {
-		if c, ok := computeSyntheticCost(q.price, eu.inTok, eu.outTok, eu.readTok, eu.writeTok); ok {
-			actualCost = c
-			costKnown = true
-		}
+	var costSettlement w9SyntheticCostSettlement
+	if r.hasCost {
+		costSettlement = computeSyntheticCost(q.price, r.costBound, eu, outcome)
 	}
 
 	applySettle := func(s *W9AccountingSnapshot) {
@@ -659,8 +700,10 @@ func (r *W9Reservation) Settle(outcome W9SendOutcome) {
 		} else {
 			s.MockReported.HeldUnknownOutputTokens += r.outUpper
 		}
-		if eu.hasInput || eu.hasOutput || eu.readTok > 0 || eu.writeTok > 0 {
+		if eu.hasRead && eu.readTok > 0 {
 			s.MockReported.CacheReadTokens += eu.readTok
+		}
+		if eu.hasWrite && eu.writeTok > 0 {
 			s.MockReported.CacheWriteTokens += eu.writeTok
 		}
 		if r.hasCost {
@@ -668,13 +711,13 @@ func (r *W9Reservation) Settle(outcome W9SendOutcome) {
 			if s.MockReported.PendingReservedSyntheticUSD < 0 && s.MockReported.PendingReservedSyntheticUSD > -1e-12 {
 				s.MockReported.PendingReservedSyntheticUSD = 0
 			}
-			if costKnown {
-				s.MockReported.SettledSyntheticUSD += actualCost
-			} else {
-				// Unknown or partial settlement (missing usage, missing input or output,
-				// all-zero envelope, 4xx/5xx without complete usage, timeout, cancel):
-				// keep full reservation held — NEVER refund missing dimensions as free!
-				s.MockReported.HeldUnknownSyntheticUSD += r.costUpper
+			if costSettlement.settledUSD > 0 {
+				s.MockReported.SettledSyntheticUSD += costSettlement.settledUSD
+			}
+			if costSettlement.heldUSD > 0 {
+				s.MockReported.HeldUnknownSyntheticUSD += costSettlement.heldUSD
+			}
+			if costSettlement.hasUnknown {
 				s.MockReported.UnknownSettlementCount++
 			}
 		} else if !eu.complete {
@@ -722,6 +765,8 @@ type w9ExtractedUsage struct {
 	writeTok  int64
 	hasInput  bool
 	hasOutput bool
+	hasRead   bool
+	hasWrite  bool
 	complete  bool
 }
 
@@ -730,19 +775,21 @@ func extractKnownUsage(u meter.Usage) w9ExtractedUsage {
 		return w9ExtractedUsage{}
 	}
 	var out w9ExtractedUsage
-	if u.Input != nil {
+	if u.Input != nil && *u.Input >= 0 {
 		out.inTok = *u.Input
 		out.hasInput = true
 	}
-	if u.Output != nil {
+	if u.Output != nil && *u.Output >= 0 {
 		out.outTok = *u.Output
 		out.hasOutput = true
 	}
 	if u.Read != nil {
 		out.readTok = *u.Read
+		out.hasRead = true
 	}
 	if u.Write != nil {
 		out.writeTok = *u.Write
+		out.hasWrite = true
 	}
 	// All-zero envelope is not evidence that a request was free.
 	if out.inTok == 0 && out.outTok == 0 && out.readTok == 0 && out.writeTok == 0 {
@@ -752,31 +799,110 @@ func extractKnownUsage(u meter.Usage) w9ExtractedUsage {
 	return out
 }
 
-func computeSyntheticCost(p W9SyntheticPriceTable, inTok, outTok, readTok, writeTok int64) (float64, bool) {
-	if !validNonNegFloat(p.InputPerMillionUSD) || !validNonNegFloat(p.OutputPerMillionUSD) {
-		return 0, false
-	}
-	uncachedIn := inTok - readTok
-	if uncachedIn < 0 {
-		uncachedIn = 0
-	}
-	cost := (float64(uncachedIn)/1e6)*(*p.InputPerMillionUSD) + (float64(outTok)/1e6)*(*p.OutputPerMillionUSD)
-	if readTok > 0 {
-		if !validNonNegFloat(p.CacheReadPerMillionUSD) {
-			return 0, false
+type w9SyntheticCostSettlement struct {
+	settledUSD float64
+	heldUSD    float64
+	hasUnknown bool
+}
+
+// computeSyntheticCost reconciles every billing item against the reserved upper-bound
+// breakdown: known items settle once into settledUSD; any missing/unconfirmed or invalid
+// item keeps its reserved upper bound in heldUSD (never treated as free).
+func computeSyntheticCost(p W9SyntheticPriceTable, reserved w9CostUpperBreakdown, eu w9ExtractedUsage, outcome W9SendOutcome) w9SyntheticCostSettlement {
+	var res w9SyntheticCostSettlement
+
+	// 1. Input + Cache Read tokens.
+	if !eu.hasInput || !validNonNegFloat(p.InputPerMillionUSD) || !validNonNegFloat(p.CacheReadPerMillionUSD) {
+		res.heldUSD += reserved.inputUSD
+		res.hasUnknown = true
+	} else {
+		inRate := *p.InputPerMillionUSD
+		readRate := *p.CacheReadPerMillionUSD
+		if eu.hasRead {
+			if eu.readTok < 0 || eu.readTok > eu.inTok {
+				res.heldUSD += reserved.inputUSD
+				res.hasUnknown = true
+			} else {
+				uncachedIn := eu.inTok - eu.readTok
+				res.settledUSD += (float64(uncachedIn)/1e6)*inRate + (float64(eu.readTok)/1e6)*readRate
+			}
+		} else if readRate <= inRate {
+			// Cache read is cheaper than or equal to uncached input, so charging all
+			// reported input tokens at inRate is a provable upper bound.
+			res.settledUSD += (float64(eu.inTok) / 1e6) * inRate
+		} else {
+			// Cache read costs more than uncached input and read count was omitted:
+			// settle known base input cost and hold the worst-case cache-read premium.
+			res.settledUSD += (float64(eu.inTok) / 1e6) * inRate
+			if eu.inTok > 0 {
+				res.heldUSD += (float64(eu.inTok) / 1e6) * (readRate - inRate)
+				res.hasUnknown = true
+			}
 		}
-		cost += (float64(readTok) / 1e6) * (*p.CacheReadPerMillionUSD)
 	}
-	if writeTok > 0 {
-		if !validNonNegFloat(p.CacheWritePerMillionUSD) {
-			return 0, false
+
+	// 2. Output tokens.
+	if !eu.hasOutput || !validNonNegFloat(p.OutputPerMillionUSD) {
+		res.heldUSD += reserved.outputUSD
+		res.hasUnknown = true
+	} else {
+		res.settledUSD += (float64(eu.outTok) / 1e6) * (*p.OutputPerMillionUSD)
+	}
+
+	// 3. Cache Write tokens.
+	if eu.hasWrite {
+		if eu.writeTok < 0 {
+			res.heldUSD += reserved.cacheWriteUSD
+			res.hasUnknown = true
+		} else if eu.writeTok > 0 {
+			if validNonNegFloat(p.CacheWritePerMillionUSD) {
+				res.settledUSD += (float64(eu.writeTok) / 1e6) * (*p.CacheWritePerMillionUSD)
+			} else {
+				res.heldUSD += reserved.cacheWriteUSD
+				res.hasUnknown = true
+			}
 		}
-		cost += (float64(writeTok) / 1e6) * (*p.CacheWritePerMillionUSD)
+		// Explicit writeTok == 0 settles as $0 (reserved cacheWriteUSD released).
+	} else if reserved.cacheWriteUSD > 0 {
+		res.heldUSD += reserved.cacheWriteUSD
+		res.hasUnknown = true
 	}
-	if math.IsNaN(cost) || math.IsInf(cost, 0) || cost < 0 {
-		return 0, false
+
+	// 4. Inline media surcharge.
+	if outcome.MediaSurchargeUSD != nil {
+		if validNonNegFloat(outcome.MediaSurchargeUSD) {
+			res.settledUSD += *outcome.MediaSurchargeUSD
+		} else {
+			res.heldUSD += reserved.mediaUSD
+			res.hasUnknown = true
+		}
+	} else if reserved.mediaUSD > 0 {
+		res.heldUSD += reserved.mediaUSD
+		res.hasUnknown = true
 	}
-	return cost, true
+
+	// 5. Other surcharges (SurchargeMaxUSD).
+	if outcome.SurchargeUSD != nil {
+		if validNonNegFloat(outcome.SurchargeUSD) {
+			res.settledUSD += *outcome.SurchargeUSD
+		} else {
+			res.heldUSD += reserved.surchargeUSD
+			res.hasUnknown = true
+		}
+	} else if reserved.surchargeUSD > 0 {
+		res.heldUSD += reserved.surchargeUSD
+		res.hasUnknown = true
+	}
+
+	if math.IsNaN(res.settledUSD) || math.IsInf(res.settledUSD, 0) || res.settledUSD < 0 ||
+		math.IsNaN(res.heldUSD) || math.IsInf(res.heldUSD, 0) || res.heldUSD < 0 {
+		return w9SyntheticCostSettlement{
+			settledUSD: 0,
+			heldUSD:    reserved.totalUSD,
+			hasUnknown: true,
+		}
+	}
+	return res
 }
 
 // RecordToolOutput enforces single-tool and cumulative tool output byte caps.
