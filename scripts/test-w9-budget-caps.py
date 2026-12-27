@@ -107,6 +107,12 @@ def main() -> int:
     )
     all_ok = all_ok and results["direct_w95_w9eval_tag_test"]["ok"]
 
+    results["unified_w9eval_integration_test"] = run_step(
+        ["go", "test", "-tags", "w9eval", "-count=1", "./internal/webui", "./internal/agent", "-run", "TestW9Eval|TestW9UnifiedEval"],
+        env_extra={"CGO_ENABLED": "0", "PI_TAVERN_PI_RUNTIME": ""},
+    )
+    all_ok = all_ok and results["unified_w9eval_integration_test"]["ok"]
+
     results["pirpc_bridge_presend_gate_test"] = run_step(
         ["go", "test", "-tags", "w9eval", "-count=1", "./internal/pirpc", "-run", "TestW9Budget"],
         env_extra={"CGO_ENABLED": "0"},
