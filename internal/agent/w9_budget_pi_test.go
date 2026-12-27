@@ -83,11 +83,14 @@ func assertW9UpstreamWasPi(t *testing.T, userAgents []string, snap W9AccountingS
 		t.Fatalf("expected strictly Pi path (0 direct attempts), got chat=%d responses=%d gemini=%d",
 			snap.ChatAttempts, snap.ResponsesAttempts, snap.GeminiAttempts)
 	}
-	if snap.PiAttempts != int(hits) {
-		t.Fatalf("PiAttempts=%d != upstream hits=%d", snap.PiAttempts, hits)
+	if snap.PiAttempts <= 0 || snap.PiAttempts != int(hits) {
+		t.Fatalf("expected PiAttempts > 0 and equal to upstream hits, got PiAttempts=%d hits=%d", snap.PiAttempts, hits)
 	}
 	if snap.SenderReservedHTTP != int(hits) {
 		t.Fatalf("sender_reserved_http=%d != upstream receiver=%d", snap.SenderReservedHTTP, hits)
+	}
+	if len(userAgents) != int(hits) {
+		t.Fatalf("recorded user-agents=%d != upstream hits=%d", len(userAgents), hits)
 	}
 	for i, ua := range userAgents {
 		if strings.HasPrefix(ua, "Go-http-client") {
@@ -164,7 +167,8 @@ func TestW9BudgetBundledPiContinuationBoundary(t *testing.T) {
 		env, sid, _ := setupW9BundledPiEnv(t, srv.URL)
 		turnsBefore, _ := env.st.ListTurns(context.Background(), sid)
 
-		q := NewW9QuestionBudget(nil, W9BudgetCaps{MaxQuestionHTTPAttempts: 2, MaxLogicalSteps: 4}, w9SyntheticPrices(), w9VerifiedBound(4000, 512))
+		// Only MaxQuestionHTTPAttempts is set (MaxLogicalSteps=0 / unlimited).
+		q := NewW9QuestionBudget(nil, W9BudgetCaps{MaxQuestionHTTPAttempts: 2}, w9SyntheticPrices(), w9VerifiedBound(4000, 512))
 		err := env.eng.RunTurn(WithW9BudgetGuard(context.Background(), q), sid, "", false, func(StreamEvent) {})
 		if !errors.Is(err, ErrW9BudgetExceeded) || !errors.Is(err, ErrW9HTTPCapExceed) {
 			t.Fatalf("bundled Pi http cap=2 expected ErrW9HTTPCapExceed, got %v", err)
@@ -185,7 +189,8 @@ func TestW9BudgetBundledPiContinuationBoundary(t *testing.T) {
 		env, sid, _ := setupW9BundledPiEnv(t, srv.URL)
 		turnsBefore, _ := env.st.ListTurns(context.Background(), sid)
 
-		q := NewW9QuestionBudget(nil, W9BudgetCaps{MaxQuestionHTTPAttempts: 4, MaxLogicalSteps: 2}, w9SyntheticPrices(), w9VerifiedBound(4000, 512))
+		// Only MaxLogicalSteps is set (MaxQuestionHTTPAttempts=0 / unlimited).
+		q := NewW9QuestionBudget(nil, W9BudgetCaps{MaxLogicalSteps: 2}, w9SyntheticPrices(), w9VerifiedBound(4000, 512))
 		err := env.eng.RunTurn(WithW9BudgetGuard(context.Background(), q), sid, "", false, func(StreamEvent) {})
 		if !errors.Is(err, ErrW9BudgetExceeded) || !errors.Is(err, ErrW9LogicalStepCapExceed) {
 			t.Fatalf("bundled Pi logical step cap=2 expected ErrW9LogicalStepCapExceed, got %v", err)
@@ -334,6 +339,52 @@ func TestW9BudgetBundledPiContinuationBoundary(t *testing.T) {
 		turnsAfter, _ := env.st.ListTurns(context.Background(), sid)
 		if len(turnsAfter) != len(turnsBefore) {
 			t.Fatalf("cancelled bundled Pi turn must not commit partial turn")
+		}
+	})
+
+	t.Run("retry_boundary_cap_1_blocks_retry_before_send", func(t *testing.T) {
+		var hits atomic.Int32
+		var uaMu sync.Mutex
+		var userAgents []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := hits.Add(1)
+			uaMu.Lock()
+			userAgents = append(userAgents, r.UserAgent())
+			uaMu.Unlock()
+			if n == 1 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"error":{"message":"rate limited","type":"rate_limit_error"}}`))
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintln(w, `data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"重试成功。"}}]}`)
+			fmt.Fprintln(w)
+			fmt.Fprintln(w, `data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":80,"completion_tokens":10}}`)
+			fmt.Fprintln(w)
+			fmt.Fprintln(w, `data: [DONE]`)
+			fmt.Fprintln(w)
+		}))
+		t.Cleanup(srv.Close)
+
+		env, sid, _ := setupW9BundledPiEnv(t, srv.URL)
+		turnsBefore, _ := env.st.ListTurns(context.Background(), sid)
+		q := NewW9QuestionBudget(nil, W9BudgetCaps{MaxQuestionHTTPAttempts: 1, MaxLogicalSteps: 4}, w9SyntheticPrices(), w9VerifiedBound(4000, 512))
+		err := env.eng.RunTurn(WithW9BudgetGuard(context.Background(), q), sid, "", false, func(StreamEvent) {})
+		if err == nil {
+			t.Fatalf("expected retry cap=1 to fail before 2nd packet")
+		}
+		snap := q.Snapshot()
+		if hits.Load() != 1 {
+			t.Fatalf("retry cap=1 must block 2nd attempt before send, got %d hits", hits.Load())
+		}
+		uaMu.Lock()
+		uas := append([]string(nil), userAgents...)
+		uaMu.Unlock()
+		assertW9UpstreamWasPi(t, uas, snap, hits.Load())
+		turnsAfter, _ := env.st.ListTurns(context.Background(), sid)
+		if len(turnsAfter) != len(turnsBefore) {
+			t.Fatalf("retry cap=1 breach must not commit partial turn")
 		}
 	})
 }

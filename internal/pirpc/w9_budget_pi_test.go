@@ -23,16 +23,24 @@ func sanitizeW9NodeDiag(raw, tempDir, token, bridgeURL, upstreamURL string) stri
 	if s == "" {
 		return ""
 	}
+	homeDir, _ := os.UserHomeDir()
 	repls := [][2]string{
 		{token, "[redacted_token]"},
 		{bridgeURL, "[redacted_bridge_url]"},
 		{upstreamURL, "[redacted_upstream_url]"},
 		{tempDir, "[redacted_tmpdir]"},
 		{filepath.ToSlash(tempDir), "[redacted_tmpdir]"},
+		{homeDir, "[redacted_home]"},
+		{filepath.ToSlash(homeDir), "[redacted_home]"},
 	}
 	for _, kv := range repls {
 		if kv[0] != "" {
 			s = strings.ReplaceAll(s, kv[0], kv[1])
+		}
+	}
+	for _, envKey := range []string{"USERNAME", "USER"} {
+		if u := strings.TrimSpace(os.Getenv(envKey)); len(u) >= 2 {
+			s = strings.ReplaceAll(s, u, "[redacted_user]")
 		}
 	}
 	const maxDiag = 1024
@@ -285,5 +293,182 @@ func TestW9BudgetPiBridgeConcurrentRaceLastSlot(t *testing.T) {
 
 	if allowed.Load() != 1 || reserved.Load() != 1 {
 		t.Fatalf("Pi concurrent race must allow strictly 1 winner: allowed=%d reserved=%d", allowed.Load(), reserved.Load())
+	}
+}
+
+// TestW9BudgetPiBridgeToolOutputCapStopsBeforeContinuation verifies end-to-end with
+// the REAL production BridgeExtensionTS (in Node) + REAL Go bridge (/tool/card_lore
+// and /budget) that when a host tool output exceeds the byte cap, the sticky tool
+// output error causes handleBudget -> PreSendBudget to abort BEFORE the continuation
+// packet leaves Pi, without modifying production bridge_ext.go permissions.
+func TestW9BudgetPiBridgeToolOutputCapStopsBeforeContinuation(t *testing.T) {
+	node := requireNode(t)
+
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	c := &Client{bridgeToken: "w9-pi-tool-cap-token"}
+	if err := c.startBridgeHTTP(); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	errToolCap := errors.New("w9_pi_tool_output_cap_exceeded")
+	var mu sync.Mutex
+	var stickyToolErr error
+	var toolCalls, toolBytes int
+	var reserved, intercepted atomic.Int32
+
+	st := &runStreamState{}
+	c.turnMu.Lock()
+	c.activeTurn = TurnContext{
+		Active:     true,
+		BudgetTurn: 31,
+		window:     65536,
+	}
+	c.streamActive = true
+	c.streamState = st
+	c.activeTools = ToolHandlers{
+		OnCardLoreCall: func(callID, query string) (string, error) {
+			out := "北境档案馆条目：第7号密令内容超过1字节上限"
+			mu.Lock()
+			toolCalls++
+			toolBytes += len(out)
+			if len(out) > 1 {
+				stickyToolErr = fmt.Errorf("%w: bytes=%d cap=1", errToolCap, len(out))
+			}
+			err := stickyToolErr
+			mu.Unlock()
+			if err != nil {
+				return "", err
+			}
+			return out, nil
+		},
+	}
+	c.streamCB = StreamCallbacks{
+		PreSendBudget: func(info PreSendBudgetInfo) error {
+			mu.Lock()
+			tErr := stickyToolErr
+			mu.Unlock()
+			if tErr != nil {
+				intercepted.Add(1)
+				return tErr
+			}
+			reserved.Add(1)
+			return nil
+		},
+	}
+	c.turnMu.Unlock()
+
+	dir := t.TempDir()
+	bridgePath := filepath.Join(dir, "bridge.ts")
+	if err := os.WriteFile(bridgePath, []byte(BridgeExtensionTS), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	harnessPath := filepath.Join(dir, "harness_w9_tool_cap.mjs")
+	harness := `import { pathToFileURL } from "node:url";
+const bridgePath = process.argv[2];
+const upstreamURL = process.argv[3];
+
+const handlers = {};
+const tools = {};
+const pi = {
+  registerTool(def) { tools[def.name] = def; },
+  on(name, fn) { (handlers[name] ||= []).push(fn); },
+  getActiveTools() { return Object.keys(tools); },
+  setActiveTools() {},
+};
+const mod = await import(pathToFileURL(bridgePath).href);
+mod.default(pi);
+const on = (name) => handlers[name][0];
+
+let sent = 0;
+let abortedAt = -1;
+const payload = {
+  model: "w9-synth",
+  messages: [{ role: "user", content: "step-0" }],
+  max_tokens: 256,
+  tools: [{ type: "function", function: { name: "card_lore" } }],
+};
+
+// Packet 1: allowed
+let aborted1 = false;
+await on("before_provider_request")({ payload }, { abort() { aborted1 = true; } });
+if (aborted1) throw new Error("packet 1 unexpectedly aborted");
+const res1 = await fetch(upstreamURL + "/v1/chat/completions", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(payload),
+});
+if (!res1.ok) throw new Error("upstream status " + res1.status);
+sent++;
+
+// Tool call via real BridgeExtensionTS -> /tool/card_lore
+const toolRes = await tools["card_lore"].execute("tc-1", { query: "北境档案" });
+
+// Packet 2 (continuation): MUST be aborted before reaching upstream
+let aborted2 = false;
+await on("before_provider_request")({ payload }, { abort() { aborted2 = true; } });
+if (aborted2) {
+  abortedAt = 1;
+} else {
+  const res2 = await fetch(upstreamURL + "/v1/chat/completions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res2.ok) throw new Error("upstream status " + res2.status);
+  sent++;
+}
+console.log(JSON.stringify({ sent, abortedAt, toolIsError: Boolean(toolRes?.isError) }));
+`
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(node, "--experimental-strip-types", harnessPath, bridgePath, upstream.URL)
+	cmd.Env = append(os.Environ(),
+		"PI_TAVERN_BRIDGE_URL="+c.bridgeURL,
+		"PI_TAVERN_BRIDGE_TOKEN="+c.bridgeToken,
+	)
+	var stdoutBuf, stderrBuf bytes.Buffer
+	cmd.Stdout = &stdoutBuf
+	cmd.Stderr = &stderrBuf
+	if err := cmd.Run(); err != nil {
+		diag := sanitizeW9NodeDiag(stderrBuf.String(), dir, c.bridgeToken, c.bridgeURL, upstream.URL)
+		t.Fatalf("node tool-cap harness failed: %v\nstdout=%q\nstderr_sanitized=%q", err, strings.TrimSpace(stdoutBuf.String()), diag)
+	}
+	var out struct {
+		Sent        int  `json:"sent"`
+		AbortedAt   int  `json:"abortedAt"`
+		ToolIsError bool `json:"toolIsError"`
+	}
+	rawOut := bytes.TrimSpace(stdoutBuf.Bytes())
+	if err := json.Unmarshal(rawOut, &out); err != nil {
+		t.Fatalf("parse harness stdout %q: %v", string(rawOut), err)
+	}
+	if out.Sent != 1 || out.AbortedAt != 1 {
+		t.Fatalf("expected continuation aborted before packet 2: got %+v", out)
+	}
+	if upstreamHits.Load() != 1 || reserved.Load() != 1 || intercepted.Load() != 1 {
+		t.Fatalf("expected 1 upstream/1 reserved/1 intercepted, got upstream=%d reserved=%d intercepted=%d",
+			upstreamHits.Load(), reserved.Load(), intercepted.Load())
+	}
+	mu.Lock()
+	gotCalls, gotBytes := toolCalls, toolBytes
+	mu.Unlock()
+	if gotCalls != 1 || gotBytes <= 1 {
+		t.Fatalf("expected toolCalls=1 toolBytes>1, got calls=%d bytes=%d", gotCalls, gotBytes)
+	}
+	st.mu.Lock()
+	gotErr := st.preSendErr
+	st.mu.Unlock()
+	if !errors.Is(gotErr, errToolCap) || errors.Is(gotErr, contextbudget.ErrLocal) {
+		t.Fatalf("expected sticky errToolCap on st.preSendErr (not ErrLocal), got %v", gotErr)
 	}
 }
