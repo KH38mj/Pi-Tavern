@@ -256,11 +256,24 @@ const (
 	MeterStageEnd    = "end"
 )
 
+type PreSendBudgetInfo struct {
+	Turn        uint64
+	Attempt     int
+	Bytes       int
+	Reply       int
+	Tools       bool
+	SingleBatch bool
+	Estimate    contextbudget.Estimate
+}
+
 type StreamCallbacks struct {
 	// ReserveBatch is required only for single-batch archives. It atomically
 	// reserves quota after the final payload checks. Do not reenter Client:
 	// the turn remains read-locked until the metering handoff is complete.
-	ReserveBatch    func() error
+	ReserveBatch func() error
+	// PreSendBudget is an optional test/w9eval-only pre-send reservation hook
+	// invoked by handleBudget before approving each outbound provider request.
+	PreSendBudget   func(PreSendBudgetInfo) error
 	OnTextDelta     func(delta string)
 	OnThinkingDelta func(delta string)
 	OnToolStart     func(callID, name string, args map[string]any)
@@ -597,6 +610,8 @@ type runStreamState struct {
 	recoveryArmed       bool
 	recoveryReady       bool
 	singleBatchConsumed bool
+	budgetAttempts      int
+	preSendErr          error
 }
 
 func NewClient(dataDir string) (*Client, error) {
@@ -1732,12 +1747,16 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 	st.mu.Lock()
 	estimates := append([]contextbudget.Estimate(nil), st.estimates...)
 	blocked := st.overBudget
+	preSendErr := st.preSendErr
 	safe := !st.started && st.currentMsgText.Len() == 0 && st.finalAssistant == "" && st.thinkingBuf.Len() == 0 && len(estimates) == 1 && src.Isolated
 	st.mu.Unlock()
 	if req.OnEstimate != nil {
 		for _, est := range estimates {
 			req.OnEstimate(est)
 		}
+	}
+	if preSendErr != nil {
+		return result, preSendErr
 	}
 	if blocked {
 		if safe {

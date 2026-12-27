@@ -11,6 +11,7 @@ import (
 	"github.com/pi-tavern/pi-tavern/internal/card"
 	"github.com/pi-tavern/pi-tavern/internal/contextbudget"
 	"github.com/pi-tavern/pi-tavern/internal/gateway"
+	"github.com/pi-tavern/pi-tavern/internal/meter"
 	"github.com/pi-tavern/pi-tavern/internal/pirpc"
 	"github.com/pi-tavern/pi-tavern/internal/store"
 	"github.com/pi-tavern/pi-tavern/internal/toolcontract"
@@ -637,9 +638,24 @@ func (e *Engine) runTurnViaPiRPC(
 			piReq.ResourceApproval = turnResourceApprovalFromContext(ctx)
 		}
 	}
+	if w9Guard := w9BudgetGuardFromContext(ctx); w9Guard != nil {
+		piReq.Callbacks.PreSendBudget = func(info pirpc.PreSendBudgetInfo) error {
+			return w9Guard.ReservePiSend(ctx, info)
+		}
+		origMeter := piReq.Callbacks.OnMeter
+		piReq.Callbacks.OnMeter = func(stage string, u meter.Usage) {
+			if origMeter != nil {
+				origMeter(stage, u)
+			}
+			w9Guard.ObservePiMeter(stage, u)
+		}
+	}
 	res, err := e.piClient.RunTurn(ctx, piReq)
 
 	account(ctx).piFinish(ctx, err)
+	if w9Guard := w9BudgetGuardFromContext(ctx); w9Guard != nil {
+		w9Guard.FinishPiTurn(ctx, err)
+	}
 	if err != nil {
 		return false, err
 	}

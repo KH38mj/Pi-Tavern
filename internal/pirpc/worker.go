@@ -673,6 +673,8 @@ func (r rpcBridgeRef) handleBudget(w http.ResponseWriter, req *http.Request) {
 	}
 	st.mu.Lock()
 	st.estimates = append(st.estimates, est)
+	st.budgetAttempts++
+	attemptNum := st.budgetAttempts
 	if singleBatch {
 		badMeter := v.Reply <= 0 || v.Tools || !maxOutSet || maxOut <= 0 || v.Reply != maxOut
 		if st.singleBatchConsumed || badMeter || est.Input > active.SingleBatchInput {
@@ -685,6 +687,23 @@ func (r rpcBridgeRef) handleBudget(w http.ResponseWriter, req *http.Request) {
 	st.overBudget = st.overBudget || est.Exceeded()
 	allow := !st.overBudget
 	st.mu.Unlock()
+	if allow && cb.PreSendBudget != nil {
+		if err := cb.PreSendBudget(PreSendBudgetInfo{
+			Turn:        v.Turn,
+			Attempt:     attemptNum,
+			Bytes:       v.Bytes,
+			Reply:       v.Reply,
+			Tools:       v.Tools,
+			SingleBatch: singleBatch,
+			Estimate:    est,
+		}); err != nil {
+			allow = false
+			st.mu.Lock()
+			st.overBudget = true
+			st.preSendErr = err
+			st.mu.Unlock()
+		}
+	}
 	if singleBatch {
 		if allow && (cb.ReserveBatch == nil || cb.ReserveBatch() != nil) {
 			allow = false

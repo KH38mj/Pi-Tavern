@@ -487,7 +487,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			if limitTurns > 0 && turns[limitTurns-1].Role == "user" {
 				limitTurns--
 			}
-			if rolled, rErr := e.rollupSessionChapterLimited(ctx, sessionID, false, limitTurns, false); rErr == nil && rolled != nil {
+			if rolled, rErr := e.rollupSessionChapterLimited(w9WithAttemptMeta(ctx, 0, w9AttemptRollup), sessionID, false, limitTurns, false); rErr == nil && rolled != nil {
 				emit(StreamEvent{Type: "chapter_rollup", Chapter: rolled})
 				if refreshed, lErr := e.store.ListTurns(ctx, sessionID); lErr == nil {
 					if hasReuse {
@@ -1147,16 +1147,16 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		return true
 	}
 	if usePi {
-		run := func() (bool, error) {
+		run := func(kind w9AttemptKind) (bool, error) {
 			if err := strictView.verify(txCtx, e.store, sessionID); err != nil {
 				return false, err
 			}
-			return e.runTurnViaPiRPC(txCtx, cfg, model, sess, isScratch, parsedCard, promptTurns, coldCutIdx, sysPrompt, dynamicContextBlock, msgs, &currVarsJSON, &varsDirty, &traces, &finalBuilder, lastUserMsg, outputScript, presetToolRuntimes, emit)
+			return e.runTurnViaPiRPC(w9WithAttemptMeta(txCtx, 0, kind), cfg, model, sess, isScratch, parsedCard, promptTurns, coldCutIdx, sysPrompt, dynamicContextBlock, msgs, &currVarsJSON, &varsDirty, &traces, &finalBuilder, lastUserMsg, outputScript, presetToolRuntimes, emit)
 		}
 		checkPrefix()
-		handled, err := run()
+		handled, err := run(w9AttemptMain)
 		for err != nil && finalBuilder.Len() == 0 && reduce(err) {
-			handled, err = run()
+			handled, err = run(w9AttemptRetry)
 		}
 		if err != nil {
 			return err
@@ -1263,7 +1263,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			} else if usingResponses {
 				send = e.streamOpenAIResponsesOnce
 			}
-			attempt := func() {
+			attempt := func(kind w9AttemptKind) {
 				if txCtx.Err() != nil {
 					callErr = txCtx.Err()
 					return
@@ -1276,27 +1276,28 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 					callErr = err
 					return
 				}
-				calls, promptTok, cachedTok, callErr = send(txCtx, cfg, model, msgs, useTools, onTextDelta, extraToolDefs)
+				attemptCtx := w9WithAttemptMeta(txCtx, step, kind)
+				calls, promptTok, cachedTok, callErr = send(attemptCtx, cfg, model, msgs, useTools, onTextDelta, extraToolDefs)
 			}
-			attempt()
+			attempt(w9AttemptMain)
 			fallbackAllowed := func() bool {
-				return callErr != nil && !sentOutput && useTools && !errors.Is(callErr, contextbudget.ErrProvider) && !errors.Is(callErr, contextbudget.ErrLocal)
+				return callErr != nil && !sentOutput && useTools && !errors.Is(callErr, contextbudget.ErrProvider) && !errors.Is(callErr, contextbudget.ErrLocal) && !errors.Is(callErr, ErrW9BudgetExceeded)
 			}
 			if !isGemini {
 				if !usingResponses && fallbackAllowed() && strings.Contains(strings.ToLower(callErr.Error()), "/v1/responses") {
 					send = e.streamOpenAIResponsesOnce
 					usingResponses = true
-					attempt()
+					attempt(w9AttemptFallback)
 				}
 				if step == 0 && fallbackAllowed() && isToolUnsupportedErr(callErr) {
 					send = e.streamOpenAIOnce
 					usingResponses = false
 					useTools = false
-					attempt()
+					attempt(w9AttemptFallback)
 				}
 			}
 			for step == 0 && !sentOutput && callErr != nil && reduce(callErr) {
-				attempt()
+				attempt(w9AttemptRetry)
 			}
 			if decoder != nil {
 				if tail := decoder.Flush(); tail != "" {
@@ -1393,6 +1394,9 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 				outForModel := resText
 				if cfg.EnableZhuyinCodec {
 					outForModel = gateway.EncodeNaturalText(outForModel)
+				}
+				if err := w9RecordToolOutput(txCtx, tc.Function.Name, len(outForModel)); err != nil {
+					return err
 				}
 				msgs = append(msgs, chatMsg{
 					Role:       "tool",
@@ -2593,8 +2597,19 @@ func (e *Engine) streamOpenAIOnce(
 	if err := e.reserveArchive(ctx); err != nil {
 		return nil, 0, 0, err
 	}
+	maxOut := 0
+	if cfg.Sampling != nil && cfg.Sampling.MaxTokens != nil {
+		maxOut = *cfg.Sampling.MaxTokens
+	}
+	w9Resv, w9Err := w9ReserveBeforeSend(ctx, "chat", rawBody, maxOut)
+	if w9Err != nil {
+		return nil, 0, 0, w9Err
+	}
 	ledger := account(ctx)
 	defer ledger.direct(ctx, "chat", &sendErr, &usedInput, &usedRead)()
+	defer func() {
+		w9Resv.Settle(W9SendOutcome{Err: sendErr, Usage: ledger.currentUsageSnapshot()})
+	}()
 	resp, err := e.httpClient.Do(req)
 	if err != nil {
 		return nil, 0, 0, sanitizeOutboundError(err, cfg.APIKey)
@@ -2943,8 +2958,19 @@ func (e *Engine) streamGeminiOnce(
 	if err := e.reserveArchive(ctx); err != nil {
 		return nil, 0, 0, err
 	}
+	maxOut := 0
+	if cfg.Sampling != nil && cfg.Sampling.MaxTokens != nil {
+		maxOut = *cfg.Sampling.MaxTokens
+	}
+	w9Resv, w9Err := w9ReserveBeforeSend(ctx, "gemini", rawBody, maxOut)
+	if w9Err != nil {
+		return nil, 0, 0, w9Err
+	}
 	ledger := account(ctx)
 	defer ledger.direct(ctx, "gemini", &sendErr, &usedInput, &usedRead)()
+	defer func() {
+		w9Resv.Settle(W9SendOutcome{Err: sendErr, Usage: ledger.currentUsageSnapshot()})
+	}()
 	resp, err := e.httpClient.Do(req)
 	if err != nil {
 		return nil, 0, 0, sanitizeOutboundError(err, cfg.APIKey)
@@ -3172,8 +3198,19 @@ func (e *Engine) streamOpenAIResponsesOnce(
 		req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
 	}
 
+	maxOut := 0
+	if cfg.Sampling != nil && cfg.Sampling.MaxTokens != nil {
+		maxOut = *cfg.Sampling.MaxTokens
+	}
+	w9Resv, w9Err := w9ReserveBeforeSend(ctx, "responses", rawBody, maxOut)
+	if w9Err != nil {
+		return nil, 0, 0, w9Err
+	}
 	ledger := account(ctx)
 	defer ledger.direct(ctx, "responses", &sendErr, &usedInput, &usedRead)()
+	defer func() {
+		w9Resv.Settle(W9SendOutcome{Err: sendErr, Usage: ledger.currentUsageSnapshot()})
+	}()
 	resp, err := e.httpClient.Do(req)
 	if err != nil {
 		return nil, 0, 0, sanitizeOutboundError(err, cfg.APIKey)

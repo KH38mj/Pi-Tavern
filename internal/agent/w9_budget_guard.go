@@ -1,0 +1,850 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"sync"
+
+	"github.com/pi-tavern/pi-tavern/internal/contextbudget"
+	"github.com/pi-tavern/pi-tavern/internal/meter"
+	"github.com/pi-tavern/pi-tavern/internal/pirpc"
+	"github.com/pi-tavern/pi-tavern/internal/store"
+)
+
+// Sentinel errors returned by the W9-5 pre-send budget guard.
+// All of these are distinct from contextbudget.ErrLocal and contextbudget.ErrProvider
+// so Direct HTTP and Pi RPC never treat a hard budget stop as a retryable overflow.
+var (
+	ErrW9BudgetExceeded       = errors.New("w9_budget_exceeded_before_send")
+	ErrW9UnknownPriceOrBound  = errors.New("w9_unknown_price_or_cost_bound")
+	ErrW9ToolOutputCapExceed  = errors.New("w9_tool_output_cap_exceeded")
+	ErrW9LogicalStepCapExceed = errors.New("w9_logical_step_cap_exceeded")
+	ErrW9TokenCapExceed       = errors.New("w9_token_cap_exceeded")
+	ErrW9HTTPCapExceed        = errors.New("w9_http_attempt_cap_exceeded")
+	ErrW9CostCapExceed        = errors.New("w9_synthetic_cost_cap_exceeded")
+)
+
+type w9AttemptKind string
+
+const (
+	w9AttemptMain     w9AttemptKind = "main"
+	w9AttemptFallback w9AttemptKind = "fallback"
+	w9AttemptRetry    w9AttemptKind = "retry"
+	w9AttemptRollup   w9AttemptKind = "rollup"
+)
+
+// W9SyntheticPriceTable defines synthetic per-million-token prices and surcharge bounds
+// used ONLY in isolated loopback tests. Nil pointers represent unknown prices and
+// cause mock-billed sends to be refused before sending.
+type W9SyntheticPriceTable struct {
+	Version                 string   `json:"version"`
+	InputPerMillionUSD      *float64 `json:"input_per_million_usd,omitempty"`
+	OutputPerMillionUSD     *float64 `json:"output_per_million_usd,omitempty"`
+	CacheReadPerMillionUSD  *float64 `json:"cache_read_per_million_usd,omitempty"`
+	CacheWritePerMillionUSD *float64 `json:"cache_write_per_million_usd,omitempty"`
+	SurchargeMaxUSD         *float64 `json:"surcharge_max_usd,omitempty"`
+	// RequireCostBound enforces fail-closed refusal whenever unit price or
+	// per-request cost upper bound is unknown before sending.
+	RequireCostBound bool `json:"require_cost_bound"`
+}
+
+// W9RequestUpperBound carries the verified per-request billing upper bound
+// (never derived from contextbudget.TokensForBytes heuristic estimates).
+type W9RequestUpperBound struct {
+	MaxInputTokens  int64 `json:"max_input_tokens"`
+	MaxOutputTokens int64 `json:"max_output_tokens"`
+	MaxPrefixTokens int64 `json:"max_prefix_tokens,omitempty"`
+	HasInlineMedia  bool  `json:"has_inline_media,omitempty"`
+	MediaSurcharge  *float64 `json:"media_surcharge_usd,omitempty"`
+}
+
+// CostUpperUSD computes the provable per-request upper bound in synthetic USD
+// following AGENTIC_RECALL_REVIEW.md §3.3.6. Returns ErrW9UnknownPriceOrBound
+// whenever any required unit price or token/surcharge bound is unknown.
+func (b W9RequestUpperBound) CostUpperUSD(p W9SyntheticPriceTable) (float64, error) {
+	if b.MaxInputTokens <= 0 || b.MaxOutputTokens <= 0 || b.MaxPrefixTokens < 0 {
+		return 0, fmt.Errorf("%w: %w: verified max input/output tokens must be positive (heuristic TokensForBytes is not a bound)", ErrW9BudgetExceeded, ErrW9UnknownPriceOrBound)
+	}
+	if !validNonNegFloat(p.InputPerMillionUSD) || !validNonNegFloat(p.OutputPerMillionUSD) || !validNonNegFloat(p.SurchargeMaxUSD) {
+		return 0, fmt.Errorf("%w: %w: unit price or surcharge upper bound is unknown", ErrW9BudgetExceeded, ErrW9UnknownPriceOrBound)
+	}
+	if b.MaxPrefixTokens > 0 && !validNonNegFloat(p.CacheWritePerMillionUSD) {
+		return 0, fmt.Errorf("%w: %w: cache write unit price is unknown for non-zero prefix bound", ErrW9BudgetExceeded, ErrW9UnknownPriceOrBound)
+	}
+	if b.HasInlineMedia && !validNonNegFloat(b.MediaSurcharge) {
+		return 0, fmt.Errorf("%w: %w: inline media surcharge upper bound is unknown", ErrW9BudgetExceeded, ErrW9UnknownPriceOrBound)
+	}
+	cost := (float64(b.MaxInputTokens)/1e6)*(*p.InputPerMillionUSD) +
+		(float64(b.MaxOutputTokens)/1e6)*(*p.OutputPerMillionUSD) +
+		(*p.SurchargeMaxUSD)
+	if b.MaxPrefixTokens > 0 {
+		cost += (float64(b.MaxPrefixTokens) / 1e6) * (*p.CacheWritePerMillionUSD)
+	}
+	if b.HasInlineMedia && b.MediaSurcharge != nil {
+		cost += *b.MediaSurcharge
+	}
+	if math.IsNaN(cost) || math.IsInf(cost, 0) || cost < 0 {
+		return 0, fmt.Errorf("%w: %w: computed cost upper bound is invalid", ErrW9BudgetExceeded, ErrW9UnknownPriceOrBound)
+	}
+	return cost, nil
+}
+
+func validNonNegFloat(v *float64) bool {
+	return v != nil && !math.IsNaN(*v) && !math.IsInf(*v, 0) && *v >= 0
+}
+
+// W9BudgetCaps configures simultaneous multi-dimensional caps for isolated evals.
+// Zero values mean uncapped for that dimension (nil pointers mean uncapped for USD).
+type W9BudgetCaps struct {
+	MaxLogicalSteps              int      `json:"max_logical_steps,omitempty"`
+	MaxSingleToolOutputBytes     int      `json:"max_single_tool_output_bytes,omitempty"`
+	MaxCumulativeToolOutputBytes int      `json:"max_cumulative_tool_output_bytes,omitempty"`
+	MaxInputTokens               int64    `json:"max_input_tokens,omitempty"`
+	MaxOutputTokens              int64    `json:"max_output_tokens,omitempty"`
+	MaxQuestionHTTPAttempts      int      `json:"max_question_http_attempts,omitempty"`
+	MaxBatchHTTPAttempts         int      `json:"max_batch_http_attempts,omitempty"`
+	MaxQuestionSyntheticUSD      *float64 `json:"max_question_synthetic_usd,omitempty"`
+	MaxBatchSyntheticUSD         *float64 `json:"max_batch_synthetic_usd,omitempty"`
+}
+
+// W9EstimatedAccounting holds heuristic byte-based estimates ONLY.
+// Explicitly separated from mock-reported usage and actual billing.
+type W9EstimatedAccounting struct {
+	HeuristicInputTokens int64  `json:"heuristic_input_tokens"`
+	Method               string `json:"method"`
+	IsCostUpperBound     bool   `json:"is_cost_upper_bound"`
+}
+
+// W9MockReportedAccounting holds synthetic/loopback reported usage and synthetic USD ledger.
+type W9MockReportedAccounting struct {
+	InputTokens               int64   `json:"input_tokens"`
+	OutputTokens              int64   `json:"output_tokens"`
+	CacheReadTokens           int64   `json:"cache_read_tokens"`
+	CacheWriteTokens          int64   `json:"cache_write_tokens"`
+	SyntheticOKResponses      int     `json:"synthetic_ok_responses"`
+	SettledSyntheticUSD       float64 `json:"settled_synthetic_usd"`
+	HeldUnknownSyntheticUSD   float64 `json:"held_unknown_synthetic_usd"`
+	PendingReservedSyntheticUSD float64 `json:"pending_reserved_synthetic_usd"`
+	UnknownSettlementCount    int     `json:"unknown_settlement_count"`
+}
+
+// W9ActualBilledAccounting represents real external provider billing.
+// For isolated synthetic loopback runs, confirmed values MUST stay nil ("unknown").
+type W9ActualBilledAccounting struct {
+	ConfirmedBillableRequests *int64   `json:"confirmed_billable_requests"`
+	ConfirmedUSD              *float64 `json:"confirmed_usd"`
+	BillingBoundary           string   `json:"billing_boundary"`
+}
+
+// W9InterceptionRecord captures a pre-send refusal before any outbound packet is sent.
+type W9InterceptionRecord struct {
+	Dimension string `json:"dimension"`
+	Protocol  string `json:"protocol"`
+	Kind      string `json:"kind"`
+	Step      int    `json:"step"`
+	Reason    string `json:"reason"`
+}
+
+// W9AccountingSnapshot is an immutable, race-safe snapshot of separated counters
+// and 3-column accounting (Estimated / MockReported / ActualBilled).
+type W9AccountingSnapshot struct {
+	LogicalSteps              int                      `json:"logical_steps"`
+	SenderReservedHTTP        int                      `json:"sender_reserved_http"`
+	ChatAttempts              int                      `json:"chat_attempts"`
+	ResponsesAttempts         int                      `json:"responses_attempts"`
+	GeminiAttempts            int                      `json:"gemini_attempts"`
+	PiAttempts                int                      `json:"pi_attempts"`
+	Failures                  int                      `json:"failures"`
+	Retries                   int                      `json:"retries"`
+	ProtocolFallbacks         int                      `json:"protocol_fallbacks"`
+	Rollups                   int                      `json:"rollups"`
+	ToolCalls                 int                      `json:"tool_calls"`
+	SingleToolOutputMaxBytes  int                      `json:"single_tool_output_max_bytes"`
+	CumulativeToolOutputBytes int                      `json:"cumulative_tool_output_bytes"`
+	InterceptedBeforeSend     int                      `json:"intercepted_before_send"`
+	Interceptions             []W9InterceptionRecord   `json:"interceptions,omitempty"`
+	Estimated                 W9EstimatedAccounting    `json:"estimated"`
+	MockReported              W9MockReportedAccounting `json:"mock_reported"`
+	ActualBilled              W9ActualBilledAccounting `json:"actual_billed"`
+}
+
+// W9BatchBudget is the thread-safe batch-level atomic reservation coordinator shared
+// across multiple questions or concurrent goroutines.
+type W9BatchBudget struct {
+	mu    sync.Mutex
+	caps  W9BudgetCaps
+	price W9SyntheticPriceTable
+	bound *W9RequestUpperBound
+	snap  W9AccountingSnapshot
+}
+
+// NewW9BatchBudget creates a new isolated batch budget guard.
+func NewW9BatchBudget(caps W9BudgetCaps, price W9SyntheticPriceTable, bound *W9RequestUpperBound) *W9BatchBudget {
+	var boundCopy *W9RequestUpperBound
+	if bound != nil {
+		c := *bound
+		boundCopy = &c
+	}
+	return &W9BatchBudget{
+		caps:  caps,
+		price: price,
+		bound: boundCopy,
+		snap: W9AccountingSnapshot{
+			Estimated: W9EstimatedAccounting{
+				Method:           "ceil_utf8_bytes_div_3",
+				IsCostUpperBound: false,
+			},
+			ActualBilled: W9ActualBilledAccounting{
+				ConfirmedBillableRequests: nil,
+				ConfirmedUSD:              nil,
+				BillingBoundary:           "synthetic_loopback_zero_external_cost",
+			},
+		},
+	}
+}
+
+// NewQuestion creates a per-question budget guard linked to this batch.
+func (b *W9BatchBudget) NewQuestion(overrideCaps *W9BudgetCaps) *W9QuestionBudget {
+	caps := b.caps
+	if overrideCaps != nil {
+		caps = *overrideCaps
+	}
+	return NewW9QuestionBudget(b, caps, b.price, b.bound)
+}
+
+// Snapshot returns a race-safe copy of the batch accounting state.
+func (b *W9BatchBudget) Snapshot() W9AccountingSnapshot {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := b.snap
+	if len(b.snap.Interceptions) > 0 {
+		out.Interceptions = append([]W9InterceptionRecord(nil), b.snap.Interceptions...)
+	}
+	return out
+}
+
+// W9QuestionBudget tracks per-question multi-dimensional caps and pre-send reservations.
+type W9QuestionBudget struct {
+	mu    sync.Mutex
+	batch *W9BatchBudget
+	caps  W9BudgetCaps
+	price W9SyntheticPriceTable
+	bound *W9RequestUpperBound
+	snap  W9AccountingSnapshot
+
+	// Pi-specific in-flight reservation tracking (matched with OnMeter / FinishPiTurn).
+	piReservations []*W9Reservation
+	piCurrentUsage []meter.Usage
+	piTurnStarts   int
+	toolOutputErr  error
+}
+
+// NewW9QuestionBudget creates a per-question budget guard (batch may be nil).
+func NewW9QuestionBudget(batch *W9BatchBudget, caps W9BudgetCaps, price W9SyntheticPriceTable, bound *W9RequestUpperBound) *W9QuestionBudget {
+	var boundCopy *W9RequestUpperBound
+	if bound != nil {
+		c := *bound
+		boundCopy = &c
+	}
+	return &W9QuestionBudget{
+		batch: batch,
+		caps:  caps,
+		price: price,
+		bound: boundCopy,
+		snap: W9AccountingSnapshot{
+			Estimated: W9EstimatedAccounting{
+				Method:           "ceil_utf8_bytes_div_3",
+				IsCostUpperBound: false,
+			},
+			ActualBilled: W9ActualBilledAccounting{
+				ConfirmedBillableRequests: nil,
+				ConfirmedUSD:              nil,
+				BillingBoundary:           "synthetic_loopback_zero_external_cost",
+			},
+		},
+	}
+}
+
+// Snapshot returns a race-safe copy of the question accounting state.
+func (q *W9QuestionBudget) Snapshot() W9AccountingSnapshot {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	out := q.snap
+	if len(q.snap.Interceptions) > 0 {
+		out.Interceptions = append([]W9InterceptionRecord(nil), q.snap.Interceptions...)
+	}
+	return out
+}
+
+type w9BudgetGuardKey struct{}
+type w9AttemptMetaKey struct{}
+
+type w9AttemptMeta struct {
+	step int
+	kind w9AttemptKind
+}
+
+// WithW9BudgetGuard attaches a W9-5 pre-send budget guard to ctx.
+// In normal production builds (!w9eval and non-test), this is a no-op.
+func WithW9BudgetGuard(ctx context.Context, q *W9QuestionBudget) context.Context {
+	if !w9BudgetEnabled || q == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, w9BudgetGuardKey{}, q)
+}
+
+func w9BudgetGuardFromContext(ctx context.Context) *W9QuestionBudget {
+	if !w9BudgetEnabled || ctx == nil {
+		return nil
+	}
+	q, _ := ctx.Value(w9BudgetGuardKey{}).(*W9QuestionBudget)
+	return q
+}
+
+func w9WithAttemptMeta(ctx context.Context, step int, kind w9AttemptKind) context.Context {
+	if !w9BudgetEnabled || w9BudgetGuardFromContext(ctx) == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, w9AttemptMetaKey{}, w9AttemptMeta{step: step, kind: kind})
+}
+
+func w9AttemptMetaFromContext(ctx context.Context) w9AttemptMeta {
+	if m, ok := ctx.Value(w9AttemptMetaKey{}).(w9AttemptMeta); ok {
+		return m
+	}
+	return w9AttemptMeta{step: 0, kind: w9AttemptMain}
+}
+
+// W9SendRequest describes one outbound provider request right before sending.
+type W9SendRequest struct {
+	Protocol        string
+	Kind            w9AttemptKind
+	Step            int
+	IsNewLogicalStep bool
+	RawPayloadBytes int
+	DeclaredMaxOut  int
+}
+
+// W9SendOutcome describes the final result of an outbound provider request.
+type W9SendOutcome struct {
+	Err   error
+	Usage meter.Usage
+}
+
+// W9Reservation represents one atomically reserved outbound request slot.
+type W9Reservation struct {
+	q         *W9QuestionBudget
+	costUpper float64
+	hasCost   bool
+	settled   bool
+}
+
+func (q *W9QuestionBudget) lockBoth() func() {
+	if q.batch != nil {
+		q.batch.mu.Lock()
+	}
+	q.mu.Lock()
+	return func() {
+		q.mu.Unlock()
+		if q.batch != nil {
+			q.batch.mu.Unlock()
+		}
+	}
+}
+
+func (q *W9QuestionBudget) recordInterceptionLocked(rec W9InterceptionRecord) {
+	q.snap.InterceptedBeforeSend++
+	q.snap.Interceptions = append(q.snap.Interceptions, rec)
+	if q.batch != nil {
+		q.batch.snap.InterceptedBeforeSend++
+		q.batch.snap.Interceptions = append(q.batch.snap.Interceptions, rec)
+	}
+}
+
+// Reserve atomically checks all multi-dimensional caps and synthetic cost bounds
+// BEFORE an outbound packet is sent. If any check fails, zero counters are incremented
+// except InterceptedBeforeSend and an error wrapping ErrW9BudgetExceeded is returned.
+func (q *W9QuestionBudget) Reserve(ctx context.Context, req W9SendRequest) (*W9Reservation, error) {
+	if q == nil {
+		return nil, nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		unlock := q.lockBoth()
+		q.recordInterceptionLocked(W9InterceptionRecord{
+			Dimension: "context_cancelled",
+			Protocol:  req.Protocol,
+			Kind:      string(req.Kind),
+			Step:      req.Step,
+			Reason:    ctx.Err().Error(),
+		})
+		unlock()
+		return nil, ctx.Err()
+	}
+
+	unlock := q.lockBoth()
+	defer unlock()
+
+	if q.toolOutputErr != nil {
+		q.recordInterceptionLocked(W9InterceptionRecord{
+			Dimension: "tool_output_cap_sticky",
+			Protocol:  req.Protocol,
+			Kind:      string(req.Kind),
+			Step:      req.Step,
+			Reason:    q.toolOutputErr.Error(),
+		})
+		return nil, q.toolOutputErr
+	}
+
+	// 1. Logical step cap (only for new logical steps, not same-step fallback/retry/rollup).
+	if req.IsNewLogicalStep && q.caps.MaxLogicalSteps > 0 && q.snap.LogicalSteps+1 > q.caps.MaxLogicalSteps {
+		q.recordInterceptionLocked(W9InterceptionRecord{
+			Dimension: "logical_steps",
+			Protocol:  req.Protocol,
+			Kind:      string(req.Kind),
+			Step:      req.Step,
+			Reason:    fmt.Sprintf("logical_steps=%d cap=%d", q.snap.LogicalSteps, q.caps.MaxLogicalSteps),
+		})
+		return nil, fmt.Errorf("%w: %w: logical_steps=%d cap=%d", ErrW9BudgetExceeded, ErrW9LogicalStepCapExceed, q.snap.LogicalSteps, q.caps.MaxLogicalSteps)
+	}
+
+	// 2. Per-question HTTP attempt cap.
+	if q.caps.MaxQuestionHTTPAttempts > 0 && q.snap.SenderReservedHTTP+1 > q.caps.MaxQuestionHTTPAttempts {
+		q.recordInterceptionLocked(W9InterceptionRecord{
+			Dimension: "question_http_attempts",
+			Protocol:  req.Protocol,
+			Kind:      string(req.Kind),
+			Step:      req.Step,
+			Reason:    fmt.Sprintf("question_http=%d cap=%d", q.snap.SenderReservedHTTP, q.caps.MaxQuestionHTTPAttempts),
+		})
+		return nil, fmt.Errorf("%w: %w: question_http=%d cap=%d", ErrW9BudgetExceeded, ErrW9HTTPCapExceed, q.snap.SenderReservedHTTP, q.caps.MaxQuestionHTTPAttempts)
+	}
+
+	// 3. Batch HTTP attempt cap.
+	if q.batch != nil && q.batch.caps.MaxBatchHTTPAttempts > 0 && q.batch.snap.SenderReservedHTTP+1 > q.batch.caps.MaxBatchHTTPAttempts {
+		q.recordInterceptionLocked(W9InterceptionRecord{
+			Dimension: "batch_http_attempts",
+			Protocol:  req.Protocol,
+			Kind:      string(req.Kind),
+			Step:      req.Step,
+			Reason:    fmt.Sprintf("batch_http=%d cap=%d", q.batch.snap.SenderReservedHTTP, q.batch.caps.MaxBatchHTTPAttempts),
+		})
+		return nil, fmt.Errorf("%w: %w: batch_http=%d cap=%d", ErrW9BudgetExceeded, ErrW9HTTPCapExceed, q.batch.snap.SenderReservedHTTP, q.batch.caps.MaxBatchHTTPAttempts)
+	}
+
+	// 4. Input / output token caps (checked against already-reported usage and verified bounds / declared max_tokens).
+	if q.caps.MaxInputTokens > 0 {
+		projectedIn := q.snap.MockReported.InputTokens
+		if q.bound != nil && q.bound.MaxInputTokens > 0 {
+			projectedIn += q.bound.MaxInputTokens
+		}
+		if projectedIn > q.caps.MaxInputTokens || q.snap.MockReported.InputTokens >= q.caps.MaxInputTokens {
+			q.recordInterceptionLocked(W9InterceptionRecord{
+				Dimension: "input_tokens",
+				Protocol:  req.Protocol,
+				Kind:      string(req.Kind),
+				Step:      req.Step,
+				Reason:    fmt.Sprintf("projected_in=%d reported_in=%d cap=%d", projectedIn, q.snap.MockReported.InputTokens, q.caps.MaxInputTokens),
+			})
+			return nil, fmt.Errorf("%w: %w: input_tokens=%d cap=%d", ErrW9BudgetExceeded, ErrW9TokenCapExceed, projectedIn, q.caps.MaxInputTokens)
+		}
+	}
+	if q.caps.MaxOutputTokens > 0 {
+		projectedOut := q.snap.MockReported.OutputTokens
+		if q.bound != nil && q.bound.MaxOutputTokens > 0 {
+			projectedOut += q.bound.MaxOutputTokens
+		} else if req.DeclaredMaxOut > 0 {
+			projectedOut += int64(req.DeclaredMaxOut)
+		}
+		if projectedOut > q.caps.MaxOutputTokens || q.snap.MockReported.OutputTokens >= q.caps.MaxOutputTokens {
+			q.recordInterceptionLocked(W9InterceptionRecord{
+				Dimension: "output_tokens",
+				Protocol:  req.Protocol,
+				Kind:      string(req.Kind),
+				Step:      req.Step,
+				Reason:    fmt.Sprintf("projected_out=%d reported_out=%d cap=%d", projectedOut, q.snap.MockReported.OutputTokens, q.caps.MaxOutputTokens),
+			})
+			return nil, fmt.Errorf("%w: %w: output_tokens=%d cap=%d", ErrW9BudgetExceeded, ErrW9TokenCapExceed, projectedOut, q.caps.MaxOutputTokens)
+		}
+	}
+
+	// 5. Synthetic cost upper-bound reservation (refuse if price/bound is unknown when cost control is active).
+	needCostCheck := q.price.RequireCostBound || q.caps.MaxQuestionSyntheticUSD != nil || (q.batch != nil && q.batch.caps.MaxBatchSyntheticUSD != nil)
+	var costUpper float64
+	if needCostCheck {
+		if q.bound == nil {
+			q.recordInterceptionLocked(W9InterceptionRecord{
+				Dimension: "unknown_cost_bound",
+				Protocol:  req.Protocol,
+				Kind:      string(req.Kind),
+				Step:      req.Step,
+				Reason:    "missing verified per-request upper bound (heuristic estimate is not a cost bound)",
+			})
+			return nil, fmt.Errorf("%w: %w: missing verified per-request upper bound", ErrW9BudgetExceeded, ErrW9UnknownPriceOrBound)
+		}
+		var err error
+		costUpper, err = q.bound.CostUpperUSD(q.price)
+		if err != nil {
+			q.recordInterceptionLocked(W9InterceptionRecord{
+				Dimension: "unknown_price_or_bound",
+				Protocol:  req.Protocol,
+				Kind:      string(req.Kind),
+				Step:      req.Step,
+				Reason:    err.Error(),
+			})
+			return nil, err
+		}
+		const eps = 1e-12
+		if q.caps.MaxQuestionSyntheticUSD != nil {
+			qCommitted := q.snap.MockReported.SettledSyntheticUSD + q.snap.MockReported.HeldUnknownSyntheticUSD + q.snap.MockReported.PendingReservedSyntheticUSD
+			if qCommitted+costUpper > *q.caps.MaxQuestionSyntheticUSD+eps {
+				q.recordInterceptionLocked(W9InterceptionRecord{
+					Dimension: "question_synthetic_usd",
+					Protocol:  req.Protocol,
+					Kind:      string(req.Kind),
+					Step:      req.Step,
+					Reason:    fmt.Sprintf("committed=%.6f reserve=%.6f cap=%.6f", qCommitted, costUpper, *q.caps.MaxQuestionSyntheticUSD),
+				})
+				return nil, fmt.Errorf("%w: %w: question_usd=%.6f+%.6f cap=%.6f", ErrW9BudgetExceeded, ErrW9CostCapExceed, qCommitted, costUpper, *q.caps.MaxQuestionSyntheticUSD)
+			}
+		}
+		if q.batch != nil && q.batch.caps.MaxBatchSyntheticUSD != nil {
+			bCommitted := q.batch.snap.MockReported.SettledSyntheticUSD + q.batch.snap.MockReported.HeldUnknownSyntheticUSD + q.batch.snap.MockReported.PendingReservedSyntheticUSD
+			if bCommitted+costUpper > *q.batch.caps.MaxBatchSyntheticUSD+eps {
+				q.recordInterceptionLocked(W9InterceptionRecord{
+					Dimension: "batch_synthetic_usd",
+					Protocol:  req.Protocol,
+					Kind:      string(req.Kind),
+					Step:      req.Step,
+					Reason:    fmt.Sprintf("committed=%.6f reserve=%.6f cap=%.6f", bCommitted, costUpper, *q.batch.caps.MaxBatchSyntheticUSD),
+				})
+				return nil, fmt.Errorf("%w: %w: batch_usd=%.6f+%.6f cap=%.6f", ErrW9BudgetExceeded, ErrW9CostCapExceed, bCommitted, costUpper, *q.batch.caps.MaxBatchSyntheticUSD)
+			}
+		}
+	}
+
+	// All checks passed: atomically commit reservation.
+	heurTok := int64(contextbudget.TokensForBytes(req.RawPayloadBytes))
+	applyReserve := func(s *W9AccountingSnapshot) {
+		s.SenderReservedHTTP++
+		if req.IsNewLogicalStep {
+			s.LogicalSteps++
+		}
+		switch req.Protocol {
+		case "chat":
+			s.ChatAttempts++
+		case "responses":
+			s.ResponsesAttempts++
+		case "gemini":
+			s.GeminiAttempts++
+		case "pi":
+			s.PiAttempts++
+		}
+		switch req.Kind {
+		case w9AttemptFallback:
+			s.ProtocolFallbacks++
+		case w9AttemptRetry:
+			s.Retries++
+		case w9AttemptRollup:
+			s.Rollups++
+		}
+		s.Estimated.HeuristicInputTokens += heurTok
+		if needCostCheck {
+			s.MockReported.PendingReservedSyntheticUSD += costUpper
+		}
+	}
+	applyReserve(&q.snap)
+	if q.batch != nil {
+		applyReserve(&q.batch.snap)
+	}
+
+	return &W9Reservation{
+		q:         q,
+		costUpper: costUpper,
+		hasCost:   needCostCheck,
+	}, nil
+}
+
+// Settle finalizes a previously reserved outbound request.
+// It is idempotent and NEVER rolls back SenderReservedHTTP or already-incurred usage.
+// When usage or settlement cost is unknown (missing usage, error, timeout, cancel),
+// the full reserved costUpper remains held in HeldUnknownSyntheticUSD (never refunded as free).
+func (r *W9Reservation) Settle(outcome W9SendOutcome) {
+	if r == nil || r.q == nil {
+		return
+	}
+	q := r.q
+	unlock := q.lockBoth()
+	defer unlock()
+	if r.settled {
+		return
+	}
+	r.settled = true
+
+	inTok, outTok, readTok, writeTok, usageKnown := extractKnownUsage(outcome.Usage)
+	var actualCost float64
+	costKnown := false
+	if r.hasCost && usageKnown {
+		if c, ok := computeSyntheticCost(q.price, inTok, outTok, readTok, writeTok); ok {
+			actualCost = c
+			costKnown = true
+		}
+	}
+
+	applySettle := func(s *W9AccountingSnapshot) {
+		if outcome.Err != nil {
+			s.Failures++
+		} else {
+			s.MockReported.SyntheticOKResponses++
+		}
+		if usageKnown {
+			s.MockReported.InputTokens += inTok
+			s.MockReported.OutputTokens += outTok
+			s.MockReported.CacheReadTokens += readTok
+			s.MockReported.CacheWriteTokens += writeTok
+		}
+		if r.hasCost {
+			s.MockReported.PendingReservedSyntheticUSD -= r.costUpper
+			if s.MockReported.PendingReservedSyntheticUSD < 0 && s.MockReported.PendingReservedSyntheticUSD > -1e-12 {
+				s.MockReported.PendingReservedSyntheticUSD = 0
+			}
+			if costKnown {
+				s.MockReported.SettledSyntheticUSD += actualCost
+			} else {
+				// Unknown settlement (missing usage, 4xx/5xx without usage, timeout, cancel):
+				// keep full reservation held — NEVER refund as free!
+				s.MockReported.HeldUnknownSyntheticUSD += r.costUpper
+				s.MockReported.UnknownSettlementCount++
+			}
+		} else if !usageKnown {
+			s.MockReported.UnknownSettlementCount++
+		}
+	}
+	applySettle(&q.snap)
+	if q.batch != nil {
+		applySettle(&q.batch.snap)
+	}
+}
+
+func extractKnownUsage(u meter.Usage) (inTok, outTok, readTok, writeTok int64, known bool) {
+	if u.Input == nil && u.Output == nil && u.Read == nil && u.Write == nil {
+		return 0, 0, 0, 0, false
+	}
+	if u.Input != nil {
+		inTok = *u.Input
+	}
+	if u.Output != nil {
+		outTok = *u.Output
+	}
+	if u.Read != nil {
+		readTok = *u.Read
+	}
+	if u.Write != nil {
+		writeTok = *u.Write
+	}
+	// All-zero envelope is not evidence that a request was free.
+	if inTok == 0 && outTok == 0 && readTok == 0 && writeTok == 0 {
+		return 0, 0, 0, 0, false
+	}
+	return inTok, outTok, readTok, writeTok, true
+}
+
+func computeSyntheticCost(p W9SyntheticPriceTable, inTok, outTok, readTok, writeTok int64) (float64, bool) {
+	if !validNonNegFloat(p.InputPerMillionUSD) || !validNonNegFloat(p.OutputPerMillionUSD) {
+		return 0, false
+	}
+	uncachedIn := inTok - readTok
+	if uncachedIn < 0 {
+		uncachedIn = 0
+	}
+	cost := (float64(uncachedIn)/1e6)*(*p.InputPerMillionUSD) + (float64(outTok)/1e6)*(*p.OutputPerMillionUSD)
+	if readTok > 0 {
+		if !validNonNegFloat(p.CacheReadPerMillionUSD) {
+			return 0, false
+		}
+		cost += (float64(readTok) / 1e6) * (*p.CacheReadPerMillionUSD)
+	}
+	if writeTok > 0 {
+		if !validNonNegFloat(p.CacheWritePerMillionUSD) {
+			return 0, false
+		}
+		cost += (float64(writeTok) / 1e6) * (*p.CacheWritePerMillionUSD)
+	}
+	if math.IsNaN(cost) || math.IsInf(cost, 0) || cost < 0 {
+		return 0, false
+	}
+	return cost, true
+}
+
+// RecordToolOutput enforces single-tool and cumulative tool output byte caps.
+func (q *W9QuestionBudget) RecordToolOutput(toolName string, outputBytes int) error {
+	if q == nil {
+		return nil
+	}
+	if outputBytes < 0 {
+		outputBytes = 0
+	}
+	unlock := q.lockBoth()
+	defer unlock()
+
+	record := func(s *W9AccountingSnapshot) {
+		s.ToolCalls++
+		if outputBytes > s.SingleToolOutputMaxBytes {
+			s.SingleToolOutputMaxBytes = outputBytes
+		}
+		s.CumulativeToolOutputBytes += outputBytes
+	}
+	record(&q.snap)
+	if q.batch != nil {
+		record(&q.batch.snap)
+	}
+
+	if q.caps.MaxSingleToolOutputBytes > 0 && outputBytes > q.caps.MaxSingleToolOutputBytes {
+		err := fmt.Errorf("%w: %w: tool=%s bytes=%d cap=%d", ErrW9BudgetExceeded, ErrW9ToolOutputCapExceed, toolName, outputBytes, q.caps.MaxSingleToolOutputBytes)
+		q.toolOutputErr = err
+		q.recordInterceptionLocked(W9InterceptionRecord{
+			Dimension: "single_tool_output_bytes",
+			Protocol:  "tool",
+			Kind:      toolName,
+			Reason:    fmt.Sprintf("tool=%s bytes=%d cap=%d", toolName, outputBytes, q.caps.MaxSingleToolOutputBytes),
+		})
+		return err
+	}
+	if q.caps.MaxCumulativeToolOutputBytes > 0 && q.snap.CumulativeToolOutputBytes > q.caps.MaxCumulativeToolOutputBytes {
+		err := fmt.Errorf("%w: %w: cumulative_bytes=%d cap=%d", ErrW9BudgetExceeded, ErrW9ToolOutputCapExceed, q.snap.CumulativeToolOutputBytes, q.caps.MaxCumulativeToolOutputBytes)
+		q.toolOutputErr = err
+		q.recordInterceptionLocked(W9InterceptionRecord{
+			Dimension: "cumulative_tool_output_bytes",
+			Protocol:  "tool",
+			Kind:      toolName,
+			Reason:    fmt.Sprintf("cumulative_bytes=%d cap=%d", q.snap.CumulativeToolOutputBytes, q.caps.MaxCumulativeToolOutputBytes),
+		})
+		return err
+	}
+	return nil
+}
+
+// ReservePiSend is invoked by pirpc handleBudget before approving each bundled Pi provider request.
+func (q *W9QuestionBudget) ReservePiSend(ctx context.Context, info pirpc.PreSendBudgetInfo) error {
+	if q == nil {
+		return nil
+	}
+	kind := w9AttemptMain
+	isNewStep := true
+	if info.SingleBatch {
+		kind = w9AttemptRollup
+		isNewStep = false
+	} else {
+		meta := w9AttemptMetaFromContext(ctx)
+		if meta.kind == w9AttemptRetry && info.Attempt == 1 {
+			kind = w9AttemptRetry
+			isNewStep = false
+		} else if meta.kind == w9AttemptRollup {
+			kind = w9AttemptRollup
+			isNewStep = false
+		}
+	}
+	resv, err := q.Reserve(ctx, W9SendRequest{
+		Protocol:         "pi",
+		Kind:             kind,
+		Step:             info.Attempt - 1,
+		IsNewLogicalStep: isNewStep,
+		RawPayloadBytes:  info.Bytes,
+		DeclaredMaxOut:   info.Reply,
+	})
+	if err != nil {
+		return err
+	}
+	q.mu.Lock()
+	q.piReservations = append(q.piReservations, resv)
+	q.piCurrentUsage = append(q.piCurrentUsage, meter.Usage{})
+	q.mu.Unlock()
+	return nil
+}
+
+// ObservePiMeter merges Pi meter usage updates into the corresponding Pi reservation.
+func (q *W9QuestionBudget) ObservePiMeter(stage string, u meter.Usage) {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if stage == pirpc.MeterStageStart {
+		q.piTurnStarts++
+	}
+	idx := len(q.piCurrentUsage) - 1
+	if idx >= 0 {
+		q.piCurrentUsage[idx].Merge(u)
+	}
+}
+
+// FinishPiTurn settles all Pi reservations accumulated during a Client.RunTurn call.
+func (q *W9QuestionBudget) FinishPiTurn(ctx context.Context, runErr error) {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	resvs := append([]*W9Reservation(nil), q.piReservations...)
+	usages := append([]meter.Usage(nil), q.piCurrentUsage...)
+	q.piReservations = nil
+	q.piCurrentUsage = nil
+	q.piTurnStarts = 0
+	q.mu.Unlock()
+
+	for i, resv := range resvs {
+		var err error
+		if i == len(resvs)-1 {
+			if ctx != nil && ctx.Err() != nil {
+				err = ctx.Err()
+			} else {
+				err = runErr
+			}
+		}
+		var u meter.Usage
+		if i < len(usages) {
+			u = usages[i]
+		}
+		resv.Settle(W9SendOutcome{Err: err, Usage: u})
+	}
+}
+
+// w9ReserveBeforeSend is the surgical Direct HTTP pre-send hook invoked right before httpClient.Do.
+func w9ReserveBeforeSend(ctx context.Context, protocol string, rawBody []byte, maxOut int) (*W9Reservation, error) {
+	q := w9BudgetGuardFromContext(ctx)
+	if q == nil {
+		return nil, nil
+	}
+	meta := w9AttemptMetaFromContext(ctx)
+	if _, isArchive := ctx.Value(archiveChargeKey{}).(store.CatchupCharge); isArchive {
+		meta.kind = w9AttemptRollup
+	}
+	return q.Reserve(ctx, W9SendRequest{
+		Protocol:         protocol,
+		Kind:             meta.kind,
+		Step:             meta.step,
+		IsNewLogicalStep: meta.kind == w9AttemptMain,
+		RawPayloadBytes:  len(rawBody),
+		DeclaredMaxOut:   maxOut,
+	})
+}
+
+func w9RecordToolOutput(ctx context.Context, toolName string, outputBytes int) error {
+	q := w9BudgetGuardFromContext(ctx)
+	if q == nil {
+		return nil
+	}
+	return q.RecordToolOutput(toolName, outputBytes)
+}
+
+func (a *accounting) currentUsageSnapshot() meter.Usage {
+	if a == nil {
+		return meter.Usage{}
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.current == nil {
+		return meter.Usage{}
+	}
+	return a.current.Usage
+}
