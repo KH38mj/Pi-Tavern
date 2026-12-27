@@ -55,8 +55,12 @@ func (g w9EvalGate) attachContext(ctx context.Context, r *http.Request) context.
 	if rawCtrls := r.Header.Values(headerW9EvalControls); len(rawCtrls) == 1 && strings.TrimSpace(rawCtrls[0]) != "" {
 		var ctrl agent.RecallExperimentControls
 		if err := json.Unmarshal([]byte(rawCtrls[0]), &ctrl); err == nil {
-			// Never allow external JSON to override unexported provider hooks.
+			// Never allow external JSON to inject callbacks, trusted turn
+			// navigation binding, permissions, cues, or answers.
+			ctrl.UseTurnNavigation = false
+			ctrl.ShortCue = ""
 			ctrl.NeutralNavigationOverride = ""
+			ctrl.NeutralToolDescriptionFunc = nil
 			ctrl.ShortCueProvider = nil
 			return agent.WithRecallExperimentControls(ctx, ctrl)
 		}
@@ -66,7 +70,7 @@ func (g w9EvalGate) attachContext(ctx context.Context, r *http.Request) context.
 	if len(groups) != 1 {
 		return ctx
 	}
-	if ctrl, ok := agent.ControlsForGroup(agent.RecallExperimentGroup(groups[0])); ok {
+	if ctrl, ok := agent.ControlsForW9NavigationGroup(agent.RecallExperimentGroup(groups[0])); ok {
 		return agent.WithRecallExperimentControls(ctx, ctrl)
 	}
 	return ctx

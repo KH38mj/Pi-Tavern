@@ -646,25 +646,6 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 
 	wsState := e.resolveCardWorkspace(ctx, sess.CardID)
 
-	var sysPrompt string
-	if strictView != nil {
-		// Strict turns derive every model-facing surface from the frozen view.
-		sysPrompt = strictView.systemPrompt()
-	} else if isScratch {
-		sysPrompt = buildScratchSystemPrompt(parsedCard, sess.ScratchPrompt, cfg, wiRes, macroEnv, evalCtx)
-	} else {
-		sysPrompt = buildStableSystemPromptWithWorkspaceControls(parsedCard, cfg, wiRes, macroEnv, evalCtx, wsState, evalCtrl)
-		if extra := strings.TrimSpace(sess.ScratchPrompt); extra != "" {
-			sysPrompt += "\n\n<session_scratch_note>\n" + strings.TrimSpace(macros.SubstituteParams(extra, macroEnv)) + "\n</session_scratch_note>"
-		}
-	}
-	if frozenBlock := FormatFrozenChaptersPrefix(injectedChapters, hasMVU); frozenBlock != "" {
-		sysPrompt += "\n\n" + frozenBlock
-	}
-	if cfg.EnableZhuyinCodec {
-		sysPrompt = gateway.EncodeNaturalText(sysPrompt)
-	}
-
 	// Render dynamic worldbook entries (green-light, recursive, sticky, depth, card depth_prompt, EJS injectPrompt)
 	// and keep them at the tail without promising any particular cache hit rate.
 	var (
@@ -740,6 +721,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		txCtx = withAccounting(txCtx, e.store, sessionID, turnTx.RunID, "main")
 	}
 	ledger := account(txCtx)
+	approvalRevoked := false
 	if usePi && e.piClient != nil {
 		cardVersion := ""
 		if parsedCard != nil {
@@ -754,9 +736,30 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			return fmt.Errorf("读取运行时资源批准状态失败: %w", approvalErr)
 		}
 		if approval != nil {
+			approvalRevoked = approval.Revoked() != nil
 			txCtx = withTurnApprovalCheck(txCtx, approval.Revoked)
 			txCtx = withTurnResourceApproval(txCtx, approval)
 		}
+	}
+	txCtx, evalCtrl = e.bindW9TurnNavigationControls(txCtx, evalCtrl, sess, parsedCard, wsState, promptTurns, strictView, allowedTools, approvalRevoked)
+
+	var sysPrompt string
+	if strictView != nil {
+		// Strict turns derive every model-facing surface from the frozen view.
+		sysPrompt = strictView.systemPrompt()
+	} else if isScratch {
+		sysPrompt = buildScratchSystemPrompt(parsedCard, sess.ScratchPrompt, cfg, wiRes, macroEnv, evalCtx)
+	} else {
+		sysPrompt = buildStableSystemPromptWithWorkspaceControls(parsedCard, cfg, wiRes, macroEnv, evalCtx, wsState, evalCtrl)
+		if extra := strings.TrimSpace(sess.ScratchPrompt); extra != "" {
+			sysPrompt += "\n\n<session_scratch_note>\n" + strings.TrimSpace(macros.SubstituteParams(extra, macroEnv)) + "\n</session_scratch_note>"
+		}
+	}
+	if frozenBlock := FormatFrozenChaptersPrefix(injectedChapters, hasMVU); frozenBlock != "" {
+		sysPrompt += "\n\n" + frozenBlock
+	}
+	if cfg.EnableZhuyinCodec {
+		sysPrompt = gateway.EncodeNaturalText(sysPrompt)
 	}
 	var (
 		dynamicContextBlock string
@@ -1414,6 +1417,13 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 					}
 				}
 				resText, trace, nextVars := e.executeTool(txCtx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, currVarsJSON, lastUserMsg, cfg.UserName, tc, extraToolRuntime)
+				observeW9HostToolReturn(txCtx, W9HostToolReturnEvidence{
+					TurnID:   turnTx.RunID,
+					Step:     step,
+					CallID:   tc.ID,
+					ToolName: tc.Function.Name,
+					Output:   resText,
+				})
 				if nextVars != "" && nextVars != currVarsJSON {
 					currVarsJSON = nextVars
 					varsDirty = true
