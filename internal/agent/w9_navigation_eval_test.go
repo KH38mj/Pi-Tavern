@@ -1935,10 +1935,21 @@ func TestW9_4UnifiedW9_3IntegrationCDFirstPacketAndDefaultEquivalence(t *testing
 		}
 	}
 	wantCue := GenerateW9DCue(W9SceneInput{Scope: scope, Catalog: cat, VisibleUserInput: clueMsg})
-	if !wantCue.Emitted {
-		t.Fatalf("expected D-cue to emit for clueMsg")
+	if !wantCue.Emitted || wantCue.ByteSize <= 0 {
+		t.Fatalf("expected D-cue to emit for clueMsg with positive byte size, got %+v", wantCue)
+	}
+	if wantCue.CountsAsActiveRetrieval {
+		t.Fatalf("D-cue must never be counted as active retrieval")
 	}
 	wantCueBlock := "<recall_short_cue>\n" + wantCue.Cue + "\n</recall_short_cue>"
+	wantCueBlockResult := W9DCueResult{
+		Emitted:                 true,
+		Cue:                     wantCueBlock,
+		SourceCategory:          wantCue.SourceCategory,
+		ByteSize:                len([]byte(wantCueBlock)),
+		Truncated:               wantCue.Truncated,
+		CountsAsActiveRetrieval: false,
+	}
 	if len(parsedD.Messages) == len(parsedC.Messages)+1 {
 		filteredD := make([]w9ParsedMessage, 0, len(parsedC.Messages))
 		cueMsgs := 0
@@ -1978,14 +1989,37 @@ func TestW9_4UnifiedW9_3IntegrationCDFirstPacketAndDefaultEquivalence(t *testing
 	} else {
 		t.Fatalf("Direct C/D message count mismatch: C=%d D=%d", len(parsedC.Messages), len(parsedD.Messages))
 	}
+	flattenMsgs := func(msgs []w9ParsedMessage) string {
+		parts := make([]string, 0, len(msgs))
+		for _, m := range msgs {
+			parts = append(parts, m.Content)
+		}
+		return strings.Join(parts, "\n")
+	}
+	directClueDiff := CompareW9CDFirstPackets(flattenMsgs(parsedC.Messages), flattenMsgs(parsedD.Messages), wantCueBlockResult)
+	if !directClueDiff.OnlyDifferenceIsDCue || directClueDiff.DCueCountedAsActiveCalls || directClueDiff.CueByteSize <= 0 {
+		t.Fatalf("CompareW9CDFirstPackets(Direct clue) failed: %+v", directClueDiff)
+	}
+	t.Logf("Direct C vs D clue first-packet diff: cue_bytes=%d block_bytes=%d delta_bytes=%d category=%s active_retrieval=%v",
+		wantCue.ByteSize, directClueDiff.CueByteSize, directClueDiff.DeltaBytes, wantCue.SourceCategory, directClueDiff.DCueCountedAsActiveCalls)
 
-	// 3. Direct: Casual chat silence -> C and D first packets are byte-identical!
+	// 3. Direct: Casual chat silence -> C and D first packets are byte-identical (cue_bytes=0)!
 	casualMsg := "今天雪下得不大，我们喝杯热茶吧。"
-	casualRawC, _ := runDirectFirstPacket(t, "w9_4_casual_c", casualMsg, &ctrlC)
-	casualRawD, _ := runDirectFirstPacket(t, "w9_4_casual_d", casualMsg, &ctrlD)
+	casualCue := GenerateW9DCue(W9SceneInput{Scope: scope, Catalog: cat, VisibleUserInput: casualMsg})
+	if casualCue.Emitted || casualCue.ByteSize != 0 || casualCue.CountsAsActiveRetrieval {
+		t.Fatalf("expected casual chat to emit NO D-cue (0 bytes), got %+v", casualCue)
+	}
+	casualRawC, parsedCasualC := runDirectFirstPacket(t, "w9_4_casual_c", casualMsg, &ctrlC)
+	casualRawD, parsedCasualD := runDirectFirstPacket(t, "w9_4_casual_d", casualMsg, &ctrlD)
 	if casualRawC != casualRawD {
 		t.Fatalf("Direct casual chat C vs D first packets must be byte-identical (0-byte diff)")
 	}
+	directCasualDiff := CompareW9CDFirstPackets(flattenMsgs(parsedCasualC.Messages), flattenMsgs(parsedCasualD.Messages), casualCue)
+	if !directCasualDiff.OnlyDifferenceIsDCue || directCasualDiff.CueEmitted || directCasualDiff.CueByteSize != 0 || directCasualDiff.DeltaBytes != 0 {
+		t.Fatalf("CompareW9CDFirstPackets(Direct casual) failed: %+v", directCasualDiff)
+	}
+	t.Logf("Direct C vs D casual first-packet diff: cue_bytes=%d delta_bytes=%d identical=%v",
+		directCasualDiff.CueByteSize, directCasualDiff.DeltaBytes, casualRawC == casualRawD)
 
 	// 4. Pi RPC (pirpc.FakeRuntime): Default vs B equivalence, C vs D first-packet diff,
 	//    casual-chat silence, AND independent host tool observer capture.
