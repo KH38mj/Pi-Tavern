@@ -582,5 +582,380 @@ class W9_4NavigationAndDCueMatrixTests(unittest.TestCase):
         self.assertIn("group_d_cue_counted_as_active_retrieval", errs)
 
 
+class W9_4StructuredSegmentedPiFirstPacketTests(unittest.TestCase):
+    """Strict structured C/D first-packet tests for segmented Pi, Direct HTTP, and Responses."""
+
+    NAV_SYS = (
+        "系统提示词主体。\n\n"
+        "<agent_tools_guide>\n"
+        "<w9_navigation_guide>\n"
+        "以下仅列出当前可见且已授权的资料类别与查阅方式（不含延后条目标题或预设答案）：\n"
+        "- [lore] 世界书设定（按需关键词查阅）：当前可见 4 项；工具：card_lore。\n"
+        "零结果仅表示当前检索条件在当前可见范围内无命中，不代表相关事实不存在；请勿编造来源或据此断言事实不存在。\n"
+        "</w9_navigation_guide>\n"
+        "</agent_tools_guide>"
+    )
+    # 202-byte <w9_visible_cue> -> 241-byte <recall_short_cue> block (matching cat2 in bundled Pi review).
+    CAT2_VISIBLE_CUE = (
+        '<w9_visible_cue source="memory">'
+        "当前可见场景提及人物别称或往日旧账，可按需通过已授权的记忆或设定档案核实；零结果不代表事实不存在。"
+        "</w9_visible_cue>"
+    )
+    CAT2_USER_PROMPT = "帮我确认一下，那个『断桥欠命的灰袍人』究竟是谁？"
+
+    def _make_report(self, *, category: str = "alias_person_lookup", tool_reqs: list[dict] | None = None) -> dict:
+        reqs = list(tool_reqs or [])
+        return {
+            "category": category,
+            "stages": {
+                "stage1_first_packet": {"deferred_titles_in_tools_guide": []},
+                "stage2_tool_requests": reqs,
+                "stage4_next_http_request": {"immediate_step_checks": []},
+                "stage5_final_response": {"adopted_evidence_ids": [], "commit_result": "committed", "terminal": "done"},
+            },
+            "counts": {"tool_calls": len(reqs)},
+            "auto_injected_evidence_ids": [],
+            "tool_returned_evidence_ids": [],
+            "next_packet_evidence_ids": [],
+            "forbidden_leaks": [],
+        }
+
+    def _run_cd_compare(self, rec_c: dict, rec_d: dict, *, expects_visible_cue: bool = True, category: str = "alias_person_lookup") -> dict:
+        rep = self._make_report(
+            category=category,
+            tool_reqs=[{"step_index": 0, "call_id": "c1", "tool_name": "card_lore"}] if expects_visible_cue else [],
+        )
+        sem_c = w9mat.extract_semantic_snapshot(rep, {"records": [rec_c]})
+        sem_d = w9mat.extract_semantic_snapshot(rep, {"records": [rec_d]})
+        return w9mat.compare_group_semantics(
+            {"C": sem_c, "D": sem_d},
+            expects_visible_cue=expects_visible_cue,
+            first_packets={"C": rec_c, "D": rec_d},
+        )["C_vs_D"]
+
+    def test_segmented_pi_dedicated_cue_segment_passes(self):
+        fx = w9mat.build_synthetic_segmented_pi_cd_fixture(
+            system_prompt=self.NAV_SYS,
+            user_prompt=self.CAT2_USER_PROMPT,
+            visible_cue=self.CAT2_VISIBLE_CUE,
+            history_messages=[
+                {"role": "user", "content": [{"type": "text", "text": "上一轮历史对话。"}]},
+                {"role": "assistant", "content": "上一轮助手回复。"},
+            ],
+        )
+        # Verify the fixture faithfully reproduces the flattened-text +1 LF trap:
+        # cue_block_bytes + 2 (bridge_ext "\n\n") + 1 (flatten_text join "\n") = +3 bytes.
+        cue_block = f"<recall_short_cue>\n{self.CAT2_VISIBLE_CUE}\n</recall_short_cue>"
+        flat_diff = len(fx["D"]["text"].encode("utf-8")) - len(fx["C"]["text"].encode("utf-8"))
+        self.assertEqual(flat_diff, len(cue_block.encode("utf-8")) + 3)
+
+        cd = self._run_cd_compare(fx["C"], fx["D"], expects_visible_cue=True)
+        self.assertEqual(cd["first_packet_compare_mode"], "structured")
+        self.assertEqual(cd["first_packet_cue_placement"], "user_last_segment_standalone")
+        self.assertEqual(cd["first_packet_diff_reason"], "ok")
+        self.assertTrue(cd["first_packet_only_cue_diff"])
+        self.assertTrue(cd["single_variable_short_cue_only"])
+        self.assertGreater(cd["first_packet_delta_bytes"], 0)
+
+    def test_segmented_pi_appended_to_existing_tail_context_segment_passes(self):
+        fx = w9mat.build_synthetic_segmented_pi_cd_fixture(
+            system_prompt=self.NAV_SYS,
+            user_prompt=self.CAT2_USER_PROMPT,
+            visible_cue=self.CAT2_VISIBLE_CUE,
+            prior_tail_context="<current_game_state>HP=100</current_game_state>",
+        )
+        cd = self._run_cd_compare(fx["C"], fx["D"], expects_visible_cue=True)
+        self.assertEqual(cd["first_packet_compare_mode"], "structured")
+        self.assertEqual(cd["first_packet_cue_placement"], "user_last_segment_appended")
+        self.assertEqual(cd["first_packet_diff_reason"], "ok")
+        self.assertTrue(cd["first_packet_only_cue_diff"])
+        self.assertTrue(cd["single_variable_short_cue_only"])
+
+    def test_segmented_pi_casual_chatter_identical_passes(self):
+        fx = w9mat.build_synthetic_segmented_pi_cd_fixture(
+            system_prompt=self.NAV_SYS,
+            user_prompt="我把茶杯往她那边推了推，说今天风雪小了些。",
+            visible_cue=None,
+        )
+        cd = self._run_cd_compare(fx["C"], fx["D"], expects_visible_cue=False, category="casual_chatter")
+        self.assertEqual(cd["first_packet_compare_mode"], "structured")
+        self.assertEqual(cd["first_packet_delta_bytes"], 0)
+        self.assertTrue(cd["first_packet_only_cue_diff"])
+        self.assertTrue(cd["single_variable_short_cue_only"])
+
+    def test_direct_http_standalone_and_appended_system_tail_passes(self):
+        cue_block = f"<recall_short_cue>\n{self.CAT2_VISIBLE_CUE}\n</recall_short_cue>"
+        # 1. Standalone system tail message inserted right before last user message.
+        body_c = {
+            "messages": [
+                {"role": "system", "content": self.NAV_SYS},
+                {"role": "user", "content": self.CAT2_USER_PROMPT},
+            ],
+            "tools": [{"type": "function", "function": {"name": "card_lore", "description": "neutral"}}],
+        }
+        body_d = {
+            "messages": [
+                {"role": "system", "content": self.NAV_SYS},
+                {"role": "system", "content": cue_block},
+                {"role": "user", "content": self.CAT2_USER_PROMPT},
+            ],
+            "tools": [{"type": "function", "function": {"name": "card_lore", "description": "neutral"}}],
+        }
+        rec_c = _make_record(text=self.NAV_SYS + "\n" + self.CAT2_USER_PROMPT, declared_tools=["card_lore"])
+        rec_c["request_body"] = body_c
+        rec_d = _make_record(text=self.NAV_SYS + "\n" + cue_block + "\n" + self.CAT2_USER_PROMPT, declared_tools=["card_lore"])
+        rec_d["request_body"] = body_d
+        cd = self._run_cd_compare(rec_c, rec_d, expects_visible_cue=True)
+        self.assertEqual(cd["first_packet_cue_placement"], "system_tail_standalone")
+        self.assertTrue(cd["first_packet_only_cue_diff"])
+        self.assertTrue(cd["single_variable_short_cue_only"])
+
+        # 2. Appended to existing system tail message.
+        body_c2 = {
+            "messages": [
+                {"role": "system", "content": self.NAV_SYS},
+                {"role": "system", "content": "<current_game_state>HP=100</current_game_state>"},
+                {"role": "user", "content": self.CAT2_USER_PROMPT},
+            ],
+            "tools": [{"type": "function", "function": {"name": "card_lore", "description": "neutral"}}],
+        }
+        body_d2 = {
+            "messages": [
+                {"role": "system", "content": self.NAV_SYS},
+                {"role": "system", "content": "<current_game_state>HP=100</current_game_state>\n\n" + cue_block},
+                {"role": "user", "content": self.CAT2_USER_PROMPT},
+            ],
+            "tools": [{"type": "function", "function": {"name": "card_lore", "description": "neutral"}}],
+        }
+        rec_c2 = _make_record(text=self.NAV_SYS + "\n<current_game_state>HP=100</current_game_state>\n" + self.CAT2_USER_PROMPT, declared_tools=["card_lore"])
+        rec_c2["request_body"] = body_c2
+        rec_d2 = _make_record(text=self.NAV_SYS + "\n<current_game_state>HP=100</current_game_state>\n\n" + cue_block + "\n" + self.CAT2_USER_PROMPT, declared_tools=["card_lore"])
+        rec_d2["request_body"] = body_d2
+        cd2 = self._run_cd_compare(rec_c2, rec_d2, expects_visible_cue=True)
+        self.assertEqual(cd2["first_packet_cue_placement"], "system_tail_appended")
+        self.assertTrue(cd2["first_packet_only_cue_diff"])
+        self.assertTrue(cd2["single_variable_short_cue_only"])
+
+    def test_responses_api_structured_input_passes(self):
+        cue_block = f"<recall_short_cue>\n{self.CAT2_VISIBLE_CUE}\n</recall_short_cue>"
+        body_c = {
+            "instructions": self.NAV_SYS,
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": self.CAT2_USER_PROMPT}]}],
+            "tools": [{"type": "function", "name": "card_lore", "description": "neutral"}],
+        }
+        body_d = {
+            "instructions": self.NAV_SYS,
+            "input": [
+                {"role": "system", "content": [{"type": "input_text", "text": cue_block}]},
+                {"role": "user", "content": [{"type": "input_text", "text": self.CAT2_USER_PROMPT}]},
+            ],
+            "tools": [{"type": "function", "name": "card_lore", "description": "neutral"}],
+        }
+        rec_c = _make_record(text=self.NAV_SYS + "\n" + self.CAT2_USER_PROMPT, declared_tools=["card_lore"])
+        rec_c["request_body"] = body_c
+        rec_d = _make_record(text=self.NAV_SYS + "\n" + cue_block + "\n" + self.CAT2_USER_PROMPT, declared_tools=["card_lore"])
+        rec_d["request_body"] = body_d
+        cd = self._run_cd_compare(rec_c, rec_d, expects_visible_cue=True)
+        self.assertEqual(cd["first_packet_cue_placement"], "system_tail_segment_standalone")
+        self.assertTrue(cd["first_packet_only_cue_diff"])
+        self.assertTrue(cd["single_variable_short_cue_only"])
+
+    def test_neg_segmented_pi_extra_lf_in_user_body_must_fail(self):
+        fx = w9mat.build_synthetic_segmented_pi_cd_fixture(
+            system_prompt=self.NAV_SYS,
+            user_prompt=self.CAT2_USER_PROMPT,
+            visible_cue=self.CAT2_VISIBLE_CUE,
+        )
+        # Inject +1 LF into the real user body segment of D.
+        fx["D"]["request_body"]["messages"][-1]["content"][0]["text"] += "\n"
+        cd = self._run_cd_compare(fx["C"], fx["D"], expects_visible_cue=True)
+        self.assertFalse(cd["first_packet_only_cue_diff"])
+        self.assertFalse(cd["single_variable_short_cue_only"])
+        self.assertEqual(cd["first_packet_diff_reason"], "remaining_body_mismatch_after_cue_removal")
+
+    def test_neg_segmented_pi_missing_lf_in_user_body_must_fail(self):
+        fx = w9mat.build_synthetic_segmented_pi_cd_fixture(
+            system_prompt=self.NAV_SYS,
+            user_prompt=self.CAT2_USER_PROMPT + "\n",
+            visible_cue=self.CAT2_VISIBLE_CUE,
+        )
+        # Drop 1 LF from the real user body segment of D.
+        fx["D"]["request_body"]["messages"][-1]["content"][0]["text"] = self.CAT2_USER_PROMPT
+        cd = self._run_cd_compare(fx["C"], fx["D"], expects_visible_cue=True)
+        self.assertFalse(cd["first_packet_only_cue_diff"])
+        self.assertFalse(cd["single_variable_short_cue_only"])
+        self.assertEqual(cd["first_packet_diff_reason"], "remaining_body_mismatch_after_cue_removal")
+
+    def test_neg_segmented_pi_bad_cue_separator_or_trailing_lf_must_fail(self):
+        # 1. Extra LF in cue segment separator ("\n\n\n" instead of "\n\n")
+        fx3 = w9mat.build_synthetic_segmented_pi_cd_fixture(
+            system_prompt=self.NAV_SYS,
+            user_prompt=self.CAT2_USER_PROMPT,
+            visible_cue=self.CAT2_VISIBLE_CUE,
+        )
+        fx3["D"]["request_body"]["messages"][-1]["content"][-1]["text"] = "\n" + fx3["D"]["request_body"]["messages"][-1]["content"][-1]["text"]
+        cd3 = self._run_cd_compare(fx3["C"], fx3["D"], expects_visible_cue=True)
+        self.assertFalse(cd3["first_packet_only_cue_diff"])
+        self.assertFalse(cd3["single_variable_short_cue_only"])
+
+        # 2. Missing LF in cue segment separator ("\n" instead of "\n\n")
+        fx1 = w9mat.build_synthetic_segmented_pi_cd_fixture(
+            system_prompt=self.NAV_SYS,
+            user_prompt=self.CAT2_USER_PROMPT,
+            visible_cue=self.CAT2_VISIBLE_CUE,
+        )
+        fx1["D"]["request_body"]["messages"][-1]["content"][-1]["text"] = fx1["D"]["request_body"]["messages"][-1]["content"][-1]["text"][1:]
+        cd1 = self._run_cd_compare(fx1["C"], fx1["D"], expects_visible_cue=True)
+        self.assertFalse(cd1["first_packet_only_cue_diff"])
+        self.assertFalse(cd1["single_variable_short_cue_only"])
+
+        # 3. Trailing LF after </recall_short_cue>
+        fx_trail = w9mat.build_synthetic_segmented_pi_cd_fixture(
+            system_prompt=self.NAV_SYS,
+            user_prompt=self.CAT2_USER_PROMPT,
+            visible_cue=self.CAT2_VISIBLE_CUE,
+        )
+        fx_trail["D"]["request_body"]["messages"][-1]["content"][-1]["text"] += "\n"
+        cd_trail = self._run_cd_compare(fx_trail["C"], fx_trail["D"], expects_visible_cue=True)
+        self.assertFalse(cd_trail["first_packet_only_cue_diff"])
+        self.assertFalse(cd_trail["single_variable_short_cue_only"])
+
+    def test_neg_segmented_pi_extra_lf_in_system_prompt_or_casual_must_fail(self):
+        # Extra LF in system prompt of clue turn
+        fx = w9mat.build_synthetic_segmented_pi_cd_fixture(
+            system_prompt=self.NAV_SYS,
+            user_prompt=self.CAT2_USER_PROMPT,
+            visible_cue=self.CAT2_VISIBLE_CUE,
+        )
+        fx["D"]["request_body"]["messages"][0]["content"] += "\n"
+        cd = self._run_cd_compare(fx["C"], fx["D"], expects_visible_cue=True)
+        self.assertFalse(cd["first_packet_only_cue_diff"])
+        self.assertFalse(cd["single_variable_short_cue_only"])
+
+        # Extra LF in casual chatter (no cue)
+        fx_cas = w9mat.build_synthetic_segmented_pi_cd_fixture(
+            system_prompt=self.NAV_SYS,
+            user_prompt="我把茶杯往她那边推了推，说今天风雪小了些。",
+            visible_cue=None,
+        )
+        fx_cas["D"]["request_body"]["messages"][-1]["content"][0]["text"] += "\n"
+        cd_cas = self._run_cd_compare(fx_cas["C"], fx_cas["D"], expects_visible_cue=False, category="casual_chatter")
+        self.assertFalse(cd_cas["first_packet_only_cue_diff"])
+        self.assertFalse(cd_cas["single_variable_short_cue_only"])
+
+    def test_neg_misplaced_cue_positions_must_fail(self):
+        cue_block = f"<recall_short_cue>\n{self.CAT2_VISIBLE_CUE}\n</recall_short_cue>"
+
+        # 1. Cue placed in messages[0] (main system prompt)
+        fx_sys0 = w9mat.build_synthetic_segmented_pi_cd_fixture(
+            system_prompt=self.NAV_SYS,
+            user_prompt=self.CAT2_USER_PROMPT,
+            visible_cue=None,
+        )
+        fx_sys0["D"]["request_body"]["messages"][0]["content"] += "\n\n" + cue_block
+        fx_sys0["D"]["text"] += "\n\n" + cue_block
+        cd_sys0 = self._run_cd_compare(fx_sys0["C"], fx_sys0["D"], expects_visible_cue=True)
+        self.assertFalse(cd_sys0["first_packet_only_cue_diff"])
+        self.assertIn("cue_in_disallowed_position", cd_sys0["first_packet_diff_reason"])
+
+        # 2. Cue placed in assistant history message
+        fx_asst = w9mat.build_synthetic_segmented_pi_cd_fixture(
+            system_prompt=self.NAV_SYS,
+            user_prompt=self.CAT2_USER_PROMPT,
+            visible_cue=None,
+            history_messages=[{"role": "assistant", "content": "历史回复"}],
+        )
+        fx_asst["D"]["request_body"]["messages"][1]["content"] += "\n\n" + cue_block
+        fx_asst["D"]["text"] += "\n\n" + cue_block
+        cd_asst = self._run_cd_compare(fx_asst["C"], fx_asst["D"], expects_visible_cue=True)
+        self.assertFalse(cd_asst["first_packet_only_cue_diff"])
+        self.assertIn("cue_in_disallowed_position", cd_asst["first_packet_diff_reason"])
+
+        # 3. Cue placed in earlier user message (not the final message)
+        fx_prev_u = w9mat.build_synthetic_segmented_pi_cd_fixture(
+            system_prompt=self.NAV_SYS,
+            user_prompt=self.CAT2_USER_PROMPT,
+            visible_cue=None,
+            history_messages=[
+                {"role": "user", "content": [{"type": "text", "text": "旧用户输入"}]},
+                {"role": "assistant", "content": "旧助手回复"},
+            ],
+        )
+        fx_prev_u["D"]["request_body"]["messages"][1]["content"].append({"type": "text", "text": "\n\n" + cue_block})
+        fx_prev_u["D"]["text"] += "\n\n" + cue_block
+        cd_prev_u = self._run_cd_compare(fx_prev_u["C"], fx_prev_u["D"], expects_visible_cue=True)
+        self.assertFalse(cd_prev_u["first_packet_only_cue_diff"])
+        self.assertIn("cue_in_disallowed_position", cd_prev_u["first_packet_diff_reason"])
+
+        # 4. Cue placed in non-last segment of user.content (inserted at index 0 before prompt)
+        fx_seg0 = w9mat.build_synthetic_segmented_pi_cd_fixture(
+            system_prompt=self.NAV_SYS,
+            user_prompt=self.CAT2_USER_PROMPT,
+            visible_cue=None,
+        )
+        fx_seg0["D"]["request_body"]["messages"][-1]["content"].insert(0, {"type": "text", "text": "\n\n" + cue_block})
+        fx_seg0["D"]["text"] += "\n\n" + cue_block
+        cd_seg0 = self._run_cd_compare(fx_seg0["C"], fx_seg0["D"], expects_visible_cue=True)
+        self.assertFalse(cd_seg0["first_packet_only_cue_diff"])
+        self.assertEqual(cd_seg0["first_packet_diff_reason"], "cue_not_in_last_text_segment_of_user")
+
+        # 5. Cue placed in the middle of the last segment (text after </recall_short_cue>)
+        fx_mid = w9mat.build_synthetic_segmented_pi_cd_fixture(
+            system_prompt=self.NAV_SYS,
+            user_prompt=self.CAT2_USER_PROMPT,
+            visible_cue=self.CAT2_VISIBLE_CUE,
+        )
+        fx_mid["D"]["request_body"]["messages"][-1]["content"][-1]["text"] += "多余尾巴"
+        cd_mid = self._run_cd_compare(fx_mid["C"], fx_mid["D"], expects_visible_cue=True)
+        self.assertFalse(cd_mid["first_packet_only_cue_diff"])
+
+    def test_neg_duplicate_cue_and_group_c_cue_must_fail(self):
+        cue_block = f"<recall_short_cue>\n{self.CAT2_VISIBLE_CUE}\n</recall_short_cue>"
+
+        # 1. Duplicate cue in two segments of user.content
+        fx_dup_seg = w9mat.build_synthetic_segmented_pi_cd_fixture(
+            system_prompt=self.NAV_SYS,
+            user_prompt=self.CAT2_USER_PROMPT,
+            visible_cue=self.CAT2_VISIBLE_CUE,
+        )
+        fx_dup_seg["D"]["request_body"]["messages"][-1]["content"].append({"type": "text", "text": "\n\n" + cue_block})
+        cd_dup_seg = self._run_cd_compare(fx_dup_seg["C"], fx_dup_seg["D"], expects_visible_cue=True)
+        self.assertFalse(cd_dup_seg["first_packet_only_cue_diff"])
+        self.assertEqual(cd_dup_seg["first_packet_diff_reason"], "duplicate_or_malformed_short_cue")
+
+        # 2. Duplicate cue in same segment
+        fx_dup_same = w9mat.build_synthetic_segmented_pi_cd_fixture(
+            system_prompt=self.NAV_SYS,
+            user_prompt=self.CAT2_USER_PROMPT,
+            visible_cue=self.CAT2_VISIBLE_CUE,
+        )
+        fx_dup_same["D"]["request_body"]["messages"][-1]["content"][-1]["text"] += "\n\n" + cue_block
+        cd_dup_same = self._run_cd_compare(fx_dup_same["C"], fx_dup_same["D"], expects_visible_cue=True)
+        self.assertFalse(cd_dup_same["first_packet_only_cue_diff"])
+        self.assertEqual(cd_dup_same["first_packet_diff_reason"], "duplicate_or_malformed_short_cue")
+
+        # 3. Duplicate cue across system tail + user tail
+        fx_dup_msg = w9mat.build_synthetic_segmented_pi_cd_fixture(
+            system_prompt=self.NAV_SYS,
+            user_prompt=self.CAT2_USER_PROMPT,
+            visible_cue=self.CAT2_VISIBLE_CUE,
+        )
+        fx_dup_msg["D"]["request_body"]["messages"].insert(1, {"role": "system", "content": cue_block})
+        cd_dup_msg = self._run_cd_compare(fx_dup_msg["C"], fx_dup_msg["D"], expects_visible_cue=True)
+        self.assertFalse(cd_dup_msg["first_packet_only_cue_diff"])
+        self.assertEqual(cd_dup_msg["first_packet_diff_reason"], "duplicate_or_malformed_short_cue")
+
+        # 4. Cue present in Group C
+        fx_c_cue = w9mat.build_synthetic_segmented_pi_cd_fixture(
+            system_prompt=self.NAV_SYS,
+            user_prompt=self.CAT2_USER_PROMPT,
+            visible_cue=self.CAT2_VISIBLE_CUE,
+        )
+        fx_c_cue["C"]["request_body"]["messages"][-1]["content"].append({"type": "text", "text": "\n\n" + cue_block})
+        cd_c_cue = self._run_cd_compare(fx_c_cue["C"], fx_c_cue["D"], expects_visible_cue=True)
+        self.assertFalse(cd_c_cue["first_packet_only_cue_diff"])
+        self.assertEqual(cd_c_cue["first_packet_diff_reason"], "group_c_contains_short_cue")
+
+
 if __name__ == "__main__":
     unittest.main()

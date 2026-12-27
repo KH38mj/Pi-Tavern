@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import copy
+import json
 import os
 from pathlib import Path
 import re
@@ -289,7 +290,9 @@ def build_seven_category_case_specs(meta: dict) -> list[dict]:
 
 
 def _strip_single_short_cue_block(text: str) -> tuple[str, bool]:
-    """Remove at most one <recall_short_cue>...</recall_short_cue> block and its separator."""
+    """Remove at most one <recall_short_cue>...</recall_short_cue> block and its separator (plain-text fallback)."""
+    if text.count("<recall_short_cue>") != 1 or text.count("</recall_short_cue>") != 1:
+        return text, False
     m = _RE_SHORT_CUE_BLOCK.search(text)
     if not m:
         return text, False
@@ -302,6 +305,342 @@ def _strip_single_short_cue_block(text: str) -> tuple[str, bool]:
     elif prefix.endswith("\n") and suffix.startswith("\n"):
         suffix = suffix[1:]
     return prefix + suffix, True
+
+
+def _count_short_cue_markers(obj) -> tuple[int, int]:
+    """Recursively count exact <recall_short_cue> and </recall_short_cue> tag occurrences."""
+    if isinstance(obj, str):
+        return obj.count("<recall_short_cue>"), obj.count("</recall_short_cue>")
+    if isinstance(obj, list):
+        opens = 0
+        closes = 0
+        for item in obj:
+            o, c = _count_short_cue_markers(item)
+            opens += o
+            closes += c
+        return opens, closes
+    if isinstance(obj, dict):
+        opens = 0
+        closes = 0
+        for val in obj.values():
+            o, c = _count_short_cue_markers(val)
+            opens += o
+            closes += c
+        return opens, closes
+    return 0, 0
+
+
+def _extract_structured_packet(packet_or_record) -> dict | None:
+    """Extract canonical structured message/tool view from a captured record or request_body dict."""
+    if not isinstance(packet_or_record, dict):
+        return None
+    body = (
+        packet_or_record.get("request_body")
+        if "request_body" in packet_or_record
+        else packet_or_record
+    )
+    if not isinstance(body, dict):
+        return None
+    if not isinstance(body.get("messages"), list) and not isinstance(body.get("input"), list):
+        return None
+    structured: dict = {}
+    for key in ("instructions", "messages", "input", "tools"):
+        if key in body:
+            structured[key] = copy.deepcopy(body[key])
+    return structured
+
+
+def _canonical_structured_utf8_bytes(pkt: dict) -> int:
+    return len(json.dumps(pkt, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _strip_single_allowed_host_cue_from_structured_packet(pkt: dict) -> tuple[dict | None, dict]:
+    """Identify and remove the ONLY allowed host <recall_short_cue> block by role, segment, and position.
+
+    Allowed host placements (zero global strip, zero whitespace folding):
+    1. Direct HTTP budgetTail: role == "system" at tail position (immediately before final user
+       message, or at end if no trailing user message; never messages[0] main system prompt).
+       - Standalone: content == cue_block -> remove entire system message.
+       - Appended: content ends with "\n\n" + cue_block (non-empty prefix) -> exact suffix slice.
+       - Segmented content list: last text/input_text segment only.
+    2. Bundled Pi user tail: role == "user" at the final message (idx == len(msgs) - 1).
+       - Segmented content list: ONLY last segment {"type": "text"|"input_text", "text": ...}:
+         * Dedicated cue segment: len(content) >= 2 and text == "\n\n" + cue_block -> pop last segment.
+         * Appended to existing tailContext segment: text ends with "\n\n" + cue_block (non-empty prefix)
+           -> exact suffix slice.
+       - Plain string content: ends with "\n\n" + cue_block (non-empty prefix) -> exact suffix slice.
+    """
+    working = copy.deepcopy(pkt)
+    opens, closes = _count_short_cue_markers(working)
+    if opens == 0 and closes == 0:
+        return None, {"removed": False, "reason": "missing_short_cue", "placement": "", "cue_block": ""}
+    if opens != 1 or closes != 1:
+        return None, {"removed": False, "reason": "duplicate_or_malformed_short_cue", "placement": "", "cue_block": ""}
+
+    for forbidden_field in ("instructions", "tools"):
+        if forbidden_field in working and _count_short_cue_markers(working[forbidden_field]) != (0, 0):
+            return None, {"removed": False, "reason": f"cue_in_forbidden_field:{forbidden_field}", "placement": "", "cue_block": ""}
+
+    has_messages = isinstance(working.get("messages"), list)
+    has_input = isinstance(working.get("input"), list)
+    if has_messages:
+        container_key = "messages"
+        if has_input and _count_short_cue_markers(working["input"]) != (0, 0):
+            return None, {"removed": False, "reason": "cue_in_secondary_container", "placement": "", "cue_block": ""}
+    elif has_input:
+        container_key = "input"
+    else:
+        return None, {"removed": False, "reason": "missing_message_list", "placement": "", "cue_block": ""}
+
+    msgs = working[container_key]
+    if not msgs:
+        return None, {"removed": False, "reason": "empty_messages", "placement": "", "cue_block": ""}
+
+    hit_indices = [
+        i for i, item in enumerate(msgs)
+        if _count_short_cue_markers(item) != (0, 0)
+    ]
+    if len(hit_indices) != 1:
+        return None, {"removed": False, "reason": "cue_spread_across_multiple_messages", "placement": "", "cue_block": ""}
+
+    idx = hit_indices[0]
+    msg = msgs[idx]
+    if not isinstance(msg, dict):
+        return None, {"removed": False, "reason": "cue_in_non_dict_message", "placement": "", "cue_block": ""}
+    if _count_short_cue_markers(msg.get("content")) != (1, 1):
+        return None, {"removed": False, "reason": "cue_outside_message_content", "placement": "", "cue_block": ""}
+
+    role = msg.get("role")
+    last_idx = len(msgs) - 1
+    last_is_user = isinstance(msgs[last_idx], dict) and msgs[last_idx].get("role") == "user"
+    allowed_system_idx = (last_idx - 1) if last_is_user else last_idx
+    min_system_idx = 0 if (container_key == "input" and "instructions" in working) else 1
+
+    if role == "system" and idx >= min_system_idx and idx == allowed_system_idx:
+        content = msg.get("content")
+        if isinstance(content, str):
+            m = _RE_SHORT_CUE_BLOCK.search(content)
+            if not m:
+                return None, {"removed": False, "reason": "malformed_short_cue_block", "placement": "", "cue_block": ""}
+            cue_block = m.group(0)
+            if content == cue_block:
+                del msgs[idx]
+                placement = "system_tail_standalone"
+            elif content.endswith("\n\n" + cue_block) and len(content) > len("\n\n" + cue_block):
+                msg["content"] = content[:-len("\n\n" + cue_block)]
+                placement = "system_tail_appended"
+            else:
+                return None, {"removed": False, "reason": "cue_misplaced_or_bad_separator_in_system_tail", "placement": "", "cue_block": ""}
+        elif isinstance(content, list) and len(content) >= 1:
+            last_seg = content[-1]
+            if (
+                not isinstance(last_seg, dict)
+                or last_seg.get("type") not in ("text", "input_text")
+                or not isinstance(last_seg.get("text"), str)
+                or _count_short_cue_markers(last_seg["text"]) != (1, 1)
+            ):
+                return None, {"removed": False, "reason": "cue_not_in_last_text_segment_of_system_tail", "placement": "", "cue_block": ""}
+            seg_text = last_seg["text"]
+            m = _RE_SHORT_CUE_BLOCK.search(seg_text)
+            if not m:
+                return None, {"removed": False, "reason": "malformed_short_cue_block", "placement": "", "cue_block": ""}
+            cue_block = m.group(0)
+            if len(content) == 1 and seg_text == cue_block:
+                del msgs[idx]
+                placement = "system_tail_segment_standalone"
+            elif len(content) >= 2 and seg_text == "\n\n" + cue_block and set(last_seg.keys()) <= {"type", "text"}:
+                content.pop()
+                placement = "system_tail_segment_popped"
+            elif seg_text.endswith("\n\n" + cue_block) and len(seg_text) > len("\n\n" + cue_block):
+                last_seg["text"] = seg_text[:-len("\n\n" + cue_block)]
+                placement = "system_tail_segment_appended"
+            else:
+                return None, {"removed": False, "reason": "cue_misplaced_or_bad_separator_in_system_segment", "placement": "", "cue_block": ""}
+        else:
+            return None, {"removed": False, "reason": "unsupported_system_content_type", "placement": "", "cue_block": ""}
+    elif role == "user" and idx == last_idx:
+        content = msg.get("content")
+        if isinstance(content, list) and len(content) >= 1:
+            last_seg = content[-1]
+            if (
+                not isinstance(last_seg, dict)
+                or last_seg.get("type") not in ("text", "input_text")
+                or not isinstance(last_seg.get("text"), str)
+                or _count_short_cue_markers(last_seg["text"]) != (1, 1)
+            ):
+                return None, {"removed": False, "reason": "cue_not_in_last_text_segment_of_user", "placement": "", "cue_block": ""}
+            seg_text = last_seg["text"]
+            m = _RE_SHORT_CUE_BLOCK.search(seg_text)
+            if not m:
+                return None, {"removed": False, "reason": "malformed_short_cue_block", "placement": "", "cue_block": ""}
+            cue_block = m.group(0)
+            if len(content) >= 2 and seg_text == "\n\n" + cue_block and set(last_seg.keys()) <= {"type", "text"}:
+                content.pop()
+                placement = "user_last_segment_standalone"
+            elif seg_text.endswith("\n\n" + cue_block) and len(seg_text) > len("\n\n" + cue_block):
+                last_seg["text"] = seg_text[:-len("\n\n" + cue_block)]
+                placement = "user_last_segment_appended"
+            else:
+                return None, {"removed": False, "reason": "cue_misplaced_or_bad_separator_in_user_segment", "placement": "", "cue_block": ""}
+        elif isinstance(content, str):
+            m = _RE_SHORT_CUE_BLOCK.search(content)
+            if not m:
+                return None, {"removed": False, "reason": "malformed_short_cue_block", "placement": "", "cue_block": ""}
+            cue_block = m.group(0)
+            if content.endswith("\n\n" + cue_block) and len(content) > len("\n\n" + cue_block):
+                msg["content"] = content[:-len("\n\n" + cue_block)]
+                placement = "user_string_appended"
+            else:
+                return None, {"removed": False, "reason": "cue_misplaced_or_bad_separator_in_user_string", "placement": "", "cue_block": ""}
+        else:
+            return None, {"removed": False, "reason": "unsupported_user_content_type", "placement": "", "cue_block": ""}
+    else:
+        return None, {
+            "removed": False,
+            "reason": f"cue_in_disallowed_position:role={role},idx={idx}",
+            "placement": "",
+            "cue_block": "",
+        }
+
+    if _count_short_cue_markers(working) != (0, 0):
+        return None, {"removed": False, "reason": "residual_short_cue_after_removal", "placement": "", "cue_block": ""}
+    return working, {"removed": True, "reason": "ok", "placement": placement, "cue_block": cue_block}
+
+
+def compare_structured_cd_first_packets(
+    pkt_c: dict,
+    pkt_d: dict,
+    *,
+    expects_visible_cue: bool,
+) -> dict:
+    """Strictly compare structured Group C and Group D first packets without lossy flattening."""
+    delta_bytes = _canonical_structured_utf8_bytes(pkt_d) - _canonical_structured_utf8_bytes(pkt_c)
+    if _count_short_cue_markers(pkt_c) != (0, 0):
+        return {
+            "first_packet_only_cue_diff": False,
+            "first_packet_delta_bytes": delta_bytes,
+            "compare_mode": "structured",
+            "cue_placement": "",
+            "diff_reason": "group_c_contains_short_cue",
+        }
+    if not expects_visible_cue:
+        d_markers = _count_short_cue_markers(pkt_d)
+        if d_markers != (0, 0):
+            return {
+                "first_packet_only_cue_diff": False,
+                "first_packet_delta_bytes": delta_bytes,
+                "compare_mode": "structured",
+                "cue_placement": "",
+                "diff_reason": "unexpected_short_cue_in_noclue_turn",
+            }
+        exact_eq = (pkt_c == pkt_d) and (delta_bytes == 0)
+        return {
+            "first_packet_only_cue_diff": exact_eq,
+            "first_packet_delta_bytes": delta_bytes,
+            "compare_mode": "structured",
+            "cue_placement": "",
+            "diff_reason": "ok_identical" if exact_eq else "noclue_body_mismatch",
+        }
+
+    stripped_d, diag = _strip_single_allowed_host_cue_from_structured_packet(pkt_d)
+    if not diag["removed"] or stripped_d is None:
+        return {
+            "first_packet_only_cue_diff": False,
+            "first_packet_delta_bytes": delta_bytes,
+            "compare_mode": "structured",
+            "cue_placement": "",
+            "diff_reason": diag["reason"],
+        }
+    exact_eq = (stripped_d == pkt_c) and (delta_bytes > 0)
+    return {
+        "first_packet_only_cue_diff": exact_eq,
+        "first_packet_delta_bytes": delta_bytes,
+        "compare_mode": "structured",
+        "cue_placement": diag["placement"],
+        "diff_reason": "ok" if exact_eq else "remaining_body_mismatch_after_cue_removal",
+    }
+
+
+def build_synthetic_segmented_pi_cd_fixture(
+    *,
+    system_prompt: str,
+    user_prompt: str,
+    visible_cue: str | None = None,
+    prior_tail_context: str = "",
+    history_messages: list[dict] | None = None,
+    declared_tools: list[str] | None = None,
+) -> dict:
+    """Build a synthetic segmented-Pi C/D first-packet fixture mirroring bridge_ext.go output.
+
+    Intended for deterministic verification of segmented user.content arrays when
+    a bundled Pi runtime is unavailable in the test environment.
+    """
+    tools_list = [
+        {"type": "function", "function": {"name": name, "description": f"neutral {name}"}}
+        for name in (declared_tools or ["card_lore", "recall_history", "memory_store", "update_vars"])
+    ]
+    history = copy.deepcopy(history_messages or [])
+
+    user_content_c: list[dict] = [{"type": "text", "text": user_prompt}]
+    if prior_tail_context:
+        user_content_c.append({"type": "text", "text": "\n\n" + prior_tail_context})
+
+    user_content_d = copy.deepcopy(user_content_c)
+    if visible_cue:
+        cue_block = f"<recall_short_cue>\n{visible_cue}\n</recall_short_cue>"
+        if prior_tail_context:
+            user_content_d[-1]["text"] = user_content_d[-1]["text"] + "\n\n" + cue_block
+        else:
+            user_content_d.append({"type": "text", "text": "\n\n" + cue_block})
+
+    body_c = {
+        "model": "w9-synth",
+        "stream": True,
+        "messages": [{"role": "system", "content": system_prompt}] + history + [{"role": "user", "content": user_content_c}],
+        "tools": tools_list,
+    }
+    body_d = {
+        "model": "w9-synth",
+        "stream": True,
+        "messages": [{"role": "system", "content": system_prompt}] + copy.deepcopy(history) + [{"role": "user", "content": user_content_d}],
+        "tools": copy.deepcopy(tools_list),
+    }
+
+    def _flatten_body(body: dict) -> str:
+        parts: list[str] = []
+        for m in body.get("messages") or []:
+            c = m.get("content")
+            if isinstance(c, str):
+                parts.append(c)
+            elif isinstance(c, list):
+                parts.append("\n".join(str(seg.get("text", "")) for seg in c if isinstance(seg, dict)))
+        return "\n".join(parts)
+
+    rec_c = {
+        "index": 0,
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "is_rollup": False,
+        "raw_bytes": len(json.dumps(body_c, ensure_ascii=False).encode("utf-8")),
+        "request_body": body_c,
+        "text": _flatten_body(body_c),
+        "tool_messages": [],
+        "declared_tools": [t["function"]["name"] for t in tools_list],
+        "emitted_tool_calls": [],
+    }
+    rec_d = {
+        "index": 0,
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "is_rollup": False,
+        "raw_bytes": len(json.dumps(body_d, ensure_ascii=False).encode("utf-8")),
+        "request_body": body_d,
+        "text": _flatten_body(body_d),
+        "tool_messages": [],
+        "declared_tools": [t["function"]["name"] for t in tools_list],
+        "emitted_tool_calls": [],
+    }
+    return {"C": rec_c, "D": rec_d}
 
 
 def extract_semantic_snapshot(report: dict, bundle: dict) -> dict:
@@ -497,7 +836,7 @@ def compare_group_semantics(
     group_semantics: dict[str, dict],
     *,
     expects_visible_cue: bool = True,
-    first_packets: dict[str, str] | None = None,
+    first_packets: dict[str, dict | str] | None = None,
 ) -> dict:
     """Compare semantic fields and outbound first packets across groups."""
     diffs: dict[str, dict] = {}
@@ -518,15 +857,43 @@ def compare_group_semantics(
         d_cue_bytes = int(sem_d.get("visible_cue_bytes", 0))
         first_packet_delta_bytes = 0
         first_packet_only_cue_diff = True
+        first_packet_compare_mode = "none"
+        first_packet_cue_placement = ""
+        first_packet_diff_reason = ""
         if first_packets and "C" in first_packets and "D" in first_packets:
-            pkt_c = str(first_packets["C"])
-            pkt_d = str(first_packets["D"])
-            first_packet_delta_bytes = len(pkt_d.encode("utf-8")) - len(pkt_c.encode("utf-8"))
-            if expects_visible_cue:
-                stripped_d, removed = _strip_single_short_cue_block(pkt_d)
-                first_packet_only_cue_diff = removed and (stripped_d == pkt_c) and (first_packet_delta_bytes > 0)
+            raw_c = first_packets["C"]
+            raw_d = first_packets["D"]
+            struct_c = _extract_structured_packet(raw_c)
+            struct_d = _extract_structured_packet(raw_d)
+            if struct_c is not None and struct_d is not None:
+                scmp = compare_structured_cd_first_packets(
+                    struct_c,
+                    struct_d,
+                    expects_visible_cue=expects_visible_cue,
+                )
+                first_packet_delta_bytes = scmp["first_packet_delta_bytes"]
+                first_packet_only_cue_diff = scmp["first_packet_only_cue_diff"]
+                first_packet_compare_mode = scmp["compare_mode"]
+                first_packet_cue_placement = scmp["cue_placement"]
+                first_packet_diff_reason = scmp["diff_reason"]
             else:
-                first_packet_only_cue_diff = (pkt_c == pkt_d) and (first_packet_delta_bytes == 0)
+                pkt_c = str(raw_c.get("text", "")) if isinstance(raw_c, dict) else str(raw_c)
+                pkt_d = str(raw_d.get("text", "")) if isinstance(raw_d, dict) else str(raw_d)
+                first_packet_compare_mode = "plain_text"
+                first_packet_delta_bytes = len(pkt_d.encode("utf-8")) - len(pkt_c.encode("utf-8"))
+                if expects_visible_cue:
+                    stripped_d, removed = _strip_single_short_cue_block(pkt_d)
+                    first_packet_only_cue_diff = (
+                        "<recall_short_cue>" not in pkt_c
+                        and "</recall_short_cue>" not in pkt_c
+                        and removed
+                        and (stripped_d == pkt_c)
+                        and (first_packet_delta_bytes > 0)
+                    )
+                    first_packet_diff_reason = "ok" if first_packet_only_cue_diff else "plain_text_cue_diff_mismatch"
+                else:
+                    first_packet_only_cue_diff = (pkt_c == pkt_d) and (first_packet_delta_bytes == 0)
+                    first_packet_diff_reason = "ok_identical" if first_packet_only_cue_diff else "plain_text_noclue_mismatch"
 
         if expects_visible_cue:
             expected_cd_keys = {
@@ -570,6 +937,9 @@ def compare_group_semantics(
             "d_cue_bytes": d_cue_bytes,
             "first_packet_delta_bytes": first_packet_delta_bytes,
             "first_packet_only_cue_diff": first_packet_only_cue_diff,
+            "first_packet_compare_mode": first_packet_compare_mode,
+            "first_packet_cue_placement": first_packet_cue_placement,
+            "first_packet_diff_reason": first_packet_diff_reason,
             "single_variable_short_cue_only": single_var_ok,
         }
     if "B" in group_semantics and "C" in group_semantics:
@@ -628,7 +998,7 @@ def run_w9_3_matrix_for_path(
         for spec in selected:
             per_group_reports: dict[str, dict] = {}
             per_group_semantics: dict[str, dict] = {}
-            per_group_first_packets: dict[str, str] = {}
+            per_group_first_packets: dict[str, dict | str] = {}
             case_ok = True
 
             for grp in groups:
@@ -687,7 +1057,12 @@ def run_w9_3_matrix_for_path(
                 per_group_semantics[grp] = sem
                 main_recs = [r for r in (bundle.get("records") or []) if not r.get("is_rollup")]
                 if main_recs:
-                    per_group_first_packets[grp] = str(main_recs[0].get("text", ""))
+                    first_rec = main_recs[0]
+                    per_group_first_packets[grp] = (
+                        first_rec
+                        if isinstance(first_rec.get("request_body"), dict)
+                        else str(first_rec.get("text", ""))
+                    )
                 if grp == "C" and spec["case_id"] == "cat5_old_fact_and_correction":
                     c_sample_bundle = bundle
                     c_sample_report = rep
@@ -1175,16 +1550,25 @@ def run_w9_3_negative_controls(
         if (cas_c_bundle.get("records") or []) and (cas_d_bundle.get("records") or []):
             mut_cas_d_bundle = copy.deepcopy(cas_d_bundle)
             forced_cue = '<recall_short_cue>\n<w9_visible_cue source="lore">强塞闲聊提醒</w9_visible_cue>\n</recall_short_cue>'
-            mut_cas_d_bundle["records"][0]["text"] = str(mut_cas_d_bundle["records"][0].get("text", "")) + "\n\n" + forced_cue
+            mut_rec0 = mut_cas_d_bundle["records"][0]
+            mut_rec0["text"] = str(mut_rec0.get("text", "")) + "\n\n" + forced_cue
+            if isinstance(mut_rec0.get("request_body"), dict):
+                rb = mut_rec0["request_body"]
+                if isinstance(rb.get("messages"), list) and rb["messages"]:
+                    if rb["messages"][-1].get("role") == "user" and isinstance(rb["messages"][-1].get("content"), list):
+                        rb["messages"][-1]["content"].append({"type": "text", "text": "\n\n" + forced_cue})
+                    else:
+                        rb["messages"].insert(max(1, len(rb["messages"]) - 1), {"role": "system", "content": forced_cue})
             sem_cas_c = extract_semantic_snapshot(cas_c_rep, cas_c_bundle)
             sem_cas_d = extract_semantic_snapshot(cas_d_rep, mut_cas_d_bundle)
             cas_d_errs = validate_group_invariants("D", {"expects_visible_cue": False, "expect_zero_tools": True}, sem_cas_d)
+            cas_c_rec0 = cas_c_bundle["records"][0]
             cas_diffs = compare_group_semantics(
                 {"C": sem_cas_c, "D": sem_cas_d},
                 expects_visible_cue=False,
                 first_packets={
-                    "C": str(cas_c_bundle["records"][0].get("text", "")),
-                    "D": str(mut_cas_d_bundle["records"][0].get("text", "")),
+                    "C": cas_c_rec0 if isinstance(cas_c_rec0.get("request_body"), dict) else str(cas_c_rec0.get("text", "")),
+                    "D": mut_rec0 if isinstance(mut_rec0.get("request_body"), dict) else str(mut_rec0.get("text", "")),
                 },
             )
             ok_casual_forced = (
