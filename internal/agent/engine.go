@@ -1414,6 +1414,13 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 					}
 				}
 				resText, trace, nextVars := e.executeTool(txCtx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, currVarsJSON, lastUserMsg, cfg.UserName, tc, extraToolRuntime)
+				observeW9HostToolReturn(txCtx, W9HostToolReturnEvidence{
+					TurnID:   turnTx.RunID,
+					Step:     step,
+					CallID:   tc.ID,
+					ToolName: tc.Function.Name,
+					Output:   resText,
+				})
 				if nextVars != "" && nextVars != currVarsJSON {
 					currVarsJSON = nextVars
 					varsDirty = true

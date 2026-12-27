@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
+	"github.com/pi-tavern/pi-tavern/internal/pirpc"
 	"github.com/pi-tavern/pi-tavern/internal/store"
 	"github.com/pi-tavern/pi-tavern/internal/toolcontract"
 	"github.com/pi-tavern/pi-tavern/internal/world"
@@ -139,25 +140,86 @@ func extractToolDescriptionsFromDefs(defs []map[string]any) []string {
 	return out
 }
 
-func captureW9PacketFromRequest(step int, bodyStr string, prevCalls []W9ToolCallRecord, scopeFP string) W9PacketSnapshot {
-	snap := W9PacketSnapshot{
+// w9HostEvidenceCollector captures host tool execution returns directly from
+// the host execution return site (via WithW9HostToolObserver), completely
+// independent of outbound continuation HTTP request bodies.
+type w9HostEvidenceCollector struct {
+	mu      sync.Mutex
+	records []W9HostToolReturnEvidence
+}
+
+func (c *w9HostEvidenceCollector) Observe(ev W9HostToolReturnEvidence) {
+	c.mu.Lock()
+	c.records = append(c.records, ev)
+	c.mu.Unlock()
+}
+
+func (c *w9HostEvidenceCollector) Snapshot() []W9HostToolReturnEvidence {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]W9HostToolReturnEvidence(nil), c.records...)
+}
+
+// attachIndependentHostEvidence attaches host-side tool returns captured from
+// the host execution return site onto gotPackets by (TurnID, CallStep, CallID,
+// ToolName), NEVER reading ToolResults or ToolOutputs from RawPacket.
+func attachIndependentHostEvidence(t *testing.T, packets []W9PacketSnapshot, hostEvidence []W9HostToolReturnEvidence) string {
+	t.Helper()
+	var turnID string
+	for _, ev := range hostEvidence {
+		if strings.TrimSpace(ev.TurnID) != "" {
+			if turnID == "" {
+				turnID = ev.TurnID
+			} else if turnID != ev.TurnID {
+				t.Fatalf("unexpected mixed TurnIDs in single-turn host evidence: %q vs %q", turnID, ev.TurnID)
+			}
+		}
+	}
+	for i := range packets {
+		packets[i].TurnID = turnID
+		for j := range packets[i].EmittedToolCalls {
+			packets[i].EmittedToolCalls[j].TurnID = turnID
+		}
+	}
+	for _, ev := range hostEvidence {
+		nextIdx := ev.Step + 1
+		if nextIdx < 0 || nextIdx >= len(packets) {
+			continue
+		}
+		packets[nextIdx].ToolResults = append(packets[nextIdx].ToolResults, W9ToolResultRecord{
+			TurnID:   ev.TurnID,
+			CallStep: ev.Step,
+			CallID:   ev.CallID,
+			ToolName: ev.ToolName,
+			Output:   ev.Output,
+		})
+		packets[nextIdx].ToolOutputs = append(packets[nextIdx].ToolOutputs, ev.Output)
+	}
+	return turnID
+}
+
+// captureW9PacketFromRequest captures ONLY the outbound HTTP request packet
+// surface. It NEVER derives or backfills ToolResults or ToolOutputs from bodyStr.
+func captureW9PacketFromRequest(step int, bodyStr string, scopeFP string) W9PacketSnapshot {
+	return W9PacketSnapshot{
 		Step:             step,
 		RawPacket:        bodyStr,
 		ToolDescriptions: ExtractW9ToolDescriptionsFromPacket(bodyStr),
 		ScopeFingerprint: scopeFP,
 	}
+}
+
+// readModelReceivedToolMessages extracts tool messages visible to the simulated
+// mock model in an incoming HTTP request so the mock model can choose its next
+// dynamic tool call. This is NEVER used to populate AuditW9Exchange host outputs.
+func readModelReceivedToolMessages(bodyStr string, prevCalls []W9ToolCallRecord) []string {
+	out := make([]string, 0, len(prevCalls))
 	for _, c := range prevCalls {
 		if content, ok := ExtractW9PairedToolMessageFromPacket(bodyStr, c.CallID, c.ToolName); ok {
-			snap.ToolResults = append(snap.ToolResults, W9ToolResultRecord{
-				CallStep: c.Step,
-				CallID:   c.CallID,
-				ToolName: c.ToolName,
-				Output:   content,
-			})
-			snap.ToolOutputs = append(snap.ToolOutputs, content)
+			out = append(out, content)
 		}
 	}
-	return snap
+	return out
 }
 
 func replaceRequestMessagesKeepingTools(t *testing.T, rawJSON string, msgs []map[string]any) string {
@@ -651,6 +713,13 @@ func TestW9_4AcceptanceSameNameCharacters(t *testing.T) {
 		}
 
 		scope := NewW9VisibilityScope(sid, env.cardID, "main", "c1", 1, 1, nil, turnWorkspaceState{}, []string{toolcontract.ToolCardLore, toolcontract.ToolMemoryStore, toolcontract.ToolRecallHistory}, false)
+		turns, _ := env.st.ListTurns(ctx, sid)
+		cat := BuildW9NavigationCatalog(ctx, env.st, env.pc, turnWorkspaceState{}, turns, nil, nil, scope)
+		ctrlC, _, ok := BuildW9NavigationExperimentControls(RecallGroupC, scope, cat, nil)
+		if !ok {
+			t.Fatalf("BuildW9NavigationExperimentControls(C) failed")
+		}
+		var hostCollector w9HostEvidenceCollector
 		var mu sync.Mutex
 		var packets []W9PacketSnapshot
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -662,7 +731,7 @@ func TestW9_4AcceptanceSameNameCharacters(t *testing.T) {
 			if step > 0 {
 				prevCalls = packets[step-1].EmittedToolCalls
 			}
-			snap := captureW9PacketFromRequest(step, bodyStr, prevCalls, scope.ScopeFingerprint)
+			snap := captureW9PacketFromRequest(step, bodyStr, scope.ScopeFingerprint)
 			if step == 0 {
 				snap.EmittedToolCalls = []W9ToolCallRecord{{Step: 0, CallID: "sn_1", ToolName: toolcontract.ToolMemoryStore}}
 				snap.ToolCallsEmitted = 1
@@ -680,8 +749,8 @@ func TestW9_4AcceptanceSameNameCharacters(t *testing.T) {
 				fmt.Fprintln(w)
 				return
 			}
-			// Dynamic response strictly grounded in tool output (never hardcoded!).
-			joinedOut := strings.Join(snap.ToolOutputs, "\n")
+			// Dynamic response strictly grounded in what the simulated model received (never hardcoded!).
+			joinedOut := strings.Join(readModelReceivedToolMessages(bodyStr, prevCalls), "\n")
 			reply := "目前可见记录中无法唯一区分两位同名林砚，需要更多线索。"
 			if strings.Contains(joinedOut, evidTargetClerk) {
 				reply = "已确认是北境档案馆书吏林砚（" + evidTargetClerk + "），而非南港盐商。"
@@ -695,26 +764,26 @@ func TestW9_4AcceptanceSameNameCharacters(t *testing.T) {
 		defer srv.Close()
 
 		configureW9_4Settings(t, env.st, srv.URL+"/v1")
-		if err := env.eng.RunTurn(ctx, sid, "", false, func(StreamEvent) {}); err != nil {
+		runCtx := WithRecallExperimentControls(ctx, ctrlC)
+		runCtx = WithW9HostToolObserver(runCtx, hostCollector.Observe)
+		if err := env.eng.RunTurn(runCtx, sid, "", false, func(StreamEvent) {}); err != nil {
 			t.Fatalf("RunTurn: %v", err)
 		}
 
-		// Re-run Step-0 audit on neutral C/D messages (preserving captured tools) plus actual tool outputs.
 		mu.Lock()
 		gotPackets := append([]W9PacketSnapshot(nil), packets...)
 		mu.Unlock()
 		if len(gotPackets) < 2 {
 			t.Fatalf("expected >=2 packets, got %d", len(gotPackets))
 		}
-		turns, _ := env.st.ListTurns(ctx, sid)
-		cat := BuildW9NavigationCatalog(ctx, env.st, env.pc, turnWorkspaceState{}, turns, nil, nil, scope)
-		gotPackets[0].RawPacket = replaceRequestMessagesKeepingTools(t, gotPackets[0].RawPacket, []map[string]any{
-			{"role": "system", "content": FormatW9NeutralNavigationGuide(cat)},
-			{"role": "user", "content": userPrompt},
-		})
+		turnID := attachIndependentHostEvidence(t, gotPackets, hostCollector.Snapshot())
+		if turnID == "" {
+			t.Fatalf("expected independent host tool return TurnID to be captured")
+		}
 
 		return AuditW9Exchange(gotPackets, W9AuditExpectations{
 			CaseID:                  "same_name_characters",
+			ExpectedTurnID:          turnID,
 			ExpectedScopeFP:         scope.ScopeFingerprint,
 			Step0ForbiddenAnswers:   []string{evidTargetClerk},
 			RequiredRetrievedTokens: []string{evidTargetClerk},
@@ -766,6 +835,13 @@ func TestW9_4AcceptanceOldFactCorrection(t *testing.T) {
 	}
 
 	scope := NewW9VisibilityScope(sid, env.cardID, "main", "c1", 1, 1, nil, turnWorkspaceState{}, []string{toolcontract.ToolMemoryStore, toolcontract.ToolRecallHistory}, false)
+	turns, _ := env.st.ListTurns(ctx, sid)
+	cat := BuildW9NavigationCatalog(ctx, env.st, env.pc, turnWorkspaceState{}, turns, nil, nil, scope)
+	ctrlC, _, ok := BuildW9NavigationExperimentControls(RecallGroupC, scope, cat, nil)
+	if !ok {
+		t.Fatalf("BuildW9NavigationExperimentControls(C) failed")
+	}
+	var hostCollector w9HostEvidenceCollector
 	var mu sync.Mutex
 	var packets []W9PacketSnapshot
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -773,11 +849,7 @@ func TestW9_4AcceptanceOldFactCorrection(t *testing.T) {
 		bodyStr := string(raw)
 		mu.Lock()
 		step := len(packets)
-		var prevCalls []W9ToolCallRecord
-		if step > 0 {
-			prevCalls = packets[step-1].EmittedToolCalls
-		}
-		snap := captureW9PacketFromRequest(step, bodyStr, prevCalls, scope.ScopeFingerprint)
+		snap := captureW9PacketFromRequest(step, bodyStr, scope.ScopeFingerprint)
 		if step == 0 {
 			snap.EmittedToolCalls = []W9ToolCallRecord{{Step: 0, CallID: "fc_1", ToolName: toolcontract.ToolMemoryStore}}
 			snap.ToolCallsEmitted = 1
@@ -805,22 +877,23 @@ func TestW9_4AcceptanceOldFactCorrection(t *testing.T) {
 	defer srv.Close()
 
 	configureW9_4Settings(t, env.st, srv.URL+"/v1")
-	if err := env.eng.RunTurn(ctx, sid, "", false, func(StreamEvent) {}); err != nil {
+	runCtx := WithRecallExperimentControls(ctx, ctrlC)
+	runCtx = WithW9HostToolObserver(runCtx, hostCollector.Observe)
+	if err := env.eng.RunTurn(runCtx, sid, "", false, func(StreamEvent) {}); err != nil {
 		t.Fatalf("RunTurn: %v", err)
 	}
 
 	mu.Lock()
 	gotPackets := append([]W9PacketSnapshot(nil), packets...)
 	mu.Unlock()
-	turns, _ := env.st.ListTurns(ctx, sid)
-	cat := BuildW9NavigationCatalog(ctx, env.st, env.pc, turnWorkspaceState{}, turns, nil, nil, scope)
-	gotPackets[0].RawPacket = replaceRequestMessagesKeepingTools(t, gotPackets[0].RawPacket, []map[string]any{
-		{"role": "system", "content": FormatW9NeutralNavigationGuide(cat)},
-		{"role": "user", "content": userPrompt},
-	})
+	turnID := attachIndependentHostEvidence(t, gotPackets, hostCollector.Snapshot())
+	if turnID == "" {
+		t.Fatalf("expected independent host tool return TurnID to be captured")
+	}
 
 	res := AuditW9Exchange(gotPackets, W9AuditExpectations{
 		CaseID:                  "old_fact_correction",
+		ExpectedTurnID:          turnID,
 		ExpectedScopeFP:         scope.ScopeFingerprint,
 		Step0ForbiddenAnswers:   []string{evidOldV1, evidNewV2},
 		RequiredRetrievedTokens: []string{evidOldV1, evidNewV2},
@@ -909,6 +982,12 @@ func TestW9_4Acceptance100PlusFloorVerbatimQuote(t *testing.T) {
 	}
 
 	scope := NewW9VisibilityScope(sid, env.cardID, "main", "c1", 1, 1, nil, turnWorkspaceState{}, []string{toolcontract.ToolRecallHistory}, false)
+	cat := BuildW9NavigationCatalog(ctx, env.st, env.pc, turnWorkspaceState{}, turnsAll, nil, nil, scope)
+	ctrlC, _, ok := BuildW9NavigationExperimentControls(RecallGroupC, scope, cat, nil)
+	if !ok {
+		t.Fatalf("BuildW9NavigationExperimentControls(C) failed")
+	}
+	var hostCollector w9HostEvidenceCollector
 	var mu sync.Mutex
 	var packets []W9PacketSnapshot
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -916,11 +995,7 @@ func TestW9_4Acceptance100PlusFloorVerbatimQuote(t *testing.T) {
 		bodyStr := string(raw)
 		mu.Lock()
 		step := len(packets)
-		var prevCalls []W9ToolCallRecord
-		if step > 0 {
-			prevCalls = packets[step-1].EmittedToolCalls
-		}
-		snap := captureW9PacketFromRequest(step, bodyStr, prevCalls, scope.ScopeFingerprint)
+		snap := captureW9PacketFromRequest(step, bodyStr, scope.ScopeFingerprint)
 		if step == 0 {
 			snap.EmittedToolCalls = []W9ToolCallRecord{{Step: 0, CallID: "rh_1", ToolName: toolcontract.ToolRecallHistory}}
 			snap.ToolCallsEmitted = 1
@@ -948,7 +1023,9 @@ func TestW9_4Acceptance100PlusFloorVerbatimQuote(t *testing.T) {
 	defer srv.Close()
 
 	configureW9_4Settings(t, env.st, srv.URL+"/v1")
-	if err := env.eng.RunTurn(ctx, sid, "", false, func(StreamEvent) {}); err != nil {
+	runCtx := WithRecallExperimentControls(ctx, ctrlC)
+	runCtx = WithW9HostToolObserver(runCtx, hostCollector.Observe)
+	if err := env.eng.RunTurn(runCtx, sid, "", false, func(StreamEvent) {}); err != nil {
 		t.Fatalf("RunTurn: %v", err)
 	}
 
@@ -958,8 +1035,13 @@ func TestW9_4Acceptance100PlusFloorVerbatimQuote(t *testing.T) {
 	if len(gotPackets) != 2 {
 		t.Fatalf("expected 2 packets, got %d", len(gotPackets))
 	}
+	turnID := attachIndependentHostEvidence(t, gotPackets, hostCollector.Snapshot())
+	if turnID == "" {
+		t.Fatalf("expected independent host tool return TurnID to be captured")
+	}
 	res := AuditW9Exchange(gotPackets, W9AuditExpectations{
 		CaseID:                  "100plus_floor_verbatim_quote",
+		ExpectedTurnID:          turnID,
 		ExpectedScopeFP:         scope.ScopeFingerprint,
 		Step0ForbiddenAnswers:   []string{exactQuoteActive},
 		WrongSwipeSentinels:     []string{nearDupWrongSwipe},
@@ -987,11 +1069,13 @@ func TestW9_4AcceptanceThreeHopBadgeDynamicLookup(t *testing.T) {
 	reFloorRef := regexp.MustCompile(`ref:floor=(\d+)`)
 
 	type badgeSpec struct {
-		docID          string
-		oathFloor      int
-		oathToken      string
-		deleteSoleClue bool
-		hardcodeOldRef bool
+		docID                     string
+		oathFloor                 int
+		oathToken                 string
+		archiveOathOverride       string // Optional: store unrelated marker in archive while still expecting oathToken.
+		tamperHop3Continuation    bool   // Simulate outForModel tampering: keep host resText untouched, replace marker with oathToken in hop3 continuation packet.
+		deleteSoleClue            bool
+		hardcodeOldRef            bool
 	}
 
 	runThreeHop := func(t *testing.T, sp badgeSpec) W9AuditResult {
@@ -1044,7 +1128,11 @@ func TestW9_4AcceptanceThreeHopBadgeDynamicLookup(t *testing.T) {
 			}
 			txt := fmt.Sprintf("第 %d 楼日常对话：档案室一切正常。", f)
 			if f == sp.oathFloor {
-				txt = fmt.Sprintf("第 %d 楼骑士团誓词：「%s」。", f, sp.oathToken)
+				storedOath := sp.oathToken
+				if sp.archiveOathOverride != "" {
+					storedOath = sp.archiveOathOverride
+				}
+				txt = fmt.Sprintf("第 %d 楼骑士团誓词：「%s」。", f, storedOath)
 			}
 			if _, err := env.st.AppendTurn(ctx, sid, role, txt, "{}"); err != nil {
 				t.Fatalf("AppendTurn %d: %v", f, err)
@@ -1081,6 +1169,12 @@ func TestW9_4AcceptanceThreeHopBadgeDynamicLookup(t *testing.T) {
 			toolcontract.ToolWorkspaceRead,
 			toolcontract.ToolRecallHistory,
 		}, false)
+		cat := BuildW9NavigationCatalog(ctx, env.st, env.pc, turnWorkspaceState{Active: true, EffectiveMode: card.WorkspaceModeHybrid}, allTurns3Hop, nil, nil, scope)
+		ctrlD, _, ok := BuildW9NavigationExperimentControls(RecallGroupD, scope, cat, nil)
+		if !ok {
+			t.Fatalf("BuildW9NavigationExperimentControls(D) failed")
+		}
+		var hostCollector w9HostEvidenceCollector
 		var mu sync.Mutex
 		var packets []W9PacketSnapshot
 		actualCalls := 0
@@ -1093,10 +1187,10 @@ func TestW9_4AcceptanceThreeHopBadgeDynamicLookup(t *testing.T) {
 			if step > 0 {
 				prevCalls = packets[step-1].EmittedToolCalls
 			}
-			snap := captureW9PacketFromRequest(step, bodyStr, prevCalls, scope.ScopeFingerprint)
+			snap := captureW9PacketFromRequest(step, bodyStr, scope.ScopeFingerprint)
 			packets = append(packets, snap)
 			mu.Unlock()
-			toolOuts := snap.ToolOutputs
+			toolOuts := readModelReceivedToolMessages(bodyStr, prevCalls)
 
 			w.Header().Set("Content-Type", "text/event-stream")
 			switch step {
@@ -1213,7 +1307,9 @@ func TestW9_4AcceptanceThreeHopBadgeDynamicLookup(t *testing.T) {
 		defer srv.Close()
 
 		configureW9_4Settings(t, env.st, srv.URL+"/v1")
-		if err := env.eng.RunTurn(ctx, sid, "", false, func(StreamEvent) {}); err != nil {
+		runCtx := WithRecallExperimentControls(ctx, ctrlD)
+		runCtx = WithW9HostToolObserver(runCtx, hostCollector.Observe)
+		if err := env.eng.RunTurn(runCtx, sid, "", false, func(StreamEvent) {}); err != nil {
 			t.Fatalf("RunTurn 3-hop: %v", err)
 		}
 
@@ -1221,14 +1317,37 @@ func TestW9_4AcceptanceThreeHopBadgeDynamicLookup(t *testing.T) {
 		gotPackets := append([]W9PacketSnapshot(nil), packets...)
 		calls := actualCalls
 		mu.Unlock()
+		turnID := attachIndependentHostEvidence(t, gotPackets, hostCollector.Snapshot())
+		if calls > 0 && turnID == "" {
+			t.Fatalf("expected independent host tool return TurnID when calls=%d", calls)
+		}
+		if sp.tamperHop3Continuation && sp.archiveOathOverride != "" && len(gotPackets) > 3 {
+			// Reproduce reviewer counterexample: host resText stays untouched
+			// (host_has_target=false) while hop3 continuation packet has the
+			// unrelated marker replaced with sp.oathToken (continuation_has_target=true).
+			gotPackets[3].RawPacket = strings.ReplaceAll(gotPackets[3].RawPacket, sp.archiveOathOverride, sp.oathToken)
+			hostHas := false
+			for _, tr := range gotPackets[3].ToolResults {
+				if strings.Contains(tr.Output, sp.oathToken) {
+					hostHas = true
+				}
+			}
+			contMsg, ok := ExtractW9PairedToolMessageFromPacket(gotPackets[3].RawPacket, "hop3", toolcontract.ToolRecallHistory)
+			contHas := ok && strings.Contains(contMsg, sp.oathToken)
+			if hostHas || !contHas {
+				t.Fatalf("counterexample setup invariant violated: host_has_target=%v continuation_has_target=%v", hostHas, contHas)
+			}
+		}
 		return AuditW9Exchange(gotPackets, W9AuditExpectations{
 			CaseID:                  "three_hop_badge_" + sp.docID,
+			ExpectedTurnID:          turnID,
 			ExpectedScopeFP:         scope.ScopeFingerprint,
 			Step0ForbiddenAnswers:   []string{sp.oathToken},
 			RequiredRetrievedTokens: []string{sp.oathToken},
 			ForbidDCueAsRetrieval:   true,
 			ReportedActiveCalls:     calls,
 			ActualModelToolCalls:    calls,
+			DCueEmitted:             true,
 		})
 	}
 
@@ -1272,6 +1391,39 @@ func TestW9_4AcceptanceThreeHopBadgeDynamicLookup(t *testing.T) {
 		})
 		if res.Passed {
 			t.Fatalf("3-hop badge lookup MUST FAIL when the sole Hop-1 clue is deleted")
+		}
+	})
+
+	t.Run("host_missing_target_but_continuation_injected_fails", func(t *testing.T) {
+		// Step 1: Archive contains unrelated marker instead of target oath -> normal run fails.
+		untampered := runThreeHop(t, badgeSpec{
+			docID:               "407",
+			oathFloor:           112,
+			oathToken:           "OATH-W9-4-BASELINE-407",
+			archiveOathOverride: "UNRELATED-OATH-MARKER-407",
+		})
+		if untampered.Passed {
+			t.Fatalf("expected failure when archive contains unrelated marker")
+		}
+		// Step 2: Tamper ONLY hop3 continuation packet (simulating outForModel rewrite)
+		// while keeping independent host resText untouched (host_has_target=false,
+		// continuation_has_target=true) -> MUST STILL FAIL.
+		tampered := runThreeHop(t, badgeSpec{
+			docID:                  "407",
+			oathFloor:              112,
+			oathToken:              "OATH-W9-4-BASELINE-407",
+			archiveOathOverride:    "UNRELATED-OATH-MARKER-407",
+			tamperHop3Continuation: true,
+		})
+		if tampered.Passed {
+			t.Fatalf("3-hop lookup MUST FAIL when host_has_target=false and continuation_has_target=true")
+		}
+		joined := strings.Join(tampered.Violations, " | ")
+		if !strings.Contains(joined, "required_token_only_in_continuation_missing_from_host:OATH-W9-4-BASELINE-407") {
+			t.Fatalf("expected continuation-only violation, got: %v", tampered.Violations)
+		}
+		if !strings.Contains(joined, "packet[3]_tool_output_not_delivered_in_next_packet") {
+			t.Fatalf("expected packet[3]_tool_output_not_delivered_in_next_packet, got: %v", tampered.Violations)
 		}
 	})
 }
@@ -1569,6 +1721,68 @@ func TestW9_4NegativeControlsMustFail(t *testing.T) {
 		exp.ActualModelToolCalls = 1
 		assertViolation(t, AuditW9Exchange(basePackets(), exp), "dcue_miscounted_as_active_retrieval")
 	})
+
+	// Reviewer counterexample (two independent evidence sources):
+	// Continuation packet has target token, host tool output does NOT (both replacement & append).
+	t.Run("continuation_only_has_answer_host_missing_replace_fails", func(t *testing.T) {
+		pkts := basePackets()
+		pkts[1].ToolResults[0].Output = "工具返回 UNRELATED-MARKER"
+		pkts[1].ToolOutputs[0] = "工具返回 UNRELATED-MARKER"
+		res := AuditW9Exchange(pkts, baseExp())
+		assertViolation(t, res, "packet[1]_tool_output_not_delivered_in_next_packet")
+		assertViolation(t, res, "required_token_only_in_continuation_missing_from_host:EVID-OK-1")
+	})
+
+	t.Run("continuation_only_has_answer_host_missing_append_fails", func(t *testing.T) {
+		pkts := basePackets()
+		pkts[1].ToolResults[0].Output = "工具返回"
+		pkts[1].ToolOutputs[0] = "工具返回"
+		// Next packet role="tool" contains "工具返回 EVID-OK-1" (superset of host output),
+		// so host_has_target=false while continuation_has_target=true -> MUST STILL FAIL.
+		res := AuditW9Exchange(pkts, baseExp())
+		assertViolation(t, res, "required_token_only_in_continuation_missing_from_host:EVID-OK-1")
+		assertViolation(t, res, "missing_required_retrieved_token:EVID-OK-1")
+	})
+
+	t.Run("host_only_has_answer_continuation_missing_fails", func(t *testing.T) {
+		pkts := basePackets()
+		pkts[1].RawPacket = buildW9TestPacketJSON(t, []string{neutralDesc}, []map[string]any{
+			{"role": "system", "content": "<w9_navigation_guide>中性导航</w9_navigation_guide>"},
+			{"role": "user", "content": "玩家发言"},
+			{
+				"role": "assistant",
+				"tool_calls": []map[string]any{{
+					"id":       "call_1",
+					"type":     "function",
+					"function": map[string]any{"name": toolcontract.ToolCardLore, "arguments": `{"query":"线索"}`},
+				}},
+			},
+			{"role": "tool", "tool_call_id": "call_1", "name": toolcontract.ToolCardLore, "content": "工具返回 UNRELATED-MARKER"},
+		})
+		res := AuditW9Exchange(pkts, baseExp())
+		assertViolation(t, res, "required_token_only_in_host_missing_from_continuation:EVID-OK-1")
+	})
+
+	t.Run("missing_host_evidence_even_when_continuation_has_answer_fails", func(t *testing.T) {
+		pkts := basePackets()
+		pkts[1].ToolResults = nil
+		pkts[1].ToolOutputs = nil
+		res := AuditW9Exchange(pkts, baseExp())
+		assertViolation(t, res, "packet[1]_missing_tool_output_record")
+		assertViolation(t, res, "missing_required_retrieved_token_no_verified_tool_call:EVID-OK-1")
+	})
+
+	t.Run("turn_id_mismatch_between_host_and_packet_fails", func(t *testing.T) {
+		pkts := basePackets()
+		pkts[0].TurnID = "turn-A"
+		pkts[0].EmittedToolCalls[0].TurnID = "turn-A"
+		pkts[1].TurnID = "turn-A"
+		pkts[1].ToolResults[0].TurnID = "turn-B-stale"
+		exp := baseExp()
+		exp.ExpectedTurnID = "turn-A"
+		res := AuditW9Exchange(pkts, exp)
+		assertViolation(t, res, "packet[1].tool_result[0]_turn_id_mismatch")
+	})
 }
 
 // TestW9_4CvsDFirstPacketDiffAndSanitization verifies C vs D first-packet diff,
@@ -1630,5 +1844,220 @@ func TestW9_4CvsDFirstPacketDiffAndSanitization(t *testing.T) {
 	sanitized := SanitizeW9Text(rawDiag)
 	if strings.Contains(sanitized, "/home/alice") || strings.Contains(sanitized, `C:\Users\Bob`) {
 		t.Fatalf("SanitizeW9Text failed to redact local paths: %q", sanitized)
+	}
+}
+
+// TestW9_4UnifiedW9_3IntegrationCDFirstPacketAndDefaultEquivalence exercises
+// W9-4 wired through W9-3's unified RecallExperimentControls on BOTH Direct HTTP
+// and Pi RPC (pirpc.FakeRuntime):
+//  1. Default (nil controls) vs Group B equivalence on Direct and Pi RPC.
+//  2. Group C vs Group D first-packet diff on clue turns: system prompt and tool
+//     declarations are identical, deferred titles are absent, neutral tool
+//     descriptions are active, and ONLY difference is the visible D-cue block.
+//  3. Group C vs Group D first-packet diff on casual chat: 0 bytes difference.
+//  4. Independent host tool return observer captures real host outputs on Pi RPC.
+func TestW9_4UnifiedW9_3IntegrationCDFirstPacketAndDefaultEquivalence(t *testing.T) {
+	ctx := context.Background()
+
+	runDirectFirstPacket := func(t *testing.T, sid, userMsg string, ctrl *RecallExperimentControls) (string, w9ParsedPacket) {
+		t.Helper()
+		var gotBody string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			gotBody = string(raw)
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"首包核验完成。"}}]}`)
+			fmt.Fprintln(w)
+			fmt.Fprintln(w, `data: {"choices":[{"delta":{},"finish_reason":"stop"}]}`)
+			fmt.Fprintln(w)
+			fmt.Fprintln(w, `data: [DONE]`)
+			fmt.Fprintln(w)
+		}))
+		defer srv.Close()
+
+		env := newW9_4Env(t, w9ExperimentCardDoc(), nil, "")
+		configureW9_4Settings(t, env.st, srv.URL+"/v1")
+		seedW9ExperimentSession(t, env.st, env.cardID, sid)
+		if _, err := env.st.AppendTurn(ctx, sid, "user", userMsg, ""); err != nil {
+			t.Fatalf("AppendTurn(%s): %v", sid, err)
+		}
+		runCtx := ctx
+		if ctrl != nil {
+			runCtx = WithRecallExperimentControls(ctx, *ctrl)
+		}
+		if err := env.eng.RunTurn(runCtx, sid, "", false, func(StreamEvent) {}); err != nil {
+			t.Fatalf("RunTurn(%s): %v", sid, err)
+		}
+		parsed, ok := parseW9OpenAIPacket(gotBody)
+		if !ok {
+			t.Fatalf("failed to parse Direct first packet JSON")
+		}
+		return gotBody, parsed
+	}
+
+	// Build shared W9-4 catalog for C/D controls.
+	prepEnv := newW9_4Env(t, w9ExperimentCardDoc(), nil, "")
+	scope := NewW9VisibilityScope("w9_cd_shared", prepEnv.cardID, "main", "c1", 1, 1, nil, turnWorkspaceState{}, []string{
+		toolcontract.ToolCardLore, toolcontract.ToolMemoryStore, toolcontract.ToolRecallHistory,
+	}, false)
+	cat := BuildW9NavigationCatalog(ctx, prepEnv.st, prepEnv.pc, turnWorkspaceState{}, make([]store.Turn, 16), nil, nil, scope)
+
+	ctrlB, _ := ControlsForGroup(RecallGroupB)
+	ctrlC, _, okC := BuildW9NavigationExperimentControls(RecallGroupC, scope, cat, nil)
+	ctrlD, _, okD := BuildW9NavigationExperimentControls(RecallGroupD, scope, cat, nil)
+	if !okC || !okD {
+		t.Fatalf("BuildW9NavigationExperimentControls failed: C=%v D=%v", okC, okD)
+	}
+
+	// 1. Direct: Default (nil) vs Group B byte-equivalence.
+	clueMsg := "我把那枚在北境捡到的银色徽章递给她。"
+	rawNil, _ := runDirectFirstPacket(t, "w9_4_eq_nil", clueMsg, nil)
+	rawB, _ := runDirectFirstPacket(t, "w9_4_eq_b", clueMsg, &ctrlB)
+	if rawNil != rawB {
+		t.Fatalf("Direct default (nil) vs Group B first packet drifted")
+	}
+
+	// 2. Direct: Group C vs Group D first-packet diff on clue turn.
+	rawC, parsedC := runDirectFirstPacket(t, "w9_4_cd_c", clueMsg, &ctrlC)
+	rawD, parsedD := runDirectFirstPacket(t, "w9_4_cd_d", clueMsg, &ctrlD)
+	if strings.Contains(rawC, w9TagDeferredTitle) || strings.Contains(rawD, w9TagDeferredTitle) {
+		t.Fatalf("C/D first packet leaked deferred title %q", w9TagDeferredTitle)
+	}
+	if len(parsedC.Tools) == 0 || len(parsedC.Tools) != len(parsedD.Tools) {
+		t.Fatalf("Direct C/D tool count mismatch: C=%d D=%d", len(parsedC.Tools), len(parsedD.Tools))
+	}
+	for i := range parsedC.Tools {
+		if parsedC.Tools[i] != parsedD.Tools[i] {
+			t.Fatalf("Direct C/D tool[%d] differed: C=%+v D=%+v", i, parsedC.Tools[i], parsedD.Tools[i])
+		}
+		if parsedC.Tools[i].Name == toolcontract.ToolCardLore && !strings.Contains(parsedC.Tools[i].Description, "零结果不代表事实不存在") {
+			t.Fatalf("Direct C/D card_lore tool missing neutral description: %q", parsedC.Tools[i].Description)
+		}
+	}
+	wantCue := GenerateW9DCue(W9SceneInput{Scope: scope, Catalog: cat, VisibleUserInput: clueMsg})
+	if !wantCue.Emitted {
+		t.Fatalf("expected D-cue to emit for clueMsg")
+	}
+	wantCueBlock := "<recall_short_cue>\n" + wantCue.Cue + "\n</recall_short_cue>"
+	if len(parsedD.Messages) == len(parsedC.Messages)+1 {
+		filteredD := make([]w9ParsedMessage, 0, len(parsedC.Messages))
+		cueMsgs := 0
+		for _, m := range parsedD.Messages {
+			if m.Role == "system" && strings.TrimSpace(m.Content) == wantCueBlock {
+				cueMsgs++
+				continue
+			}
+			filteredD = append(filteredD, m)
+		}
+		if cueMsgs != 1 || len(filteredD) != len(parsedC.Messages) {
+			t.Fatalf("Direct Group D expected exactly 1 system cue message, got cueMsgs=%d remaining=%d want=%d", cueMsgs, len(filteredD), len(parsedC.Messages))
+		}
+		for i := range parsedC.Messages {
+			if parsedC.Messages[i].Role != filteredD[i].Role || parsedC.Messages[i].Content != filteredD[i].Content {
+				t.Fatalf("Direct C vs D message[%d] differed beyond D-cue:\nC=%+v\nD=%+v", i, parsedC.Messages[i], filteredD[i])
+			}
+		}
+	} else if len(parsedD.Messages) == len(parsedC.Messages) {
+		diffCount := 0
+		for i := range parsedC.Messages {
+			if parsedC.Messages[i].Content == parsedD.Messages[i].Content {
+				continue
+			}
+			diffCount++
+			stripped := strings.Replace(parsedD.Messages[i].Content, "\n\n"+wantCueBlock, "", 1)
+			if stripped == parsedD.Messages[i].Content {
+				stripped = strings.Replace(parsedD.Messages[i].Content, wantCueBlock, "", 1)
+			}
+			if stripped != parsedC.Messages[i].Content {
+				t.Fatalf("Direct C vs D message[%d] differed beyond D-cue block:\nC=%q\nD=%q", i, parsedC.Messages[i].Content, parsedD.Messages[i].Content)
+			}
+		}
+		if diffCount != 1 {
+			t.Fatalf("Direct C vs D clue turn expected exactly 1 message differing by D-cue, got %d", diffCount)
+		}
+	} else {
+		t.Fatalf("Direct C/D message count mismatch: C=%d D=%d", len(parsedC.Messages), len(parsedD.Messages))
+	}
+
+	// 3. Direct: Casual chat silence -> C and D first packets are byte-identical!
+	casualMsg := "今天雪下得不大，我们喝杯热茶吧。"
+	casualRawC, _ := runDirectFirstPacket(t, "w9_4_casual_c", casualMsg, &ctrlC)
+	casualRawD, _ := runDirectFirstPacket(t, "w9_4_casual_d", casualMsg, &ctrlD)
+	if casualRawC != casualRawD {
+		t.Fatalf("Direct casual chat C vs D first packets must be byte-identical (0-byte diff)")
+	}
+
+	// 4. Pi RPC (pirpc.FakeRuntime): Default vs B equivalence, C vs D first-packet diff,
+	//    casual-chat silence, AND independent host tool observer capture.
+	runPiFirstPacket := func(t *testing.T, sid, userMsg string, ctrl *RecallExperimentControls, invokeLore bool) (pirpc.TurnRequest, []W9HostToolReturnEvidence) {
+		t.Helper()
+		var captured pirpc.TurnRequest
+		fake := pirpc.NewFakeRuntime()
+		fake.RunTurnFn = func(_ context.Context, req pirpc.TurnRequest) (pirpc.TurnResult, error) {
+			captured = req
+			if invokeLore && req.Handlers.OnCardLoreCall != nil {
+				if _, err := req.Handlers.OnCardLoreCall("pi_c1", "霜狼密令"); err != nil {
+					return pirpc.TurnResult{}, err
+				}
+			}
+			return pirpc.TurnResult{FinalText: "Pi 核验完成。", ActiveModel: req.Model}, nil
+		}
+		env := newW9_4Env(t, w9ExperimentCardDoc(), nil, "")
+		env.eng.SetRuntime(fake)
+		if _, err := env.st.SaveSettings(ctx, store.AppSettings{
+			RuntimeMode:         "pi_rpc",
+			ProviderType:        "openai",
+			BaseURL:             "http://127.0.0.1:1/v1",
+			APIKey:              "fixture-only",
+			DefaultModel:        "w9-4-synth",
+			UserName:            "旅人",
+			MagicContextEnabled: true,
+			HotWindowTurns:      10,
+			RollupChunkTurns:    10,
+			IdleRollupEnabled:   false,
+			CacheTTLSeconds:     86400,
+		}); err != nil {
+			t.Fatalf("SaveSettings pi_rpc: %v", err)
+		}
+		seedW9ExperimentSession(t, env.st, env.cardID, sid)
+		if _, err := env.st.AppendTurn(ctx, sid, "user", userMsg, ""); err != nil {
+			t.Fatalf("AppendTurn pi (%s): %v", sid, err)
+		}
+		var collector w9HostEvidenceCollector
+		runCtx := WithW9HostToolObserver(ctx, collector.Observe)
+		if ctrl != nil {
+			runCtx = WithRecallExperimentControls(runCtx, *ctrl)
+		}
+		if err := env.eng.RunTurn(runCtx, sid, "", false, func(StreamEvent) {}); err != nil {
+			t.Fatalf("RunTurn pi (%s): %v", sid, err)
+		}
+		return captured, collector.Snapshot()
+	}
+
+	piNil, _ := runPiFirstPacket(t, "w9_4_pi_nil", clueMsg, nil, false)
+	piB, _ := runPiFirstPacket(t, "w9_4_pi_b", clueMsg, &ctrlB, false)
+	if piNil.SystemPrompt != piB.SystemPrompt || piNil.TailContext != piB.TailContext || piNil.HasCardLore != piB.HasCardLore || piNil.HasRecall != piB.HasRecall {
+		t.Fatalf("Pi RPC default (nil) vs Group B drifted")
+	}
+
+	piC, piHostEv := runPiFirstPacket(t, "w9_4_pi_c", clueMsg, &ctrlC, true)
+	piD, _ := runPiFirstPacket(t, "w9_4_pi_d", clueMsg, &ctrlD, false)
+	if piC.SystemPrompt != piD.SystemPrompt {
+		t.Fatalf("Pi RPC Group C vs D system prompt must be identical")
+	}
+	if !strings.Contains(piC.SystemPrompt, "<w9_navigation_guide>") || strings.Contains(piC.SystemPrompt, w9TagDeferredTitle) {
+		t.Fatalf("Pi RPC Group C system prompt missing neutral guide or leaked deferred title")
+	}
+	if piC.TailContext != "" || piD.TailContext != wantCueBlock {
+		t.Fatalf("Pi RPC C/D tail mismatch: C=%q D=%q want=%q", piC.TailContext, piD.TailContext, wantCueBlock)
+	}
+	if len(piHostEv) != 1 || piHostEv[0].CallID != "pi_c1" || piHostEv[0].ToolName != toolcontract.ToolCardLore || piHostEv[0].TurnID == "" || !strings.Contains(piHostEv[0].Output, w9TagSecretLore) {
+		t.Fatalf("Pi RPC independent host tool observer failed to capture real host output: %+v", piHostEv)
+	}
+
+	piCasualC, _ := runPiFirstPacket(t, "w9_4_pi_casual_c", casualMsg, &ctrlC, false)
+	piCasualD, _ := runPiFirstPacket(t, "w9_4_pi_casual_d", casualMsg, &ctrlD, false)
+	if piCasualC.SystemPrompt != piCasualD.SystemPrompt || piCasualC.TailContext != piCasualD.TailContext || piCasualD.TailContext != "" {
+		t.Fatalf("Pi RPC casual chat C vs D must be identical with empty tail: C=%q D=%q", piCasualC.TailContext, piCasualD.TailContext)
 	}
 }

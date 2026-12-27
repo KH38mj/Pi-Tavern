@@ -57,6 +57,7 @@ func (g w9EvalGate) attachContext(ctx context.Context, r *http.Request) context.
 		if err := json.Unmarshal([]byte(rawCtrls[0]), &ctrl); err == nil {
 			// Never allow external JSON to override unexported provider hooks.
 			ctrl.NeutralNavigationOverride = ""
+			ctrl.NeutralToolDescriptionFunc = nil
 			ctrl.ShortCueProvider = nil
 			return agent.WithRecallExperimentControls(ctx, ctrl)
 		}
