@@ -1,6 +1,7 @@
 package pirpc
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,12 +10,37 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/pi-tavern/pi-tavern/internal/contextbudget"
 )
+
+func sanitizeW9NodeDiag(raw, tempDir, token, bridgeURL, upstreamURL string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	repls := [][2]string{
+		{token, "[redacted_token]"},
+		{bridgeURL, "[redacted_bridge_url]"},
+		{upstreamURL, "[redacted_upstream_url]"},
+		{tempDir, "[redacted_tmpdir]"},
+		{filepath.ToSlash(tempDir), "[redacted_tmpdir]"},
+	}
+	for _, kv := range repls {
+		if kv[0] != "" {
+			s = strings.ReplaceAll(s, kv[0], kv[1])
+		}
+	}
+	const maxDiag = 1024
+	if len(s) > maxDiag {
+		s = s[:maxDiag] + "...(truncated)"
+	}
+	return s
+}
 
 // TestW9BudgetPiBridgeContinuationAndRetryBoundaries exercises the REAL production
 // BridgeExtensionTS (in Node) talking to a REAL Go pirpc.Client bridge (/turn-context,
@@ -24,10 +50,12 @@ import (
 //   - Pi retry boundary (cap=1 vs cap=2)
 //   - Exact match between sender-side PreSendBudget reservations and receiver-side actual hits
 //   - Non-retryable PreSendBudget errors (preserved on st.preSendErr, not masked as ErrLocal)
+//   - Separation of stdout/stderr so Node warnings (e.g. MODULE_TYPELESS_PACKAGE_JSON on
+//     Windows Node 22.21.0) never corrupt JSON parsing without globally silencing warnings.
 func TestW9BudgetPiBridgeContinuationAndRetryBoundaries(t *testing.T) {
 	node := requireNode(t)
 
-	runBridgeLoop := func(t *testing.T, totalSteps, capAttempts int) (senderReserved, senderIntercepted, receiverActual int32, preSendErr error) {
+	runBridgeLoop := func(t *testing.T, totalSteps, capAttempts int, emitStderrWarning bool) (senderReserved, senderIntercepted, receiverActual int32, preSendErr error, sanitizedStderr string) {
 		t.Helper()
 		var upstreamHits atomic.Int32
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -76,10 +104,15 @@ func TestW9BudgetPiBridgeContinuationAndRetryBoundaries(t *testing.T) {
 			t.Fatal(err)
 		}
 		harnessPath := filepath.Join(dir, "harness_w9_budget.mjs")
+		warningStmt := ""
+		if emitStderrWarning {
+			warningStmt = `process.stderr.write("(node:1) [MODULE_TYPELESS_PACKAGE_JSON] Warning: Module type of " + pathToFileURL(bridgePath).href + " is not specified\\n");`
+		}
 		harness := fmt.Sprintf(`import { pathToFileURL } from "node:url";
 const bridgePath = process.argv[2];
 const upstreamURL = process.argv[3];
 const totalSteps = Number(process.argv[4]);
+%s
 
 const handlers = {};
 const pi = {
@@ -116,7 +149,7 @@ for (let step = 0; step < totalSteps; step++) {
   sent++;
 }
 console.log(JSON.stringify({ sent, abortedAt }));
-`)
+`, warningStmt)
 		if err := os.WriteFile(harnessPath, []byte(harness), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -126,16 +159,21 @@ console.log(JSON.stringify({ sent, abortedAt }));
 			"PI_TAVERN_BRIDGE_URL="+c.bridgeURL,
 			"PI_TAVERN_BRIDGE_TOKEN="+c.bridgeToken,
 		)
-		out, err := cmd.CombinedOutput()
+		var stdoutBuf, stderrBuf bytes.Buffer
+		cmd.Stdout = &stdoutBuf
+		cmd.Stderr = &stderrBuf
+		err := cmd.Run()
+		diag := sanitizeW9NodeDiag(stderrBuf.String(), dir, c.bridgeToken, c.bridgeURL, upstream.URL)
 		if err != nil {
-			t.Fatalf("node bridge harness failed: %v\n%s", err, string(out))
+			t.Fatalf("node bridge harness failed: %v\nstdout=%q\nstderr_sanitized=%q", err, strings.TrimSpace(stdoutBuf.String()), diag)
 		}
 		var res struct {
 			Sent      int `json:"sent"`
 			AbortedAt int `json:"abortedAt"`
 		}
-		if err := json.Unmarshal(out, &res); err != nil {
-			t.Fatalf("parse harness output %q: %v", string(out), err)
+		rawOut := bytes.TrimSpace(stdoutBuf.Bytes())
+		if err := json.Unmarshal(rawOut, &res); err != nil {
+			t.Fatalf("parse harness stdout %q: %v (stderr_sanitized=%q)", string(rawOut), err, diag)
 		}
 		if int32(res.Sent) != upstreamHits.Load() {
 			t.Fatalf("harness sent=%d != upstream receiver=%d", res.Sent, upstreamHits.Load())
@@ -143,11 +181,11 @@ console.log(JSON.stringify({ sent, abortedAt }));
 		st.mu.Lock()
 		gotErr := st.preSendErr
 		st.mu.Unlock()
-		return reserved.Load(), intercepted.Load(), upstreamHits.Load(), gotErr
+		return reserved.Load(), intercepted.Load(), upstreamHits.Load(), gotErr, diag
 	}
 
 	t.Run("continuation_3steps_cap_2_aborts_before_3rd_send", func(t *testing.T) {
-		resv, inter, recv, err := runBridgeLoop(t, 3, 2)
+		resv, inter, recv, err, _ := runBridgeLoop(t, 3, 2, false)
 		if resv != 2 || recv != 2 || inter != 1 {
 			t.Fatalf("cap=2 mismatch: sender_reserved=%d receiver_actual=%d intercepted=%d, want 2/2/1", resv, recv, inter)
 		}
@@ -157,7 +195,7 @@ console.log(JSON.stringify({ sent, abortedAt }));
 	})
 
 	t.Run("continuation_3steps_cap_3_allows_all_3", func(t *testing.T) {
-		resv, inter, recv, err := runBridgeLoop(t, 3, 3)
+		resv, inter, recv, err, _ := runBridgeLoop(t, 3, 3, false)
 		if resv != 3 || recv != 3 || inter != 0 || err != nil {
 			t.Fatalf("cap=3 mismatch: sender_reserved=%d receiver_actual=%d intercepted=%d err=%v, want 3/3/0/nil", resv, recv, inter, err)
 		}
@@ -165,16 +203,29 @@ console.log(JSON.stringify({ sent, abortedAt }));
 
 	t.Run("retry_boundary_cap_1_blocks_retry_before_send", func(t *testing.T) {
 		// 1 initial attempt + 1 retry = 2 attempts; cap=1 stops the retry before send.
-		resv, inter, recv, err := runBridgeLoop(t, 2, 1)
+		resv, inter, recv, err, _ := runBridgeLoop(t, 2, 1, false)
 		if resv != 1 || recv != 1 || inter != 1 || err == nil {
 			t.Fatalf("retry cap=1 mismatch: sender_reserved=%d receiver_actual=%d intercepted=%d err=%v", resv, recv, inter, err)
 		}
 	})
 
 	t.Run("retry_boundary_cap_2_allows_retry", func(t *testing.T) {
-		resv, inter, recv, err := runBridgeLoop(t, 2, 2)
+		resv, inter, recv, err, _ := runBridgeLoop(t, 2, 2, false)
 		if resv != 2 || recv != 2 || inter != 0 || err != nil {
 			t.Fatalf("retry cap=2 mismatch: sender_reserved=%d receiver_actual=%d intercepted=%d err=%v", resv, recv, inter, err)
+		}
+	})
+
+	t.Run("stderr_module_typeless_warning_does_not_corrupt_stdout_json", func(t *testing.T) {
+		resv, inter, recv, err, diag := runBridgeLoop(t, 3, 2, true)
+		if resv != 2 || recv != 2 || inter != 1 || err == nil {
+			t.Fatalf("stderr-warning regression mismatch: sender_reserved=%d receiver_actual=%d intercepted=%d err=%v", resv, recv, inter, err)
+		}
+		if !strings.Contains(diag, "MODULE_TYPELESS_PACKAGE_JSON") {
+			t.Fatalf("expected sanitized stderr diagnostics to preserve warning code, got %q", diag)
+		}
+		if strings.Contains(diag, "w9-pi-bridge-token") {
+			t.Fatalf("sanitized stderr leaked bridge token: %q", diag)
 		}
 	})
 }

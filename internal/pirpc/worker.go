@@ -675,6 +675,8 @@ func (r rpcBridgeRef) handleBudget(w http.ResponseWriter, req *http.Request) {
 	st.estimates = append(st.estimates, est)
 	st.budgetAttempts++
 	attemptNum := st.budgetAttempts
+	isRetry := st.pendingRetry
+	st.pendingRetry = false
 	if singleBatch {
 		badMeter := v.Reply <= 0 || v.Tools || !maxOutSet || maxOut <= 0 || v.Reply != maxOut
 		if st.singleBatchConsumed || badMeter || est.Input > active.SingleBatchInput {
@@ -695,6 +697,7 @@ func (r rpcBridgeRef) handleBudget(w http.ResponseWriter, req *http.Request) {
 			Reply:       v.Reply,
 			Tools:       v.Tools,
 			SingleBatch: singleBatch,
+			IsRetry:     isRetry,
 			Estimate:    est,
 		}); err != nil {
 			allow = false
@@ -1149,8 +1152,12 @@ func (r rpcBridgeRef) silenceStreamCallbacks(settledCh chan struct{}) {
 	if *r.settledCh == settledCh {
 		// Text/tool callbacks are muted after cancel, but metering must still be
 		// able to close the in-flight request as unknown rather than drop it, and
-		// the pre-execution gate must keep gating late tool calls.
-		*r.streamCB = StreamCallbacks{OnMeter: r.streamCB.OnMeter, OnBeforeTool: r.streamCB.OnBeforeTool}
+		// pre-send/pre-execution gates must keep gating late requests and tool calls.
+		*r.streamCB = StreamCallbacks{
+			OnMeter:       r.streamCB.OnMeter,
+			OnBeforeTool:  r.streamCB.OnBeforeTool,
+			PreSendBudget: r.streamCB.PreSendBudget,
+		}
 	}
 	r.turnMu.Unlock()
 }
@@ -1553,6 +1560,7 @@ func (r rpcBridgeRef) dispatchLine(raw []byte) {
 		st.errMsg = ""
 		st.recoveryArmed = false
 		st.recoveryReady = false
+		st.pendingRetry = true
 		st.currentMsgText.Reset()
 		st.thinkingBuf.Reset()
 		st.mu.Unlock()

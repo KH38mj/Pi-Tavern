@@ -119,15 +119,19 @@ type W9EstimatedAccounting struct {
 
 // W9MockReportedAccounting holds synthetic/loopback reported usage and synthetic USD ledger.
 type W9MockReportedAccounting struct {
-	InputTokens               int64   `json:"input_tokens"`
-	OutputTokens              int64   `json:"output_tokens"`
-	CacheReadTokens           int64   `json:"cache_read_tokens"`
-	CacheWriteTokens          int64   `json:"cache_write_tokens"`
-	SyntheticOKResponses      int     `json:"synthetic_ok_responses"`
-	SettledSyntheticUSD       float64 `json:"settled_synthetic_usd"`
-	HeldUnknownSyntheticUSD   float64 `json:"held_unknown_synthetic_usd"`
+	InputTokens                 int64   `json:"input_tokens"`
+	OutputTokens                int64   `json:"output_tokens"`
+	HeldUnknownInputTokens      int64   `json:"held_unknown_input_tokens"`
+	HeldUnknownOutputTokens     int64   `json:"held_unknown_output_tokens"`
+	PendingReservedInputTokens  int64   `json:"pending_reserved_input_tokens"`
+	PendingReservedOutputTokens int64   `json:"pending_reserved_output_tokens"`
+	CacheReadTokens             int64   `json:"cache_read_tokens"`
+	CacheWriteTokens            int64   `json:"cache_write_tokens"`
+	SyntheticOKResponses        int     `json:"synthetic_ok_responses"`
+	SettledSyntheticUSD         float64 `json:"settled_synthetic_usd"`
+	HeldUnknownSyntheticUSD     float64 `json:"held_unknown_synthetic_usd"`
 	PendingReservedSyntheticUSD float64 `json:"pending_reserved_synthetic_usd"`
-	UnknownSettlementCount    int     `json:"unknown_settlement_count"`
+	UnknownSettlementCount      int     `json:"unknown_settlement_count"`
 }
 
 // W9ActualBilledAccounting represents real external provider billing.
@@ -336,9 +340,12 @@ type W9SendOutcome struct {
 // W9Reservation represents one atomically reserved outbound request slot.
 type W9Reservation struct {
 	q         *W9QuestionBudget
+	inUpper   int64
+	outUpper  int64
 	costUpper float64
 	hasCost   bool
 	settled   bool
+	failed    bool
 }
 
 func (q *W9QuestionBudget) lockBoth() func() {
@@ -433,39 +440,71 @@ func (q *W9QuestionBudget) Reserve(ctx context.Context, req W9SendRequest) (*W9R
 		return nil, fmt.Errorf("%w: %w: batch_http=%d cap=%d", ErrW9BudgetExceeded, ErrW9HTTPCapExceed, q.batch.snap.SenderReservedHTTP, q.batch.caps.MaxBatchHTTPAttempts)
 	}
 
-	// 4. Input / output token caps (checked against already-reported usage and verified bounds / declared max_tokens).
+	// 4. Input / output token caps (checked against already-consumed + held-unknown + pending-reserved
+	// tokens plus this request's verified bound / declared max_tokens).
+	var resvIn, resvOut int64
+	if q.bound != nil && q.bound.MaxInputTokens > 0 {
+		resvIn = q.bound.MaxInputTokens
+	}
+	if q.bound != nil && q.bound.MaxOutputTokens > 0 {
+		resvOut = q.bound.MaxOutputTokens
+	} else if req.DeclaredMaxOut > 0 {
+		resvOut = int64(req.DeclaredMaxOut)
+	}
 	if q.caps.MaxInputTokens > 0 {
-		projectedIn := q.snap.MockReported.InputTokens
-		if q.bound != nil && q.bound.MaxInputTokens > 0 {
-			projectedIn += q.bound.MaxInputTokens
-		}
-		if projectedIn > q.caps.MaxInputTokens || q.snap.MockReported.InputTokens >= q.caps.MaxInputTokens {
+		committedIn := q.snap.MockReported.InputTokens + q.snap.MockReported.HeldUnknownInputTokens + q.snap.MockReported.PendingReservedInputTokens
+		projectedIn := committedIn + resvIn
+		if projectedIn > q.caps.MaxInputTokens || committedIn >= q.caps.MaxInputTokens {
 			q.recordInterceptionLocked(W9InterceptionRecord{
 				Dimension: "input_tokens",
 				Protocol:  req.Protocol,
 				Kind:      string(req.Kind),
 				Step:      req.Step,
-				Reason:    fmt.Sprintf("projected_in=%d reported_in=%d cap=%d", projectedIn, q.snap.MockReported.InputTokens, q.caps.MaxInputTokens),
+				Reason:    fmt.Sprintf("projected_in=%d committed_in=%d reported_in=%d held_in=%d pending_in=%d cap=%d", projectedIn, committedIn, q.snap.MockReported.InputTokens, q.snap.MockReported.HeldUnknownInputTokens, q.snap.MockReported.PendingReservedInputTokens, q.caps.MaxInputTokens),
 			})
 			return nil, fmt.Errorf("%w: %w: input_tokens=%d cap=%d", ErrW9BudgetExceeded, ErrW9TokenCapExceed, projectedIn, q.caps.MaxInputTokens)
 		}
 	}
-	if q.caps.MaxOutputTokens > 0 {
-		projectedOut := q.snap.MockReported.OutputTokens
-		if q.bound != nil && q.bound.MaxOutputTokens > 0 {
-			projectedOut += q.bound.MaxOutputTokens
-		} else if req.DeclaredMaxOut > 0 {
-			projectedOut += int64(req.DeclaredMaxOut)
+	if q.batch != nil && q.batch.caps.MaxInputTokens > 0 {
+		committedIn := q.batch.snap.MockReported.InputTokens + q.batch.snap.MockReported.HeldUnknownInputTokens + q.batch.snap.MockReported.PendingReservedInputTokens
+		projectedIn := committedIn + resvIn
+		if projectedIn > q.batch.caps.MaxInputTokens || committedIn >= q.batch.caps.MaxInputTokens {
+			q.recordInterceptionLocked(W9InterceptionRecord{
+				Dimension: "batch_input_tokens",
+				Protocol:  req.Protocol,
+				Kind:      string(req.Kind),
+				Step:      req.Step,
+				Reason:    fmt.Sprintf("projected_in=%d committed_in=%d cap=%d", projectedIn, committedIn, q.batch.caps.MaxInputTokens),
+			})
+			return nil, fmt.Errorf("%w: %w: batch_input_tokens=%d cap=%d", ErrW9BudgetExceeded, ErrW9TokenCapExceed, projectedIn, q.batch.caps.MaxInputTokens)
 		}
-		if projectedOut > q.caps.MaxOutputTokens || q.snap.MockReported.OutputTokens >= q.caps.MaxOutputTokens {
+	}
+	if q.caps.MaxOutputTokens > 0 {
+		committedOut := q.snap.MockReported.OutputTokens + q.snap.MockReported.HeldUnknownOutputTokens + q.snap.MockReported.PendingReservedOutputTokens
+		projectedOut := committedOut + resvOut
+		if projectedOut > q.caps.MaxOutputTokens || committedOut >= q.caps.MaxOutputTokens {
 			q.recordInterceptionLocked(W9InterceptionRecord{
 				Dimension: "output_tokens",
 				Protocol:  req.Protocol,
 				Kind:      string(req.Kind),
 				Step:      req.Step,
-				Reason:    fmt.Sprintf("projected_out=%d reported_out=%d cap=%d", projectedOut, q.snap.MockReported.OutputTokens, q.caps.MaxOutputTokens),
+				Reason:    fmt.Sprintf("projected_out=%d committed_out=%d reported_out=%d held_out=%d pending_out=%d cap=%d", projectedOut, committedOut, q.snap.MockReported.OutputTokens, q.snap.MockReported.HeldUnknownOutputTokens, q.snap.MockReported.PendingReservedOutputTokens, q.caps.MaxOutputTokens),
 			})
 			return nil, fmt.Errorf("%w: %w: output_tokens=%d cap=%d", ErrW9BudgetExceeded, ErrW9TokenCapExceed, projectedOut, q.caps.MaxOutputTokens)
+		}
+	}
+	if q.batch != nil && q.batch.caps.MaxOutputTokens > 0 {
+		committedOut := q.batch.snap.MockReported.OutputTokens + q.batch.snap.MockReported.HeldUnknownOutputTokens + q.batch.snap.MockReported.PendingReservedOutputTokens
+		projectedOut := committedOut + resvOut
+		if projectedOut > q.batch.caps.MaxOutputTokens || committedOut >= q.batch.caps.MaxOutputTokens {
+			q.recordInterceptionLocked(W9InterceptionRecord{
+				Dimension: "batch_output_tokens",
+				Protocol:  req.Protocol,
+				Kind:      string(req.Kind),
+				Step:      req.Step,
+				Reason:    fmt.Sprintf("projected_out=%d committed_out=%d cap=%d", projectedOut, committedOut, q.batch.caps.MaxOutputTokens),
+			})
+			return nil, fmt.Errorf("%w: %w: batch_output_tokens=%d cap=%d", ErrW9BudgetExceeded, ErrW9TokenCapExceed, projectedOut, q.batch.caps.MaxOutputTokens)
 		}
 	}
 
@@ -550,6 +589,8 @@ func (q *W9QuestionBudget) Reserve(ctx context.Context, req W9SendRequest) (*W9R
 			s.Rollups++
 		}
 		s.Estimated.HeuristicInputTokens += heurTok
+		s.MockReported.PendingReservedInputTokens += resvIn
+		s.MockReported.PendingReservedOutputTokens += resvOut
 		if needCostCheck {
 			s.MockReported.PendingReservedSyntheticUSD += costUpper
 		}
@@ -561,6 +602,8 @@ func (q *W9QuestionBudget) Reserve(ctx context.Context, req W9SendRequest) (*W9R
 
 	return &W9Reservation{
 		q:         q,
+		inUpper:   resvIn,
+		outUpper:  resvOut,
 		costUpper: costUpper,
 		hasCost:   needCostCheck,
 	}, nil
@@ -598,11 +641,28 @@ func (r *W9Reservation) Settle(outcome W9SendOutcome) {
 		} else {
 			s.MockReported.SyntheticOKResponses++
 		}
+		s.MockReported.PendingReservedInputTokens -= r.inUpper
+		if s.MockReported.PendingReservedInputTokens < 0 {
+			s.MockReported.PendingReservedInputTokens = 0
+		}
+		s.MockReported.PendingReservedOutputTokens -= r.outUpper
+		if s.MockReported.PendingReservedOutputTokens < 0 {
+			s.MockReported.PendingReservedOutputTokens = 0
+		}
 		if usageKnown {
 			s.MockReported.InputTokens += inTok
 			s.MockReported.OutputTokens += outTok
 			s.MockReported.CacheReadTokens += readTok
 			s.MockReported.CacheWriteTokens += writeTok
+			if outcome.Usage.Input == nil && r.inUpper > 0 {
+				s.MockReported.HeldUnknownInputTokens += r.inUpper
+			}
+			if outcome.Usage.Output == nil && r.outUpper > 0 {
+				s.MockReported.HeldUnknownOutputTokens += r.outUpper
+			}
+		} else {
+			s.MockReported.HeldUnknownInputTokens += r.inUpper
+			s.MockReported.HeldUnknownOutputTokens += r.outUpper
 		}
 		if r.hasCost {
 			s.MockReported.PendingReservedSyntheticUSD -= r.costUpper
@@ -621,9 +681,37 @@ func (r *W9Reservation) Settle(outcome W9SendOutcome) {
 			s.MockReported.UnknownSettlementCount++
 		}
 	}
+	if outcome.Err != nil {
+		r.failed = true
+	}
 	applySettle(&q.snap)
 	if q.batch != nil {
 		applySettle(&q.batch.snap)
+	}
+}
+
+// MarkFailed idempotently reclassifies an already-settled reservation as a failure
+// when an asynchronous rollback/error signal arrives after MeterStageEnd.
+func (r *W9Reservation) MarkFailed() {
+	if r == nil || r.q == nil {
+		return
+	}
+	q := r.q
+	unlock := q.lockBoth()
+	defer unlock()
+	if !r.settled || r.failed {
+		return
+	}
+	r.failed = true
+	mark := func(s *W9AccountingSnapshot) {
+		if s.MockReported.SyntheticOKResponses > 0 {
+			s.MockReported.SyntheticOKResponses--
+		}
+		s.Failures++
+	}
+	mark(&q.snap)
+	if q.batch != nil {
+		mark(&q.batch.snap)
 	}
 }
 
@@ -725,6 +813,16 @@ func (q *W9QuestionBudget) RecordToolOutput(toolName string, outputBytes int) er
 	return nil
 }
 
+// ToolOutputErr returns any sticky tool-output cap error recorded during the turn.
+func (q *W9QuestionBudget) ToolOutputErr() error {
+	if q == nil {
+		return nil
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.toolOutputErr
+}
+
 // ReservePiSend is invoked by pirpc handleBudget before approving each bundled Pi provider request.
 func (q *W9QuestionBudget) ReservePiSend(ctx context.Context, info pirpc.PreSendBudgetInfo) error {
 	if q == nil {
@@ -734,6 +832,9 @@ func (q *W9QuestionBudget) ReservePiSend(ctx context.Context, info pirpc.PreSend
 	isNewStep := true
 	if info.SingleBatch {
 		kind = w9AttemptRollup
+		isNewStep = false
+	} else if info.IsRetry {
+		kind = w9AttemptRetry
 		isNewStep = false
 	} else {
 		meta := w9AttemptMetaFromContext(ctx)
@@ -763,23 +864,50 @@ func (q *W9QuestionBudget) ReservePiSend(ctx context.Context, info pirpc.PreSend
 	return nil
 }
 
-// ObservePiMeter merges Pi meter usage updates into the corresponding Pi reservation.
+// ObservePiMeter merges Pi meter usage updates into the corresponding Pi reservation
+// and settles each request immediately upon MeterStageEnd so subsequent continuation
+// requests see both consumed and pending-reserved usage before sending.
 func (q *W9QuestionBudget) ObservePiMeter(stage string, u meter.Usage) {
 	if q == nil {
 		return
 	}
+	var toSettle *W9Reservation
+	var finalUsage meter.Usage
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	if stage == pirpc.MeterStageStart {
 		q.piTurnStarts++
 	}
 	idx := len(q.piCurrentUsage) - 1
 	if idx >= 0 {
 		q.piCurrentUsage[idx].Merge(u)
+		if stage == pirpc.MeterStageEnd && idx < len(q.piReservations) {
+			toSettle = q.piReservations[idx]
+			finalUsage = q.piCurrentUsage[idx]
+		}
+	}
+	q.mu.Unlock()
+	if toSettle != nil {
+		toSettle.Settle(W9SendOutcome{Usage: finalUsage})
 	}
 }
 
-// FinishPiTurn settles all Pi reservations accumulated during a Client.RunTurn call.
+// ObservePiFailure marks the latest Pi reservation as failed when Pi rolls back an assistant step.
+func (q *W9QuestionBudget) ObservePiFailure() {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	var last *W9Reservation
+	if n := len(q.piReservations); n > 0 {
+		last = q.piReservations[n-1]
+	}
+	q.mu.Unlock()
+	if last != nil {
+		last.MarkFailed()
+	}
+}
+
+// FinishPiTurn settles any remaining unsettled Pi reservations accumulated during a Client.RunTurn call.
 func (q *W9QuestionBudget) FinishPiTurn(ctx context.Context, runErr error) {
 	if q == nil {
 		return
@@ -797,7 +925,7 @@ func (q *W9QuestionBudget) FinishPiTurn(ctx context.Context, runErr error) {
 		if i == len(resvs)-1 {
 			if ctx != nil && ctx.Err() != nil {
 				err = ctx.Err()
-			} else {
+			} else if runErr != nil && !errors.Is(runErr, ErrW9BudgetExceeded) {
 				err = runErr
 			}
 		}
@@ -806,6 +934,9 @@ func (q *W9QuestionBudget) FinishPiTurn(ctx context.Context, runErr error) {
 			u = usages[i]
 		}
 		resv.Settle(W9SendOutcome{Err: err, Usage: u})
+		if err != nil {
+			resv.MarkFailed()
+		}
 	}
 }
 

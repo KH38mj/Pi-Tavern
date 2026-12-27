@@ -263,6 +263,7 @@ type PreSendBudgetInfo struct {
 	Reply       int
 	Tools       bool
 	SingleBatch bool
+	IsRetry     bool
 	Estimate    contextbudget.Estimate
 }
 
@@ -611,6 +612,7 @@ type runStreamState struct {
 	recoveryReady       bool
 	singleBatchConsumed bool
 	budgetAttempts      int
+	pendingRetry        bool
 	preSendErr          error
 }
 
@@ -1519,7 +1521,7 @@ func buildActiveTurn(req TurnRequest, isolated bool, providerParams *ProviderPar
 		// Pi may set a 16K output default even for an explicitly smaller window.
 		tc.DefaultReplyLimit = req.ContextWindow
 	}
-	if isolated || req.ContextWindow > 0 || req.SingleBatchInput > 0 {
+	if isolated || req.ContextWindow > 0 || req.SingleBatchInput > 0 || req.Callbacks.PreSendBudget != nil {
 		tc.BudgetTurn = turnGen
 		tc.window = req.ContextWindow
 	}
