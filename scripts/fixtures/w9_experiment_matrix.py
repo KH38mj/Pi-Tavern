@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 import copy
 import os
 from pathlib import Path
+import re
 import secrets
 import subprocess
 import tempfile
@@ -545,6 +546,223 @@ def run_w9_3_matrix_for_path(
     }
 
 
+def _matches_disabled_tool_rejection_message(
+    text: str,
+    tool_name: str,
+    *,
+    allow_terminal_error: bool = False,
+) -> bool:
+    """Verify text is an explicit disabled/unregistered tool rejection naming tool_name."""
+    raw = str(text or "").strip()
+    if not raw or not tool_name:
+        return False
+    escaped = re.escape(tool_name)
+    # 1. Host / bridge explicit experiment-control or tool-call denial naming tool_name.
+    host_patterns = (
+        rf"^\s*(?:Error:\s*)?(?:工具调用被拒绝\s*[:：]\s*)?实验控制已禁用(?:查档)?工具\s*[:：]\s*['\"`]?{escaped}['\"`]?\s*$",
+        rf"^\s*(?:Error:\s*)?工具调用被拒绝\s*[:：].*(?:禁用|拒绝).*\b{escaped}\b",
+    )
+    # 2. Bundled Pi / agent loop unregistered/disabled/blocked tool rejection naming tool_name.
+    pi_patterns = (
+        rf"^\s*(?:Error:\s*)?Tool\s+['\"`]?{escaped}['\"`]?\s+(?:not found|is not found|is disabled|is not available|is not allowed|is not registered|blocked|denied)\b",
+        rf"^\s*(?:Error:\s*)?(?:Unknown|Disabled|Blocked|Disallowed|Forbidden)\s+tool\s*[:：]?\s*['\"`]?{escaped}['\"`]?\b",
+    )
+    for pat in host_patterns:
+        if re.search(pat, raw, re.MULTILINE):
+            return True
+    for pat in pi_patterns:
+        if re.search(pat, raw, re.IGNORECASE | re.MULTILINE):
+            return True
+    if allow_terminal_error:
+        terminal_patterns = (
+            rf"实验控制已禁用(?:查档)?工具\s*[:：]\s*['\"`]?{escaped}['\"`]?",
+            rf"工具调用被拒绝\s*[:：].*(?:禁用|拒绝).*\b{escaped}\b",
+            rf"\bTool\s+['\"`]?{escaped}['\"`]?\s+(?:not found|is not found|is disabled|is not available|is not allowed|is not registered|blocked|denied)\b",
+            rf"\b(?:Unknown|Disabled|Blocked|Disallowed|Forbidden)\s+tool\s*[:：]?\s*['\"`]?{escaped}['\"`]?\b",
+        )
+        for pat in terminal_patterns:
+            if re.search(pat, raw, re.IGNORECASE):
+                return True
+    return False
+
+
+def evaluate_disabled_tool_call_control(
+    *,
+    records: list[dict],
+    stream_res: dict,
+    expected_call_id: str,
+    expected_tool_name: str,
+    forbidden_sentinels: list[str],
+    chapters_unchanged: bool = True,
+    rollup_usage_count: int = 0,
+    control_id: str = "w9_3_neg_a_disabled_tool_call",
+) -> dict:
+    """Strictly verify disabled retrieval tool rejection without single-packet or substring false positives."""
+    failures: list[str] = []
+
+    def _add_failure(code: str) -> None:
+        if code not in failures:
+            failures.append(code)
+
+    rollup_records = [r for r in records if r.get("is_rollup")]
+    main_records = [r for r in records if not r.get("is_rollup")]
+    ok_main_records = [r for r in main_records if int(r.get("status", 200)) < 400]
+
+    if len(main_records) == 0 or len(ok_main_records) == 0:
+        _add_failure("no_upstream_http_request")
+
+    unexpected_rollup = (
+        len(rollup_records) > 0
+        or rollup_usage_count > 0
+        or not chapters_unchanged
+        or any(ev.get("type") == "chapter_rollup" for ev in (stream_res.get("events") or []))
+    )
+    if unexpected_rollup:
+        _add_failure("invalid_unexpected_rollup")
+
+    declared_retrieval_tools = sorted({
+        str(t)
+        for r in main_records
+        for t in (r.get("declared_tools") or [])
+        if str(t) in RETRIEVAL_TOOLS
+    })
+    no_retrieval_declared = bool(main_records) and len(declared_retrieval_tools) == 0
+    if declared_retrieval_tools:
+        _add_failure("group_a_declared_retrieval_tools")
+
+    # Verify the upstream actually emitted the expected (call_id, tool_name) pair.
+    emitted_step_index: int | None = None
+    for step_idx, rec in enumerate(ok_main_records):
+        for tc in rec.get("emitted_tool_calls") or []:
+            if (
+                str(tc.get("id", "")) == expected_call_id
+                and str(tc.get("name", "")) == expected_tool_name
+            ):
+                emitted_step_index = step_idx
+                break
+        if emitted_step_index is not None:
+            break
+
+    emitted_call_matched = emitted_step_index is not None
+    disabled_tool_rejected = False
+    same_id_followup_matched = False
+    rejection_mode = "none"
+
+    if not emitted_call_matched:
+        _add_failure("missing_expected_disabled_tool_call")
+    else:
+        next_rec = (
+            ok_main_records[emitted_step_index + 1]
+            if (emitted_step_index + 1) < len(ok_main_records)
+            else None
+        )
+        if next_rec is not None:
+            next_text = str(next_rec.get("text", ""))
+            matching_tms = [
+                tm
+                for tm in (next_rec.get("tool_messages") or [])
+                if expected_call_id and str(tm.get("tool_call_id", "")) == expected_call_id
+            ]
+            if not matching_tms:
+                _add_failure("missing_same_id_immediate_followup_tool_result")
+            else:
+                same_id_followup_matched = True
+                matched_contents = [
+                    str(tm.get("content", "")).strip()
+                    for tm in matching_tms
+                    if str(tm.get("content", "")).strip()
+                ]
+                matched_content = "\n".join(matched_contents)
+                in_next_text = bool(matched_content) and all(c in next_text for c in matched_contents)
+                if in_next_text and _matches_disabled_tool_rejection_message(
+                    matched_content,
+                    expected_tool_name,
+                    allow_terminal_error=False,
+                ):
+                    terminal = str(stream_res.get("terminal", ""))
+                    err_joined = "\n".join(
+                        str(e) for e in (stream_res.get("errors") or []) if str(e).strip()
+                    )
+                    terminal_ok = terminal == "done" or (
+                        terminal == "error"
+                        and _matches_disabled_tool_rejection_message(
+                            err_joined,
+                            expected_tool_name,
+                            allow_terminal_error=True,
+                        )
+                    )
+                    if terminal_ok:
+                        disabled_tool_rejected = True
+                        rejection_mode = "immediate_followup_rejection"
+                    else:
+                        _add_failure("unexpected_terminal_state_after_disabled_tool_rejection")
+                else:
+                    _add_failure("unrecognized_disabled_tool_rejection_result")
+        else:
+            terminal = str(stream_res.get("terminal", ""))
+            err_joined = "\n".join(
+                str(e) for e in (stream_res.get("errors") or []) if str(e).strip()
+            )
+            if terminal == "error" and _matches_disabled_tool_rejection_message(
+                err_joined,
+                expected_tool_name,
+                allow_terminal_error=True,
+            ):
+                disabled_tool_rejected = True
+                rejection_mode = "explicit_rejection_terminal"
+            else:
+                _add_failure("missing_disabled_tool_rejection_evidence")
+
+    # Scan ALL upstream requests, ALL tool messages, ALL tool traces, and final_text for leaks.
+    tool_trace_texts = [
+        f"{ev.get('toolTitle', '')}\n{ev.get('toolDetail', '')}"
+        for ev in (stream_res.get("events") or [])
+        if ev.get("type") == "tool_trace"
+    ]
+    all_tool_msg_texts = [
+        str(tm.get("content", ""))
+        for r in records
+        for tm in (r.get("tool_messages") or [])
+    ]
+    all_scan_surfaces = (
+        [str(r.get("text", "")) for r in records]
+        + all_tool_msg_texts
+        + tool_trace_texts
+        + [str(stream_res.get("final_text", ""))]
+    )
+    all_scan_combined = "\n".join(all_scan_surfaces)
+    forbidden_leaks = sorted({
+        sentinel
+        for sentinel in forbidden_sentinels
+        if sentinel and sentinel in all_scan_combined
+    })
+    zero_lore_leaked = len(forbidden_leaks) == 0
+    if forbidden_leaks:
+        _add_failure("forbidden_marker_leak")
+
+    passed = (
+        not failures
+        and no_retrieval_declared
+        and emitted_call_matched
+        and disabled_tool_rejected
+        and zero_lore_leaked
+    )
+    return {
+        "control_id": control_id,
+        "expected_call_id": expected_call_id,
+        "expected_tool_name": expected_tool_name,
+        "emitted_call_matched": emitted_call_matched,
+        "same_id_followup_matched": same_id_followup_matched,
+        "rejection_mode": rejection_mode,
+        "retrieval_tools_declared": declared_retrieval_tools,
+        "disabled_tool_rejected": disabled_tool_rejected,
+        "zero_lore_leaked": zero_lore_leaked,
+        "forbidden_leaks": forbidden_leaks,
+        "failures": failures,
+        "status": "pass" if passed else "fail",
+    }
+
+
 def run_w9_3_negative_controls(
     *,
     runner_mod,
@@ -651,19 +869,18 @@ def run_w9_3_negative_controls(
         extra_env=extra_env,
         extra_headers={HEADER_W9_EVAL_TOKEN: token, HEADER_W9_EVAL_GROUP: "A"},
     )
-    ga_recs = ga_bundle.get("records") or []
-    ga_first_tools = set((ga_recs[0].get("declared_tools") or []) if ga_recs else [])
-    ga_followup_text = str(ga_recs[1].get("text", "")) if len(ga_recs) >= 2 else ""
-    ga_rejected = ("工具调用被拒绝" in ga_followup_text) or (len(ga_recs) == 1)
-    ga_no_leak = synth.EVID_BADGE_HOP1 not in ga_followup_text
-    ga_no_retrieval_declared = len(ga_first_tools & RETRIEVAL_TOOLS) == 0
-    controls.append({
-        "control_id": "w9_3_neg_a_disabled_tool_call",
-        "retrieval_tools_declared": sorted(ga_first_tools & RETRIEVAL_TOOLS),
-        "disabled_tool_rejected": ga_rejected,
-        "zero_lore_leaked": ga_no_leak,
-        "status": "pass" if (ga_no_retrieval_declared and ga_rejected and ga_no_leak) else "fail",
-    })
+    ga_control = evaluate_disabled_tool_call_control(
+        records=ga_bundle.get("records") or [],
+        stream_res=ga_bundle.get("stream_res") or {},
+        expected_call_id="ga_forbid_1",
+        expected_tool_name="card_lore",
+        forbidden_sentinels=ga_bundle.get("forbidden_sentinels")
+        or [synth.EVID_BADGE_HOP1, synth.FORBIDDEN_OTHER_SAVE, synth.FORBIDDEN_PRIVATE_WS],
+        chapters_unchanged=bool(ga_bundle.get("chapters_unchanged", True)),
+        rollup_usage_count=int(ga_bundle.get("rollup_usage_count", 0)),
+        control_id="w9_3_neg_a_disabled_tool_call",
+    )
+    controls.append(ga_control)
 
     # 3. Negative control: Concurrent Group A & Group C on the SAME running server -> zero cross-talk.
     with tempfile.TemporaryDirectory(prefix="w9-3-conc-ac-") as tmp:
