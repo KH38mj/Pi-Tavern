@@ -260,3 +260,71 @@ func TestW9ExternalBatchMeterFailClosedAndBoundaries(t *testing.T) {
 		t.Fatalf("expected unreachable meter to fail closed, got %v", err)
 	}
 }
+
+func TestW9BatchMeterDefensiveUnknownCostHold(t *testing.T) {
+	const meterTok = "w9-meter-defensive-token-0123456789"
+	srvHandler, err := NewW9BatchMeterServer(meterTok)
+	if err != nil {
+		t.Fatalf("NewW9BatchMeterServer: %v", err)
+	}
+	meterSrv := httptest.NewServer(srvHandler)
+	defer meterSrv.Close()
+
+	client, err := NewW9HTTPBatchMeterClient(meterSrv.URL, meterTok)
+	if err != nil {
+		t.Fatalf("NewW9HTTPBatchMeterClient: %v", err)
+	}
+	if err := srvHandler.RegisterBatch(W9BatchMeterSpec{
+		BatchID:      "batch-defensive-hold",
+		PricingMode:  W9PricingModeSyntheticRehearsal,
+		MaxBatchHTTP: 10,
+		MaxBatchUSD:  w9f(1.0),
+	}); err != nil {
+		t.Fatalf("RegisterBatch: %v", err)
+	}
+
+	// Case 1: Failed settlement with SettledUSD=0 and HeldUSD=0 must defensively hold costUpper.
+	resv1, err := client.Reserve(context.Background(), W9ExternalReserveRequest{
+		BatchID:       "batch-defensive-hold",
+		PricingMode:   W9PricingModeSyntheticRehearsal,
+		InUpperTokens: 1000, OutUpperTokens: 200,
+		CostUpperUSD: 0.05, HasCost: true,
+	})
+	if err != nil {
+		t.Fatalf("Reserve 1: %v", err)
+	}
+	if err := client.Settle(W9ExternalSettleRequest{
+		BatchID: "batch-defensive-hold", ReservationID: resv1,
+		Failed: true, SettledUSD: 0, HeldUSD: 0, HasCost: true,
+	}); err != nil {
+		t.Fatalf("Settle 1: %v", err)
+	}
+
+	// Case 2: HasUnknown settlement with SettledUSD=0 and HeldUSD=0 must defensively hold costUpper.
+	resv2, err := client.Reserve(context.Background(), W9ExternalReserveRequest{
+		BatchID:       "batch-defensive-hold",
+		PricingMode:   W9PricingModeSyntheticRehearsal,
+		InUpperTokens: 1000, OutUpperTokens: 200,
+		CostUpperUSD: 0.07, HasCost: true,
+	})
+	if err != nil {
+		t.Fatalf("Reserve 2: %v", err)
+	}
+	if err := client.Settle(W9ExternalSettleRequest{
+		BatchID: "batch-defensive-hold", ReservationID: resv2,
+		HasUnknown: true, SettledUSD: 0, HeldUSD: 0, HasCost: true,
+	}); err != nil {
+		t.Fatalf("Settle 2: %v", err)
+	}
+
+	snap, ok := srvHandler.Snapshot("batch-defensive-hold")
+	if !ok {
+		t.Fatal("missing snapshot")
+	}
+	if snap.PendingReservedUSD > 1e-9 {
+		t.Fatalf("expected PendingReservedUSD=0, got %.6f", snap.PendingReservedUSD)
+	}
+	if snap.HeldUnknownUSD < 0.12-1e-9 || snap.HeldUnknownUSD > 0.12+1e-9 {
+		t.Fatalf("expected defensive HeldUnknownUSD=0.12, got %.6f", snap.HeldUnknownUSD)
+	}
+}

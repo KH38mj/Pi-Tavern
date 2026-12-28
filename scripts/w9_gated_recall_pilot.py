@@ -162,22 +162,65 @@ def _extract_packet_details(body: dict) -> dict:
     }
 
 
+def _allowed_paths_for_protocol(protocol: str) -> tuple[str, ...]:
+    """Return the strict protocol-pinned gateway path allowlist (no /v1/models or cross-protocol fallback)."""
+    if protocol == "openai-completions":
+        return ("/v1/chat/completions",)
+    if protocol == "openai-responses":
+        return ("/v1/responses",)
+    raise ValueError(f"unsupported frozen protocol: {protocol!r}")
+
+
 def _parse_upstream_sse_response(raw_text: str) -> dict:
-    """Parse tool calls and upstream-reported usage from a captured OpenAI SSE response."""
+    """Parse tool calls and upstream-reported usage from captured OpenAI Chat Completions or Responses SSE."""
     calls_by_idx: dict[int, dict] = {}
+    responses_calls: list[dict] = []
     usage: dict | None = None
     content_parts: list[str] = []
     for line in raw_text.splitlines():
         line = line.strip()
-        if not line.startswith("data: "):
+        if not line.startswith("data:"):
             continue
-        payload_str = line[6:].strip()
+        payload_str = line[5:].strip()
         if payload_str == "[DONE]" or not payload_str:
             continue
         try:
             obj = json.loads(payload_str)
         except Exception:
             continue
+        if not isinstance(obj, dict):
+            continue
+
+        # OpenAI /v1/responses SSE events
+        ev_type = obj.get("type")
+        if ev_type == "response.output_text.delta":
+            delta_txt = obj.get("delta")
+            if isinstance(delta_txt, str):
+                content_parts.append(delta_txt)
+            continue
+        if ev_type == "response.output_item.done":
+            item = obj.get("item")
+            if isinstance(item, dict) and item.get("type") == "function_call":
+                raw_args = item.get("arguments")
+                if isinstance(raw_args, str):
+                    args_str = raw_args
+                elif raw_args is not None:
+                    args_str = json.dumps(raw_args, ensure_ascii=False)
+                else:
+                    args_str = ""
+                responses_calls.append({
+                    "call_id": str(item.get("call_id") or item.get("id") or ""),
+                    "name": str(item.get("name") or ""),
+                    "arguments": args_str,
+                })
+            continue
+        if ev_type == "response.completed":
+            resp_obj = obj.get("response")
+            if isinstance(resp_obj, dict) and isinstance(resp_obj.get("usage"), dict):
+                usage = dict(resp_obj["usage"])
+            continue
+
+        # OpenAI /v1/chat/completions SSE events
         if isinstance(obj.get("usage"), dict):
             usage = obj["usage"]
         for ch in obj.get("choices") or []:
@@ -199,7 +242,7 @@ def _parse_upstream_sse_response(raw_text: str) -> dict:
                 if fn.get("arguments"):
                     slot["arguments"] += str(fn["arguments"])
     return {
-        "tool_calls": [calls_by_idx[i] for i in sorted(calls_by_idx.keys())],
+        "tool_calls": [calls_by_idx[i] for i in sorted(calls_by_idx.keys())] + responses_calls,
         "usage": usage,
         "content": "".join(content_parts),
     }
@@ -210,10 +253,12 @@ def _extract_cache_usage_field(usage: dict | None, field: str) -> int | str:
     if not isinstance(usage, dict):
         return "unknown"
     if field == "cache_read":
-        if "prompt_tokens_details" in usage and isinstance(usage["prompt_tokens_details"], dict):
-            v = usage["prompt_tokens_details"].get("cached_tokens")
-            if isinstance(v, int) and not isinstance(v, bool):
-                return v
+        for details_key in ("prompt_tokens_details", "input_tokens_details"):
+            details = usage.get(details_key)
+            if isinstance(details, dict):
+                v = details.get("cached_tokens")
+                if isinstance(v, int) and not isinstance(v, bool):
+                    return v
         for k in ("cache_read_input_tokens", "prompt_cache_hit_tokens"):
             v = usage.get(k)
             if isinstance(v, int) and not isinstance(v, bool):
@@ -468,8 +513,9 @@ def score_turn_evidence(
 
     # Align model tool calls -> host tool returns -> immediately following continuation packet by call_id.
     aligned_calls: list[dict] = []
-    evidence_in_first_packet = [eid for eid in expected_eids if eid in first_pkt["text"]]
-    terms_in_first_packet = [t for t in expected_terms if t in first_pkt["text"]]
+    first_pkt_surface = first_pkt["text"] + "\n" + first_pkt["tool_descriptions_text"]
+    evidence_in_first_packet = [eid for eid in expected_eids if eid in first_pkt_surface]
+    terms_in_first_packet = [t for t in expected_terms if t in first_pkt_surface]
     evidence_via_tool: set[str] = set()
     terms_via_tool: set[str] = set()
     evidence_in_continuation: set[str] = set()
@@ -509,10 +555,14 @@ def score_turn_evidence(
             })
 
     final_text = stream_result.get("final_text") or ""
-    # Check forbidden markers across ALL packets, tool returns, and final text.
-    all_surfaces = [r.get("raw_resp_text") or "" for r in post_records] + [
-        _extract_packet_details(r["request_body"])["text"] for r in post_records
-    ] + [final_text]
+    # Check forbidden markers across ALL packets (including tool descriptions), tool returns, and final text.
+    all_surfaces = [r.get("raw_resp_text") or "" for r in post_records]
+    for r in post_records:
+        pkt = _extract_packet_details(r["request_body"])
+        all_surfaces.append(pkt["text"])
+        if pkt["tool_descriptions_text"]:
+            all_surfaces.append(pkt["tool_descriptions_text"])
+    all_surfaces.append(final_text)
     combined_surfaces = "\n".join(all_surfaces)
     forbidden_hits = [m for m in forbidden_markers if m and m in combined_surfaces]
 
@@ -590,11 +640,17 @@ def score_turn_evidence(
         else:
             cache_write_total = int(cache_write_total) + int(cw)
         if isinstance(u, dict):
-            if isinstance(u.get("prompt_tokens"), int):
-                up_in += u["prompt_tokens"]
+            in_tok = u.get("prompt_tokens")
+            if not isinstance(in_tok, int) or isinstance(in_tok, bool):
+                in_tok = u.get("input_tokens")
+            if isinstance(in_tok, int) and not isinstance(in_tok, bool):
+                up_in += in_tok
                 any_in = True
-            if isinstance(u.get("completion_tokens"), int):
-                up_out += u["completion_tokens"]
+            out_tok = u.get("completion_tokens")
+            if not isinstance(out_tok, int) or isinstance(out_tok, bool):
+                out_tok = u.get("output_tokens")
+            if isinstance(out_tok, int) and not isinstance(out_tok, bool):
+                up_out += out_tok
                 any_out = True
         http_attempts_summary.append({
             "index": rec["index"],
@@ -738,11 +794,13 @@ def run_pilot_execution(
                 max_batch_usd=float(frozen_plan["max_batch_usd"]),
                 plan_sha256=frozen_plan["plan_sha256"],
             )
+            allowed_paths = _allowed_paths_for_protocol(str(frozen_plan.get("protocol") or ""))
             with pmeter.PilotUpstreamGateway(
                 target_base_url=target_upstream_url,
                 batch_id=batch_id,
                 meter=meter,
                 api_key=api_key,
+                allowed_paths=allowed_paths,
             ) as gateway:
                 results: list[dict] = []
                 blind_entries: list[dict] = []

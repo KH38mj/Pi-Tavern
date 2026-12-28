@@ -515,6 +515,8 @@ func (s *W9BatchMeterServer) handleSettle(w http.ResponseWriter, r *http.Request
 		}
 		if req.HeldUSD > 0 {
 			b.snap.HeldUnknownUSD += req.HeldUSD
+		} else if (req.Failed || req.HasUnknown) && req.SettledUSD <= 0 {
+			b.snap.HeldUnknownUSD += resv.costUpper
 		}
 	}
 	writeMeterJSON(w, http.StatusOK, map[string]any{"ok": true})

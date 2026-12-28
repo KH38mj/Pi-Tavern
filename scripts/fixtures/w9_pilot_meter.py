@@ -553,6 +553,8 @@ class CrossProcessMeterServer:
                     b["settled_usd"] += settled_usd
                 if held_usd > 0:
                     b["held_unknown_usd"] += held_usd
+                elif (bool(req.get("failed")) or bool(req.get("has_unknown"))) and settled_usd <= 0:
+                    b["held_unknown_usd"] += float(r["cost_upper"])
             self._save_state_locked()
             return 200, {"ok": True}
 

@@ -220,7 +220,12 @@ def test_red_before_green_negative_controls(binary: Path, tmp_root: Path) -> dic
                 "bound": bound,
             })
 
-            with pmeter.PilotUpstreamGateway(target_base_url=receiver.url, batch_id=bid, meter=meter) as gw:
+            with pmeter.PilotUpstreamGateway(
+                target_base_url=receiver.url,
+                batch_id=bid,
+                meter=meter,
+                allowed_paths=pilot._allowed_paths_for_protocol("openai-completions"),
+            ) as gw:
                 extra_env = {
                     "PI_TAVERN_W9_EVAL_TOKEN": eval_token,
                     "PI_TAVERN_W9_METER_URL": meter.url,
@@ -286,7 +291,33 @@ def test_red_before_green_negative_controls(binary: Path, tmp_root: Path) -> dic
                     )
                     _assert(res["http_status"] == 400 and receiver.received_count == hits_before, f"allow_retrieval forged header must be rejected with 0 outbound: {res}")
 
-                # 7d. Cancellation => 0 outbound
+                # 7d. Disallowed protocol path (/v1/responses) and /v1/models blocked fail-closed with 0 upstream hits
+                hits_before_proto = receiver.received_count
+                for disallowed_method, disallowed_path, payload_bytes in (
+                    ("POST", "/v1/responses", b'{"model":"w9-6-pilot-synth","input":"hi"}'),
+                    ("GET", "/v1/models", None),
+                ):
+                    req = urllib.request.Request(
+                        f"{gw.url}{disallowed_path}",
+                        data=payload_bytes,
+                        headers={"Content-Type": "application/json"},
+                        method=disallowed_method,
+                    )
+                    try:
+                        synth.OPENER.open(req, timeout=10)
+                        raise AssertionError(f"expected {disallowed_method} {disallowed_path} to be rejected by gateway")
+                    except urllib.error.HTTPError as exc:
+                        err_body = exc.read().decode("utf-8", errors="replace")
+                        _assert(
+                            exc.code == 403 and f"disallowed_path:{disallowed_path}" in err_body,
+                            f"unexpected rejection for {disallowed_path}: {exc.code} {err_body}",
+                        )
+                _assert(
+                    receiver.received_count == hits_before_proto,
+                    f"disallowed protocol/models path must cause 0 upstream hits (before={hits_before_proto}, after={receiver.received_count})",
+                )
+
+                # 7e. Cancellation => 0 outbound
                 hits_before_cancel = receiver.received_count
                 gw.cancel()
                 with synth.IsolatedTavern(binary, run_disc, extra_env=extra_env) as app:
@@ -307,7 +338,7 @@ def test_red_before_green_negative_controls(binary: Path, tmp_root: Path) -> dic
                     )
                     _assert(res["has_error"] and receiver.received_count == hits_before_cancel, f"cancelled gateway must send 0 outbound: {res}")
 
-    return {"ok": True, "controls_verified": 10}
+    return {"ok": True, "controls_verified": 11}
 
 
 def test_cross_process_and_batch_61_boundary(binary: Path, tmp_root: Path) -> dict:
@@ -389,7 +420,115 @@ def test_cross_process_and_batch_61_boundary(binary: Path, tmp_root: Path) -> di
         })
         _assert(c2 == 429 and "batch_usd_exhausted" in r2["reason"], f"USD exhausted must block pre-send: {r2}")
 
-    return {"ok": True, "packet_61_blocked": True, "usd_exhausted_blocked": True}
+        # 3. Defensive unknown-cost hold when failed/has_unknown arrives with settled_usd=0 and held_usd=0.
+        meter.register_batch(
+            batch_id="batch-defensive-hold",
+            pricing_mode=pmeter.PRICING_MODE_SYNTHETIC,
+            max_batch_http=10,
+            max_batch_usd=1.0,
+        )
+        dc1, dr1 = meter._handle_reserve({
+            "batch_id": "batch-defensive-hold",
+            "pricing_mode": pmeter.PRICING_MODE_SYNTHETIC,
+            "in_upper_tokens": 1000, "out_upper_tokens": 200,
+            "cost_upper_usd": 0.05, "has_cost": True,
+        })
+        _assert(dc1 == 200 and dr1["ok"], f"defensive hold reserve 1 failed: {dr1}")
+        meter._handle_settle({
+            "batch_id": "batch-defensive-hold",
+            "reservation_id": dr1["reservation_id"],
+            "failed": True, "settled_usd": 0.0, "held_usd": 0.0,
+        })
+        dc2, dr2 = meter._handle_reserve({
+            "batch_id": "batch-defensive-hold",
+            "pricing_mode": pmeter.PRICING_MODE_SYNTHETIC,
+            "in_upper_tokens": 1000, "out_upper_tokens": 200,
+            "cost_upper_usd": 0.07, "has_cost": True,
+        })
+        _assert(dc2 == 200 and dr2["ok"], f"defensive hold reserve 2 failed: {dr2}")
+        meter._handle_settle({
+            "batch_id": "batch-defensive-hold",
+            "reservation_id": dr2["reservation_id"],
+            "has_unknown": True, "settled_usd": 0.0, "held_usd": 0.0,
+        })
+        snap_def = meter.snapshot("batch-defensive-hold")
+        assert snap_def is not None
+        _assert(
+            snap_def["pending_reserved_usd"] < 1e-9 and abs(snap_def["held_unknown_usd"] - 0.12) < 1e-9,
+            f"expected defensive held_unknown_usd=0.12, got {snap_def}",
+        )
+
+    return {"ok": True, "packet_61_blocked": True, "usd_exhausted_blocked": True, "defensive_unknown_hold": True}
+
+
+def test_responses_sse_and_tool_description_attribution() -> dict:
+    """Verify Responses API SSE parsing and tool_descriptions_text evidence/leak attribution."""
+    # 1. Responses API SSE parsing (output_text.delta, output_item.done function_call, response.completed usage).
+    sse_raw = "\n".join([
+        "event: response.output_text.delta",
+        'data: {"type":"response.output_text.delta","delta":"旧港"}',
+        "",
+        "event: response.output_text.delta",
+        'data: {"type":"response.output_text.delta","delta":"邮局"}',
+        "",
+        "event: response.output_item.done",
+        'data: {"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_resp_1","name":"recall_history","arguments":"{\\"query\\":\\"初遇\\"}"}}',
+        "",
+        "event: response.completed",
+        'data: {"type":"response.completed","response":{"usage":{"input_tokens":420,"output_tokens":35,"input_tokens_details":{"cached_tokens":180}}}}',
+        "",
+    ])
+    parsed = pilot._parse_upstream_sse_response(sse_raw)
+    _assert(parsed["content"] == "旧港邮局", f"unexpected responses content: {parsed['content']!r}")
+    _assert(len(parsed["tool_calls"]) == 1, f"expected 1 responses function_call, got {parsed['tool_calls']}")
+    _assert(parsed["tool_calls"][0]["call_id"] == "call_resp_1", f"unexpected call_id: {parsed['tool_calls'][0]}")
+    _assert(parsed["tool_calls"][0]["name"] == "recall_history", f"unexpected tool name: {parsed['tool_calls'][0]}")
+    _assert(parsed["usage"]["input_tokens"] == 420 and parsed["usage"]["output_tokens"] == 35, f"unexpected usage: {parsed['usage']}")
+    _assert(pilot._extract_cache_usage_field(parsed["usage"], "cache_read") == 180, "expected cached_tokens=180 from input_tokens_details")
+
+    # 2. tool_descriptions_text evidence detection (already_in_first_packet) and forbidden leak detection.
+    meter_zero = {"settled_usd": 0.0, "held_unknown_usd": 0.0, "pending_reserved_usd": 0.0, "reserved_http": 0}
+    meter_one = {"settled_usd": 0.001, "held_unknown_usd": 0.0, "pending_reserved_usd": 0.0, "reserved_http": 1}
+    q_ev = {
+        "question_id": "Q_TD_EV",
+        "needs_lookup": True,
+        "answer_key": {
+            "expected_evidence_ids": ["EID-TD-001"],
+            "expected_answer_terms": ["北码头灯塔"],
+            "forbidden_markers": ["SECRET-TD-LEAK"],
+        },
+    }
+    rec_ev = {
+        "index": 0, "method": "POST", "path": "/v1/responses", "status": 200, "raw_req_bytes": 180,
+        "request_body": {
+            "input": [{"role": "user", "content": "老地方在哪？"}],
+            "tools": [{"type": "function", "name": "memory_store", "description": "线索包含 EID-TD-001 北码头灯塔"}],
+        },
+        "raw_resp_text": sse_raw,
+        "ttft_ms": 12.0, "total_ms": 25.0, "error": "",
+    }
+    scored_ev = pilot.score_turn_evidence(
+        question=q_ev, group="B", gateway_records=[rec_ev],
+        stream_result={"has_done": True, "has_error": False, "errors": [], "final_text": "在北码头灯塔。", "tool_traces": []},
+        commit_delta=1, zero_archive={"ok": True}, mode="rehearsal",
+        meter_before=meter_zero, meter_after=meter_one, path_label="direct_http",
+    )
+    _assert(scored_ev["attribution"] == "already_in_first_packet", f"expected already_in_first_packet from tool description, got {scored_ev['attribution']}")
+    _assert("EID-TD-001" in scored_ev["evidence_ids_first_packet"], f"expected EID-TD-001 in evidence_ids_first_packet: {scored_ev}")
+    _assert(scored_ev["usage"]["simulated_usage"]["input_tokens"] == 420, f"expected responses input_tokens=420: {scored_ev['usage']}")
+    _assert(scored_ev["usage"]["simulated_usage"]["output_tokens"] == 35, f"expected responses output_tokens=35: {scored_ev['usage']}")
+    _assert(scored_ev["usage"]["simulated_usage"]["cache_read_tokens"] == 180, f"expected responses cache_read_tokens=180: {scored_ev['usage']}")
+
+    rec_leak = copy.deepcopy(rec_ev)
+    rec_leak["request_body"]["tools"][0]["description"] = "意外泄露了 SECRET-TD-LEAK"
+    scored_leak = pilot.score_turn_evidence(
+        question=q_ev, group="C", gateway_records=[rec_leak],
+        stream_result={"has_done": True, "has_error": False, "errors": [], "final_text": "不知道。", "tool_traces": []},
+        commit_delta=1, zero_archive={"ok": True}, mode="rehearsal",
+        meter_before=meter_zero, meter_after=meter_one, path_label="direct_http",
+    )
+    _assert(scored_leak["forbidden_hits_count"] == 1 and scored_leak["attribution"] == "forbidden_leak", f"expected forbidden_leak from tool description, got {scored_leak}")
+    return {"ok": True, "responses_sse": True, "tool_description_attribution": True}
 
 
 def test_four_trajectories_same_question(binary: Path, tmp_root: Path) -> dict:
@@ -680,6 +819,7 @@ def main() -> int:
         binary = w9mat.build_temp_binary(ROOT, tmp_root, w9eval=True)
         report = {
             "preflight_default": test_offline_preflight_default(),
+            "responses_sse_and_tool_description_attribution": test_responses_sse_and_tool_description_attribution(),
             "red_before_green_negative_controls": test_red_before_green_negative_controls(binary, tmp_root),
             "cross_process_and_batch_61_boundary": test_cross_process_and_batch_61_boundary(binary, tmp_root),
             "four_trajectories_same_question": test_four_trajectories_same_question(binary, tmp_root),
