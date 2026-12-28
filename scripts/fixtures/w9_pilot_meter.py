@@ -2,26 +2,34 @@
 """Cross-process batch meter, frozen plan/authorization gate, and loopback gateway for W9-6.
 
 Provides:
-1. FrozenPlan builder + SHA-256 fingerprint + one-time maintainer authorization verifier
-   (strictly bound to exact plan hash, expiry, revocation, non-synthetic live pricing per
-   docs/AGENTIC_RECALL_REVIEW.md §3.3).
+1. FrozenPlan builder + SHA-256 fingerprint (mode-independent so preflight and live
+   yield the exact same plan_sha256, binding actual prompts, strict views, snapshot
+   version, group order, runtime path, protocol, model, endpoint, and pricing) +
+   one-time maintainer authorization verifier & atomic cross-process consumption ledger.
 2. Trusted cross-process loopback HTTP metering server implementing:
    - POST /w9-meter/reserve
    - POST /w9-meter/settle
+   - POST /w9-meter/tool-return
    - POST /w9-meter/revoke
    - GET  /w9-meter/status
-   with optional file-backed state so restarting or spawning multiple independent
-   pi-tavern processes cannot reset batch totals. Never auto-opens unknown batches.
+   with cross-platform file-locked persistent state so restarting or spawning multiple
+   independent pi-tavern processes cannot reset batch totals or replay one-time auth IDs.
 3. Local loopback upstream gateway/inspector that sits between pi-tavern and the
    terminal upstream (rehearsal mock OR approved live endpoint):
+   - Verifies an active, unconsumed, unsettled per-packet reservation for (batch_id,
+     turn_id, packet) BEFORE every forward (blocks normal !w9eval binaries, missing
+     or duplicate reservations, unreachable meter, expired/revoked batches).
+   - Verifies actual request payload bytes, model, protocol path, and explicit output
+     token limit against the frozen plan BEFORE every forward.
    - Enforces exact approved target URL, blocks all 3xx redirects, forbids auto-downgrade.
    - Injects real operator credentials ONLY on the outbound leg (never via CLI args,
-     SQLite, settings, cards, or chat).
+     SQLite, settings, cards, or chat) and strips all X-Pi-Tavern-W9-* headers.
    - Captures every outbound HTTP request, response status, TTFT, total latency, and
      raw upstream usage WITHOUT double-reserving or double-settling the batch meter.
 """
 from __future__ import annotations
 
+import contextlib
 import datetime
 import hashlib
 import hmac
@@ -40,12 +48,68 @@ import urllib.parse
 import w9_recall_synth as synth
 
 HEADER_METER_TOKEN = "X-Pi-Tavern-W9-Meter-Token"
+HEADER_RESERVATION_ID = "X-Pi-Tavern-W9-Reservation-Id"
 PRICING_MODE_SYNTHETIC = "synthetic_rehearsal"
 PRICING_MODE_LIVE = "live_authorized"
 
 PILOT_MAX_QUESTION_HTTP = 4
 PILOT_MAX_BATCH_HTTP = 60
 PILOT_TURNS_TOTAL = 15  # 5 questions x 3 groups x 1 run
+DEFAULT_SNAPSHOT_VERSION = "old-harbor-601-v1"
+
+
+@contextlib.contextmanager
+def _cross_process_file_lock(lock_path: Path, timeout: float = 15.0):
+    """Cross-platform atomic lockfile (O_CREAT | O_EXCL) working on Linux & Windows."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + timeout
+    fd: int | None = None
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.write(fd, f"{os.getpid()}:{time.time()}\n".encode("ascii"))
+            os.close(fd)
+            fd = None
+            break
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"timed out waiting for lockfile {lock_path}")
+            time.sleep(0.01)
+        except Exception:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except Exception:
+                    pass
+            raise
+    try:
+        yield
+    finally:
+        try:
+            os.unlink(lock_path)
+        except FileNotFoundError:
+            pass
+
+
+def _parse_iso_utc(raw: str | None) -> datetime.datetime | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.astimezone(datetime.timezone.utc)
+    except Exception:
+        return None
+
+
+def allowed_paths_for_protocol(protocol: str) -> tuple[str, ...]:
+    if protocol == "openai-completions":
+        return ("/v1/chat/completions",)
+    if protocol == "openai-responses":
+        return ("/v1/responses",)
+    raise ValueError(f"unsupported frozen protocol: {protocol!r}")
 
 
 def compute_provable_per_packet_upper_bound(price: dict, bound: dict) -> tuple[float | None, list[str]]:
@@ -109,6 +173,16 @@ def compute_provable_per_packet_upper_bound(price: dict, bound: dict) -> tuple[f
     return round(upper, 10), []
 
 
+def _normalize_strict_view(sv: dict | None) -> dict | None:
+    if not isinstance(sv, dict):
+        return None
+    return {
+        "strict": bool(sv.get("strict", False)),
+        "present": list(sv.get("present") or []),
+        "allow_retrieval": bool(sv.get("allow_retrieval", False)),
+    }
+
+
 def build_frozen_plan(
     *,
     mode: str,
@@ -126,8 +200,16 @@ def build_frozen_plan(
     max_question_usd: float | None,
     max_batch_usd: float | None,
     runtime_path_kind: str = "bundled_pi",
+    snapshot_version: str = DEFAULT_SNAPSHOT_VERSION,
 ) -> dict:
-    """Build a deterministic, reviewable frozen plan with SHA-256 fingerprint and blocker list."""
+    """Build a deterministic, reviewable frozen execution plan with SHA-256 fingerprint.
+
+    IMPORTANT: `mode` ("preflight" vs "live") is intentionally excluded from `plan_core`
+    so that running `preflight` with the exact same execution parameters produces the
+    EXACT `plan_sha256` that `live` mode verifies and binds to the one-time authorization.
+    `question_set_fingerprint` binds actual prompts, strict views / permissions, group
+    orders, lookup flags, and snapshot version (never answer keys or forbidden markers).
+    """
     blockers: list[str] = []
     if not str(model_version or "").strip():
         blockers.append("missing_model_version")
@@ -150,20 +232,41 @@ def build_frozen_plan(
     if max_batch_usd is None or not isinstance(max_batch_usd, (int, float)) or max_batch_usd < 0:
         blockers.append("missing_max_batch_usd")
 
-    if mode == "live":
-        if not pricing_table or pricing_table.get("pricing_mode") != PRICING_MODE_LIVE:
+    if mode in ("live", "preflight"):
+        if pricing_table is not None and pricing_table.get("pricing_mode") != PRICING_MODE_LIVE:
             blockers.append("live_requires_live_authorized_pricing_mode")
         if endpoint:
             parsed = urllib.parse.urlparse(endpoint)
             if parsed.scheme not in ("https", "http") or not parsed.hostname:
                 blockers.append("invalid_live_endpoint")
 
-    q_fingerprint_payload = [
-        {"question_id": q["question_id"], "group_order": q["group_order"]}
-        for q in question_order
-    ]
+    q_fingerprint_payload = []
+    q_public_order = []
+    for q in question_order:
+        sv = _normalize_strict_view(q.get("strict_view"))
+        prompt_str = str(q.get("prompt") or "")
+        q_fingerprint_payload.append({
+            "question_id": q["question_id"],
+            "group_order": list(q["group_order"]),
+            "prompt": prompt_str,
+            "strict_view": sv,
+            "needs_lookup": bool(q.get("needs_lookup", False)),
+            "expects_cd_identical_first_packet": bool(q.get("expects_cd_identical_first_packet", False)),
+        })
+        q_public_order.append({
+            "question_id": q["question_id"],
+            "group_order": list(q["group_order"]),
+            "strict_view": sv,
+            "prompt_sha256": hashlib.sha256(prompt_str.encode("utf-8")).hexdigest()[:16],
+        })
+
     question_set_fingerprint = hashlib.sha256(
-        json.dumps(q_fingerprint_payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        json.dumps(
+            {"snapshot_version": snapshot_version, "questions": q_fingerprint_payload},
+            sort_keys=True,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
     ).hexdigest()
 
     worst_case_batch_usd = (
@@ -171,12 +274,12 @@ def build_frozen_plan(
     )
 
     plan_core = {
-        "schema_version": "w9-6-frozen-plan-v1",
-        "mode": mode,
+        "schema_version": "w9-6-frozen-plan-v2",
+        "snapshot_version": snapshot_version,
         "seed": seed,
         "runtime_path_kind": runtime_path_kind,
         "question_set_fingerprint": question_set_fingerprint,
-        "question_order": q_fingerprint_payload,
+        "question_order": q_public_order,
         "planned_turns": sum(len(q["group_order"]) for q in question_order),
         "model_version": model_version,
         "protocol": protocol,
@@ -199,6 +302,7 @@ def build_frozen_plan(
 
     return {
         **plan_core,
+        "invocation_mode": mode,
         "plan_sha256": plan_sha256,
         "blockers": sorted(set(blockers)),
         "ready_for_execution": len(blockers) == 0,
@@ -232,20 +336,22 @@ def verify_live_authorization(
         errors.append("approved_endpoint_mismatch")
     if auth_doc.get("approved_model") != frozen_plan.get("model_version"):
         errors.append("approved_model_mismatch")
+    if auth_doc.get("approved_protocol") is not None and auth_doc.get("approved_protocol") != frozen_plan.get("protocol"):
+        errors.append("approved_protocol_mismatch")
+    if auth_doc.get("approved_runtime_path") is not None and auth_doc.get("approved_runtime_path") != frozen_plan.get("runtime_path_kind"):
+        errors.append("approved_runtime_path_mismatch")
 
     exp_raw = str(auth_doc.get("expires_at") or "").strip()
     if not exp_raw:
         errors.append("missing_expires_at")
     else:
-        try:
-            exp_dt = datetime.datetime.fromisoformat(exp_raw.replace("Z", "+00:00"))
-            if exp_dt.tzinfo is None:
-                exp_dt = exp_dt.replace(tzinfo=datetime.timezone.utc)
+        exp_dt = _parse_iso_utc(exp_raw)
+        if exp_dt is None:
+            errors.append("invalid_expires_at")
+        else:
             now_dt = now_utc or datetime.datetime.now(datetime.timezone.utc)
             if exp_dt <= now_dt:
                 errors.append("authorization_expired")
-        except Exception:
-            errors.append("invalid_expires_at")
 
     auth_http_cap = auth_doc.get("max_batch_http")
     if not isinstance(auth_http_cap, int) or auth_http_cap <= 0 or auth_http_cap > PILOT_MAX_BATCH_HTTP:
@@ -263,6 +369,89 @@ def verify_live_authorization(
     return len(errors) == 0, sorted(set(errors))
 
 
+def deterministic_auth_batch_id(one_time_auth_id: str) -> str:
+    digest = hashlib.sha256(one_time_auth_id.strip().encode("utf-8")).hexdigest()[:16]
+    return f"w9-6-auth-{digest}"
+
+
+def _read_ledger_file(state_file: Path) -> dict:
+    if not state_file.exists():
+        return {"batches": {}, "consumed_auth_ids": {}}
+    data = json.loads(state_file.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        return {"batches": {}, "consumed_auth_ids": {}}
+    data.setdefault("batches", {})
+    data.setdefault("consumed_auth_ids", {})
+    return data
+
+
+def _write_ledger_file(state_file: Path, data: dict) -> None:
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = state_file.with_suffix(state_file.suffix + f".tmp.{os.getpid()}.{threading.get_ident()}")
+    raw = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+    with open(tmp, "wb") as f:
+        f.write(raw)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, state_file)
+
+
+def consume_one_time_authorization(
+    state_file: Path,
+    frozen_plan: dict,
+    auth_doc: dict | None,
+    *,
+    now_utc: datetime.datetime | None = None,
+) -> tuple[bool, list[str], str | None]:
+    """Atomically verify and consume one_time_auth_id under a cross-process file lock.
+
+    Guarantees:
+    - Concurrent processes or restarts presenting the same one_time_auth_id can succeed
+      AT MOST ONCE; every subsequent attempt fails closed with authorization_already_consumed.
+    - Persistently binds one_time_auth_id -> deterministic batch_id + plan_sha256 + expires_at.
+    """
+    ok, errs = verify_live_authorization(frozen_plan, auth_doc, now_utc=now_utc)
+    if not ok or not isinstance(auth_doc, dict):
+        return False, errs, None
+
+    auth_id = str(auth_doc["one_time_auth_id"]).strip()
+    batch_id = deterministic_auth_batch_id(auth_id)
+    state_file = Path(state_file).resolve()
+    lock_path = state_file.with_suffix(state_file.suffix + ".lock")
+
+    with _cross_process_file_lock(lock_path):
+        data = _read_ledger_file(state_file)
+        consumed = data["consumed_auth_ids"]
+        if auth_id in consumed:
+            return False, ["authorization_already_consumed"], None
+        now_dt = now_utc or datetime.datetime.now(datetime.timezone.utc)
+        consumed[auth_id] = {
+            "one_time_auth_id": auth_id,
+            "batch_id": batch_id,
+            "plan_sha256": frozen_plan["plan_sha256"],
+            "expires_at": str(auth_doc.get("expires_at") or ""),
+            "revoked": False,
+            "consumed_at": now_dt.isoformat(),
+        }
+        _write_ledger_file(state_file, data)
+    return True, [], batch_id
+
+
+def revoke_persisted_batch(state_file: Path, batch_id: str) -> None:
+    """Persistently mark a batch (and any bound auth record) as revoked under file lock."""
+    state_file = Path(state_file).resolve()
+    lock_path = state_file.with_suffix(state_file.suffix + ".lock")
+    with _cross_process_file_lock(lock_path):
+        data = _read_ledger_file(state_file)
+        b = data["batches"].get(batch_id)
+        if b is not None:
+            b["revoked"] = True
+        for rec in data["consumed_auth_ids"].values():
+            if rec.get("batch_id") == batch_id:
+                rec["revoked"] = True
+        _write_ledger_file(state_file, data)
+
+
 class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -276,6 +465,7 @@ class CrossProcessMeterServer:
         self.state_file = Path(state_file).resolve() if state_file else None
         self.lock = threading.Lock()
         self.batches: dict[str, dict] = {}
+        self.closed = False
         self.port = synth.free_port()
         self.url = f"http://{synth.HOST}:{self.port}"
         if self.state_file and self.state_file.exists():
@@ -285,17 +475,19 @@ class CrossProcessMeterServer:
 
     def _load_state_locked(self) -> None:
         assert self.state_file is not None
-        data = json.loads(self.state_file.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("batches"), dict):
-            self.batches = data["batches"]
+        lock_path = self.state_file.with_suffix(self.state_file.suffix + ".lock")
+        with _cross_process_file_lock(lock_path):
+            data = _read_ledger_file(self.state_file)
+            self.batches = data.get("batches") or {}
 
     def _save_state_locked(self) -> None:
         if not self.state_file:
             return
-        self.state_file.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.state_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"batches": self.batches}, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(self.state_file)
+        lock_path = self.state_file.with_suffix(self.state_file.suffix + ".lock")
+        with _cross_process_file_lock(lock_path):
+            data = _read_ledger_file(self.state_file)
+            data["batches"] = self.batches
+            _write_ledger_file(self.state_file, data)
 
     def register_batch(
         self,
@@ -307,14 +499,26 @@ class CrossProcessMeterServer:
         plan_sha256: str = "",
         max_batch_in_tokens: int = 0,
         max_batch_out_tokens: int = 0,
+        expires_at: str | None = None,
     ) -> None:
         with self.lock:
             if batch_id in self.batches:
+                existing = self.batches[batch_id]
+                # Never reset used counters on restart; fail closed if frozen config drifted.
+                if (
+                    existing.get("pricing_mode") != pricing_mode
+                    or int(existing.get("max_batch_http") or 0) != int(max_batch_http)
+                    or (existing.get("max_batch_usd") is not None and max_batch_usd is not None and abs(float(existing["max_batch_usd"]) - float(max_batch_usd)) > 1e-12)
+                    or (plan_sha256 and existing.get("plan_hash") and existing.get("plan_hash") != plan_sha256)
+                ):
+                    raise ValueError(f"persistent_batch_config_mismatch:{batch_id}")
+                existing.setdefault("tool_returns", [])
                 return
             self.batches[batch_id] = {
                 "batch_id": batch_id,
                 "pricing_mode": pricing_mode,
                 "plan_hash": plan_sha256,
+                "expires_at": expires_at or "",
                 "revoked": False,
                 "max_batch_http": int(max_batch_http),
                 "max_batch_usd": float(max_batch_usd) if max_batch_usd is not None else None,
@@ -338,6 +542,7 @@ class CrossProcessMeterServer:
                 "cache_write_tokens": 0,
                 "next_seq": 0,
                 "reservations": {},
+                "tool_returns": [],
             }
             self._save_state_locked()
 
@@ -353,19 +558,151 @@ class CrossProcessMeterServer:
             b = self.batches.get(batch_id)
             if b is None:
                 return None
-            return {k: v for k, v in b.items() if k not in ("reservations", "next_seq")}
+            return {k: v for k, v in b.items() if k not in ("reservations", "next_seq", "tool_returns")}
 
-    def is_batch_active(self, batch_id: str) -> tuple[bool, str]:
+    def tool_returns(self, batch_id: str, turn_id: str | None = None) -> list[dict]:
         with self.lock:
             b = self.batches.get(batch_id)
             if b is None:
+                return []
+            items = list(b.get("tool_returns") or [])
+            if turn_id is not None:
+                return [dict(r) for r in items if r.get("turn_id") == turn_id]
+            return [dict(r) for r in items]
+
+    def _check_batch_live_locked(self, b: dict, *, now_utc: datetime.datetime | None = None) -> tuple[bool, str]:
+        if b["revoked"]:
+            return False, "batch_revoked"
+        exp_raw = str(b.get("expires_at") or "").strip()
+        if exp_raw:
+            exp_dt = _parse_iso_utc(exp_raw)
+            if exp_dt is None:
+                return False, "invalid_batch_expires_at"
+            now_dt = now_utc or datetime.datetime.now(datetime.timezone.utc)
+            if exp_dt <= now_dt:
+                return False, "authorization_expired"
+        return True, "ok"
+
+    def is_batch_active(self, batch_id: str, *, now_utc: datetime.datetime | None = None) -> tuple[bool, str]:
+        with self.lock:
+            if self.closed:
+                return False, "meter_unreachable"
+            b = self.batches.get(batch_id)
+            if b is None:
                 return False, "unknown_batch_id"
-            if b["revoked"]:
-                return False, "batch_revoked"
-            return True, "ok"
+            return self._check_batch_live_locked(b, now_utc=now_utc)
+
+    def claim_forward_reservation(
+        self,
+        batch_id: str,
+        *,
+        turn_id: str = "",
+        reservation_id: str = "",
+        path: str = "",
+        model: str = "",
+        max_output_tokens: int | None = None,
+        raw_req_bytes: int = 0,
+        frozen_plan: dict | None = None,
+        now_utc: datetime.datetime | None = None,
+    ) -> tuple[bool, str, str | None]:
+        """Atomically verify & consume a per-packet reservation BEFORE gateway forwarding."""
+        with self.lock:
+            if self.closed:
+                return False, "meter_unreachable", None
+            b = self.batches.get(batch_id)
+            if b is None:
+                return False, "unknown_batch_id", None
+            ok_live, live_reason = self._check_batch_live_locked(b, now_utc=now_utc)
+            if not ok_live:
+                b["denied_count"] += 1
+                self._save_state_locked()
+                return False, live_reason, None
+
+            if frozen_plan is not None:
+                plan_hash = str(frozen_plan.get("plan_sha256") or "")
+                if plan_hash and b.get("plan_hash") and b["plan_hash"] != plan_hash:
+                    b["denied_count"] += 1
+                    self._save_state_locked()
+                    return False, "plan_sha256_mismatch", None
+                want_proto = str(frozen_plan.get("protocol") or "")
+                try:
+                    allowed = allowed_paths_for_protocol(want_proto)
+                except ValueError:
+                    allowed = ()
+                if path not in allowed:
+                    b["denied_count"] += 1
+                    self._save_state_locked()
+                    return False, f"disallowed_protocol_path:{path}", None
+                want_model = str(frozen_plan.get("model_version") or "")
+                if want_model and model != want_model:
+                    b["denied_count"] += 1
+                    self._save_state_locked()
+                    return False, f"frozen_model_mismatch:got={model},want={want_model}", None
+                bound = frozen_plan.get("request_upper_bound") or {}
+                bound_out = bound.get("max_output_tokens")
+                bound_in = bound.get("max_input_tokens")
+                if (
+                    not isinstance(bound_out, int)
+                    or bound_out <= 0
+                    or not isinstance(max_output_tokens, int)
+                    or isinstance(max_output_tokens, bool)
+                    or max_output_tokens <= 0
+                    or max_output_tokens > bound_out
+                ):
+                    b["denied_count"] += 1
+                    self._save_state_locked()
+                    return False, f"frozen_output_limit_violation:got={max_output_tokens},bound={bound_out}", None
+                if (
+                    not isinstance(bound_in, int)
+                    or bound_in <= 0
+                    or raw_req_bytes <= 0
+                    or raw_req_bytes > bound_in
+                ):
+                    b["denied_count"] += 1
+                    self._save_state_locked()
+                    return False, f"frozen_input_payload_bound_violation:bytes={raw_req_bytes},bound={bound_in}", None
+
+            reservations = b["reservations"]
+            if reservation_id:
+                resv = reservations.get(reservation_id)
+                if resv is None:
+                    b["denied_count"] += 1
+                    self._save_state_locked()
+                    return False, "unknown_reservation_id", None
+                if turn_id and resv.get("turn_id") and resv["turn_id"] != turn_id:
+                    b["denied_count"] += 1
+                    self._save_state_locked()
+                    return False, f"reservation_turn_mismatch:got={turn_id},want={resv['turn_id']}", None
+                if resv.get("gateway_consumed"):
+                    b["denied_count"] += 1
+                    self._save_state_locked()
+                    return False, "duplicate_reservation_use", None
+                if resv.get("settled"):
+                    b["denied_count"] += 1
+                    self._save_state_locked()
+                    return False, "reservation_already_settled", None
+                resv["gateway_consumed"] = True
+                self._save_state_locked()
+                return True, "ok", reservation_id
+
+            # Bundled Pi path (no custom reservation header): match earliest unconsumed,
+            # unsettled reservation for this batch (and turn_id when specified).
+            for rid, resv in reservations.items():
+                if resv.get("gateway_consumed") or resv.get("settled"):
+                    continue
+                if turn_id and resv.get("turn_id") and resv["turn_id"] != turn_id:
+                    continue
+                resv["gateway_consumed"] = True
+                self._save_state_locked()
+                return True, "ok", rid
+
+            b["denied_count"] += 1
+            self._save_state_locked()
+            return False, "missing_active_reservation", None
 
     def start(self) -> "CrossProcessMeterServer":
         owner = self
+        self.closed = False
 
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -426,6 +763,10 @@ class CrossProcessMeterServer:
                     code, resp = owner._handle_settle(req)
                     self._send(code, resp)
                     return
+                if path == "/w9-meter/tool-return":
+                    code, resp = owner._handle_tool_return(req)
+                    self._send(code, resp)
+                    return
                 self._send(404, {"ok": False, "reason": "not_found"})
 
         self._httpd = _ThreadingHTTPServer((synth.HOST, self.port), Handler)
@@ -434,6 +775,8 @@ class CrossProcessMeterServer:
         return self
 
     def close(self) -> None:
+        with self.lock:
+            self.closed = True
         if self._httpd is not None:
             self._httpd.shutdown()
             self._httpd.server_close()
@@ -448,16 +791,33 @@ class CrossProcessMeterServer:
     def __exit__(self, *exc) -> None:
         self.close()
 
+    def _handle_tool_return(self, req: dict) -> tuple[int, dict]:
+        bid = str(req.get("batch_id") or "")
+        with self.lock:
+            b = self.batches.get(bid)
+            if b is None:
+                return 404, {"ok": False, "reason": "unknown_batch_id"}
+            b.setdefault("tool_returns", []).append({
+                "batch_id": bid,
+                "turn_id": str(req.get("turn_id") or ""),
+                "step": int(req.get("step") or 0),
+                "call_id": str(req.get("call_id") or ""),
+                "tool_name": str(req.get("tool_name") or ""),
+                "output": str(req.get("output") or ""),
+            })
+            return 200, {"ok": True}
+
     def _handle_reserve(self, req: dict) -> tuple[int, dict]:
         bid = str(req.get("batch_id") or "")
         with self.lock:
             b = self.batches.get(bid)
             if b is None:
                 return 404, {"ok": False, "reason": "unknown_batch_id"}
-            if b["revoked"]:
+            ok_live, live_reason = self._check_batch_live_locked(b)
+            if not ok_live:
                 b["denied_count"] += 1
                 self._save_state_locked()
-                return 403, {"ok": False, "reason": "batch_revoked"}
+                return 403, {"ok": False, "reason": live_reason}
             req_mode = str(req.get("pricing_mode") or PRICING_MODE_SYNTHETIC)
             if req_mode != b["pricing_mode"]:
                 b["denied_count"] += 1
@@ -504,10 +864,16 @@ class CrossProcessMeterServer:
             if has_cost:
                 b["pending_reserved_usd"] += cost_up
             b["reservations"][resv_id] = {
+                "turn_id": str(req.get("turn_id") or ""),
+                "protocol": str(req.get("protocol") or ""),
+                "model": str(req.get("model") or ""),
+                "raw_payload_bytes": int(req.get("raw_payload_bytes") or 0),
+                "declared_max_out": int(req.get("declared_max_out") or 0),
                 "in_upper": in_up,
                 "out_upper": out_up,
                 "cost_upper": cost_up,
                 "has_cost": has_cost,
+                "gateway_consumed": False,
                 "settled": False,
             }
             self._save_state_locked()
@@ -559,11 +925,26 @@ class CrossProcessMeterServer:
             return 200, {"ok": True}
 
 
+def _extract_request_output_limit(path: str, req_json: dict) -> int | None:
+    if not isinstance(req_json, dict):
+        return None
+    if path == "/v1/responses":
+        v = req_json.get("max_output_tokens")
+        return v if isinstance(v, int) and not isinstance(v, bool) else None
+    for k in ("max_tokens", "max_completion_tokens"):
+        v = req_json.get(k)
+        if isinstance(v, int) and not isinstance(v, bool):
+            return v
+    return None
+
+
 class PilotUpstreamGateway:
     """Loopback reverse-proxy/inspector shared by rehearsal & live modes.
 
     Swaps ONLY the terminal upstream URL & credential injection.
-    Never follows redirects, never auto-downgrades, and never double-settles the meter.
+    Verifies an active, unconsumed per-packet reservation and frozen payload bounds
+    BEFORE every forward. Never follows redirects, never auto-downgrades, and never
+    double-settles the meter.
     """
 
     def __init__(
@@ -573,28 +954,43 @@ class PilotUpstreamGateway:
         batch_id: str,
         meter: CrossProcessMeterServer,
         api_key: str = "sk-rehearsal-synthetic",
-        allowed_paths: tuple[str, ...] = ("/v1/chat/completions", "/v1/responses", "/v1/models"),
+        allowed_paths: tuple[str, ...] = ("/v1/chat/completions",),
+        frozen_plan: dict | None = None,
+        require_reservation: bool = True,
     ):
         self.target_base_url = target_base_url.rstrip("/")
         self.batch_id = batch_id
         self.meter = meter
         self._api_key = api_key
         self.allowed_paths = allowed_paths
+        self.frozen_plan = frozen_plan
+        self.require_reservation = require_reservation
         self.port = synth.free_port()
         self.url = f"http://{synth.HOST}:{self.port}"
         self.lock = threading.Lock()
         self.records: list[dict] = []
+        self.blocked_records: list[dict] = []
+        self.active_turn_id: str = ""
         self.cancelled = False
         self._httpd: _ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
+    def set_active_turn(self, turn_id: str) -> None:
+        with self.lock:
+            self.active_turn_id = turn_id
+
     def reset_records(self) -> None:
         with self.lock:
             self.records.clear()
+            self.blocked_records.clear()
 
     def snapshot_records(self) -> list[dict]:
         with self.lock:
             return list(self.records)
+
+    def snapshot_blocked_records(self) -> list[dict]:
+        with self.lock:
+            return list(self.blocked_records)
 
     def cancel(self) -> None:
         with self.lock:
@@ -609,13 +1005,24 @@ class PilotUpstreamGateway:
             def log_message(self, *args):
                 pass
 
-            def _send_json_err(self, code: int, reason: str):
+            def _send_json_err(self, code: int, reason: str, *, path: str = "", method: str = ""):
+                with gw.lock:
+                    gw.blocked_records.append({
+                        "method": method,
+                        "path": path,
+                        "status": code,
+                        "reason": reason,
+                        "timestamp_ms": int(time.time() * 1000),
+                    })
                 raw = json.dumps({"error": {"message": reason, "type": "w9_gateway_blocked"}}, ensure_ascii=False).encode("utf-8")
+                self.close_connection = True
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(raw)
+                self.wfile.flush()
 
             def do_GET(self):
                 self._forward("GET")
@@ -625,39 +1032,62 @@ class PilotUpstreamGateway:
 
             def _forward(self, method: str):
                 path = self.path.split("?", 1)[0]
-                if path not in gw.allowed_paths:
-                    self._send_json_err(403, f"disallowed_path:{path}")
-                    return
-                with gw.lock:
-                    if gw.cancelled:
-                        self._send_json_err(499, "gateway_cancelled")
-                        return
-                active, reason = gw.meter.is_batch_active(gw.batch_id)
-                if not active:
-                    self._send_json_err(403, f"meter_inactive:{reason}")
-                    return
-
                 length = int(self.headers.get("Content-Length", "0") or "0")
                 raw_req = self.rfile.read(length) if length > 0 else b""
+                if path not in gw.allowed_paths:
+                    self._send_json_err(403, f"disallowed_path:{path}", path=path, method=method)
+                    return
+                with gw.lock:
+                    is_cancelled = gw.cancelled
+                    active_turn = gw.active_turn_id
+                if is_cancelled:
+                    self._send_json_err(499, "gateway_cancelled", path=path, method=method)
+                    return
+
                 try:
                     req_json = json.loads(raw_req.decode("utf-8")) if raw_req else {}
                 except Exception:
                     req_json = {}
 
+                resv_hdr = str(self.headers.get(HEADER_RESERVATION_ID) or "").strip()
+                req_model = str(req_json.get("model") or "") if isinstance(req_json, dict) else ""
+                req_max_out = _extract_request_output_limit(path, req_json)
+
+                if gw.require_reservation:
+                    ok_claim, claim_reason, claimed_resv_id = gw.meter.claim_forward_reservation(
+                        gw.batch_id,
+                        turn_id=active_turn,
+                        reservation_id=resv_hdr,
+                        path=path,
+                        model=req_model,
+                        max_output_tokens=req_max_out,
+                        raw_req_bytes=len(raw_req),
+                        frozen_plan=gw.frozen_plan,
+                    )
+                    if not ok_claim:
+                        self._send_json_err(403, f"reservation_denied:{claim_reason}", path=path, method=method)
+                        return
+                else:
+                    claimed_resv_id = None
+                    active, reason = gw.meter.is_batch_active(gw.batch_id)
+                    if not active:
+                        self._send_json_err(403, f"meter_inactive:{reason}", path=path, method=method)
+                        return
+
                 target = urllib.parse.urlparse(gw.target_base_url)
                 if target.scheme not in ("http", "https") or not target.hostname:
-                    self._send_json_err(400, "invalid_target_url")
+                    self._send_json_err(400, "invalid_target_url", path=path, method=method)
                     return
 
                 conn_cls = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
                 port = target.port or (443 if target.scheme == "https" else 80)
                 base_path = target.path.rstrip("/")
-                forward_path = path
                 if base_path.endswith("/v1") and path.startswith("/v1"):
                     forward_path = base_path[:-3] + path
                 else:
                     forward_path = base_path + path
 
+                # Never forward internal X-Pi-Tavern-W9-* headers to terminal upstream.
                 fwd_headers = {
                     "Content-Type": self.headers.get("Content-Type", "application/json"),
                     "Authorization": f"Bearer {gw._api_key}",
@@ -677,9 +1107,10 @@ class PilotUpstreamGateway:
                     # Strictly block ALL 3xx redirects (never follow redirects!).
                     if 300 <= status < 400:
                         err_reason = f"redirect_blocked:http_{status}"
-                        self._send_json_err(502, err_reason)
+                        self._send_json_err(502, err_reason, path=path, method=method)
                         return
 
+                    self.close_connection = True
                     self.send_response(status)
                     ct = up_resp.getheader("Content-Type", "application/octet-stream")
                     self.send_header("Content-Type", ct)
@@ -698,7 +1129,7 @@ class PilotUpstreamGateway:
                     err_reason = f"upstream_error:{type(exc).__name__}"
                     if not resp_chunks:
                         try:
-                            self._send_json_err(502, err_reason)
+                            self._send_json_err(502, err_reason, path=path, method=method)
                         except Exception:
                             pass
                 finally:
@@ -714,6 +1145,8 @@ class PilotUpstreamGateway:
                             "method": method,
                             "path": path,
                             "status": status,
+                            "reservation_id": claimed_resv_id,
+                            "forwarded": True,
                             "raw_req_bytes": len(raw_req),
                             "request_body": req_json,
                             "raw_resp_text": raw_resp.decode("utf-8", errors="replace"),

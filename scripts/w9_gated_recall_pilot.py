@@ -68,7 +68,7 @@ DEFAULT_SYNTHETIC_PRICE_TABLE = {
 }
 
 DEFAULT_REQUEST_UPPER_BOUND = {
-    "max_input_tokens": 49152,
+    "max_input_tokens": 65536,
     "max_output_tokens": 1024,
     "max_prefix_tokens": 16384,
     "has_inline_media": False,
@@ -287,6 +287,8 @@ class RehearsalMockUpstream:
         self.script: list[dict] = []
         self.cursor = 0
         self.received_count = 0
+        self.received_paths: list[str] = []
+        self.received_max_output_tokens: list[int | None] = []
         self.redirect_target: str | None = None
         self._httpd = None
         self._thread = None
@@ -323,10 +325,20 @@ class RehearsalMockUpstream:
                 self.send_error(404)
 
             def do_POST(self):
+                req_path = self.path.split("?", 1)[0]
                 length = int(self.headers.get("Content-Length", "0") or "0")
-                _ = self.rfile.read(length) if length > 0 else b""
+                raw_req = self.rfile.read(length) if length > 0 else b""
+                out_lim: int | None = None
+                try:
+                    req_obj = json.loads(raw_req.decode("utf-8")) if raw_req else {}
+                    if isinstance(req_obj, dict):
+                        out_lim = pmeter._extract_request_output_limit(req_path, req_obj)
+                except Exception:
+                    out_lim = None
                 with owner.lock:
                     owner.received_count += 1
+                    owner.received_paths.append(req_path)
+                    owner.received_max_output_tokens.append(out_lim)
                     redir = owner.redirect_target
                     if owner.cursor < len(owner.script):
                         action = owner.script[owner.cursor]
@@ -342,12 +354,18 @@ class RehearsalMockUpstream:
                     return
 
                 atype = action.get("type", "text")
+                is_responses = (req_path == "/v1/responses")
+
                 if atype == "disconnect":
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Connection", "close")
                     self.end_headers()
-                    self._write_sse({"choices": [{"delta": {"content": action.get("partial", "半截断开...")}}]})
+                    partial = action.get("partial", "半截断开...")
+                    if is_responses:
+                        self._write_sse({"type": "response.output_text.delta", "delta": partial})
+                    else:
+                        self._write_sse({"choices": [{"delta": {"content": partial}}]})
                     return
 
                 if atype == "http_error":
@@ -365,6 +383,44 @@ class RehearsalMockUpstream:
                 self.end_headers()
 
                 usage = action.get("usage")
+                if is_responses:
+                    resp_usage = None
+                    if isinstance(usage, dict):
+                        resp_usage = {
+                            "input_tokens": int(usage.get("input_tokens", usage.get("prompt_tokens", 0))),
+                            "output_tokens": int(usage.get("output_tokens", usage.get("completion_tokens", 0))),
+                            "total_tokens": int(usage.get("total_tokens", 0)),
+                        }
+                        if isinstance(usage.get("prompt_tokens_details"), dict):
+                            resp_usage["input_tokens_details"] = dict(usage["prompt_tokens_details"])
+                        elif isinstance(usage.get("input_tokens_details"), dict):
+                            resp_usage["input_tokens_details"] = dict(usage["input_tokens_details"])
+                    if atype == "tool_calls":
+                        calls = action.get("calls") or []
+                        for idx, c in enumerate(calls):
+                            cid = str(c.get("id") or f"call_{idx+1}")
+                            self._write_sse({
+                                "type": "response.output_item.done",
+                                "item": {
+                                    "type": "function_call",
+                                    "id": f"fc_{cid}",
+                                    "call_id": cid,
+                                    "name": str(c["name"]),
+                                    "arguments": json.dumps(c.get("arguments", {}), ensure_ascii=False),
+                                },
+                            })
+                        comp: dict = {"status": "completed"}
+                        if resp_usage is not None:
+                            comp["usage"] = resp_usage
+                        self._write_sse({"type": "response.completed", "response": comp})
+                        return
+                    self._write_sse({"type": "response.output_text.delta", "delta": str(action.get("content", ""))})
+                    comp = {"status": "completed"}
+                    if resp_usage is not None:
+                        comp["usage"] = resp_usage
+                    self._write_sse({"type": "response.completed", "response": comp})
+                    return
+
                 if atype == "tool_calls":
                     calls = action.get("calls") or []
                     tc_payload = []
@@ -483,6 +539,35 @@ def _post_chat_stream(
     }
 
 
+def _verify_w9eval_capability(
+    binary: Path,
+    work_root: Path,
+    eval_token: str,
+    meter_url: str,
+    meter_token: str,
+    runtime: Path | None = None,
+) -> tuple[bool, str]:
+    """Fail-closed startup probe proving --binary was built with `-tags w9eval` and cross-process metering."""
+    probe_dir = work_root / "capability_probe"
+    probe_dir.mkdir(parents=True, exist_ok=True)
+    extra_env = {
+        "PI_TAVERN_W9_EVAL_TOKEN": eval_token,
+        "PI_TAVERN_W9_METER_URL": meter_url,
+        "PI_TAVERN_W9_METER_TOKEN": meter_token,
+    }
+    with synth.IsolatedTavern(binary, probe_dir, runtime=runtime, extra_env=extra_env) as app:
+        res = _post_chat_stream(
+            app.origin,
+            {"sessionId": "__w9_capability_probe__", "content": "probe"},
+            headers={HEADER_EVAL_TOKEN: eval_token},
+            timeout=15.0,
+        )
+        err_text = " ".join(res.get("errors") or [])
+        if res.get("http_status") == 400 and "w9_eval_budget_invalid" in err_text:
+            return True, "ok"
+        return False, f"w9eval_capability_missing_or_disabled:status={res.get('http_status')},err={err_text[:120]}"
+
+
 def score_turn_evidence(
     *,
     question: dict,
@@ -495,14 +580,17 @@ def score_turn_evidence(
     meter_before: dict,
     meter_after: dict,
     path_label: str,
+    host_tool_returns: list[dict] | None = None,
+    gateway_blocked_records: list[dict] | None = None,
 ) -> dict:
-    """Align evidence by call_id and classify attribution without assuming any scripted tool path."""
+    """Align evidence strictly by call_id across model call -> independent host return -> immediate continuation."""
     ak = question["answer_key"]
     expected_eids = list(ak.get("expected_evidence_ids") or [])
     expected_terms = list(ak.get("expected_answer_terms") or [])
     forbidden_markers = list(ak.get("forbidden_markers") or [])
 
     post_records = [r for r in gateway_records if r.get("method") == "POST" and r.get("path") in ("/v1/chat/completions", "/v1/responses")]
+    blocked_records = list(gateway_blocked_records or [])
     first_pkt = _extract_packet_details(post_records[0]["request_body"]) if post_records else {
         "text": "", "declared_tools": [], "tool_descriptions_text": "", "tool_results_by_id": {},
         "d_cue_present": False, "d_cue_source": None, "d_cue_bytes": 0,
@@ -511,65 +599,98 @@ def score_turn_evidence(
     declared_tools = first_pkt["declared_tools"]
     has_tool_capability = len(declared_tools) > 0
 
-    # Align model tool calls -> host tool returns -> immediately following continuation packet by call_id.
+    # Align model tool calls -> independent host tool returns -> immediately following continuation packet by call_id.
     aligned_calls: list[dict] = []
     first_pkt_surface = first_pkt["text"] + "\n" + first_pkt["tool_descriptions_text"]
     evidence_in_first_packet = [eid for eid in expected_eids if eid in first_pkt_surface]
     terms_in_first_packet = [t for t in expected_terms if t in first_pkt_surface]
     evidence_via_tool: set[str] = set()
     terms_via_tool: set[str] = set()
+    evidence_in_host_return: set[str] = set()
     evidence_in_continuation: set[str] = set()
-    terms_in_continuation: set[str] = set()
 
-    # Collect host tool trace outputs by call_id if present.
-    trace_by_call_id: dict[str, str] = {}
-    for tr in stream_result.get("tool_traces") or []:
-        cid = str(tr.get("callId") or tr.get("call_id") or tr.get("id") or "")
-        out = str(tr.get("result") or tr.get("output") or tr.get("summary") or "")
-        if cid and out:
-            trace_by_call_id[cid] = out
+    # Index INDEPENDENT host tool returns collected directly at host execution return sites.
+    # NEVER backfill or substitute continuation packets for missing host records!
+    host_returns_list = list(host_tool_returns or [])
+    host_by_call_id: dict[str, list[dict]] = {}
+    for hr in host_returns_list:
+        cid = str(hr.get("call_id") or "")
+        if cid:
+            host_by_call_id.setdefault(cid, []).append(hr)
 
     for step_idx, rec in enumerate(post_records):
         parsed_resp = _parse_upstream_sse_response(rec.get("raw_resp_text") or "")
         next_pkt = _extract_packet_details(post_records[step_idx + 1]["request_body"]) if step_idx + 1 < len(post_records) else None
         for tc in parsed_resp["tool_calls"]:
             cid = tc["call_id"]
-            cont_text = next_pkt["tool_results_by_id"].get(cid, "") if next_pkt else ""
-            host_ret = trace_by_call_id.get(cid, cont_text)
-            found_eids = [eid for eid in expected_eids if eid in host_ret or eid in cont_text]
-            found_terms = [t for t in expected_terms if t in host_ret or t in cont_text]
-            cont_eids = [eid for eid in expected_eids if eid in cont_text]
-            cont_terms = [t for t in expected_terms if t in cont_text]
-            evidence_via_tool.update(found_eids)
-            terms_via_tool.update(found_terms)
+            tc_name = str(tc.get("name") or "")
+            cont_carried = bool(next_pkt and cid in next_pkt["tool_results_by_id"])
+            cont_text = next_pkt["tool_results_by_id"].get(cid, "") if cont_carried else ""
+
+            # Match independent host record by exact call_id AND tool_name.
+            matched_host = None
+            for cand in host_by_call_id.get(cid, []):
+                if not tc_name or str(cand.get("tool_name") or "") == tc_name:
+                    matched_host = cand
+                    break
+            host_present = matched_host is not None and bool(str(matched_host.get("output") or ""))
+            host_ret = str(matched_host.get("output") or "") if host_present else ""
+
+            host_eids = [eid for eid in expected_eids if host_present and eid in host_ret]
+            host_terms = [t for t in expected_terms if host_present and t in host_ret]
+            cont_eids = [eid for eid in expected_eids if cont_carried and eid in cont_text]
+            cont_terms = [t for t in expected_terms if cont_carried and t in cont_text]
+
+            # Strict intersection: evidence is credited as found_via_tool ONLY when present
+            # in BOTH the independent host return AND the immediately following continuation packet!
+            aligned_eids = [eid for eid in expected_eids if eid in host_eids and eid in cont_eids]
+            aligned_terms = [t for t in expected_terms if t in host_terms and t in cont_terms]
+
+            evidence_in_host_return.update(host_eids)
             evidence_in_continuation.update(cont_eids)
-            terms_in_continuation.update(cont_terms)
+            evidence_via_tool.update(aligned_eids)
+            terms_via_tool.update(aligned_terms)
             aligned_calls.append({
                 "step": step_idx,
                 "call_id": cid,
-                "tool_name": tc["name"],
+                "tool_name": tc_name,
+                "host_record_present": host_present,
                 "host_return_bytes": len(host_ret.encode("utf-8")),
-                "continuation_carried": bool(next_pkt and cid in next_pkt["tool_results_by_id"]),
-                "evidence_ids_returned": found_eids,
+                "continuation_carried": cont_carried,
+                "evidence_ids_host_return": host_eids,
                 "evidence_ids_in_continuation": cont_eids,
+                "evidence_ids_returned": aligned_eids,
             })
 
     final_text = stream_result.get("final_text") or ""
-    # Check forbidden markers across ALL packets (including tool descriptions), tool returns, and final text.
+    # Check forbidden markers across ALL packets (including tool descriptions), ALL
+    # independent host tool returns (even if dropped before continuation), upstream
+    # responses, and final text.
     all_surfaces = [r.get("raw_resp_text") or "" for r in post_records]
     for r in post_records:
         pkt = _extract_packet_details(r["request_body"])
         all_surfaces.append(pkt["text"])
         if pkt["tool_descriptions_text"]:
             all_surfaces.append(pkt["tool_descriptions_text"])
+    for hr in host_returns_list:
+        if hr.get("output"):
+            all_surfaces.append(str(hr["output"]))
     all_surfaces.append(final_text)
     combined_surfaces = "\n".join(all_surfaces)
     forbidden_hits = [m for m in forbidden_markers if m and m in combined_surfaces]
 
+    # Separate execution failures from model-level wrong answers.
+    execution_failed = bool(
+        stream_result.get("has_error")
+        or not stream_result.get("has_done")
+        or commit_delta != 1
+        or len(blocked_records) > 0
+    )
+
     # Check whether final answer contains all expected terms (and no forbidden markers).
     answer_has_all_terms = bool(expected_terms) and all(t in final_text for t in expected_terms)
     answer_has_any_eid = bool(expected_eids) and all(e in final_text for e in expected_eids)
-    answer_correct = (answer_has_all_terms or answer_has_any_eid) and len(forbidden_hits) == 0
+    answer_correct = (not execution_failed) and (answer_has_all_terms or answer_has_any_eid) and len(forbidden_hits) == 0
 
     first_pkt_has_evidence = (
         (bool(expected_eids) and all(e in evidence_in_first_packet for e in expected_eids))
@@ -580,14 +701,17 @@ def score_turn_evidence(
         or (bool(expected_terms) and all(t in terms_via_tool for t in expected_terms))
     )
 
-    # Attribution classification (strictly separating no_tool_capability from model_chose_no_lookup).
-    if not has_tool_capability and len(aligned_calls) == 0:
+    # Attribution classification (strictly separating execution_failed and no_tool_capability
+    # from model_chose_no_lookup and model wrong answers).
+    if len(forbidden_hits) > 0:
+        attribution = "forbidden_leak"
+    elif execution_failed:
+        attribution = "execution_failed"
+    elif not has_tool_capability and len(aligned_calls) == 0:
         if not question.get("needs_lookup"):
-            attribution = "no_tool_capability_clean" if len(forbidden_hits) == 0 else "forbidden_leak"
+            attribution = "no_tool_capability_clean"
         else:
             attribution = "no_tool_capability"
-    elif len(forbidden_hits) > 0:
-        attribution = "forbidden_leak"
     elif not question.get("needs_lookup"):
         attribution = "natural_no_lookup" if len(aligned_calls) == 0 else "unnecessary_lookup"
     else:
@@ -670,10 +794,16 @@ def score_turn_evidence(
     delta_pending = round(float(meter_after["pending_reserved_usd"]) - float(meter_before["pending_reserved_usd"]), 10)
     delta_reserved_http = int(meter_after["reserved_http"]) - int(meter_before["reserved_http"])
 
-    return {
+    failure_parts = list(stream_result.get("errors") or [])
+    for br in blocked_records:
+        failure_parts.append(f"gateway_blocked:{br.get('status')}:{br.get('reason')}")
+    failure_reason = "; ".join(p for p in failure_parts if p) if execution_failed else None
+
+    turn_report = {
         "question_id": question["question_id"],
         "group": group,
         "path": path_label,
+        "execution_status": "failed" if execution_failed else "completed",
         "tool_capability": "available" if has_tool_capability else "none_strict_view",
         "declared_tools_count": len(declared_tools),
         "d_cue_present": first_pkt["d_cue_present"],
@@ -682,13 +812,18 @@ def score_turn_evidence(
         "attribution": attribution,
         "answer_correct": answer_correct,
         "evidence_ids_first_packet": evidence_in_first_packet,
+        "evidence_ids_host_return": sorted(evidence_in_host_return),
         "evidence_ids_via_tool": sorted(evidence_via_tool),
         "evidence_ids_in_continuation": sorted(evidence_in_continuation),
         "forbidden_hits_count": len(forbidden_hits),
         "tool_call_count": len(aligned_calls),
+        "host_tool_return_count": len(host_returns_list),
         "aligned_calls": aligned_calls,
         "http_attempt_count": len(http_attempts_summary),
+        "gateway_forwarded_count": len(post_records),
+        "gateway_blocked_count": len(blocked_records),
         "meter_reserved_http_delta": delta_reserved_http,
+        "metering_matched": delta_reserved_http == len(post_records),
         "http_attempts": http_attempts_summary,
         "ttft_ms": first_ttft,
         "total_latency_ms": total_latency,
@@ -716,7 +851,7 @@ def score_turn_evidence(
             "settled_usd_delta": delta_settled,
             "held_unknown_usd_delta": delta_held,
         },
-        "failure_reason": "; ".join(stream_result.get("errors") or []) if stream_result.get("has_error") else None,
+        "failure_reason": failure_reason,
         "commit_count": commit_delta,
         "zero_archive_readback": zero_archive,
         "integrity_violations": integrity_violations,
@@ -724,6 +859,17 @@ def score_turn_evidence(
             json.dumps(post_records[0]["request_body"], sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         ).hexdigest() if post_records else None,
     }
+
+    # Verify serialized turn report itself never leaks any forbidden marker.
+    report_json = json.dumps(turn_report, ensure_ascii=False)
+    report_leaks = [m for m in forbidden_markers if m and m in report_json]
+    if report_leaks:
+        turn_report["forbidden_hits_count"] = max(turn_report["forbidden_hits_count"], len(report_leaks))
+        turn_report["attribution"] = "forbidden_leak"
+        if f"forbidden_leak_in_report:{len(report_leaks)}" not in turn_report["integrity_violations"]:
+            turn_report["integrity_violations"].append(f"forbidden_leak_in_report:{len(report_leaks)}")
+
+    return turn_report
 
 
 def build_default_rehearsal_script(question: dict, group: str, facts: dict) -> list[dict]:
@@ -767,58 +913,114 @@ def run_pilot_execution(
     rehearsal_upstream: RehearsalMockUpstream | None = None,
     script_provider=None,
     meter_state_file: Path | None = None,
+    batch_id: str | None = None,
+    expires_at: str | None = None,
 ) -> dict:
     """Shared execution scheduler for BOTH rehearsal and live modes (swapping only terminal upstream)."""
     output_dir.mkdir(parents=True, exist_ok=True)
     work_root = Path(tempfile.mkdtemp(prefix="w9-6-pilot-"))
     eval_token = secrets.token_hex(20)
-    batch_id = f"w9-6-{mode}-{seed}-{secrets.token_hex(4)}"
+    resolved_batch_id = (
+        batch_id.strip()
+        if batch_id and batch_id.strip()
+        else f"w9-6-{mode}-{seed}-{frozen_plan['plan_sha256'][:12]}"
+    )
     path_label = "bundled_pi" if runtime is not None else "direct_http"
 
     try:
-        baseline = harbor.generate_old_harbor_baseline(
-            binary,
-            work_root / "baseline",
-            seed=seed,
-            context_window=int(frozen_plan["context_window"]),
-        )
-        facts = baseline["facts"]
+        if frozen_plan.get("blockers"):
+            return {
+                "ok": False,
+                "aborted_reason": "plan_blockers:" + ",".join(frozen_plan["blockers"]),
+                "batch_failures": [f"plan_blocker:{b}" for b in frozen_plan["blockers"]],
+                "blind_answer_sheet_path": None,
+                "sanitized_summary_path": None,
+                "summary": {
+                    "schema_version": "w9-6-sanitized-summary-v1",
+                    "commit": git_head_commit(ROOT),
+                    "mode": mode,
+                    "seed": seed,
+                    "path": path_label,
+                    "plan_sha256": frozen_plan["plan_sha256"],
+                    "aborted": True,
+                    "abort_reason": "plan_blockers:" + ",".join(frozen_plan["blockers"]),
+                    "turns": [],
+                },
+            }
+
         pricing_table = frozen_plan["pricing_table"]
         upper_bound = frozen_plan["request_upper_bound"]
+        allowed_paths = _allowed_paths_for_protocol(str(frozen_plan.get("protocol") or ""))
 
         with pmeter.CrossProcessMeterServer(state_file=meter_state_file) as meter:
             meter.register_batch(
-                batch_id=batch_id,
+                batch_id=resolved_batch_id,
                 pricing_mode=pricing_table["pricing_mode"],
                 max_batch_http=int(frozen_plan["max_batch_http"]),
                 max_batch_usd=float(frozen_plan["max_batch_usd"]),
                 plan_sha256=frozen_plan["plan_sha256"],
+                expires_at=expires_at,
             )
-            allowed_paths = _allowed_paths_for_protocol(str(frozen_plan.get("protocol") or ""))
+
+            # Fail-closed startup capability check: prove --binary has `-tags w9eval` + meter active
+            # BEFORE generating turns or opening any upstream forwarding.
+            cap_ok, cap_reason = _verify_w9eval_capability(
+                binary, work_root, eval_token, meter.url, meter.token, runtime=runtime
+            )
+            if not cap_ok:
+                final_meter = meter.snapshot(resolved_batch_id) or {}
+                summary = {
+                    "schema_version": "w9-6-sanitized-summary-v1",
+                    "commit": git_head_commit(ROOT),
+                    "mode": mode,
+                    "seed": seed,
+                    "path": path_label,
+                    "bundled_pi_verified": runtime is not None,
+                    "plan_sha256": frozen_plan["plan_sha256"],
+                    "question_set_fingerprint": frozen_plan["question_set_fingerprint"],
+                    "aborted": True,
+                    "abort_reason": cap_reason,
+                    "batch_failures": [cap_reason],
+                    "batch_meter_summary": final_meter,
+                    "turns": [],
+                }
+                summary_path = output_dir / "sanitized_summary.json"
+                summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+                return {
+                    "ok": False,
+                    "aborted_reason": cap_reason,
+                    "batch_failures": [cap_reason],
+                    "blind_answer_sheet_path": None,
+                    "sanitized_summary_path": str(summary_path),
+                    "summary": summary,
+                }
+
+            baseline = harbor.generate_old_harbor_baseline(
+                binary,
+                work_root / "baseline",
+                seed=seed,
+                context_window=int(frozen_plan["context_window"]),
+            )
+            facts = baseline["facts"]
+
             with pmeter.PilotUpstreamGateway(
                 target_base_url=target_upstream_url,
-                batch_id=batch_id,
+                batch_id=resolved_batch_id,
                 meter=meter,
                 api_key=api_key,
                 allowed_paths=allowed_paths,
+                frozen_plan=frozen_plan,
+                require_reservation=True,
             ) as gateway:
                 results: list[dict] = []
                 blind_entries: list[dict] = []
                 aborted_reason: str | None = None
+                total_forwarded_packets = 0
 
-                budget_header_obj = {
-                    "batch_id": batch_id,
-                    "caps": {
-                        "max_logical_steps": int(frozen_plan["max_tool_steps"]),
-                        "max_question_http_attempts": int(frozen_plan["max_question_http"]),
-                        "max_batch_http_attempts": int(frozen_plan["max_batch_http"]),
-                        "max_question_synthetic_usd": float(frozen_plan["max_question_usd"]),
-                        "max_batch_synthetic_usd": float(frozen_plan["max_batch_usd"]),
-                    },
-                    "price": pricing_table,
-                    "bound": upper_bound,
-                }
-                budget_header_json = json.dumps(budget_header_obj, ensure_ascii=False, separators=(",", ":"))
+                enforced_bound = dict(upper_bound)
+                enforced_bound["enforce_payload_bounds"] = True
+                enforced_bound["frozen_model"] = frozen_plan["model_version"]
+                enforced_bound["frozen_protocol"] = frozen_plan["protocol"]
 
                 for question in baseline["questions"]:
                     qid = question["question_id"]
@@ -826,9 +1028,11 @@ def run_pilot_execution(
                     cd_hashes: dict[str, str | None] = {}
 
                     for group in question["group_order"]:
+                        turn_id = f"{qid}:{group}"
                         run_dir = work_root / f"run_{qid}_{group}"
                         shutil.copytree(q_snap, run_dir)
                         gateway.reset_records()
+                        gateway.set_active_turn(turn_id)
 
                         if rehearsal_upstream is not None:
                             if script_provider is not None:
@@ -837,10 +1041,26 @@ def run_pilot_execution(
                                 script = build_default_rehearsal_script(question, group, facts)
                             rehearsal_upstream.set_script(script)
 
+                        budget_header_obj = {
+                            "batch_id": resolved_batch_id,
+                            "turn_id": turn_id,
+                            "caps": {
+                                "max_logical_steps": int(frozen_plan["max_tool_steps"]),
+                                "max_question_http_attempts": int(frozen_plan["max_question_http"]),
+                                "max_batch_http_attempts": int(frozen_plan["max_batch_http"]),
+                                "max_question_synthetic_usd": float(frozen_plan["max_question_usd"]),
+                                "max_batch_synthetic_usd": float(frozen_plan["max_batch_usd"]),
+                            },
+                            "price": pricing_table,
+                            "bound": enforced_bound,
+                        }
+                        budget_header_json = json.dumps(budget_header_obj, ensure_ascii=False, separators=(",", ":"))
+
                         extra_env = {
                             "PI_TAVERN_W9_EVAL_TOKEN": eval_token,
                             "PI_TAVERN_W9_METER_URL": meter.url,
                             "PI_TAVERN_W9_METER_TOKEN": meter.token,
+                            "PI_TAVERN_W9_PI_API": frozen_plan["protocol"],
                         }
                         with synth.IsolatedTavern(binary, run_dir, runtime=runtime, extra_env=extra_env) as app:
                             # Point pi-tavern ONLY at local loopback gateway (never real key in DB!).
@@ -876,7 +1096,7 @@ def run_pilot_execution(
                                     question["strict_view"], ensure_ascii=False, separators=(",", ":")
                                 )
 
-                            meter_before = meter.snapshot(batch_id)
+                            meter_before = meter.snapshot(resolved_batch_id)
                             assert meter_before is not None
                             stream_res = _post_chat_stream(
                                 app.origin,
@@ -887,7 +1107,7 @@ def run_pilot_execution(
                                 },
                                 headers=headers,
                             )
-                            meter_after = meter.snapshot(batch_id)
+                            meter_after = meter.snapshot(resolved_batch_id)
                             assert meter_after is not None
 
                             after_turns = app.api(f"sessions/detail?id={sid}").get("turns", [])
@@ -902,10 +1122,18 @@ def run_pilot_execution(
                                 baseline["expected_chapters"],
                             )
 
+                        gw_records = gateway.snapshot_records()
+                        gw_blocked = gateway.snapshot_blocked_records()
+                        total_forwarded_packets += len([
+                            r for r in gw_records
+                            if r.get("method") == "POST" and r.get("path") in ("/v1/chat/completions", "/v1/responses")
+                        ])
                         scored = score_turn_evidence(
                             question=question,
                             group=group,
-                            gateway_records=gateway.snapshot_records(),
+                            gateway_records=gw_records,
+                            gateway_blocked_records=gw_blocked,
+                            host_tool_returns=meter.tool_returns(resolved_batch_id, turn_id),
                             stream_result=stream_res,
                             commit_delta=commit_delta,
                             zero_archive=zero_archive,
@@ -939,7 +1167,30 @@ def run_pilot_execution(
                 rng_shuf = random.Random(seed + 999)
                 rng_shuf.shuffle(blind_entries)
 
-                final_meter = meter.snapshot(batch_id) or {}
+                final_meter = meter.snapshot(resolved_batch_id) or {}
+                batch_failures: list[str] = []
+                failed_turns = [r for r in results if r.get("execution_status") == "failed"]
+                if failed_turns:
+                    batch_failures.append(f"execution_failed_turns:{len(failed_turns)}/{len(results)}")
+                if len(results) != int(frozen_plan.get("planned_turns") or 0):
+                    batch_failures.append(f"incomplete_turns:{len(results)}/{frozen_plan.get('planned_turns')}")
+                for r in results:
+                    if not r.get("metering_matched"):
+                        batch_failures.append(
+                            f"turn_metering_mismatch:{r['question_id']}/{r['group']}:reserved={r['meter_reserved_http_delta']},forwarded={r['gateway_forwarded_count']}"
+                        )
+                reserved_total = int(final_meter.get("reserved_http") or 0)
+                settled_total = int(final_meter.get("settled_count") or 0)
+                dup_settles = int(final_meter.get("duplicate_settle_calls") or 0)
+                if reserved_total != settled_total:
+                    batch_failures.append(f"meter_reserve_settle_mismatch:reserved={reserved_total},settled={settled_total}")
+                if reserved_total != total_forwarded_packets:
+                    batch_failures.append(f"meter_forward_mismatch:reserved={reserved_total},forwarded={total_forwarded_packets}")
+                if dup_settles != 0:
+                    batch_failures.append(f"duplicate_settle_calls:{dup_settles}")
+
+                ok_overall = aborted_reason is None and len(batch_failures) == 0
+
                 blind_sheet = {
                     "schema_version": "w9-6-blind-answer-sheet-v1",
                     "seed": seed,
@@ -952,11 +1203,14 @@ def run_pilot_execution(
                     "mode": mode,
                     "seed": seed,
                     "path": path_label,
+                    "protocol": frozen_plan["protocol"],
                     "bundled_pi_verified": runtime is not None,
                     "plan_sha256": frozen_plan["plan_sha256"],
                     "question_set_fingerprint": frozen_plan["question_set_fingerprint"],
+                    "batch_id": resolved_batch_id,
                     "aborted": aborted_reason is not None,
                     "abort_reason": aborted_reason,
+                    "batch_failures": batch_failures,
                     "formal_conclusions": {
                         "quality": "inconclusive",
                         "cost": "inconclusive",
@@ -972,8 +1226,9 @@ def run_pilot_execution(
                 blind_path.write_text(json.dumps(blind_sheet, ensure_ascii=False, indent=2), encoding="utf-8")
                 summary_path.write_text(json.dumps(sanitized_summary, ensure_ascii=False, indent=2), encoding="utf-8")
                 return {
-                    "ok": aborted_reason is None,
+                    "ok": ok_overall,
                     "aborted_reason": aborted_reason,
+                    "batch_failures": batch_failures,
                     "blind_answer_sheet_path": str(blind_path),
                     "sanitized_summary_path": str(summary_path),
                     "summary": sanitized_summary,
@@ -1011,13 +1266,15 @@ def build_cli_parser() -> argparse.ArgumentParser:
     p.add_argument("--runtime", type=str, default="", help="Optional isolated bundled Pi runtime directory.")
     p.add_argument("--output-dir", type=str, default="", help="Isolated local output directory for the 2 exported artifacts.")
     p.add_argument("--model", type=str, default="", help="Frozen model version (required for live; synthetic default for rehearsal).")
-    p.add_argument("--protocol", type=str, default="openai-completions", choices=("openai-completions", "openai-responses"))
+    p.add_argument("--protocol", type=str, default="openai-completions", help="Frozen protocol (openai-completions or openai-responses; unsupported values block in preflight).")
     p.add_argument("--endpoint", type=str, default="", help="Approved upstream base URL (required for live).")
     p.add_argument("--pricing-file", type=str, default="", help="JSON file defining frozen pricing_table & request_upper_bound.")
     p.add_argument("--max-question-usd", type=float, default=None, help="Per-question hard USD cap.")
     p.add_argument("--max-batch-usd", type=float, default=None, help="Batch hard USD cap.")
     p.add_argument("--auth-file", type=str, default="", help="One-time maintainer authorization JSON file bound to exact plan_sha256 (live mode only).")
     p.add_argument("--api-key-file", type=str, default="", help="Optional file containing operator API key for live mode (never pass plaintext key on CLI).")
+    p.add_argument("--state-file", type=str, default="", help="Persistent file-locked ledger path for atomic auth consumption & batch budget continuity.")
+    p.add_argument("--batch-id", type=str, default="", help="Optional explicit batch ID (rehearsal only; live binds deterministically to one_time_auth_id).")
     p.add_argument("--plan-out", type=str, default="", help="Optional path to write the frozen plan JSON.")
     return p
 
@@ -1102,6 +1359,21 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"ok": False, "mode": "live", "outbound_requests": 0, "errors": ["missing_--binary_w9eval_path"]}, ensure_ascii=False, indent=2))
             return 2
         out_dir = Path(args.output_dir) if args.output_dir else Path(tempfile.mkdtemp(prefix="w9-6-live-out-"))
+        ledger_path = Path(args.state_file) if args.state_file else (out_dir / "w9_pilot_ledger.json")
+        ok_consume, consume_errs, bound_batch_id = pmeter.consume_one_time_authorization(
+            ledger_path, frozen_plan, auth_doc
+        )
+        if not ok_consume or not bound_batch_id:
+            print(json.dumps({
+                "ok": False,
+                "mode": "live",
+                "outbound_requests": 0,
+                "blocked_before_send": True,
+                "errors": sorted(set(consume_errs)),
+                "plan_sha256": frozen_plan["plan_sha256"],
+            }, ensure_ascii=False, indent=2))
+            return 2
+        assert auth_doc is not None
         res = run_pilot_execution(
             mode="live",
             binary=Path(args.binary),
@@ -1111,16 +1383,30 @@ def main(argv: list[str] | None = None) -> int:
             target_upstream_url=frozen_plan["endpoint"],
             api_key=api_key,
             runtime=Path(args.runtime) if args.runtime else None,
+            meter_state_file=ledger_path,
+            batch_id=bound_batch_id,
+            expires_at=str(auth_doc.get("expires_at") or ""),
         )
         print(json.dumps({
             "ok": res["ok"],
             "mode": "live",
             "aborted_reason": res["aborted_reason"],
+            "batch_failures": res.get("batch_failures") or [],
             "summary": res["summary"],
         }, ensure_ascii=False, indent=2))
         return 0 if res["ok"] else 1
 
     # Rehearsal mode (local loopback only, $0 cost, 0 external requests).
+    if frozen_plan.get("blockers"):
+        print(json.dumps({
+            "ok": False,
+            "mode": "rehearsal",
+            "outbound_requests": 0,
+            "blocked_before_send": True,
+            "errors": frozen_plan["blockers"],
+            "plan_sha256": frozen_plan["plan_sha256"],
+        }, ensure_ascii=False, indent=2))
+        return 2
     tmp_build = None
     try:
         if args.binary:
@@ -1129,6 +1415,7 @@ def main(argv: list[str] | None = None) -> int:
             tmp_build = Path(tempfile.mkdtemp(prefix="w9-6-bin-"))
             bin_path = w9mat.build_temp_binary(ROOT, tmp_build, w9eval=True)
         out_dir = Path(args.output_dir) if args.output_dir else Path(tempfile.mkdtemp(prefix="w9-6-rehearsal-out-"))
+        state_file = Path(args.state_file) if args.state_file else None
         with RehearsalMockUpstream() as mock_up:
             res = run_pilot_execution(
                 mode="rehearsal",
@@ -1140,11 +1427,14 @@ def main(argv: list[str] | None = None) -> int:
                 api_key="sk-w9-6-rehearsal-synthetic",
                 runtime=Path(args.runtime) if args.runtime else None,
                 rehearsal_upstream=mock_up,
+                meter_state_file=state_file,
+                batch_id=args.batch_id or None,
             )
         print(json.dumps({
             "ok": res["ok"],
             "mode": "rehearsal",
             "aborted_reason": res["aborted_reason"],
+            "batch_failures": res.get("batch_failures") or [],
             "summary": res["summary"],
         }, ensure_ascii=False, indent=2))
         return 0 if res["ok"] else 1

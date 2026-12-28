@@ -22,6 +22,7 @@ const (
 	envW9EvalToken       = "PI_TAVERN_W9_EVAL_TOKEN"
 	envW9MeterURL        = "PI_TAVERN_W9_METER_URL"
 	envW9MeterToken      = "PI_TAVERN_W9_METER_TOKEN"
+	envW9PiAPI           = "PI_TAVERN_W9_PI_API"
 	headerW9EvalToken    = "X-Pi-Tavern-W9-Eval-Token"
 	headerW9EvalGroup    = "X-Pi-Tavern-W9-Eval-Group"
 	headerW9EvalControls = "X-Pi-Tavern-W9-Eval-Controls"
@@ -32,6 +33,21 @@ const (
 	maxW9EvalBatches     = 1024
 )
 
+var (
+	w9PiAPIMu       sync.RWMutex
+	w9PiAPIOverride string
+)
+
+func w9OverridePiAPI(defaultAPI string) string {
+	w9PiAPIMu.RLock()
+	ov := w9PiAPIOverride
+	w9PiAPIMu.RUnlock()
+	if ov == "openai-completions" || ov == "openai-responses" {
+		return ov
+	}
+	return defaultAPI
+}
+
 type w9EvalViewSpec struct {
 	Strict         bool     `json:"strict"`
 	Present        []string `json:"present,omitempty"`
@@ -40,6 +56,7 @@ type w9EvalViewSpec struct {
 
 type w9EvalBudgetSpec struct {
 	BatchID string                      `json:"batch_id,omitempty"`
+	TurnID  string                      `json:"turn_id,omitempty"`
 	Caps    agent.W9BudgetCaps          `json:"caps"`
 	Price   agent.W9SyntheticPriceTable `json:"price"`
 	Bound   *agent.W9RequestUpperBound  `json:"bound,omitempty"`
@@ -83,6 +100,15 @@ func newW9EvalGate() w9EvalGate {
 	meterTok := strings.TrimSpace(os.Getenv(envW9MeterToken))
 	if meterTok != "" {
 		_ = os.Unsetenv(envW9MeterToken)
+	}
+	piAPI := strings.TrimSpace(os.Getenv(envW9PiAPI))
+	if piAPI != "" {
+		_ = os.Unsetenv(envW9PiAPI)
+	}
+	if piAPI == "openai-completions" || piAPI == "openai-responses" {
+		w9PiAPIMu.Lock()
+		w9PiAPIOverride = piAPI
+		w9PiAPIMu.Unlock()
 	}
 	if len(tok) < minW9EvalTokenLen {
 		return w9EvalGate{}
@@ -183,7 +209,29 @@ func (g w9EvalGate) attachContext(ctx context.Context, r *http.Request) (context
 	if err != nil {
 		return ctx, err
 	}
+	if spec.TurnID != "" {
+		q.SetTurnID(spec.TurnID)
+	}
 	ctx = agent.WithW9BudgetGuard(ctx, q)
+	if g.extMeter != nil && spec.BatchID != "" {
+		batchID := spec.BatchID
+		turnID := spec.TurnID
+		extMeter := g.extMeter
+		ctx = agent.WithW9HostToolObserver(ctx, func(ev agent.W9HostToolReturnEvidence) {
+			tid := turnID
+			if tid == "" {
+				tid = ev.TurnID
+			}
+			_ = extMeter.RecordToolReturn(agent.W9ExternalToolReturnRecord{
+				BatchID:  batchID,
+				TurnID:   tid,
+				Step:     ev.Step,
+				CallID:   ev.CallID,
+				ToolName: ev.ToolName,
+				Output:   ev.Output,
+			})
+		})
+	}
 	return ctx, nil
 }
 
@@ -425,6 +473,9 @@ func validateW9EvalBudgetSpec(spec *w9EvalBudgetSpec) error {
 		if !validOptionalNonNegFloat(b.MediaSurcharge) {
 			return fmt.Errorf("w9_eval_budget_invalid: bound media_surcharge_usd must be finite and non-negative")
 		}
+		if b.FrozenProtocol != "" && b.FrozenProtocol != "openai-completions" && b.FrozenProtocol != "openai-responses" {
+			return fmt.Errorf("w9_eval_budget_invalid: unsupported bound frozen_protocol %q", b.FrozenProtocol)
+		}
 	}
 
 	hasBatchCap := c.MaxBatchHTTPAttempts > 0 || c.MaxBatchSyntheticUSD != nil
@@ -546,6 +597,9 @@ func sameW9EvalBatchSpec(a, b w9EvalBudgetSpec) bool {
 			a.Bound.MaxOutputTokens != b.Bound.MaxOutputTokens ||
 			a.Bound.MaxPrefixTokens != b.Bound.MaxPrefixTokens ||
 			a.Bound.HasInlineMedia != b.Bound.HasInlineMedia ||
+			a.Bound.EnforcePayloadBounds != b.Bound.EnforcePayloadBounds ||
+			a.Bound.FrozenModel != b.Bound.FrozenModel ||
+			a.Bound.FrozenProtocol != b.Bound.FrozenProtocol ||
 			!equalFloatPtr(a.Bound.MediaSurcharge, b.Bound.MediaSurcharge) {
 			return false
 		}

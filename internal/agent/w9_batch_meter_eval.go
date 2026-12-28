@@ -166,6 +166,37 @@ func (c *W9HTTPBatchMeterClient) Settle(req W9ExternalSettleRequest) error {
 	return nil
 }
 
+// RecordToolReturn posts an independent host-side tool execution return to the
+// trusted loopback batch meter in w9eval mode.
+func (c *W9HTTPBatchMeterClient) RecordToolReturn(rec W9ExternalToolReturnRecord) error {
+	if c == nil {
+		return errors.New("w9_meter_uninitialized")
+	}
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return fmt.Errorf("w9_meter_marshal_tool_return: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/w9-meter/tool-return", bytes.NewReader(raw))
+	if err != nil {
+		return fmt.Errorf("w9_meter_new_tool_return_request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set(HeaderW9MeterToken, c.token)
+
+	resp, err := c.client.Do(httpReq)
+	if err != nil {
+		return fmt.Errorf("w9_meter_tool_return_unreachable: %w", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("w9_meter_tool_return_failed: http_status=%d", resp.StatusCode)
+	}
+	return nil
+}
+
 // W9BatchMeterSpec defines an explicitly registered batch on W9BatchMeterServer.
 // Unknown batch IDs are NEVER auto-opened.
 type W9BatchMeterSpec struct {
@@ -218,6 +249,7 @@ type w9MeterBatchState struct {
 	snap         W9BatchMeterSnapshot
 	nextSeq      int64
 	reservations map[string]*w9MeterReservationState
+	toolReturns  []W9ExternalToolReturnRecord
 }
 
 // W9BatchMeterServer is an in-process HTTP server implementing the trusted
@@ -329,6 +361,12 @@ func (s *W9BatchMeterServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleSettle(w, r)
+	case "/w9-meter/tool-return":
+		if r.Method != http.MethodPost {
+			writeMeterJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "reason": "method_not_allowed"})
+			return
+		}
+		s.handleToolReturn(w, r)
 	case "/w9-meter/revoke":
 		if r.Method != http.MethodPost {
 			writeMeterJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "reason": "method_not_allowed"})
@@ -519,6 +557,23 @@ func (s *W9BatchMeterServer) handleSettle(w http.ResponseWriter, r *http.Request
 			b.snap.HeldUnknownUSD += resv.costUpper
 		}
 	}
+	writeMeterJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *W9BatchMeterServer) handleToolReturn(w http.ResponseWriter, r *http.Request) {
+	var rec W9ExternalToolReturnRecord
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&rec); err != nil {
+		writeMeterJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "reason": "invalid_json"})
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.batches[rec.BatchID]
+	if !ok {
+		writeMeterJSON(w, http.StatusNotFound, map[string]any{"ok": false, "reason": "unknown_batch_id"})
+		return
+	}
+	b.toolReturns = append(b.toolReturns, rec)
 	writeMeterJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

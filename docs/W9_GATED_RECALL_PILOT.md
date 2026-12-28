@@ -32,9 +32,13 @@
      --auth-file /path/to/one-time-authorization.json \
      --output-dir /path/to/isolated-local-output
    ```
-   - Fails closed with **0 outbound packets** if `--auth-file` is missing, expired, revoked, `plan_sha256` mismatches, pricing is unknown or simulated (`synthetic_rehearsal`), or operator credentials are absent.
+   - Fails closed with **0 outbound packets** if `--auth-file` is missing, expired, revoked, already consumed (`--state-file`), `plan_sha256` mismatches, pricing is unknown or simulated (`synthetic_rehearsal`), binary lacks `-tags w9eval` metering, or operator credentials are absent.
+   - `preflight` and `live` with identical parameters produce the exact same `plan_sha256`; changing prompts, `strict_view`, or snapshot parameters changes `question_set_fingerprint` and `plan_sha256`.
+   - Use `--state-file` (defaulting to a persistent local ledger) and optional `--batch-id` to enforce atomic one-time `one_time_auth_id` consumption and persistent batch quota tracking across restarts/concurrency.
    - Credentials are injected ONLY via `W9_PILOT_LIVE_API_KEY` or `--api-key-file` (never CLI plaintext args, cards, chat, SQLite, or personal Pi config).
-   - Gateway enforces exact target URL, blocks all `3xx` redirects, forbids auto-downgrade, and never double-settles the cross-process batch meter.
+   - Gateway verifies an active, unconsumed per-packet reservation from the meter and enforces frozen `protocol` (`openai-completions` or `openai-responses`), `model`, payload UTF-8 byte upper bound (`<= max_input_tokens`), and explicit output token cap (`0 < max_tokens/max_output_tokens <= max_output_tokens`) BEFORE every forward; blocks all `3xx` redirects, strips internal `X-Pi-Tavern-W9-*` headers, forbids auto-downgrade, and never double-settles.
+   - Tool evidence attribution requires strict intersection of independent host tool returns (`/w9-meter/tool-return` via `WithW9HostToolObserver`) and immediate continuation packets, and scans all host returns + packets + final text + serialized report for `forbidden_markers`.
+   - Any execution failure, incomplete batch, or metering mismatch fails the run (`ok: false`, non-zero exit) and records `execution_failed` separately from model wrong answers.
 
 ## Exported Local Artifacts (Never Commit to Git/PR)
 

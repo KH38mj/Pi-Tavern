@@ -1294,7 +1294,11 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			// Retry only the selected protocol. Never return to a failed
 			// endpoint or chain an additional transport fallback after retry.
 			isGemini := strings.EqualFold(cfg.ProviderType, "gemini")
+			w9Proto := w9ForcedProtocol(txCtx)
 			usingResponses := !isGemini && turnProto.responses && turnProto.baseURL == cfg.BaseURL && turnProto.model == model
+			if !isGemini && w9Proto != "" {
+				usingResponses = (w9Proto == "openai-responses")
+			}
 			send := e.streamOpenAIOnce
 			if isGemini {
 				send = e.streamGeminiOnce
@@ -1319,6 +1323,9 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			}
 			attempt(w9AttemptMain)
 			fallbackAllowed := func() bool {
+				if w9Proto != "" {
+					return false
+				}
 				return callErr != nil && !sentOutput && useTools && !errors.Is(callErr, contextbudget.ErrProvider) && !errors.Is(callErr, contextbudget.ErrLocal) && !errors.Is(callErr, ErrW9BudgetExceeded)
 			}
 			if !isGemini {
@@ -2632,6 +2639,14 @@ func (e *Engine) streamOpenAIOnce(
 		payload["tools"] = activeOpenAIToolDefs(ctx, extraTools)
 	}
 	applyPresetSamplingOpenAI(payload, cfg.Sampling, false)
+	maxOut := 0
+	if cfg.Sampling != nil && cfg.Sampling.MaxTokens != nil {
+		maxOut = *cfg.Sampling.MaxTokens
+	}
+	if enforcedMax := w9EnforcedMaxOutputTokens(ctx, maxOut); enforcedMax != maxOut && enforcedMax > 0 {
+		maxOut = enforcedMax
+		payload["max_tokens"] = maxOut
+	}
 	if effort := thinking.Effort(model, cfg.ThinkingLevel); effort != "" {
 		payload["reasoning_effort"] = effort
 	}
@@ -2656,13 +2671,12 @@ func (e *Engine) streamOpenAIOnce(
 	if err := e.reserveArchive(ctx); err != nil {
 		return nil, 0, 0, err
 	}
-	maxOut := 0
-	if cfg.Sampling != nil && cfg.Sampling.MaxTokens != nil {
-		maxOut = *cfg.Sampling.MaxTokens
-	}
-	w9Resv, w9Err := w9ReserveBeforeSend(ctx, "chat", rawBody, maxOut)
+	w9Resv, w9Err := w9ReserveBeforeSend(ctx, "chat", model, rawBody, maxOut)
 	if w9Err != nil {
 		return nil, 0, 0, w9Err
+	}
+	if resvID := w9Resv.ExternalReservationID(); resvID != "" {
+		req.Header.Set("X-Pi-Tavern-W9-Reservation-Id", resvID)
 	}
 	ledger := account(ctx)
 	defer ledger.direct(ctx, "chat", &sendErr, &usedInput, &usedRead)()
@@ -3021,7 +3035,7 @@ func (e *Engine) streamGeminiOnce(
 	if cfg.Sampling != nil && cfg.Sampling.MaxTokens != nil {
 		maxOut = *cfg.Sampling.MaxTokens
 	}
-	w9Resv, w9Err := w9ReserveBeforeSend(ctx, "gemini", rawBody, maxOut)
+	w9Resv, w9Err := w9ReserveBeforeSend(ctx, "gemini", model, rawBody, maxOut)
 	if w9Err != nil {
 		return nil, 0, 0, w9Err
 	}
@@ -3237,6 +3251,14 @@ func (e *Engine) streamOpenAIResponsesOnce(
 	}
 
 	applyPresetSamplingOpenAI(payload, cfg.Sampling, true)
+	maxOut := 0
+	if cfg.Sampling != nil && cfg.Sampling.MaxTokens != nil {
+		maxOut = *cfg.Sampling.MaxTokens
+	}
+	if enforcedMax := w9EnforcedMaxOutputTokens(ctx, maxOut); enforcedMax != maxOut && enforcedMax > 0 {
+		maxOut = enforcedMax
+		payload["max_output_tokens"] = maxOut
+	}
 	if effort := thinking.Effort(model, cfg.ThinkingLevel); effort != "" {
 		payload["reasoning"] = map[string]any{"effort": effort}
 	}
@@ -3257,13 +3279,12 @@ func (e *Engine) streamOpenAIResponsesOnce(
 		req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
 	}
 
-	maxOut := 0
-	if cfg.Sampling != nil && cfg.Sampling.MaxTokens != nil {
-		maxOut = *cfg.Sampling.MaxTokens
-	}
-	w9Resv, w9Err := w9ReserveBeforeSend(ctx, "responses", rawBody, maxOut)
+	w9Resv, w9Err := w9ReserveBeforeSend(ctx, "responses", model, rawBody, maxOut)
 	if w9Err != nil {
 		return nil, 0, 0, w9Err
+	}
+	if resvID := w9Resv.ExternalReservationID(); resvID != "" {
+		req.Header.Set("X-Pi-Tavern-W9-Reservation-Id", resvID)
 	}
 	ledger := account(ctx)
 	defer ledger.direct(ctx, "responses", &sendErr, &usedInput, &usedRead)()

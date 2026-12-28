@@ -719,6 +719,17 @@ func (e *Engine) runTurnViaPiRPC(
 		}
 	}
 	if w9Guard := w9BudgetGuardFromContext(ctx); w9Guard != nil {
+		curMax := 0
+		if piReq.ProviderParams != nil && piReq.ProviderParams.MaxTokens != nil {
+			curMax = *piReq.ProviderParams.MaxTokens
+		}
+		if enforcedMax := w9EnforcedMaxOutputTokens(ctx, curMax); enforcedMax > 0 && enforcedMax != curMax {
+			if piReq.ProviderParams == nil {
+				piReq.ProviderParams = &pirpc.ProviderParams{}
+			}
+			v := enforcedMax
+			piReq.ProviderParams.MaxTokens = &v
+		}
 		piReq.Callbacks.PreSendBudget = func(info pirpc.PreSendBudgetInfo) error {
 			return w9Guard.ReservePiSend(ctx, info)
 		}

@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -48,7 +49,17 @@ func startW9EvalSubprocess(
 	port := pickLoopbackPort(t)
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	cmd := exec.Command(binPath, "--data-dir", dataDir, "--web", addr)
-	cmd.Env = append(os.Environ(),
+	// This test explicitly verifies Direct HTTP cross-process metering; strip
+	// PI_TAVERN_PI_RUNTIME from the child env and pair with RuntimeMode="direct"
+	// so host bundled-Pi environments never divert the test away from direct mode.
+	baseEnv := make([]string, 0, len(os.Environ())+4)
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "PI_TAVERN_PI_RUNTIME=") {
+			continue
+		}
+		baseEnv = append(baseEnv, kv)
+	}
+	cmd.Env = append(baseEnv,
 		fmt.Sprintf("%s=%s", envW9EvalToken, evalToken),
 		fmt.Sprintf("%s=%s", envW9MeterURL, meterURL),
 		fmt.Sprintf("%s=%s", envW9MeterToken, meterToken),
@@ -120,6 +131,7 @@ func seedIsolatedSubprocessDataDir(t *testing.T, dataDir string, upstreamURL str
 		t.Fatalf("UpsertCardSummaries: %v", err)
 	}
 	if _, err := st.SaveSettings(ctx, store.AppSettings{
+		RuntimeMode:         "direct",
 		ProviderType:        "openai",
 		BaseURL:             upstreamURL + "/v1",
 		APIKey:              "sk-w9-cross-proc-synthetic",

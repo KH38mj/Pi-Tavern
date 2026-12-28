@@ -18,3 +18,7 @@ func newW9EvalGate() w9EvalGate {
 func (w9EvalGate) attachContext(ctx context.Context, _ *http.Request) (context.Context, error) {
 	return ctx, nil
 }
+
+func w9OverridePiAPI(defaultAPI string) string {
+	return defaultAPI
+}
