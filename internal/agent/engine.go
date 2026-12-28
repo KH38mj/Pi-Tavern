@@ -262,17 +262,137 @@ func (e *Engine) UsePiRPC(cfg store.AppSettings) bool {
 	}
 }
 
+type geminiFunctionCall struct {
+	ID   string
+	Name string
+	Args json.RawMessage
+}
+
+type geminiModelPart struct {
+	Text             string
+	Thought          bool
+	ThoughtSignature string
+	FunctionCall     *geminiFunctionCall
+}
+
+type geminiPartAccumulator struct {
+	parts []geminiModelPart
+}
+
+// Observe records a single part from a Gemini SSE candidate. allowCoalesce must
+// only be true for the first part (index 0) of an SSE event so cross-event
+// streaming fragments can still coalesce into the previous event's trailing
+// unsigned text/thought part, while independent parts within the same SSE event
+// (index > 0) are never merged and never transfer thoughtSignature ownership.
+func (a *geminiPartAccumulator) Observe(text string, thought bool, thoughtSignature string, fc *geminiFunctionCall, allowCoalesce bool) {
+	if fc != nil {
+		var argsCopy json.RawMessage
+		if trimmed := bytes.TrimSpace(fc.Args); len(trimmed) > 0 && string(trimmed) != "null" {
+			argsCopy = append(json.RawMessage(nil), trimmed...)
+		}
+		a.parts = append(a.parts, geminiModelPart{
+			Text:             text,
+			Thought:          thought,
+			ThoughtSignature: thoughtSignature,
+			FunctionCall: &geminiFunctionCall{
+				ID:   fc.ID,
+				Name: fc.Name,
+				Args: argsCopy,
+			},
+		})
+		return
+	}
+	if text == "" && !thought && thoughtSignature == "" {
+		return
+	}
+	if allowCoalesce {
+		if n := len(a.parts); n > 0 {
+			prev := &a.parts[n-1]
+			if prev.FunctionCall == nil && prev.Thought == thought && prev.ThoughtSignature == "" {
+				prev.Text += text
+				if thoughtSignature != "" {
+					prev.ThoughtSignature = thoughtSignature
+				}
+				return
+			}
+		}
+	}
+	a.parts = append(a.parts, geminiModelPart{
+		Text:             text,
+		Thought:          thought,
+		ThoughtSignature: thoughtSignature,
+	})
+}
+
+func (a *geminiPartAccumulator) Snapshot() []geminiModelPart {
+	if a == nil || len(a.parts) == 0 {
+		return nil
+	}
+	out := make([]geminiModelPart, len(a.parts))
+	copy(out, a.parts)
+	return out
+}
+
+func serializeGeminiParts(parts []geminiModelPart) []map[string]any {
+	out := make([]map[string]any, 0, len(parts))
+	for _, p := range parts {
+		item := map[string]any{}
+		if p.Thought {
+			item["thought"] = true
+		}
+		if p.Text != "" {
+			item["text"] = p.Text
+		}
+		if p.FunctionCall != nil {
+			var argsVal any = map[string]any{}
+			if len(p.FunctionCall.Args) > 0 && json.Valid(p.FunctionCall.Args) {
+				argsVal = p.FunctionCall.Args
+			}
+			fcObj := map[string]any{
+				"name": p.FunctionCall.Name,
+				"args": argsVal,
+			}
+			if p.FunctionCall.ID != "" {
+				fcObj["id"] = p.FunctionCall.ID
+			}
+			item["functionCall"] = fcObj
+		}
+		if p.ThoughtSignature != "" {
+			item["thoughtSignature"] = p.ThoughtSignature
+		}
+		if len(item) > 0 {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+// stepContinuationState carries strictly intra-turn, protocol-specific transient
+// metadata from a single model step to the immediately following tool-continuation
+// request. It is never persisted to SQLite, emitted in StreamEvents, or shared across turns.
+type stepContinuationState struct {
+	chatReasoning *gateway.ChatReasoning
+	geminiParts   []geminiModelPart
+}
+
 type chatMsg struct {
-	budgetTail bool                    // host-created system message also carried by Pi TailContext
-	Role       string                  `json:"role"`
-	Content    string                  `json:"content,omitempty"`
-	Images     []store.MediaAttachment `json:"-"`
-	ToolCalls  []toolCall              `json:"tool_calls,omitempty"`
-	ToolCallID string                  `json:"tool_call_id,omitempty"`
-	Name       string                  `json:"name,omitempty"`
+	budgetTail    bool                    // host-created system message also carried by Pi TailContext
+	chatReasoning *gateway.ChatReasoning  // transient intra-turn Chat Completions reasoning (never persisted)
+	geminiParts   []geminiModelPart       // transient intra-turn Gemini model parts & thoughtSignatures (never persisted)
+	geminiCallID  string                  // explicit upstream Gemini functionCall.id, if provided
+	Role          string                  `json:"role"`
+	Content       string                  `json:"content,omitempty"`
+	Images        []store.MediaAttachment `json:"-"`
+	ToolCalls     []toolCall              `json:"tool_calls,omitempty"`
+	ToolCallID    string                  `json:"tool_call_id,omitempty"`
+	Name          string                  `json:"name,omitempty"`
 }
 
 func serializeOpenAIMessages(msgs []chatMsg) []map[string]any {
+	return serializeOpenAIMessagesForModel(msgs, "")
+}
+
+func serializeOpenAIMessagesForModel(msgs []chatMsg, targetModel string) []map[string]any {
 	out := make([]map[string]any, 0, len(msgs))
 	for _, m := range msgs {
 		item := map[string]any{
@@ -303,6 +423,9 @@ func serializeOpenAIMessages(msgs []chatMsg) []map[string]any {
 		} else if m.Content != "" || len(m.ToolCalls) == 0 {
 			item["content"] = m.Content
 		}
+		if m.Role == "assistant" && targetModel != "" && m.chatReasoning != nil {
+			m.chatReasoning.ApplyToChatMessage(item, targetModel)
+		}
 		if len(m.ToolCalls) > 0 {
 			item["tool_calls"] = m.ToolCalls
 		}
@@ -318,9 +441,10 @@ func serializeOpenAIMessages(msgs []chatMsg) []map[string]any {
 }
 
 type toolCall struct {
-	ID       string       `json:"id"`
-	Type     string       `json:"type"`
-	Function toolFunction `json:"function"`
+	rawGeminiID string       // explicit Gemini functionCall.id if upstream sent one; never serialized to OpenAI JSON
+	ID          string       `json:"id"`
+	Type        string       `json:"type"`
+	Function    toolFunction `json:"function"`
 }
 
 type toolFunction struct {
@@ -1286,6 +1410,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 
 			var (
 				calls     []toolCall
+				stepState stepContinuationState
 				promptTok int
 				cachedTok int
 				callErr   error
@@ -1299,11 +1424,11 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			if !isGemini && w9Proto != "" {
 				usingResponses = (w9Proto == "openai-responses")
 			}
-			send := e.streamOpenAIOnce
+			send := e.streamOpenAIOnceWithState
 			if isGemini {
-				send = e.streamGeminiOnce
+				send = e.streamGeminiOnceWithState
 			} else if usingResponses {
-				send = e.streamOpenAIResponsesOnce
+				send = e.streamOpenAIResponsesOnceWithState
 			}
 			attempt := func(kind w9AttemptKind) {
 				if txCtx.Err() != nil {
@@ -1319,7 +1444,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 					return
 				}
 				attemptCtx := w9WithAttemptMeta(txCtx, step, kind)
-				calls, promptTok, cachedTok, callErr = send(attemptCtx, cfg, model, msgs, useTools, onTextDelta, extraToolDefs)
+				calls, stepState, promptTok, cachedTok, callErr = send(attemptCtx, cfg, model, msgs, useTools, onTextDelta, extraToolDefs)
 			}
 			attempt(w9AttemptMain)
 			fallbackAllowed := func() bool {
@@ -1330,12 +1455,12 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			}
 			if !isGemini {
 				if !usingResponses && fallbackAllowed() && strings.Contains(strings.ToLower(callErr.Error()), "/v1/responses") {
-					send = e.streamOpenAIResponsesOnce
+					send = e.streamOpenAIResponsesOnceWithState
 					usingResponses = true
 					attempt(w9AttemptFallback)
 				}
 				if step == 0 && fallbackAllowed() && isToolUnsupportedErr(callErr) {
-					send = e.streamOpenAIOnce
+					send = e.streamOpenAIOnceWithState
 					usingResponses = false
 					useTools = false
 					attempt(w9AttemptFallback)
@@ -1409,11 +1534,14 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 				break
 			}
 
-			// Append assistant tool_calls turn carrying ONLY this step's text
+			// Append assistant tool_calls turn carrying ONLY this step's text and
+			// strictly intra-turn continuation state (never persisted to history).
 			msgs = append(msgs, chatMsg{
-				Role:      "assistant",
-				Content:   stepBuilder.String(),
-				ToolCalls: calls,
+				chatReasoning: stepState.chatReasoning,
+				geminiParts:   stepState.geminiParts,
+				Role:          "assistant",
+				Content:       stepBuilder.String(),
+				ToolCalls:     calls,
 			})
 			for _, tc := range calls {
 				if err := checkTurnApproval(txCtx); err != nil {
@@ -1451,10 +1579,11 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 					return err
 				}
 				msgs = append(msgs, chatMsg{
-					Role:       "tool",
-					ToolCallID: tc.ID,
-					Name:       tc.Function.Name,
-					Content:    outForModel,
+					geminiCallID: tc.rawGeminiID,
+					Role:         "tool",
+					ToolCallID:   tc.ID,
+					Name:         tc.Function.Name,
+					Content:      outForModel,
 				})
 			}
 		}
@@ -2624,13 +2753,26 @@ func (e *Engine) streamOpenAIOnce(
 	onDelta func(string),
 	extraTools []map[string]any,
 ) (resultCalls []toolCall, usedInput, usedRead int, sendErr error) {
+	calls, _, inTok, readTok, err := e.streamOpenAIOnceWithState(ctx, cfg, model, msgs, useTools, onDelta, extraTools)
+	return calls, inTok, readTok, err
+}
+
+func (e *Engine) streamOpenAIOnceWithState(
+	ctx context.Context,
+	cfg store.AppSettings,
+	model string,
+	msgs []chatMsg,
+	useTools bool,
+	onDelta func(string),
+	extraTools []map[string]any,
+) (resultCalls []toolCall, contState stepContinuationState, usedInput, usedRead int, sendErr error) {
 	if _, err := e.validateOutboundURL(cfg.BaseURL); err != nil {
-		return nil, 0, 0, err
+		return nil, stepContinuationState{}, 0, 0, err
 	}
 	url := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/") + "/chat/completions"
 	payload := map[string]any{
 		"model":          model,
-		"messages":       serializeOpenAIMessages(msgs),
+		"messages":       serializeOpenAIMessagesForModel(msgs, model),
 		"stream":         true,
 		"temperature":    cfg.Temperature,
 		"stream_options": map[string]any{"include_usage": true},
@@ -2653,14 +2795,14 @@ func (e *Engine) streamOpenAIOnce(
 
 	rawBody, marshalErr := json.Marshal(payload)
 	if marshalErr != nil {
-		return nil, 0, 0, marshalErr
+		return nil, stepContinuationState{}, 0, 0, marshalErr
 	}
 	if err := checkPayload(ctx, cfg, rawBody, useTools); err != nil {
-		return nil, 0, 0, err
+		return nil, stepContinuationState{}, 0, 0, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(rawBody))
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, stepContinuationState{}, 0, 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
@@ -2669,11 +2811,11 @@ func (e *Engine) streamOpenAIOnce(
 	}
 
 	if err := e.reserveArchive(ctx); err != nil {
-		return nil, 0, 0, err
+		return nil, stepContinuationState{}, 0, 0, err
 	}
 	w9Resv, w9Err := w9ReserveBeforeSend(ctx, "chat", model, rawBody, maxOut)
 	if w9Err != nil {
-		return nil, 0, 0, w9Err
+		return nil, stepContinuationState{}, 0, 0, w9Err
 	}
 	if resvID := w9Resv.ExternalReservationID(); resvID != "" {
 		req.Header.Set("X-Pi-Tavern-W9-Reservation-Id", resvID)
@@ -2685,7 +2827,7 @@ func (e *Engine) streamOpenAIOnce(
 	}()
 	resp, err := e.httpClient.Do(req)
 	if err != nil {
-		return nil, 0, 0, sanitizeOutboundError(err, cfg.APIKey)
+		return nil, stepContinuationState{}, 0, 0, sanitizeOutboundError(err, cfg.APIKey)
 	}
 	defer resp.Body.Close()
 
@@ -2693,10 +2835,12 @@ func (e *Engine) streamOpenAIOnce(
 		errBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		ledger.observe(errBytes)
 		if explicitOverflow(resp.StatusCode, errBytes) {
-			return nil, 0, 0, contextbudget.ErrProvider
+			return nil, stepContinuationState{}, 0, 0, contextbudget.ErrProvider
 		}
-		return nil, 0, 0, fmt.Errorf("上游 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errBytes)))
+		return nil, stepContinuationState{}, 0, 0, fmt.Errorf("上游 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errBytes)))
 	}
+
+	reasoningAcc := gateway.NewChatReasoningAccumulator(model)
 
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	if !strings.Contains(ct, "event-stream") {
@@ -2704,8 +2848,10 @@ func (e *Engine) streamOpenAIOnce(
 		var single struct {
 			Choices []struct {
 				Message struct {
-					Content   string     `json:"content"`
-					ToolCalls []toolCall `json:"tool_calls"`
+					Content          string     `json:"content"`
+					ReasoningContent *string    `json:"reasoning_content"`
+					ReasoningText    *string    `json:"reasoning_text"`
+					ToolCalls        []toolCall `json:"tool_calls"`
 				} `json:"message"`
 				FinishReason *string `json:"finish_reason"`
 			} `json:"choices"`
@@ -2718,11 +2864,11 @@ func (e *Engine) streamOpenAIOnce(
 		}
 		var data json.RawMessage
 		if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
-			return nil, 0, 0, err
+			return nil, stepContinuationState{}, 0, 0, err
 		}
 		ledger.observe(data)
 		if err := json.Unmarshal(data, &single); err != nil {
-			return nil, 0, 0, err
+			return nil, stepContinuationState{}, 0, 0, err
 		}
 		if len(single.Choices) > 0 {
 			finishReason := ""
@@ -2730,17 +2876,19 @@ func (e *Engine) streamOpenAIOnce(
 				finishReason = strings.TrimSpace(*single.Choices[0].FinishReason)
 			}
 			if finishReason == "" {
-				return nil, 0, 0, fmt.Errorf("上游非流式响应缺少 finish_reason，无法确认完成终态")
+				return nil, stepContinuationState{}, 0, 0, fmt.Errorf("上游非流式响应缺少 finish_reason，无法确认完成终态")
 			}
 			if err := validateChatCompletionFinishReason(finishReason); err != nil {
-				return nil, single.Usage.PromptTokens, single.Usage.PromptTokensDetails.CachedTokens, err
+				return nil, stepContinuationState{}, single.Usage.PromptTokens, single.Usage.PromptTokensDetails.CachedTokens, err
 			}
-			if single.Choices[0].Message.Content != "" {
-				onDelta(single.Choices[0].Message.Content)
+			msg := single.Choices[0].Message
+			reasoningAcc.ObserveDelta(msg.ReasoningContent, msg.ReasoningText)
+			if msg.Content != "" {
+				onDelta(msg.Content)
 			}
-			return single.Choices[0].Message.ToolCalls, single.Usage.PromptTokens, single.Usage.PromptTokensDetails.CachedTokens, nil
+			return msg.ToolCalls, stepContinuationState{chatReasoning: reasoningAcc.Snapshot()}, single.Usage.PromptTokens, single.Usage.PromptTokensDetails.CachedTokens, nil
 		}
-		return nil, 0, 0, fmt.Errorf("上游响应缺少 choices（非流式响应为空）")
+		return nil, stepContinuationState{}, 0, 0, fmt.Errorf("上游响应缺少 choices（非流式响应为空）")
 	}
 
 	type partialCall struct {
@@ -2781,14 +2929,16 @@ func (e *Engine) streamOpenAIOnce(
 			ledger.observe([]byte(dataStr))
 		}
 		if strings.EqualFold(eventName, "error") {
-			return nil, promptTok, cachedTok, fmt.Errorf("上游流返回错误帧: %s", sseErrorText(dataStr))
+			return nil, stepContinuationState{}, promptTok, cachedTok, fmt.Errorf("上游流返回错误帧: %s", sseErrorText(dataStr))
 		}
 		var chunk struct {
 			Error   json.RawMessage `json:"error"`
 			Choices []struct {
 				Delta struct {
-					Content   string `json:"content"`
-					ToolCalls []struct {
+					Content          string  `json:"content"`
+					ReasoningContent *string `json:"reasoning_content"`
+					ReasoningText    *string `json:"reasoning_text"`
+					ToolCalls        []struct {
 						Index    int    `json:"index"`
 						ID       string `json:"id"`
 						Function struct {
@@ -2811,7 +2961,7 @@ func (e *Engine) streamOpenAIOnce(
 			continue
 		}
 		if errText := sseErrorValue(chunk.Error); errText != "" {
-			return nil, promptTok, cachedTok, fmt.Errorf("上游流返回错误帧: %s", errText)
+			return nil, stepContinuationState{}, promptTok, cachedTok, fmt.Errorf("上游流返回错误帧: %s", errText)
 		}
 		if chunk.Usage != nil && chunk.Usage.PromptTokens > 0 {
 			promptTok = chunk.Usage.PromptTokens
@@ -2836,6 +2986,7 @@ func (e *Engine) streamOpenAIOnce(
 			}
 		}
 		d := chunk.Choices[0].Delta
+		reasoningAcc.ObserveDelta(d.ReasoningContent, d.ReasoningText)
 		if d.Content != "" {
 			onDelta(d.Content)
 		}
@@ -2857,15 +3008,15 @@ func (e *Engine) streamOpenAIOnce(
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, promptTok, cachedTok, err
+		return nil, stepContinuationState{}, promptTok, cachedTok, err
 	}
 	if finishReason != "" {
 		if err := validateChatCompletionFinishReason(finishReason); err != nil {
-			return nil, promptTok, cachedTok, err
+			return nil, stepContinuationState{}, promptTok, cachedTok, err
 		}
 	}
 	if !sawDone && finishReason == "" {
-		return nil, promptTok, cachedTok, fmt.Errorf("上游流意外结束：未收到 [DONE] 或 finish_reason（连接提前关闭）")
+		return nil, stepContinuationState{}, promptTok, cachedTok, fmt.Errorf("上游流意外结束：未收到 [DONE] 或 finish_reason（连接提前关闭）")
 	}
 
 	indices := make([]int, 0, len(callMap))
@@ -2892,7 +3043,7 @@ func (e *Engine) streamOpenAIOnce(
 			},
 		})
 	}
-	return outCalls, promptTok, cachedTok, nil
+	return outCalls, stepContinuationState{chatReasoning: reasoningAcc.Snapshot()}, promptTok, cachedTok, nil
 }
 
 func (e *Engine) streamGeminiOnce(
@@ -2904,8 +3055,21 @@ func (e *Engine) streamGeminiOnce(
 	onDelta func(string),
 	extraTools []map[string]any,
 ) (resultCalls []toolCall, usedInput, usedRead int, sendErr error) {
+	calls, _, inTok, readTok, err := e.streamGeminiOnceWithState(ctx, cfg, model, msgs, useTools, onDelta, extraTools)
+	return calls, inTok, readTok, err
+}
+
+func (e *Engine) streamGeminiOnceWithState(
+	ctx context.Context,
+	cfg store.AppSettings,
+	model string,
+	msgs []chatMsg,
+	useTools bool,
+	onDelta func(string),
+	extraTools []map[string]any,
+) (resultCalls []toolCall, contState stepContinuationState, usedInput, usedRead int, sendErr error) {
 	if _, err := e.validateOutboundURL(cfg.BaseURL); err != nil {
-		return nil, 0, 0, err
+		return nil, stepContinuationState{}, 0, 0, err
 	}
 	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
 	if !strings.Contains(base, "/v1beta") {
@@ -2915,11 +3079,14 @@ func (e *Engine) streamGeminiOnce(
 
 	var sysText string
 	contents := make([]map[string]any, 0, len(msgs))
+	lastWasToolResponse := false
 	for _, m := range msgs {
 		switch m.Role {
 		case "system":
 			sysText = m.Content
+			lastWasToolResponse = false
 		case "user":
+			lastWasToolResponse = false
 			parts := make([]map[string]any, 0, 1+len(m.Images))
 			txt := m.Content
 			if strings.TrimSpace(txt) == "" && len(m.Images) > 0 {
@@ -2950,6 +3117,14 @@ func (e *Engine) streamGeminiOnce(
 				})
 			}
 		case "assistant":
+			lastWasToolResponse = false
+			if len(m.geminiParts) > 0 {
+				parts := serializeGeminiParts(m.geminiParts)
+				if len(parts) > 0 {
+					contents = append(contents, map[string]any{"role": "model", "parts": parts})
+				}
+				continue
+			}
 			parts := make([]map[string]any, 0, 1+len(m.ToolCalls))
 			if m.Content != "" {
 				parts = append(parts, map[string]any{"text": m.Content})
@@ -2971,15 +3146,25 @@ func (e *Engine) streamGeminiOnce(
 				contents = append(contents, map[string]any{"role": "model", "parts": parts})
 			}
 		case "tool":
+			frObj := map[string]any{
+				"name":     m.Name,
+				"response": map[string]any{"result": m.Content},
+			}
+			if m.geminiCallID != "" {
+				frObj["id"] = m.geminiCallID
+			}
+			frPart := map[string]any{"functionResponse": frObj}
+			if lastWasToolResponse && len(contents) > 0 {
+				if prevParts, ok := contents[len(contents)-1]["parts"].([]map[string]any); ok {
+					contents[len(contents)-1]["parts"] = append(prevParts, frPart)
+					continue
+				}
+			}
 			contents = append(contents, map[string]any{
-				"role": "user",
-				"parts": []map[string]any{{
-					"functionResponse": map[string]any{
-						"name":     m.Name,
-						"response": map[string]any{"result": m.Content},
-					},
-				}},
+				"role":  "user",
+				"parts": []map[string]any{frPart},
 			})
+			lastWasToolResponse = true
 		}
 	}
 
@@ -2988,7 +3173,7 @@ func (e *Engine) streamGeminiOnce(
 	}
 	applyPresetSamplingGemini(genCfg, cfg.Sampling)
 	if config, err := thinking.Gemini(model, cfg.ThinkingLevel); err != nil {
-		return nil, 0, 0, err
+		return nil, stepContinuationState{}, 0, 0, err
 	} else if config != nil {
 		genCfg["thinkingConfig"] = config
 	}
@@ -3013,14 +3198,14 @@ func (e *Engine) streamGeminiOnce(
 
 	rawBody, marshalErr := json.Marshal(payload)
 	if marshalErr != nil {
-		return nil, 0, 0, marshalErr
+		return nil, stepContinuationState{}, 0, 0, marshalErr
 	}
 	if err := checkPayload(ctx, cfg, rawBody, useTools); err != nil {
-		return nil, 0, 0, err
+		return nil, stepContinuationState{}, 0, 0, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(rawBody))
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, stepContinuationState{}, 0, 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if cfg.APIKey != "" {
@@ -3029,7 +3214,7 @@ func (e *Engine) streamGeminiOnce(
 	}
 
 	if err := e.reserveArchive(ctx); err != nil {
-		return nil, 0, 0, err
+		return nil, stepContinuationState{}, 0, 0, err
 	}
 	maxOut := 0
 	if cfg.Sampling != nil && cfg.Sampling.MaxTokens != nil {
@@ -3037,7 +3222,7 @@ func (e *Engine) streamGeminiOnce(
 	}
 	w9Resv, w9Err := w9ReserveBeforeSend(ctx, "gemini", model, rawBody, maxOut)
 	if w9Err != nil {
-		return nil, 0, 0, w9Err
+		return nil, stepContinuationState{}, 0, 0, w9Err
 	}
 	ledger := account(ctx)
 	defer ledger.direct(ctx, "gemini", &sendErr, &usedInput, &usedRead)()
@@ -3046,7 +3231,7 @@ func (e *Engine) streamGeminiOnce(
 	}()
 	resp, err := e.httpClient.Do(req)
 	if err != nil {
-		return nil, 0, 0, sanitizeOutboundError(err, cfg.APIKey)
+		return nil, stepContinuationState{}, 0, 0, sanitizeOutboundError(err, cfg.APIKey)
 	}
 	defer resp.Body.Close()
 
@@ -3054,13 +3239,14 @@ func (e *Engine) streamGeminiOnce(
 		errBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		ledger.observe(errBytes)
 		if explicitOverflow(resp.StatusCode, errBytes) {
-			return nil, 0, 0, contextbudget.ErrProvider
+			return nil, stepContinuationState{}, 0, 0, contextbudget.ErrProvider
 		}
-		return nil, 0, 0, fmt.Errorf("Gemini HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errBytes)))
+		return nil, stepContinuationState{}, 0, 0, fmt.Errorf("Gemini HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errBytes)))
 	}
 
 	var (
 		outCalls             []toolCall
+		partAcc              geminiPartAccumulator
 		promptTok, cachedTok int
 		finishReason         string
 		blockReason          string
@@ -3092,7 +3278,7 @@ func (e *Engine) streamGeminiOnce(
 			ledger.observe([]byte(dataStr))
 		}
 		if strings.EqualFold(eventName, "error") {
-			return nil, promptTok, cachedTok, fmt.Errorf("Gemini 流返回错误帧: %s", sseErrorText(dataStr))
+			return nil, stepContinuationState{}, promptTok, cachedTok, fmt.Errorf("Gemini 流返回错误帧: %s", sseErrorText(dataStr))
 		}
 		var pkt struct {
 			Error          json.RawMessage `json:"error"`
@@ -3103,9 +3289,11 @@ func (e *Engine) streamGeminiOnce(
 				FinishReason string `json:"finishReason"`
 				Content      struct {
 					Parts []struct {
-						Text         string `json:"text"`
-						Thought      bool   `json:"thought"`
-						FunctionCall *struct {
+						Text             string `json:"text"`
+						Thought          bool   `json:"thought"`
+						ThoughtSignature string `json:"thoughtSignature"`
+						FunctionCall     *struct {
+							ID   string          `json:"id"`
 							Name string          `json:"name"`
 							Args json.RawMessage `json:"args"`
 						} `json:"functionCall"`
@@ -3121,7 +3309,7 @@ func (e *Engine) streamGeminiOnce(
 			continue
 		}
 		if errText := sseErrorValue(pkt.Error); errText != "" {
-			return nil, promptTok, cachedTok, fmt.Errorf("Gemini 流返回错误帧: %s", errText)
+			return nil, stepContinuationState{}, promptTok, cachedTok, fmt.Errorf("Gemini 流返回错误帧: %s", errText)
 		}
 		if pkt.PromptFeedback != nil && strings.TrimSpace(pkt.PromptFeedback.BlockReason) != "" {
 			blockReason = strings.TrimSpace(pkt.PromptFeedback.BlockReason)
@@ -3136,7 +3324,16 @@ func (e *Engine) streamGeminiOnce(
 		if fr := strings.TrimSpace(pkt.Candidates[0].FinishReason); fr != "" {
 			finishReason = fr
 		}
-		for _, p := range pkt.Candidates[0].Content.Parts {
+		for partIdx, p := range pkt.Candidates[0].Content.Parts {
+			var fcCopy *geminiFunctionCall
+			if p.FunctionCall != nil && p.FunctionCall.Name != "" {
+				fcCopy = &geminiFunctionCall{
+					ID:   p.FunctionCall.ID,
+					Name: p.FunctionCall.Name,
+					Args: p.FunctionCall.Args,
+				}
+			}
+			partAcc.Observe(p.Text, p.Thought, p.ThoughtSignature, fcCopy, partIdx == 0)
 			if p.Thought {
 				continue
 			}
@@ -3144,9 +3341,14 @@ func (e *Engine) streamGeminiOnce(
 				onDelta(p.Text)
 			}
 			if p.FunctionCall != nil && p.FunctionCall.Name != "" {
+				callID := p.FunctionCall.ID
+				if callID == "" {
+					callID = fmt.Sprintf("gem_call_%d", len(outCalls)+1)
+				}
 				outCalls = append(outCalls, toolCall{
-					ID:   fmt.Sprintf("gem_call_%d", len(outCalls)+1),
-					Type: "function",
+					rawGeminiID: p.FunctionCall.ID,
+					ID:          callID,
+					Type:        "function",
 					Function: toolFunction{
 						Name:      p.FunctionCall.Name,
 						Arguments: string(p.FunctionCall.Args),
@@ -3156,18 +3358,31 @@ func (e *Engine) streamGeminiOnce(
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, promptTok, cachedTok, err
+		return nil, stepContinuationState{}, promptTok, cachedTok, err
 	}
 	if blockReason != "" {
-		return nil, promptTok, cachedTok, fmt.Errorf("Gemini 流被上游拦截: blockReason=%s", blockReason)
+		return nil, stepContinuationState{}, promptTok, cachedTok, fmt.Errorf("Gemini 流被上游拦截: blockReason=%s", blockReason)
 	}
 	if finishReason == "" {
-		return nil, promptTok, cachedTok, fmt.Errorf("Gemini 流意外结束：未收到 finishReason（连接提前关闭）")
+		return nil, stepContinuationState{}, promptTok, cachedTok, fmt.Errorf("Gemini 流意外结束：未收到 finishReason（连接提前关闭）")
 	}
 	if !strings.EqualFold(finishReason, "STOP") {
-		return nil, promptTok, cachedTok, fmt.Errorf("Gemini 流未正常完成：finishReason=%s", finishReason)
+		return nil, stepContinuationState{}, promptTok, cachedTok, fmt.Errorf("Gemini 流未正常完成：finishReason=%s", finishReason)
 	}
-	return outCalls, promptTok, cachedTok, nil
+	return outCalls, stepContinuationState{geminiParts: partAcc.Snapshot()}, promptTok, cachedTok, nil
+}
+
+func (e *Engine) streamOpenAIResponsesOnceWithState(
+	ctx context.Context,
+	cfg store.AppSettings,
+	model string,
+	msgs []chatMsg,
+	useTools bool,
+	onDelta func(string),
+	extraTools []map[string]any,
+) ([]toolCall, stepContinuationState, int, int, error) {
+	calls, inTok, readTok, err := e.streamOpenAIResponsesOnce(ctx, cfg, model, msgs, useTools, onDelta, extraTools)
+	return calls, stepContinuationState{}, inTok, readTok, err
 }
 
 func (e *Engine) streamOpenAIResponsesOnce(
