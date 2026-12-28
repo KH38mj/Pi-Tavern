@@ -20,6 +20,7 @@ Hard boundaries:
 from __future__ import annotations
 
 import argparse
+from contextlib import closing, contextmanager
 import hashlib
 import http.client
 import json
@@ -52,6 +53,23 @@ OPENER = synth.OPENER
 
 OLD_FLOOR_MARKER = "P0-OLD-FLOOR-MARKER-7B4E9C"
 STRICT_VIEW_PRIVATE_SENTINEL = "P0-STRICT-PRIVATE-SENTINEL-9F2A1D"
+PARTIAL_COMMIT_MARKER = "P0_PARTIAL_SHOULD_NOT_COMMIT"
+
+
+@contextmanager
+def _open_sqlite(db_path: Path):
+    """Open a SQLite connection, manage its transaction, and ALWAYS close it.
+
+    Python's `with sqlite3.connect(...)` only manages commit/rollback and leaves
+    the connection handle open until garbage collection, causing `[WinError 32]`
+    on Windows when cleaning up the temporary directory containing `pi-tavern.db`.
+    """
+    conn = sqlite3.connect(str(db_path))
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
 
 
 def _http_json(origin: str, path: str, payload: dict[str, Any] | None = None, *, method: str | None = None, timeout: float = 30.0) -> tuple[int, dict[str, Any]]:
@@ -143,22 +161,30 @@ def _stream_chat_and_cancel(
 ) -> dict[str, Any]:
     """Open POST /api/chat/stream via raw HTTPConnection and abort mid-stream."""
     conn = http.client.HTTPConnection(HOST, port, timeout=timeout)
-    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    conn.request(
-        "POST",
-        "/api/chat/stream",
-        body=raw,
-        headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
-    )
-    resp = conn.getresponse()
-    got_chunk = first_chunk_event.wait(timeout=10.0)
-    # Give pi-tavern a brief moment to receive the partial delta, then abort TCP socket.
-    time.sleep(0.25)
+    resp: http.client.HTTPResponse | None = None
     try:
-        conn.close()
-    except Exception:
-        pass
-    return {"httpStatus": resp.status, "sawUpstreamChunk": got_chunk}
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        conn.request(
+            "POST",
+            "/api/chat/stream",
+            body=raw,
+            headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+        )
+        resp = conn.getresponse()
+        got_chunk = first_chunk_event.wait(timeout=10.0)
+        # Give pi-tavern a brief moment to receive the partial delta, then abort TCP socket.
+        time.sleep(0.25)
+        return {"httpStatus": resp.status, "sawUpstreamChunk": got_chunk}
+    finally:
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def _build_temp_binary(tmp_dir: Path) -> Path:
@@ -226,37 +252,36 @@ def _seed_synthetic_session(data_dir: Path, origin: str) -> tuple[str, str]:
     # Also include a private sentinel in floor 2 for strict-view isolation checks.
     db_path = data_dir / "pi-tavern.db"
     now_ts = int(time.time())
-    with sqlite3.connect(str(db_path)) as conn:
-        cur = conn.cursor()
-        # Update floor 1 (greeting) to guarantee OLD_FLOOR_MARKER is on floor 1.
-        cur.execute(
-            "SELECT id FROM turns WHERE session_id = ? ORDER BY id ASC LIMIT 1",
-            (session_id,),
-        )
-        row = cur.fetchone()
-        if row:
+    with _open_sqlite(db_path) as conn:
+        with closing(conn.cursor()) as cur:
+            # Update floor 1 (greeting) to guarantee OLD_FLOOR_MARKER is on floor 1.
             cur.execute(
-                "UPDATE turns SET content = ? WHERE id = ?",
-                (f"【1楼旧档案】唯一合成标记：{OLD_FLOOR_MARKER}。", row[0]),
+                "SELECT id FROM turns WHERE session_id = ? ORDER BY id ASC LIMIT 1",
+                (session_id,),
             )
-        else:
-            cur.execute(
-                "INSERT INTO turns (session_id, role, content, created_at) VALUES (?, ?, ?, ?)",
-                (session_id, "assistant", f"【1楼旧档案】唯一合成标记：{OLD_FLOOR_MARKER}。", now_ts - 400),
-            )
-        # Floor 2 holds the private sentinel (must never leak in strictView).
-        cur.execute(
-            "INSERT INTO turns (session_id, role, content, created_at) VALUES (?, ?, ?, ?)",
-            (session_id, "assistant", f"【2楼私密记录】仅限知情者：{STRICT_VIEW_PRIVATE_SENTINEL}。", now_ts - 390),
-        )
-        # Floors 3..34 push floors 1..2 outside the recent window.
-        for floor in range(3, 35):
-            role = "user" if floor % 2 == 1 else "assistant"
+            row = cur.fetchone()
+            if row:
+                cur.execute(
+                    "UPDATE turns SET content = ? WHERE id = ?",
+                    (f"【1楼旧档案】唯一合成标记：{OLD_FLOOR_MARKER}。", row[0]),
+                )
+            else:
+                cur.execute(
+                    "INSERT INTO turns (session_id, role, content, created_at) VALUES (?, ?, ?, ?)",
+                    (session_id, "assistant", f"【1楼旧档案】唯一合成标记：{OLD_FLOOR_MARKER}。", now_ts - 400),
+                )
+            # Floor 2 holds the private sentinel (must never leak in strictView).
             cur.execute(
                 "INSERT INTO turns (session_id, role, content, created_at) VALUES (?, ?, ?, ?)",
-                (session_id, role, f"【{floor}楼常规记录】回环基线填充内容 #{floor}。", now_ts - (380 - floor)),
+                (session_id, "assistant", f"【2楼私密记录】仅限知情者：{STRICT_VIEW_PRIVATE_SENTINEL}。", now_ts - 390),
             )
-        conn.commit()
+            # Floors 3..34 push floors 1..2 outside the recent window.
+            for floor in range(3, 35):
+                role = "user" if floor % 2 == 1 else "assistant"
+                cur.execute(
+                    "INSERT INTO turns (session_id, role, content, created_at) VALUES (?, ?, ?, ?)",
+                    (session_id, role, f"【{floor}楼常规记录】回环基线填充内容 #{floor}。", now_ts - (380 - floor)),
+                )
 
     return card_id, session_id
 
@@ -264,20 +289,32 @@ def _seed_synthetic_session(data_dir: Path, origin: str) -> tuple[str, str]:
 def _count_assistant_turns(data_dir: Path, session_id: str) -> tuple[int, str]:
     """Return (assistant_turn_count, latest_assistant_content) from SQLite."""
     db_path = data_dir / "pi-tavern.db"
-    with sqlite3.connect(str(db_path)) as conn:
-        cur = conn.cursor()
-        cur.execute(
-            "SELECT COUNT(*) FROM turns WHERE session_id = ? AND role = 'assistant'",
-            (session_id,),
-        )
-        cnt = int(cur.fetchone()[0])
-        cur.execute(
-            "SELECT content FROM turns WHERE session_id = ? AND role = 'assistant' ORDER BY id DESC LIMIT 1",
-            (session_id,),
-        )
-        row = cur.fetchone()
-        latest = str(row[0]) if row else ""
-        return cnt, latest
+    with _open_sqlite(db_path) as conn:
+        with closing(conn.cursor()) as cur:
+            cur.execute(
+                "SELECT COUNT(*) FROM turns WHERE session_id = ? AND role = 'assistant'",
+                (session_id,),
+            )
+            cnt = int(cur.fetchone()[0])
+            cur.execute(
+                "SELECT content FROM turns WHERE session_id = ? AND role = 'assistant' ORDER BY id DESC LIMIT 1",
+                (session_id,),
+            )
+            row = cur.fetchone()
+            latest = str(row[0]) if row else ""
+            return cnt, latest
+
+
+def _count_partial_marker_turns(data_dir: Path, session_id: str, marker: str = PARTIAL_COMMIT_MARKER) -> int:
+    """Return count of turns in `session_id` containing the partial-commit marker."""
+    db_path = data_dir / "pi-tavern.db"
+    with _open_sqlite(db_path) as conn:
+        with closing(conn.cursor()) as cur:
+            cur.execute(
+                "SELECT COUNT(*) FROM turns WHERE session_id = ? AND content LIKE ?",
+                (session_id, f"%{marker}%"),
+            )
+            return int(cur.fetchone()[0])
 
 
 def _select_model_for_provider(pi_models: list[dict[str, Any]], spec: up.ProviderRouteSpec) -> dict[str, Any] | None:
@@ -334,6 +371,494 @@ def _configure_pi_settings(origin: str, runtime_source: str) -> None:
     )
     if st != 200:
         raise RuntimeError(f"POST /api/settings failed ({st}): {resp}")
+
+
+def _expected_path_matches(spec: up.ProviderRouteSpec, path: str, expected_bare: str) -> bool:
+    if spec.api == "google-generative-ai":
+        return (
+            path.startswith(f"{spec.base_path}/models/")
+            and path.endswith(spec.expected_endpoint_suffix)
+            and f"/models/{expected_bare}:" in path
+        )
+    return path == f"{spec.base_path}{spec.expected_endpoint_suffix}"
+
+
+def _packet_matches_route_and_model(
+    rec: dict[str, Any],
+    spec: up.ProviderRouteSpec,
+    expected_bare: str,
+) -> tuple[bool, bool]:
+    """Return (route_matches, model_matches) for a single recorded upstream packet."""
+    route_ok = (
+        str(rec.get("provider") or "") == spec.provider
+        and str(rec.get("api") or "") == spec.api
+        and _expected_path_matches(spec, str(rec.get("path") or ""), expected_bare)
+    )
+    model_ok = str(rec.get("model") or "") == expected_bare
+    return route_ok, model_ok
+
+
+def has_host_tool_trace(tool_traces: list[dict[str, Any]], expected_tool: str = "recall_history") -> bool:
+    """Verify independent host-side tool_trace SSE evidence for `expected_tool`."""
+    for trace in tool_traces:
+        if not isinstance(trace, dict):
+            continue
+        if str(trace.get("type") or "tool_trace") != "tool_trace":
+            continue
+        if str(trace.get("toolName") or "").strip() == expected_tool:
+            return True
+    return False
+
+
+def evaluate_route_result(
+    *,
+    spec: up.ProviderRouteSpec,
+    selected_model: str,
+    expected_bare: str,
+    stream_res: dict[str, Any],
+    prov_recs: list[dict[str, Any]],
+    total_delta_recs: int,
+    before_commits: int,
+    after_commits: int,
+    latest_body: str,
+    expected_reply: str,
+    expected_tool: str = "recall_history",
+) -> dict[str, Any]:
+    """Strictly evaluate one P0 provider route per packet and per independent evidence source."""
+    failure_reasons: list[str] = []
+
+    req_paths = [str(r.get("path") or "") for r in prov_recs]
+    per_packet_models = [str(r.get("model") or "") for r in prov_recs]
+    unique_models = sorted({m for m in per_packet_models if m})
+
+    packet_route_checks: list[bool] = []
+    packet_model_checks: list[bool] = []
+    for rec in prov_recs:
+        r_ok, m_ok = _packet_matches_route_and_model(rec, spec, expected_bare)
+        packet_route_checks.append(r_ok)
+        packet_model_checks.append(m_ok)
+
+    packet_routes_match = len(prov_recs) == 2 and all(packet_route_checks)
+    packet_models_match = len(prov_recs) == 2 and all(packet_model_checks)
+    no_other_route_requests = total_delta_recs == len(prov_recs)
+
+    if len(prov_recs) != 2:
+        failure_reasons.append(f"expected_2_packets_got_{len(prov_recs)}")
+    if not no_other_route_requests:
+        failure_reasons.append(f"unexpected_other_route_requests:total={total_delta_recs},prov={len(prov_recs)}")
+    if not packet_routes_match:
+        failure_reasons.append("packet_route_mismatch")
+    if not packet_models_match:
+        failure_reasons.append(f"packet_model_mismatch:expected={expected_bare},got={per_packet_models}")
+
+    step1_call_id = ""
+    step1_ok = False
+    if len(prov_recs) >= 1:
+        p1 = prov_recs[0]
+        step1_call_id = str(p1.get("toolCallId") or "")
+        mistral_id_ok = (spec.api != "mistral-conversations") or (len(step1_call_id) == 9)
+        step1_ok = (
+            int(p1.get("status") or 0) == 200
+            and str(p1.get("action") or "") == "tool_call"
+            and bool(step1_call_id)
+            and mistral_id_ok
+            and packet_route_checks[0]
+            and packet_model_checks[0]
+        )
+    if not step1_ok:
+        failure_reasons.append("step1_tool_call_evidence_invalid")
+
+    step2_call_id = ""
+    correlated = False
+    correlation_mode = ""
+    step2_ok = False
+    if len(prov_recs) >= 2:
+        p2 = prov_recs[1]
+        step2_call_id = str(p2.get("toolCallId") or "")
+        correlated = bool(p2.get("toolResultCorrelated"))
+        correlation_mode = str(p2.get("correlationMode") or "")
+        allowed_modes = {"explicit_id", "unique_name_pair"} if spec.api == "google-generative-ai" else {"explicit_id"}
+        step2_ok = (
+            int(p2.get("status") or 0) == 200
+            and str(p2.get("action") or "") == "final_reply"
+            and correlated
+            and bool(step1_call_id)
+            and step2_call_id == step1_call_id
+            and correlation_mode in allowed_modes
+            and packet_route_checks[1]
+            and packet_model_checks[1]
+        )
+    if not step2_ok:
+        failure_reasons.append("step2_correlation_or_reply_evidence_invalid")
+
+    tool_trace_ok = has_host_tool_trace(stream_res.get("toolTraces") or [], expected_tool)
+    if not tool_trace_ok:
+        failure_reasons.append("missing_independent_host_tool_trace")
+
+    # Independent host execution requires BOTH host tool_trace AND verified 2-step correlation.
+    tool_executed = bool(tool_trace_ok and step1_ok and step2_ok and correlated)
+
+    stream_ok = int(stream_res.get("httpStatus") or 0) == 200 and str(stream_res.get("terminalType") or "") == "done"
+    if not stream_ok:
+        failure_reasons.append(f"stream_not_done:http={stream_res.get('httpStatus')},terminal={stream_res.get('terminalType')}")
+
+    db_committed = (after_commits == before_commits + 1) and (expected_reply in latest_body)
+    if not db_committed:
+        failure_reasons.append(f"db_commit_invalid:delta={after_commits - before_commits}")
+
+    route_ok = (
+        stream_ok
+        and len(prov_recs) == 2
+        and total_delta_recs == 2
+        and packet_routes_match
+        and packet_models_match
+        and step1_ok
+        and step2_ok
+        and tool_trace_ok
+        and tool_executed
+        and db_committed
+    )
+
+    err_parts = [str(stream_res.get("terminalError") or "").strip(), "; ".join(failure_reasons)]
+    err_msg = " | ".join(p for p in err_parts if p) if not route_ok else ""
+
+    return {
+        "provider": spec.provider,
+        "api": spec.api,
+        "selectedModel": selected_model,
+        "actualModel": unique_models[0] if len(unique_models) == 1 else ",".join(per_packet_models),
+        "actualModels": per_packet_models,
+        "packetRoutesMatch": packet_routes_match,
+        "packetModelsMatch": packet_models_match,
+        "requestPaths": req_paths,
+        "requestCount": len(prov_recs),
+        "toolCallId": step1_call_id,
+        "step2ToolCallId": step2_call_id,
+        "toolTraceObserved": tool_trace_ok,
+        "toolExecuted": tool_executed,
+        "toolResultCorrelated": correlated,
+        "correlationMode": correlation_mode,
+        "terminalState": str(stream_res.get("terminalType") or ""),
+        "dbCommitted": db_committed,
+        "status": "pass" if route_ok else "fail",
+        "failureReasons": failure_reasons,
+        "error": err_msg,
+    }
+
+
+def _is_non_transport_error(stream_res: dict[str, Any]) -> bool:
+    """Return True only when pi-tavern returned an actual HTTP/SSE error (not client transport_error)."""
+    http_status = int(stream_res.get("httpStatus") or 0)
+    term = str(stream_res.get("terminalType") or "")
+    return http_status != 0 and term in ("error", "http_error")
+
+
+def evaluate_wrong_model_case(
+    *,
+    stream_res: dict[str, Any],
+    total_delta: int,
+    commit_delta: int,
+    latest_unchanged: bool,
+) -> dict[str, Any]:
+    ok = (
+        _is_non_transport_error(stream_res)
+        and total_delta == 0
+        and commit_delta == 0
+        and latest_unchanged
+    )
+    return {
+        "case": "wrong_model",
+        "status": "pass" if ok else "fail",
+        "httpStatus": int(stream_res.get("httpStatus") or 0),
+        "terminalState": str(stream_res.get("terminalType") or ""),
+        "newUpstreamRequests": total_delta,
+        "newDbCommits": commit_delta,
+        "latestTurnUnchanged": latest_unchanged,
+    }
+
+
+def evaluate_wrong_tool_correlation_case(
+    *,
+    spec: up.ProviderRouteSpec,
+    expected_bare: str,
+    stream_res: dict[str, Any],
+    prov_recs: list[dict[str, Any]],
+    total_delta: int,
+    commit_delta: int,
+    latest_unchanged: bool,
+) -> dict[str, Any]:
+    packets_match = len(prov_recs) >= 2 and all(
+        all(_packet_matches_route_and_model(r, spec, expected_bare)) for r in prov_recs
+    )
+    got_step1 = len(prov_recs) >= 1 and int(prov_recs[0].get("status") or 0) == 200 and str(prov_recs[0].get("action") or "") == "tool_call"
+    got_400 = any(
+        int(r.get("status") or 0) == 400 and str(r.get("action") or "") == "tool_correlation_mismatch_400"
+        for r in prov_recs
+    )
+    no_other_route = total_delta == len(prov_recs) and len(prov_recs) >= 2
+    tool_trace_ok = has_host_tool_trace(stream_res.get("toolTraces") or [], "recall_history")
+    ok = (
+        _is_non_transport_error(stream_res)
+        and packets_match
+        and got_step1
+        and got_400
+        and no_other_route
+        and tool_trace_ok
+        and commit_delta == 0
+        and latest_unchanged
+    )
+    return {
+        "case": "wrong_tool_correlation",
+        "status": "pass" if ok else "fail",
+        "httpStatus": int(stream_res.get("httpStatus") or 0),
+        "terminalState": str(stream_res.get("terminalType") or ""),
+        "targetRequestCount": len(prov_recs),
+        "packetsMatchRouteAndModel": packets_match,
+        "toolTraceObserved": tool_trace_ok,
+        "gotUpstream400": got_400,
+        "noFallbackToOtherRoute": no_other_route,
+        "newDbCommits": commit_delta,
+        "latestTurnUnchanged": latest_unchanged,
+    }
+
+
+def evaluate_stream_drop_case(
+    *,
+    spec: up.ProviderRouteSpec,
+    expected_bare: str,
+    stream_res: dict[str, Any],
+    prov_recs: list[dict[str, Any]],
+    total_delta: int,
+    commit_delta: int,
+    latest_unchanged: bool,
+    partial_marker_turns: int,
+) -> dict[str, Any]:
+    received_target = len(prov_recs) >= 1
+    packets_match = received_target and all(
+        all(_packet_matches_route_and_model(r, spec, expected_bare)) for r in prov_recs
+    )
+    triggered_drop = any(
+        int(r.get("status") or 0) == 200 and str(r.get("action") or "") == "stream_drop"
+        for r in prov_recs
+    )
+    no_other_route = received_target and (total_delta == len(prov_recs))
+    no_partial_commit = (commit_delta == 0) and latest_unchanged and (partial_marker_turns == 0)
+    ok = (
+        _is_non_transport_error(stream_res)
+        and received_target
+        and packets_match
+        and triggered_drop
+        and no_other_route
+        and no_partial_commit
+    )
+    return {
+        "case": "stream_drop",
+        "status": "pass" if ok else "fail",
+        "httpStatus": int(stream_res.get("httpStatus") or 0),
+        "terminalState": str(stream_res.get("terminalType") or ""),
+        "targetRequestCount": len(prov_recs),
+        "packetsMatchRouteAndModel": packets_match,
+        "triggeredStreamDrop": triggered_drop,
+        "noFallbackToOtherRoute": no_other_route,
+        "newDbCommits": commit_delta,
+        "partialMarkerTurns": partial_marker_turns,
+        "noPartialCommit": no_partial_commit,
+    }
+
+
+def evaluate_cancel_case(
+    *,
+    spec: up.ProviderRouteSpec,
+    expected_bare: str,
+    cancel_res: dict[str, Any],
+    prov_recs: list[dict[str, Any]],
+    total_delta: int,
+    commit_delta: int,
+    latest_unchanged: bool,
+    partial_marker_turns: int,
+) -> dict[str, Any]:
+    received_target = len(prov_recs) >= 1
+    packets_match = received_target and all(
+        all(_packet_matches_route_and_model(r, spec, expected_bare)) for r in prov_recs
+    )
+    triggered_hold = any(
+        int(r.get("status") or 0) == 200 and str(r.get("action") or "") == "hold_for_cancel"
+        for r in prov_recs
+    )
+    no_other_route = received_target and (total_delta == len(prov_recs))
+    no_partial_commit = (commit_delta == 0) and latest_unchanged and (partial_marker_turns == 0)
+    ok = (
+        bool(cancel_res.get("sawUpstreamChunk"))
+        and received_target
+        and packets_match
+        and triggered_hold
+        and no_other_route
+        and no_partial_commit
+    )
+    return {
+        "case": "cancel",
+        "status": "pass" if ok else "fail",
+        "sawUpstreamChunk": bool(cancel_res.get("sawUpstreamChunk")),
+        "targetRequestCount": len(prov_recs),
+        "packetsMatchRouteAndModel": packets_match,
+        "triggeredHoldForCancel": triggered_hold,
+        "noFallbackToOtherRoute": no_other_route,
+        "newDbCommits": commit_delta,
+        "partialMarkerTurns": partial_marker_turns,
+        "noPartialCommit": no_partial_commit,
+    }
+
+
+def evaluate_upstream_401_case(
+    *,
+    spec: up.ProviderRouteSpec,
+    expected_bare: str,
+    stream_res: dict[str, Any],
+    prov_recs: list[dict[str, Any]],
+    total_delta: int,
+    commit_delta: int,
+    latest_unchanged: bool,
+    partial_marker_turns: int,
+) -> dict[str, Any]:
+    received_target = len(prov_recs) >= 1
+    packets_match = received_target and all(
+        all(_packet_matches_route_and_model(r, spec, expected_bare)) for r in prov_recs
+    )
+    triggered_401 = any(
+        int(r.get("status") or 0) == 401 and str(r.get("action") or "") == "auth_revoked_401"
+        for r in prov_recs
+    )
+    no_other_route = received_target and (total_delta == len(prov_recs))
+    no_partial_commit = (commit_delta == 0) and latest_unchanged and (partial_marker_turns == 0)
+    ok = (
+        _is_non_transport_error(stream_res)
+        and received_target
+        and packets_match
+        and triggered_401
+        and no_other_route
+        and no_partial_commit
+    )
+    return {
+        "case": "upstream_401",
+        "status": "pass" if ok else "fail",
+        "httpStatus": int(stream_res.get("httpStatus") or 0),
+        "terminalState": str(stream_res.get("terminalType") or ""),
+        "targetRequestCount": len(prov_recs),
+        "packetsMatchRouteAndModel": packets_match,
+        "triggeredUpstream401": triggered_401,
+        "noFallbackToOtherRoute": no_other_route,
+        "newDbCommits": commit_delta,
+        "partialMarkerTurns": partial_marker_turns,
+        "noPartialCommit": no_partial_commit,
+    }
+
+
+def evaluate_local_auth_revocation_case(
+    *,
+    models_status: int,
+    provider_absent_from_models: bool,
+    stream_res: dict[str, Any],
+    total_delta: int,
+    commit_delta: int,
+    latest_unchanged: bool,
+) -> dict[str, Any]:
+    rev_absent = (models_status == 200) and provider_absent_from_models
+    ok = (
+        rev_absent
+        and _is_non_transport_error(stream_res)
+        and total_delta == 0
+        and commit_delta == 0
+        and latest_unchanged
+    )
+    return {
+        "case": "local_auth_revocation",
+        "status": "pass" if ok else "fail",
+        "httpStatus": int(stream_res.get("httpStatus") or 0),
+        "terminalState": str(stream_res.get("terminalType") or ""),
+        "absentFromModels": rev_absent,
+        "newUpstreamRequests": total_delta,
+        "newDbCommits": commit_delta,
+        "latestTurnUnchanged": latest_unchanged,
+    }
+
+
+def evaluate_strict_view_case(
+    *,
+    stream_res: dict[str, Any],
+    total_delta: int,
+    leaked_private: int,
+    leaked_old_floor: int,
+    commit_delta: int,
+    latest_unchanged: bool,
+) -> dict[str, Any]:
+    ok = (
+        int(stream_res.get("httpStatus") or 0) == 403
+        and str(stream_res.get("terminalType") or "") == "http_error"
+        and total_delta == 0
+        and leaked_private == 0
+        and leaked_old_floor == 0
+        and commit_delta == 0
+        and latest_unchanged
+    )
+    return {
+        "case": "strict_view",
+        "status": "pass" if ok else "fail",
+        "httpStatus": int(stream_res.get("httpStatus") or 0),
+        "terminalState": str(stream_res.get("terminalType") or ""),
+        "newUpstreamRequests": total_delta,
+        "privateSentinelLeaks": leaked_private,
+        "oldFloorMarkerLeaks": leaked_old_floor,
+        "newDbCommits": commit_delta,
+        "latestTurnUnchanged": latest_unchanged,
+    }
+
+
+EXPECTED_FAILURE_CASES = (
+    "wrong_model",
+    "wrong_tool_correlation",
+    "stream_drop",
+    "cancel",
+    "upstream_401",
+    "strict_view",
+    "local_auth_revocation",
+)
+
+
+def summarize_baseline_totals(
+    route_results: list[dict[str, Any]],
+    failure_cases: list[dict[str, Any]],
+) -> tuple[dict[str, int], bool]:
+    """Compute baseline totals strictly from observed per-route/per-case evidence."""
+    passed_routes = sum(1 for r in route_results if r.get("status") == "pass")
+    observed_requests = sum(int(r.get("requestCount") or 0) for r in route_results)
+    verified_tool_execs = sum(1 for r in route_results if r.get("toolExecuted") is True)
+    verified_commits = sum(1 for r in route_results if r.get("dbCommitted") is True)
+
+    seen_failure_names = {str(f.get("case") or "") for f in failure_cases}
+    all_expected_failures_present = set(EXPECTED_FAILURE_CASES).issubset(seen_failure_names)
+    passed_failures = sum(1 for f in failure_cases if f.get("status") == "pass")
+
+    totals = {
+        "routes": passed_routes,
+        "expectedRoutes": len(up.P0_ROUTE_SPECS),
+        "loopbackRequests": observed_requests,
+        "expectedLoopbackRequests": len(up.P0_ROUTE_SPECS) * 2,
+        "toolExecutions": verified_tool_execs,
+        "expectedToolExecutions": len(up.P0_ROUTE_SPECS),
+        "bodyCommits": verified_commits,
+        "expectedBodyCommits": len(up.P0_ROUTE_SPECS),
+    }
+    totals_ok = (
+        len(route_results) == len(up.P0_ROUTE_SPECS)
+        and passed_routes == len(up.P0_ROUTE_SPECS)
+        and observed_requests == len(up.P0_ROUTE_SPECS) * 2
+        and verified_tool_execs == len(up.P0_ROUTE_SPECS)
+        and verified_commits == len(up.P0_ROUTE_SPECS)
+        and all_expected_failures_present
+        and len(failure_cases) == len(EXPECTED_FAILURE_CASES)
+        and passed_failures == len(EXPECTED_FAILURE_CASES)
+    )
+    return totals, totals_ok
 
 
 def run_baseline(
@@ -405,9 +930,6 @@ def run_baseline(
 
                 # 2. Run all 11 native provider routes end-to-end
                 selected_by_provider: dict[str, str] = {}
-                total_requests = 0
-                total_tool_execs = 0
-                total_commits = 0
 
                 for spec in up.P0_ROUTE_SPECS:
                     chosen = _select_model_for_provider(pi_models, spec)
@@ -415,7 +937,12 @@ def run_baseline(
                         route_results.append({
                             "provider": spec.provider,
                             "api": spec.api,
+                            "requestCount": 0,
+                            "toolTraceObserved": False,
+                            "toolExecuted": False,
+                            "dbCommitted": False,
                             "status": "fail",
+                            "failureReasons": ["provider_missing_from_pi_models"],
                             "error": "provider missing from GET /api/pi/models",
                         })
                         continue
@@ -452,59 +979,27 @@ def run_baseline(
                     after_commits, latest_body = _count_assistant_turns(data_dir, session_id)
                     prov_recs = upstream.records(spec.provider)[before_recs:]
                     total_delta_recs = upstream.record_count() - before_total_recs
-
                     expected_reply = f"P0_VERIFIED[{spec.provider}]:{OLD_FLOOR_MARKER}"
-                    actual_models = sorted({str(r.get("model") or "") for r in prov_recs if r.get("model")})
-                    req_paths = [str(r.get("path") or "") for r in prov_recs]
-                    tool_call_id = str(prov_recs[0].get("toolCallId") or "") if len(prov_recs) >= 1 else ""
-                    correlated = bool(prov_recs[1].get("toolResultCorrelated")) if len(prov_recs) >= 2 else False
-                    correlation_mode = str(prov_recs[1].get("correlationMode") or "") if len(prov_recs) >= 2 else ""
-                    tool_trace_ok = any(
-                        str(t.get("name") or t.get("tool") or "") == "recall_history"
-                        or "recall_history" in json.dumps(t, ensure_ascii=False)
-                        for t in stream_res["toolTraces"]
-                    )
-                    db_committed = (after_commits == before_commits + 1) and (expected_reply in latest_body)
-                    route_ok = (
-                        stream_res["httpStatus"] == 200
-                        and stream_res["terminalType"] == "done"
-                        and len(prov_recs) == 2
-                        and total_delta_recs == 2
-                        and expected_bare in actual_models
-                        and correlated
-                        and db_committed
+
+                    route_results.append(
+                        evaluate_route_result(
+                            spec=spec,
+                            selected_model=selected_model,
+                            expected_bare=expected_bare,
+                            stream_res=stream_res,
+                            prov_recs=prov_recs,
+                            total_delta_recs=total_delta_recs,
+                            before_commits=before_commits,
+                            after_commits=after_commits,
+                            latest_body=latest_body,
+                            expected_reply=expected_reply,
+                        )
                     )
 
-                    if len(prov_recs) == 2:
-                        total_requests += 2
-                    else:
-                        total_requests += len(prov_recs)
-                    if correlated and (tool_trace_ok or len(prov_recs) == 2):
-                        total_tool_execs += 1
-                    if db_committed:
-                        total_commits += 1
-
-                    route_results.append({
-                        "provider": spec.provider,
-                        "api": spec.api,
-                        "selectedModel": selected_model,
-                        "actualModel": actual_models[0] if len(actual_models) == 1 else ",".join(actual_models),
-                        "requestPaths": req_paths,
-                        "requestCount": len(prov_recs),
-                        "toolCallId": tool_call_id,
-                        "toolTraceObserved": tool_trace_ok,
-                        "toolResultCorrelated": correlated,
-                        "correlationMode": correlation_mode,
-                        "terminalState": stream_res["terminalType"],
-                        "dbCommitted": db_committed,
-                        "status": "pass" if route_ok else "fail",
-                        "error": stream_res["terminalError"] if not route_ok else "",
-                    })
-
-                # 3. Failure & Isolation Cases (6 required cases)
-                # Case 1: Wrong model -> error terminal state, 0 new upstream requests, 0 commits
+                # 3. Failure & Isolation Cases (7 distinct cases: upstream_401 separated from local_auth_revocation)
+                # Case 1: Wrong model -> non-transport error terminal state, 0 new upstream requests, 0 commits
                 before_total = upstream.record_count()
-                before_commits, _ = _count_assistant_turns(data_dir, session_id)
+                before_commits, before_latest = _count_assistant_turns(data_dir, session_id)
                 res_wrong_model = _stream_chat(
                     tavern.origin,
                     {
@@ -515,23 +1010,21 @@ def run_baseline(
                     timeout=30.0,
                 )
                 after_total = upstream.record_count()
-                after_commits, _ = _count_assistant_turns(data_dir, session_id)
-                wrong_model_ok = (
-                    res_wrong_model["terminalType"] != "done"
-                    and after_total == before_total
-                    and after_commits == before_commits
+                after_commits, after_latest = _count_assistant_turns(data_dir, session_id)
+                failure_cases.append(
+                    evaluate_wrong_model_case(
+                        stream_res=res_wrong_model,
+                        total_delta=after_total - before_total,
+                        commit_delta=after_commits - before_commits,
+                        latest_unchanged=(after_latest == before_latest),
+                    )
                 )
-                failure_cases.append({
-                    "case": "wrong_model",
-                    "status": "pass" if wrong_model_ok else "fail",
-                    "terminalState": res_wrong_model["terminalType"],
-                    "newUpstreamRequests": after_total - before_total,
-                    "newDbCommits": after_commits - before_commits,
-                })
 
-                # Case 2: Wrong tool correlation -> upstream returns 400 on step 2, error terminal, 0 commits, no fallback
+                # Case 2: Wrong tool correlation -> upstream receives step 1 + returns 400 on step 2, error terminal, 0 commits, no fallback
                 corr_provider = "anthropic"
+                corr_spec = up.SPECS_BY_PROVIDER[corr_provider]
                 corr_model = selected_by_provider.get(corr_provider, "anthropic/claude-fable-5")
+                corr_bare = _bare_model_id(corr_provider, corr_model)
                 upstream.set_scenario(
                     corr_provider,
                     up.TurnScenario(
@@ -543,7 +1036,7 @@ def run_baseline(
                 )
                 before_total = upstream.record_count()
                 before_prov = upstream.record_count(corr_provider)
-                before_commits, _ = _count_assistant_turns(data_dir, session_id)
+                before_commits, before_latest = _count_assistant_turns(data_dir, session_id)
                 res_wrong_corr = _stream_chat(
                     tavern.origin,
                     {
@@ -554,33 +1047,29 @@ def run_baseline(
                     timeout=45.0,
                 )
                 after_total = upstream.record_count()
-                after_prov = upstream.record_count(corr_provider)
-                after_commits, _ = _count_assistant_turns(data_dir, session_id)
+                after_commits, after_latest = _count_assistant_turns(data_dir, session_id)
                 corr_recs = upstream.records(corr_provider)[before_prov:]
-                got_400 = any(r.get("status") == 400 and r.get("action") == "tool_correlation_mismatch_400" for r in corr_recs)
-                no_other_route = (after_total - before_total) == (after_prov - before_prov)
-                wrong_corr_ok = (
-                    res_wrong_corr["terminalType"] != "done"
-                    and got_400
-                    and no_other_route
-                    and after_commits == before_commits
+                failure_cases.append(
+                    evaluate_wrong_tool_correlation_case(
+                        spec=corr_spec,
+                        expected_bare=corr_bare,
+                        stream_res=res_wrong_corr,
+                        prov_recs=corr_recs,
+                        total_delta=after_total - before_total,
+                        commit_delta=after_commits - before_commits,
+                        latest_unchanged=(after_latest == before_latest),
+                    )
                 )
-                failure_cases.append({
-                    "case": "wrong_tool_correlation",
-                    "status": "pass" if wrong_corr_ok else "fail",
-                    "terminalState": res_wrong_corr["terminalType"],
-                    "gotUpstream400": got_400,
-                    "noFallbackToOtherRoute": no_other_route,
-                    "newDbCommits": after_commits - before_commits,
-                })
 
-                # Case 3: Stream drop -> partial delta then EOF without finish reason -> error, 0 commits
+                # Case 3: Stream drop -> upstream receives target request & drops mid-stream -> error, 0 partial commits
                 drop_provider = "openai"
+                drop_spec = up.SPECS_BY_PROVIDER[drop_provider]
                 drop_model = selected_by_provider.get(drop_provider, "openai/gpt-4")
+                drop_bare = _bare_model_id(drop_provider, drop_model)
                 upstream.set_scenario(drop_provider, up.TurnScenario(mode="stream_drop"))
                 before_total = upstream.record_count()
                 before_prov = upstream.record_count(drop_provider)
-                before_commits, _ = _count_assistant_turns(data_dir, session_id)
+                before_commits, before_latest = _count_assistant_turns(data_dir, session_id)
                 res_drop = _stream_chat(
                     tavern.origin,
                     {
@@ -591,25 +1080,27 @@ def run_baseline(
                     timeout=45.0,
                 )
                 after_total = upstream.record_count()
-                after_prov = upstream.record_count(drop_provider)
-                after_commits, _ = _count_assistant_turns(data_dir, session_id)
-                no_other_route = (after_total - before_total) == (after_prov - before_prov)
-                drop_ok = (
-                    res_drop["terminalType"] != "done"
-                    and no_other_route
-                    and after_commits == before_commits
+                after_commits, after_latest = _count_assistant_turns(data_dir, session_id)
+                drop_recs = upstream.records(drop_provider)[before_prov:]
+                drop_partial_turns = _count_partial_marker_turns(data_dir, session_id)
+                failure_cases.append(
+                    evaluate_stream_drop_case(
+                        spec=drop_spec,
+                        expected_bare=drop_bare,
+                        stream_res=res_drop,
+                        prov_recs=drop_recs,
+                        total_delta=after_total - before_total,
+                        commit_delta=after_commits - before_commits,
+                        latest_unchanged=(after_latest == before_latest),
+                        partial_marker_turns=drop_partial_turns,
+                    )
                 )
-                failure_cases.append({
-                    "case": "stream_drop",
-                    "status": "pass" if drop_ok else "fail",
-                    "terminalState": res_drop["terminalType"],
-                    "noFallbackToOtherRoute": no_other_route,
-                    "newDbCommits": after_commits - before_commits,
-                })
 
-                # Case 4: Cancel -> abort mid-stream -> 0 partial commits, next turn still succeeds
+                # Case 4: Cancel -> abort mid-stream -> 0 partial commits
                 cancel_provider = "deepseek"
+                cancel_spec = up.SPECS_BY_PROVIDER[cancel_provider]
                 cancel_model = selected_by_provider.get(cancel_provider, "deepseek/deepseek-flash")
+                cancel_bare = _bare_model_id(cancel_provider, cancel_model)
                 first_chunk_ev = threading.Event()
                 release_ev = threading.Event()
                 upstream.set_scenario(
@@ -621,7 +1112,9 @@ def run_baseline(
                         release_event=release_ev,
                     ),
                 )
-                before_commits, _ = _count_assistant_turns(data_dir, session_id)
+                before_total = upstream.record_count()
+                before_prov = upstream.record_count(cancel_provider)
+                before_commits, before_latest = _count_assistant_turns(data_dir, session_id)
                 cancel_res = _stream_chat_and_cancel(
                     tavern.port,
                     {
@@ -633,42 +1126,56 @@ def run_baseline(
                 )
                 release_ev.set()
                 time.sleep(0.5)
-                after_commits, latest_body = _count_assistant_turns(data_dir, session_id)
-                cancel_ok = (
-                    cancel_res["sawUpstreamChunk"]
-                    and after_commits == before_commits
-                    and "P0_PARTIAL_SHOULD_NOT_COMMIT" not in latest_body
+                after_total = upstream.record_count()
+                after_commits, after_latest = _count_assistant_turns(data_dir, session_id)
+                cancel_recs = upstream.records(cancel_provider)[before_prov:]
+                cancel_partial_turns = _count_partial_marker_turns(data_dir, session_id)
+                failure_cases.append(
+                    evaluate_cancel_case(
+                        spec=cancel_spec,
+                        expected_bare=cancel_bare,
+                        cancel_res=cancel_res,
+                        prov_recs=cancel_recs,
+                        total_delta=after_total - before_total,
+                        commit_delta=after_commits - before_commits,
+                        latest_unchanged=(after_latest == before_latest),
+                        partial_marker_turns=cancel_partial_turns,
+                    )
                 )
-                failure_cases.append({
-                    "case": "cancel",
-                    "status": "pass" if cancel_ok else "fail",
-                    "sawUpstreamChunk": cancel_res["sawUpstreamChunk"],
-                    "newDbCommits": after_commits - before_commits,
-                })
 
-                # Case 5a: Runtime auth revocation (upstream rejects revoked key with 401 -> error, 0 fallback, 0 commits)
+                # Case 5: Upstream 401 (receiver receives target request and returns HTTP 401 -> error, 0 fallback, 0 partial commits)
                 rev_provider = "mistral"
+                rev_spec = up.SPECS_BY_PROVIDER[rev_provider]
                 rev_model = selected_by_provider.get(rev_provider, "mistral/codestral-2508")
+                rev_bare = _bare_model_id(rev_provider, rev_model)
                 upstream.set_scenario(rev_provider, up.TurnScenario(mode="auth_revoked"))
                 before_total = upstream.record_count()
                 before_prov = upstream.record_count(rev_provider)
-                before_commits, _ = _count_assistant_turns(data_dir, session_id)
+                before_commits, before_latest = _count_assistant_turns(data_dir, session_id)
                 res_rev_401 = _stream_chat(
                     tavern.origin,
                     {
                         "sessionId": session_id,
-                        "content": "P0 auth revocation 401 test",
+                        "content": "P0 upstream 401 test",
                         "model": rev_model,
                     },
                     timeout=45.0,
                 )
                 after_total = upstream.record_count()
-                after_prov = upstream.record_count(rev_provider)
-                after_commits, _ = _count_assistant_turns(data_dir, session_id)
-                rev_401_ok = (
-                    res_rev_401["terminalType"] != "done"
-                    and (after_total - before_total) == (after_prov - before_prov)
-                    and after_commits == before_commits
+                after_commits, after_latest = _count_assistant_turns(data_dir, session_id)
+                rev_401_recs = upstream.records(rev_provider)[before_prov:]
+                rev_401_partial_turns = _count_partial_marker_turns(data_dir, session_id)
+                failure_cases.append(
+                    evaluate_upstream_401_case(
+                        spec=rev_spec,
+                        expected_bare=rev_bare,
+                        stream_res=res_rev_401,
+                        prov_recs=rev_401_recs,
+                        total_delta=after_total - before_total,
+                        commit_delta=after_commits - before_commits,
+                        latest_unchanged=(after_latest == before_latest),
+                        partial_marker_turns=rev_401_partial_turns,
+                    )
                 )
 
                 # Case 6: Strict view in --web mode (no desktop operator credential) must fail closed
@@ -678,7 +1185,7 @@ def run_baseline(
                 strict_provider = "google"
                 strict_model = selected_by_provider.get(strict_provider, "google/gemini-2.5-flash")
                 seq_before_strict = upstream.record_count()
-                before_commits, _ = _count_assistant_turns(data_dir, session_id)
+                before_commits, before_latest = _count_assistant_turns(data_dir, session_id)
                 res_strict = _stream_chat(
                     tavern.origin,
                     {
@@ -693,28 +1200,20 @@ def run_baseline(
                 after_strict_total = upstream.record_count()
                 leaked_private = upstream.contains_sentinel_in_requests(STRICT_VIEW_PRIVATE_SENTINEL, since_seq=seq_before_strict)
                 leaked_old_floor = upstream.contains_sentinel_in_requests(OLD_FLOOR_MARKER, since_seq=seq_before_strict)
-                after_commits, _ = _count_assistant_turns(data_dir, session_id)
-                strict_ok = (
-                    res_strict["httpStatus"] == 403
-                    and res_strict["terminalType"] == "http_error"
-                    and after_strict_total == seq_before_strict
-                    and leaked_private == 0
-                    and leaked_old_floor == 0
-                    and after_commits == before_commits
+                after_commits, after_latest = _count_assistant_turns(data_dir, session_id)
+                failure_cases.append(
+                    evaluate_strict_view_case(
+                        stream_res=res_strict,
+                        total_delta=after_strict_total - seq_before_strict,
+                        leaked_private=leaked_private,
+                        leaked_old_floor=leaked_old_floor,
+                        commit_delta=after_commits - before_commits,
+                        latest_unchanged=(after_latest == before_latest),
+                    )
                 )
-                failure_cases.append({
-                    "case": "strict_view",
-                    "status": "pass" if strict_ok else "fail",
-                    "httpStatus": res_strict["httpStatus"],
-                    "terminalState": res_strict["terminalType"],
-                    "newUpstreamRequests": after_strict_total - seq_before_strict,
-                    "privateSentinelLeaks": leaked_private,
-                    "oldFloorMarkerLeaks": leaked_old_floor,
-                    "newDbCommits": after_commits - before_commits,
-                })
 
-            # Case 5b: Config-level revocation (remove revoked provider from isolated models.json,
-            # restart pi-tavern -> provider absent from /api/pi/models, chat fails closed with 0 requests, 0 commits)
+            # Case 7: Local auth revocation (remove revoked provider from isolated models.json,
+            # restart pi-tavern -> provider absent from /api/pi/models, chat fails closed with 0 upstream packets, 0 commits)
             _write_models_json(
                 data_dir,
                 up.build_isolated_models_json(upstream.base_url, exclude_providers={rev_provider}),
@@ -723,45 +1222,33 @@ def run_baseline(
                 _configure_pi_settings(tavern2.origin, runtime_source)
                 st_m2, m2_resp = _http_json(tavern2.origin, "/api/pi/models", timeout=60.0)
                 m2_providers = {str(m.get("provider") or "") for m in (m2_resp.get("piModels") or []) if isinstance(m, dict)}
-                rev_absent = (st_m2 == 200) and (rev_provider not in m2_providers)
+                rev_absent = rev_provider not in m2_providers
 
                 before_total = upstream.record_count()
-                before_commits, _ = _count_assistant_turns(data_dir, session_id)
+                before_commits, before_latest = _count_assistant_turns(data_dir, session_id)
                 res_rev_cfg = _stream_chat(
                     tavern2.origin,
                     {
                         "sessionId": session_id,
-                        "content": "P0 config revocation fail-closed test",
+                        "content": "P0 local auth revocation fail-closed test",
                         "model": rev_model,
                     },
                     timeout=30.0,
                 )
                 after_total = upstream.record_count()
-                after_commits, _ = _count_assistant_turns(data_dir, session_id)
-                rev_cfg_ok = (
-                    rev_absent
-                    and res_rev_cfg["terminalType"] != "done"
-                    and after_total == before_total
-                    and after_commits == before_commits
+                after_commits, after_latest = _count_assistant_turns(data_dir, session_id)
+                failure_cases.append(
+                    evaluate_local_auth_revocation_case(
+                        models_status=st_m2,
+                        provider_absent_from_models=rev_absent,
+                        stream_res=res_rev_cfg,
+                        total_delta=after_total - before_total,
+                        commit_delta=after_commits - before_commits,
+                        latest_unchanged=(after_latest == before_latest),
+                    )
                 )
-                failure_cases.append({
-                    "case": "revocation",
-                    "status": "pass" if (rev_401_ok and rev_cfg_ok) else "fail",
-                    "authRevoked401Ok": rev_401_ok,
-                    "configRevokedAbsentFromModels": rev_absent,
-                    "configRevokedNewRequests": after_total - before_total,
-                    "configRevokedNewCommits": after_commits - before_commits,
-                })
 
-    passed_routes = sum(1 for r in route_results if r.get("status") == "pass")
-    passed_failures = sum(1 for f in failure_cases if f.get("status") == "pass")
-    totals_ok = (
-        passed_routes == 11
-        and total_requests == 22
-        and total_tool_execs == 11
-        and total_commits == 11
-        and passed_failures == len(failure_cases)
-    )
+    baseline_totals, totals_ok = summarize_baseline_totals(route_results, failure_cases)
 
     summary = {
         "status": "pass" if totals_ok else "fail",
@@ -774,16 +1261,7 @@ def run_baseline(
             "catalogModelCount": catalog_count,
         },
         "externalModelRequests": 0,
-        "baselineTotals": {
-            "routes": passed_routes,
-            "expectedRoutes": 11,
-            "loopbackRequests": total_requests,
-            "expectedLoopbackRequests": 22,
-            "toolExecutions": total_tool_execs,
-            "expectedToolExecutions": 11,
-            "bodyCommits": total_commits,
-            "expectedBodyCommits": 11,
-        },
+        "baselineTotals": baseline_totals,
         "verificationMatrix": {
             "standaloneLinuxProtocolE2E": "pass" if (not is_bundled and not is_windows and totals_ok) else ("unverified" if is_bundled or is_windows else "fail"),
             "bundledPiE2E": "pass" if (is_bundled and totals_ok) else ("fail" if is_bundled else "unverified"),

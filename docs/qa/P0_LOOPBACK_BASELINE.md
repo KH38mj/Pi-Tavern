@@ -17,7 +17,8 @@
 |---|---|
 | `scripts/fixtures/p0_loopback_upstream.py` | 共用回环上游接收端（`P0LoopbackUpstream`），覆盖 5 类 Pi API / 11 个原生 Provider；提供 `build_isolated_models_json()`、`TurnScenario` 故障注入，以及 `request_validator` / `custom_responder` 钩子供 P3（严格参数校验）与 P5（Gemini `thoughtSignature` / Chat `reasoning_content` & `reasoning_text`）直接复用。 |
 | `scripts/test_p0_loopback_upstream.py` | 共用接收端的离线单元测试（无需 Pi 运行时），验证 5 API / 11 Provider 路由、SSE 编码、工具关联强校验（含 Gemini <3 无 ID 唯一配对）、断流、取消挂起、401 撤权及 P3 钩子。 |
-| `scripts/test-p0-loopback-baseline.py` | 端到端回环基线测试入口，驱动真实 `pi-tavern` 的 `GET /api/pi/models`、`POST /api/chat/stream` 与 SQLite（`pi-tavern.db`）回读，逐线路验证 11 条原生线路（22 次回环请求、11 次真实宿主 `recall_history` 工具执行、11 次正文提交）与 6 类失败/隔离用例。 |
+| `scripts/test_p0_loopback_baseline.py` | P0 证据判定与资源清理的离线负向回归套件（16 项），覆盖 SQLite 连接显式关闭、缺工具追踪、第二包未选模型、线路/路径/关联错配、断流与上游 401 无收包 `transport_error`、半截提交以及本地授权撤销后零发包校验。 |
+| `scripts/test-p0-loopback-baseline.py` | 端到端回环基线测试入口，驱动真实 `pi-tavern` 的 `GET /api/pi/models`、`POST /api/chat/stream` 与 SQLite（`pi-tavern.db`）回读（所有 SQLite/HTTP 句柄在成功与异常路径均显式关闭，不忽略临时目录清理异常），逐包核对 11 条原生线路（22 次回环请求、11 次独立宿主 `recall_history` 工具追踪与执行、11 次正文提交）与 7 类失败/隔离用例。 |
 
 ### 覆盖的 5 类 Pi API / 11 个原生 Provider
 
@@ -36,7 +37,7 @@
 ```sh
 CGO_ENABLED=0 go test -count=1 ./...
 python3 scripts/check_http_api.py
-python3 -m unittest scripts/test_p0_loopback_upstream.py -v
+python3 -m unittest scripts/test_p0_loopback_upstream.py scripts/test_p0_loopback_baseline.py -v
 # 验证缺运行时时失败关闭（预期退出码 2，不降级直连）
 python3 scripts/test-p0-loopback-baseline.py
 ```
@@ -72,10 +73,10 @@ python scripts/test-p0-loopback-baseline.py `
 |---|---|---|
 | `CGO_ENABLED=0 go test -count=1 ./...` | **pass** | 全部 17 个 Go 包通过（含 `internal/pirpc`、`internal/agent`、`internal/webui` 既有严格视图与隔离回归） |
 | `python3 scripts/check_http_api.py` | **pass** | 76/76 HTTP 路由合同与 Go 注册一致（P0 未修改公开 HTTP API） |
-| `python3 -m unittest scripts/test_p0_loopback_upstream.py -v` | **pass** | 6/6 离线单元测试通过（5 API / 11 Provider、严格关联、Gemini 无 ID 唯一配对、断流/取消/401、P3 钩子） |
+| `python3 -m unittest scripts/test_p0_loopback_upstream.py scripts/test_p0_loopback_baseline.py -v` | **pass** | 22/22 离线单元测试与负向回归通过（6 项接收端协议测试 + 16 项清理与证据破坏负向回归） |
 | 缺运行时失败关闭（无参数运行 `test-p0-loopback-baseline.py`） | **pass** | 返回退出码 `2`、`status: fail_closed_missing_runtime`，未降级 Direct HTTP |
-| Linux 独立 Pi 1.3.0 协议 E2E（11 条线路） | **pass** | **11/11 线路、22/22 回环请求、11/11 真实宿主 `recall_history` 执行、11/11 SQLite 正文提交**；外部请求 `0` |
-| Linux 独立 Pi 1.3.0 失败与隔离用例（6 项） | **pass** | `wrong_model`、`wrong_tool_correlation`、`stream_drop`、`cancel`、`revocation`、`strict_view` 全部通过（0 越权、0 旧线路回退、0 半截提交） |
+| Linux 独立 Pi 1.3.0 协议 E2E（11 条线路） | **pass** | **11/11 线路、22/22 回环请求、11/11 独立宿主 `recall_history` 工具追踪与执行、11/11 SQLite 正文提交**；逐包线路与模型全匹配；外部请求 `0` |
+| Linux 独立 Pi 1.3.0 失败与隔离用例（7 项） | **pass** | `wrong_model`、`wrong_tool_correlation`、`stream_drop`、`cancel`、`upstream_401`、`strict_view`、`local_auth_revocation` 全部通过（拒绝 `transport_error` 伪通过、证明接收端实收目标请求并触发故障、0 越权、0 旧线路回退、0 半截提交） |
 | 随包 Pi E2E（`PI_TAVERN_PI_RUNTIME` + `manifest.json`） | **unverified** | Linux 沙箱无 Windows 随包发行树，未执行随包模式 E2E |
 | Windows 平台复验（含桌面 WebView2 / 新建 Windows exe） | **unverified** | Linux 沙箱无 Windows 环境，待本地主审使用同一提交复验 |
 
@@ -95,16 +96,17 @@ python scripts/test-p0-loopback-baseline.py `
 | `google` | `google-generative-ai` | `google/gemini-2.5-flash` | `gemini-2.5-flash` | 2 | `unique_name_pair` | `done` | committed | **pass** |
 | `mistral` | `mistral-conversations` | `mistral/mistral-medium-2508` | `mistral-medium-2508` | 2 | `explicit_id` (9-char) | `done` | committed | **pass** |
 
-### 4.3 6 项失败与隔离用例记录
+### 4.3 7 项失败与隔离用例记录
 
 | 用例 | 验证点 | 结果 |
 |---|---|---|
-| `wrong_model` | 请求不存在模型 `openai/nonexistent-p0-model-xyz` → `error` 终态，旧线路新增请求 `0`，DB 提交 `0` | **pass** |
-| `wrong_tool_correlation` | 第 2 包工具关联不匹配返回 HTTP 400 → `error` 终态，未回退其他线路，DB 提交 `0` | **pass** |
-| `stream_drop` | 发送部分 delta 后无终态断流 → `error` 终态，未回退其他线路，DB 提交 `0` | **pass** |
-| `cancel` | 收到部分 delta 后客户端中断请求 → DB 提交 `0`，无半截剧情落库 | **pass** |
-| `revocation` | 运行期 401 撤权 + 从隔离 `models.json` 移除后重启验证不在 `/api/pi/models` 且失败关闭 → 新增请求 `0`、DB 提交 `0` | **pass** |
+| `wrong_model` | 请求不存在模型 `openai/nonexistent-p0-model-xyz` → 非传输类 `error` 终态（拒绝 `transport_error`），旧线路新增请求 `0`，DB 提交 `0` | **pass** |
+| `wrong_tool_correlation` | 接收端实收第 1 包 + 宿主观测到 `recall_history` 追踪 + 第 2 包工具关联不匹配返回 HTTP 400 → `error` 终态，未回退其他线路，DB 提交 `0` | **pass** |
+| `stream_drop` | 接收端实收目标线路与模型请求并触发 `stream_drop`（无终态断流）→ 非传输类 `error` 终态，未回退其他线路，DB 提交 `0` 且无半截标记落库 | **pass** |
+| `cancel` | 接收端实收目标线路与模型请求并触发 `hold_for_cancel`，收到部分 delta 后客户端中断请求 → 未回退其他线路，DB 提交 `0` 且无半截标记落库 | **pass** |
+| `upstream_401` | 接收端实收目标线路与模型请求并返回 HTTP 401（`auth_revoked_401`）→ 非传输类 `error` 终态，未回退其他线路，DB 提交 `0` 且无半截标记落库 | **pass** |
 | `strict_view` | `--web` 模式携带 `strictView: true` 失败关闭返回 HTTP 403，新增上游请求 `0`、私密哨兵泄漏 `0`、DB 提交 `0`（桌面算子内嵌严格视角隔离同时由 `internal/pirpc` 与 `internal/webui` 的 `TestStrictView*` 回归覆盖） | **pass** |
+| `local_auth_revocation` | 从隔离 `models.json` 移除目标线路后重启 → 目标 Provider 从 `/api/pi/models` 消失，发问失败关闭（非 `transport_error`），**撤权后新增上游请求 `0`**，DB 提交 `0` | **pass** |
 
 ## 5. 回退方式
 
