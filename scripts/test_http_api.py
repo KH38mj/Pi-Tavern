@@ -227,6 +227,15 @@ class HttpApiCheckerTests(unittest.TestCase):
         self.assertIn("reuseTurnVersion is required when reuseTurnId is set", self.doc)
         self.assertIn("retry_turn_stale", self.doc)
 
+    def test_chat_stream_protocol_param_compat_contract(self):
+        route = next(r for r in self.spec["routes"]
+                     if r["method"] == "POST" and r["path"] == "/api/chat/stream")
+        self.assertIn("tool_trace", route["sse"]["events"])
+        self.assertIn("protocol_param_compat", route.get("notes", ""))
+        self.assertIn("protocol_param_compat", self.doc)
+        self.assertIn("不跨轮残留", route.get("notes", ""))
+        self.assertIn("不跨轮残留", self.doc)
+
     def test_cards_detail_script_source_version_is_not_authorization(self):
         route = next(r for r in self.spec["routes"]
                      if r["method"] == "GET" and r["path"] == "/api/cards/detail")

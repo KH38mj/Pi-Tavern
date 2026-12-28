@@ -226,14 +226,23 @@ func findAssistantToolCallOrder(t *testing.T, msgs []any, callIDs ...string) int
 	return -1
 }
 
-func assertSamplingPayload(t *testing.T, label string, body map[string]any) {
+func assertSamplingPayload(t *testing.T, label string, body map[string]any, wantMaxField string) {
 	t.Helper()
+	var forbidMaxField string
+	switch wantMaxField {
+	case "max_tokens":
+		forbidMaxField = "max_completion_tokens"
+	case "max_completion_tokens":
+		forbidMaxField = "max_tokens"
+	default:
+		t.Fatalf("%s invalid wantMaxField=%q", label, wantMaxField)
+	}
 	want := map[string]float64{
 		"temperature":       0.35,
 		"top_p":             0.82,
 		"frequency_penalty": 0.15,
 		"presence_penalty":  0.25,
-		"max_tokens":        333,
+		wantMaxField:        333,
 		"seed":              4242,
 	}
 	for field, wantVal := range want {
@@ -242,12 +251,39 @@ func assertSamplingPayload(t *testing.T, label string, body map[string]any) {
 			t.Fatalf("%s payload %s=%v want %v (body=%v)", label, field, body[field], wantVal, body)
 		}
 	}
+	if got, exists := body[forbidMaxField]; exists {
+		t.Fatalf("%s payload must not include %q=%v when expecting %q (body=%v)", label, forbidMaxField, got, wantMaxField, body)
+	}
 	if got, want := mustJSON(t, body["stop"]), mustJSON(t, []string{"<END_A>", "STOP_A"}); got != want {
 		t.Fatalf("%s payload stop=%s want preset stop sequence", label, got)
 	}
-	for _, forbidden := range []string{"top_k", "min_p", "repetition_penalty"} {
+	for _, forbidden := range []string{"top_k", "min_p", "repetition_penalty", "max_output_tokens"} {
 		if _, ok := body[forbidden]; ok {
 			t.Fatalf("%s payload leaked unsupported sampling field %q", label, forbidden)
+		}
+	}
+}
+
+func assertNoStaleMaxTokens(t *testing.T, label string, body map[string]any, activeField string, staleVal float64) {
+	t.Helper()
+	var forbidField string
+	switch activeField {
+	case "max_tokens":
+		forbidField = "max_completion_tokens"
+	case "max_completion_tokens":
+		forbidField = "max_tokens"
+	default:
+		t.Fatalf("%s invalid activeField=%q", label, activeField)
+	}
+	if got, exists := body[forbidField]; exists {
+		t.Fatalf("%s leaked alternate max field %q=%v (expected only %q if set by Pi)", label, forbidField, got, activeField)
+	}
+	if got, exists := body["max_output_tokens"]; exists {
+		t.Fatalf("%s leaked max_output_tokens=%v", label, got)
+	}
+	if got, exists := body[activeField]; exists {
+		if num, ok := got.(float64); ok && num == staleVal {
+			t.Fatalf("%s leaked stale preset %s=%v", label, activeField, got)
 		}
 	}
 }
@@ -382,13 +418,25 @@ func TestBundledPiPresetPayloadSamplingAndToolProxy(t *testing.T) {
 		t.Fatalf("mkdir agentDir: %v", err)
 	}
 	// Deliberately no samplingParams: all sampling must come from tavern preset/settings.
+	// Configure two models under openai-completions to verify both locked Pi
+	// capabilities strictly:
+	//   1. qa-model: default Pi Chat Completions -> max_completion_tokens
+	//   2. qa-model-legacy: explicit compat.maxTokensField="max_tokens" -> max_tokens
 	models := map[string]any{
 		"providers": map[string]any{
 			"qa": map[string]any{
 				"baseUrl": upstream.URL + "/v1",
 				"api":     "openai-completions",
 				"apiKey":  "sk-fixture",
-				"models":  []map[string]any{{"id": "qa-model", "name": "QA Model", "input": []string{"text", "image"}}},
+				"models": []map[string]any{
+					{"id": "qa-model", "name": "QA Model", "input": []string{"text", "image"}},
+					{
+						"id":     "qa-model-legacy",
+						"name":   "QA Model Legacy",
+						"input":  []string{"text", "image"},
+						"compat": map[string]any{"maxTokensField": "max_tokens"},
+					},
+				},
 			},
 		},
 	}
@@ -420,12 +468,13 @@ func TestBundledPiPresetPayloadSamplingAndToolProxy(t *testing.T) {
 		t.Fatalf("pi expected 3 requests, got %d", len(piReqs))
 	}
 
-	// Sampling must be present on the initial request AND tool-continuation rounds.
+	// Sampling must be present on the initial request AND tool-continuation rounds:
+	// Direct HTTP uses max_tokens; locked Pi default Chat Completions uses max_completion_tokens.
 	for i, body := range directReqs {
-		assertSamplingPayload(t, fmt.Sprintf("direct req#%d", i+1), body)
+		assertSamplingPayload(t, fmt.Sprintf("direct req#%d", i+1), body, "max_tokens")
 	}
 	for i, body := range piReqs {
-		assertSamplingPayload(t, fmt.Sprintf("pi req#%d", i+1), body)
+		assertSamplingPayload(t, fmt.Sprintf("pi default req#%d", i+1), body, "max_completion_tokens")
 	}
 
 	// Preset messages, ordering, image, tool definitions and proxy semantics.
@@ -563,11 +612,12 @@ func TestBundledPiPresetPayloadSamplingAndToolProxy(t *testing.T) {
 	if bBody["temperature"] != 0.95 || bBody["top_p"] != 0.6 || mustJSON(t, bBody["stop"]) != mustJSON(t, []string{"<END_B>"}) {
 		t.Fatalf("preset B sampling not applied: temp=%v top_p=%v stop=%v", bBody["temperature"], bBody["top_p"], bBody["stop"])
 	}
-	for _, field := range []string{"frequency_penalty", "presence_penalty", "max_tokens", "seed"} {
+	for _, field := range []string{"frequency_penalty", "presence_penalty", "seed"} {
 		if _, ok := bBody[field]; ok {
 			t.Fatalf("preset B leaked stale sampling field %q=%v", field, bBody[field])
 		}
 	}
+	assertNoStaleMaxTokens(t, "pi default preset B", bBody, "max_completion_tokens", 333)
 	bMsgs := mustJSON(t, bBody["messages"])
 	if strings.Contains(bMsgs, "INJ_RESULT_1") || strings.Contains(bMsgs, "PRE_ALPHA") || strings.Contains(bMsgs, "roll_dice_preset") {
 		t.Fatalf("preset A messages/tools leaked into preset B payload: %s", bMsgs)
@@ -602,11 +652,12 @@ func TestBundledPiPresetPayloadSamplingAndToolProxy(t *testing.T) {
 	if nBody["temperature"] != 0.7 {
 		t.Fatalf("no-preset settings temperature not applied: %v", nBody["temperature"])
 	}
-	for _, field := range []string{"top_p", "frequency_penalty", "presence_penalty", "max_tokens", "stop", "seed"} {
+	for _, field := range []string{"top_p", "frequency_penalty", "presence_penalty", "stop", "seed"} {
 		if _, ok := nBody[field]; ok {
 			t.Fatalf("no-preset leaked preset field %q=%v", field, nBody[field])
 		}
 	}
+	assertNoStaleMaxTokens(t, "pi default no-preset", nBody, "max_completion_tokens", 333)
 	nNames := toolNamesFromBody(nBody)
 	if indexOfString(nNames, "preset_tool") >= 0 {
 		t.Fatalf("no-preset must not expose preset_tool: %v", nNames)
@@ -615,4 +666,101 @@ func TestBundledPiPresetPayloadSamplingAndToolProxy(t *testing.T) {
 	if strings.Contains(nMsgs, "INJ_RESULT_1") || strings.Contains(nMsgs, "PRE_GAMMA") {
 		t.Fatalf("preset payload leaked into no-preset turn: %s", nMsgs)
 	}
+
+	// --- Group 2: Bundled Pi explicit legacy-compat Chat (compat.maxTokensField="max_tokens") ---
+	settings.DefaultModel = "qa/qa-model-legacy"
+	settings.ActivePresetName = presetA.Name
+	if _, err := st.SaveSettings(ctx, settings); err != nil {
+		t.Fatalf("SaveSettings pi legacy: %v", err)
+	}
+	legacySess := makeSession("s_preset_pi_legacy")
+	legacyStart := upstreamState.start("A_pi")
+	if err := eng.RunTurn(piCtx, legacySess.ID, "", false, func(StreamEvent) {}); err != nil {
+		t.Fatalf("pi legacy preset A RunTurn: %v", err)
+	}
+	legacyReqs := upstreamState.snapshot(legacyStart)
+	if len(legacyReqs) != 3 {
+		t.Fatalf("pi legacy expected 3 requests, got %d", len(legacyReqs))
+	}
+	for i, body := range legacyReqs {
+		assertSamplingPayload(t, fmt.Sprintf("pi legacy req#%d", i+1), body, "max_tokens")
+	}
+
+	// Legacy-compat: switch to preset B -> clears max_tokens and all other stale Preset A fields.
+	settings.ActivePresetName = presetB.Name
+	if _, err := st.SaveSettings(ctx, settings); err != nil {
+		t.Fatalf("SaveSettings pi legacy preset B: %v", err)
+	}
+	if _, err := st.AppendTurn(ctx, legacySess.ID, "user", "旧兼容换预设继续", "{}"); err != nil {
+		t.Fatalf("AppendTurn pi legacy preset B: %v", err)
+	}
+	lbStart := upstreamState.start("B_legacy")
+	if err := eng.RunTurn(piCtx, legacySess.ID, "", false, func(StreamEvent) {}); err != nil {
+		t.Fatalf("pi legacy preset B RunTurn: %v", err)
+	}
+	lbReqs := upstreamState.snapshot(lbStart)
+	if len(lbReqs) != 1 {
+		t.Fatalf("pi legacy preset B expected 1 request, got %d", len(lbReqs))
+	}
+	lbBody := lbReqs[0]
+	if lbBody["temperature"] != 0.95 || lbBody["top_p"] != 0.6 || mustJSON(t, lbBody["stop"]) != mustJSON(t, []string{"<END_B>"}) {
+		t.Fatalf("pi legacy preset B sampling not applied: temp=%v top_p=%v stop=%v", lbBody["temperature"], lbBody["top_p"], lbBody["stop"])
+	}
+	for _, field := range []string{"frequency_penalty", "presence_penalty", "seed"} {
+		if _, ok := lbBody[field]; ok {
+			t.Fatalf("pi legacy preset B leaked stale sampling field %q=%v", field, lbBody[field])
+		}
+	}
+	assertNoStaleMaxTokens(t, "pi legacy preset B", lbBody, "max_tokens", 333)
+	if indexOfString(toolNamesFromBody(lbBody), "preset_tool") >= 0 {
+		t.Fatalf("pi legacy preset B must not expose preset_tool")
+	}
+
+	// Legacy-compat: clear preset -> only settings temperature, no preset fields.
+	settings.ActivePresetName = ""
+	settings.Temperature = 0.7
+	if _, err := st.SaveSettings(ctx, settings); err != nil {
+		t.Fatalf("SaveSettings pi legacy no preset: %v", err)
+	}
+	if _, err := st.AppendTurn(ctx, legacySess.ID, "user", "旧兼容清空预设继续", "{}"); err != nil {
+		t.Fatalf("AppendTurn pi legacy no preset: %v", err)
+	}
+	lnStart := upstreamState.start("N_legacy")
+	if err := eng.RunTurn(piCtx, legacySess.ID, "", false, func(StreamEvent) {}); err != nil {
+		t.Fatalf("pi legacy no-preset RunTurn: %v", err)
+	}
+	lnReqs := upstreamState.snapshot(lnStart)
+	if len(lnReqs) != 1 {
+		t.Fatalf("pi legacy no-preset expected 1 request, got %d", len(lnReqs))
+	}
+	lnBody := lnReqs[0]
+	if lnBody["temperature"] != 0.7 {
+		t.Fatalf("pi legacy no-preset settings temperature not applied: %v", lnBody["temperature"])
+	}
+	for _, field := range []string{"top_p", "frequency_penalty", "presence_penalty", "stop", "seed"} {
+		if _, ok := lnBody[field]; ok {
+			t.Fatalf("pi legacy no-preset leaked preset field %q=%v", field, lnBody[field])
+		}
+	}
+	assertNoStaleMaxTokens(t, "pi legacy no-preset", lnBody, "max_tokens", 333)
+
+	// Switch back from legacy-compat model to default Chat model with Preset A:
+	// must cleanly switch back to max_completion_tokens=333 (and no max_tokens).
+	settings.DefaultModel = "qa/qa-model"
+	settings.ActivePresetName = presetA.Name
+	if _, err := st.SaveSettings(ctx, settings); err != nil {
+		t.Fatalf("SaveSettings switch back to default: %v", err)
+	}
+	if _, err := st.AppendTurn(ctx, legacySess.ID, "user", "切回默认模型继续", "{}"); err != nil {
+		t.Fatalf("AppendTurn switch back to default: %v", err)
+	}
+	swStart := upstreamState.start("S_default")
+	if err := eng.RunTurn(piCtx, legacySess.ID, "", false, func(StreamEvent) {}); err != nil {
+		t.Fatalf("pi switch-back RunTurn: %v", err)
+	}
+	swReqs := upstreamState.snapshot(swStart)
+	if len(swReqs) != 1 {
+		t.Fatalf("pi switch-back expected 1 request, got %d", len(swReqs))
+	}
+	assertSamplingPayload(t, "pi switch-back to default", swReqs[0], "max_completion_tokens")
 }

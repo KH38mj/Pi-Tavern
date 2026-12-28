@@ -918,3 +918,88 @@ func TestP3PresetNonOverrideAndHardCaps(t *testing.T) {
 		}
 	}
 }
+
+// TestP3OpenAICompletionsMaxTokensCapabilityGroups verifies through real
+// BridgeExtensionTS (Node) that openai-completions strictly honors:
+// 1. Default locked Pi Chat payload (max_completion_tokens present, no compat override) -> max_completion_tokens=333, no max_tokens.
+// 2. Explicit legacy compat (compat.maxTokensField="max_tokens") -> max_tokens=333, no max_completion_tokens (even if payload started with max_completion_tokens).
+// 3. Clearing preset MaxTokens does not leave stale 333 on either group.
+func TestP3OpenAICompletionsMaxTokensCapabilityGroups(t *testing.T) {
+	maxTok := 333
+	temp := 0.35
+	presetParams := &ProviderParams{
+		Temperature: &temp,
+		MaxTokens:   &maxTok,
+	}
+
+	// Group 1: Default locked Pi Chat Completions (Pi initializes max_completion_tokens).
+	defRes := runBridgeBeforeProviderRequest(t, bridgeRunInput{
+		TurnCtx: TurnContext{
+			Active:         true,
+			TurnAPI:        APIOpenAICompletions,
+			ProviderParams: presetParams,
+		},
+		Payload: map[string]any{
+			"model":                 "qa-model",
+			"max_completion_tokens": 4096,
+			"messages":              []any{map[string]any{"role": "user", "content": "hi"}},
+		},
+	})
+	if defRes.Aborted {
+		t.Fatalf("default Chat unexpectedly aborted")
+	}
+	if defRes.Payload["max_completion_tokens"] != float64(333) {
+		t.Fatalf("default Chat max_completion_tokens=%v want 333", defRes.Payload["max_completion_tokens"])
+	}
+	if _, exists := defRes.Payload["max_tokens"]; exists {
+		t.Fatalf("default Chat must not include max_tokens: %v", defRes.Payload["max_tokens"])
+	}
+
+	// Group 2: Explicit legacy compat (compat.maxTokensField="max_tokens").
+	legacyRes := runBridgeBeforeProviderRequest(t, bridgeRunInput{
+		TurnCtx: TurnContext{
+			Active:         true,
+			TurnAPI:        APIOpenAICompletions,
+			ModelCompat:    map[string]any{"maxTokensField": "max_tokens"},
+			ProviderParams: presetParams,
+		},
+		Payload: map[string]any{
+			"model":                 "qa-model-legacy",
+			"max_completion_tokens": 4096,
+			"messages":              []any{map[string]any{"role": "user", "content": "hi"}},
+		},
+	})
+	if legacyRes.Aborted {
+		t.Fatalf("legacy-compat Chat unexpectedly aborted")
+	}
+	if legacyRes.Payload["max_tokens"] != float64(333) {
+		t.Fatalf("legacy-compat Chat max_tokens=%v want 333", legacyRes.Payload["max_tokens"])
+	}
+	if _, exists := legacyRes.Payload["max_completion_tokens"]; exists {
+		t.Fatalf("legacy-compat Chat must not include max_completion_tokens: %v", legacyRes.Payload["max_completion_tokens"])
+	}
+
+	// Cleared preset (no MaxTokens): Pi's baseline default remains untouched, no stale 333.
+	clearTemp := 0.7
+	clearRes := runBridgeBeforeProviderRequest(t, bridgeRunInput{
+		TurnCtx: TurnContext{
+			Active:         true,
+			TurnAPI:        APIOpenAICompletions,
+			ProviderParams: &ProviderParams{Temperature: &clearTemp},
+		},
+		Payload: map[string]any{
+			"model":                 "qa-model",
+			"max_completion_tokens": 4096,
+			"messages":              []any{map[string]any{"role": "user", "content": "hi"}},
+		},
+	})
+	if clearRes.Aborted {
+		t.Fatalf("cleared preset unexpectedly aborted")
+	}
+	if clearRes.Payload["max_completion_tokens"] != float64(4096) {
+		t.Fatalf("cleared preset altered Pi default max_completion_tokens=%v", clearRes.Payload["max_completion_tokens"])
+	}
+	if _, exists := clearRes.Payload["max_tokens"]; exists {
+		t.Fatalf("cleared preset leaked max_tokens=%v", clearRes.Payload["max_tokens"])
+	}
+}

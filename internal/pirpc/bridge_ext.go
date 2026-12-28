@@ -805,8 +805,10 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 					if (isNum(params.frequency_penalty)) payload.frequency_penalty = params.frequency_penalty;
 					if (isNum(params.presence_penalty)) payload.presence_penalty = params.presence_penalty;
 					if (isNum(params.max_tokens) && params.max_tokens > 0) {
+						const compatMaxField = typeof ctx.modelCompat?.maxTokensField === "string" ? ctx.modelCompat.maxTokensField.trim() : "";
 						const useCompletionTokens =
-							ctx.modelCompat?.maxTokensField === "max_completion_tokens" || "max_completion_tokens" in payload;
+							compatMaxField === "max_completion_tokens" ||
+							(compatMaxField !== "max_tokens" && "max_completion_tokens" in payload);
 						if (useCompletionTokens) {
 							delete payload.max_tokens;
 							delete payload.max_output_tokens;

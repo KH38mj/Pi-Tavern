@@ -23,6 +23,7 @@ var traceLabels = map[string]string{
 	"preset_tool_binding": "预设工具绑定未装载 · 已跳过", "preset_chat_squash": "预设历史压缩", "preset_message_injections": "预设消息注入",
 	"preset_request_script": "预设请求改写", "preset_tool_formatter": "预设工具调用格式化", "preset_tavern_helper": "TavernHelper 请求事件钩子", "preset_output_script": "预输出脚本",
 	"declarative_hooks": "声明式钩子",
+	"protocol_param_compat": "协议参数兼容处理",
 	"pi_skill_read": "Pi 技能读取", "pi_preset_tool": "Pi 预设工具", "pi_mcp": "Pi MCP 工具", "pi_external": "Pi 扩展工具", "other": "其他工具",
 }
 
@@ -33,8 +34,10 @@ var safeTraceTitles = map[string]*regexp.Regexp{
 	"preset_request_script": regexp.MustCompile(`^请求改写脚本(已执行 · 已更新本次请求|(编译|执行)失败 · 已回退原请求)$`),
 	"context_reduce":        regexp.MustCompile(`^(本地预算不足，(保留前 [0-9]{1,6} 条召回|先移除可选声明式钩子上下文|先移除可选闪回，保留自动召回|移除剩余可选内容)|上游超窗，按授权移除可选闪回和自动召回后重试一次)$`),
 	"declarative_hooks":     regexp.MustCompile(`^(声明式钩子（(pre_send|after_response)） · (文件 [0-9]{1,4} 个|规则 [0-9]{1,4} 条|[0-9]{1,7} 字节|跳过 [0-9]{1,4}|拒绝 [0-9]{1,4}|命中 [0-9]{1,4} 条规则)(，(文件 [0-9]{1,4} 个|规则 [0-9]{1,4} 条|[0-9]{1,7} 字节|跳过 [0-9]{1,4}|拒绝 [0-9]{1,4})){0,5}|声明式钩子校验失败 · 已拒绝加载(工作区|预设) hooks\.json)$`),
+	"protocol_param_compat": regexp.MustCompile(`^协议参数兼容处理 · (映射 [0-9]{1,2} 项|忽略 [0-9]{1,2} 项|截断 [0-9]{1,2} 项)(，(映射 [0-9]{1,2} 项|忽略 [0-9]{1,2} 项|截断 [0-9]{1,2} 项)){0,2}$`),
 }
 var safePrefixDetail = regexp.MustCompile(`^(模型或路径|工具声明|系统段（含宏、设定与章节）|既有历史或附件)(、(模型或路径|工具声明|系统段（含宏、设定与章节）|既有历史或附件)){0,3}。保留本轮实际值；不代表上游缓存命中情况。$`)
+var safeParamCompatDetail = regexp.MustCompile(`^(openai-completions|openai-responses|openai-codex-responses|anthropic-messages|google-generative-ai|mistral-conversations|unknown)：((temperature|top_p|top_k|frequency_penalty|presence_penalty|max_tokens|stop|seed|reasoningEffort|thinkingConfig|providerParams)( -> (max_tokens|max_completion_tokens|max_output_tokens|maxOutputTokens|maxTokens|stop_sequences|stopSequences|random_seed|randomSeed))?（(已映射|已截断：超过模型上限|已忽略：(协议不支持|模型不支持|协议未确认|与原生思考冲突|不超过思考预算|缺少配置段))）)(；((temperature|top_p|top_k|frequency_penalty|presence_penalty|max_tokens|stop|seed|reasoningEffort|thinkingConfig|providerParams)( -> (max_tokens|max_completion_tokens|max_output_tokens|maxOutputTokens|maxTokens|stop_sequences|stopSequences|random_seed|randomSeed))?（(已映射|已截断：超过模型上限|已忽略：(协议不支持|模型不支持|协议未确认|与原生思考冲突|不超过思考预算|缺少配置段))）)){0,15}$`)
 
 func (tr ToolTrace) Public() ToolTrace {
 	name := tr.ToolName
@@ -53,6 +56,9 @@ func (tr ToolTrace) Public() ToolTrace {
 		out.Title = tr.Title
 	}
 	if name == "context_prefix" && safePrefixDetail.MatchString(tr.Detail) {
+		out.Detail = tr.Detail
+	}
+	if name == "protocol_param_compat" && safeParamCompatDetail.MatchString(tr.Detail) {
 		out.Detail = tr.Detail
 	}
 	switch tr.Title {
