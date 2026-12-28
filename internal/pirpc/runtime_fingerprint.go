@@ -67,13 +67,19 @@ func runtimeFingerprintForScope(agentDir string, src PiSource, extPath string, s
 	}
 
 	fileHash := sha256.New()
-	for _, name := range []string{"models.json", "provider-profiles.json"} {
+	for _, name := range []string{"models.json", "auth.json", "provider-profiles.json"} {
 		digest, err := hashFileContentWith(fileHash, filepath.Join(agentDir, name))
 		if err == nil {
 			write("file:"+name, digest)
 		} else {
 			write("file-missing:"+name, "")
 		}
+	}
+	managedMarkerPath := filepath.Join(filepath.Dir(agentDir), "pi-models-managed.json")
+	if digest, err := hashFileContentWith(fileHash, managedMarkerPath); err == nil {
+		write("file:pi-models-managed.json", digest)
+	} else {
+		write("file-missing:pi-models-managed.json", "")
 	}
 
 	root, rootErr := filepath.Abs(agentDir)

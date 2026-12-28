@@ -72,15 +72,19 @@ func Open(dbPath string) (*Store, error) {
 			return nil, err
 		}
 	}
-	dsn := dbPath
+	dsn := "file::memory:?_pragma=foreign_keys(1)"
 	if dbPath != ":memory:" {
-		dsn = fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)", filepath.ToSlash(dbPath))
+		dsn = fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)", filepath.ToSlash(dbPath))
 	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`PRAGMA foreign_keys = ON`); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 
 	dataDir := ""
 	if dbPath != ":memory:" {
@@ -340,6 +344,12 @@ func (s *Store) migrate() error {
 		return err
 	}
 	if err := s.installWorld(); err != nil {
+		return err
+	}
+	if err := s.migrateRoutesSchema(); err != nil {
+		return err
+	}
+	if err := s.migrateLegacyRoutes(); err != nil {
 		return err
 	}
 	return s.recoverStagedTurns(context.Background())
@@ -980,6 +990,7 @@ func (s *Store) SaveSettings(ctx context.Context, next AppSettings) (AppSettings
 	if err != nil {
 		return next, err
 	}
+	_ = s.syncLegacyRouteFromSettings(ctx, next)
 	return s.GetSettings(ctx, false)
 }
 

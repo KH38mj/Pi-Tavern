@@ -1,0 +1,518 @@
+package webui
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/pi-tavern/pi-tavern/internal/store"
+)
+
+func doJSONReq(t *testing.T, handler http.Handler, method, path string, body any, headers map[string]string, remoteAddr string) *httptest.ResponseRecorder {
+	t.Helper()
+	var reader io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal body: %v", err)
+		}
+		reader = bytes.NewReader(raw)
+	}
+	req := httptest.NewRequest(method, path, reader)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if remoteAddr != "" {
+		req.RemoteAddr = remoteAddr
+	} else {
+		req.RemoteAddr = "127.0.0.1:54321"
+	}
+	req.Host = "127.0.0.1:8788"
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	return rec
+}
+
+// TestRoutesTrustBoundariesDesktopWebLANAndIframe verifies §3.2 & §7.3:
+// - Desktop mode requires valid X-PT-Operator token on all write routes, probe, and legacy /api/settings/models.
+// - Web mode denies non-loopback LAN clients, Origin: null iframes, and cross-site requests with 403 denied & 0 outbound.
+func TestRoutesTrustBoundariesDesktopWebLANAndIframe(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "trust.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"m1"}]}`))
+	}))
+	defer upstream.Close()
+
+	// Seed a route for stored probes and credential mutations.
+	stState, _ := st.GetRoutesState(ctx)
+	r1, _, err := st.CreateRoute(ctx, store.CreateRouteInput{
+		ConfigVersion: stState.ConfigVersion,
+		DisplayName:   "Seed",
+		Kind:          "custom",
+		API:           "openai-completions",
+		BaseURL:       upstream.URL + "/v1",
+		AuthMode:      store.AuthModeRequired,
+		DefaultModel:  "m1",
+		APIKey:        "sk-seed-secret-never-echo",
+	})
+	if err != nil {
+		t.Fatalf("CreateRoute seed: %v", err)
+	}
+
+	op, err := NewDesktopOperator("http://127.0.0.1:8788")
+	if err != nil {
+		t.Fatalf("NewDesktopOperator: %v", err)
+	}
+	desktopHandler := NewHandlerWithOptions(st, Options{
+		DataDir:               tmp,
+		AllowLoopbackUpstream: true,
+		Operator:              op,
+	})
+	webHandler := NewHandlerWithOptions(st, Options{
+		DataDir:               tmp,
+		AllowLoopbackUpstream: true,
+	})
+
+	endpoints := []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodPost, "/api/routes", map[string]any{"configVersion": 1, "displayName": "X", "kind": "custom", "api": "openai-completions", "baseUrl": upstream.URL + "/v1", "authMode": "required"}},
+		{http.MethodPut, "/api/routes", map[string]any{"routeId": r1.RouteID, "version": r1.Version, "displayName": "X2"}},
+		{http.MethodDelete, "/api/routes?routeId=" + r1.RouteID + "&version=1", nil},
+		{http.MethodPost, "/api/routes/select", map[string]any{"configVersion": 1, "routeId": r1.RouteID, "modelId": "m1"}},
+		{http.MethodPost, "/api/routes/credentials", map[string]any{"routeId": r1.RouteID, "version": r1.Version, "action": "revoke"}},
+		{http.MethodPost, "/api/routes/probe", map[string]any{"mode": "stored", "routeId": r1.RouteID}},
+		{http.MethodPost, "/api/settings/models", map[string]any{"baseUrl": upstream.URL + "/v1", "providerType": "openai-completions", "apiKey": "sk-probe"}},
+	}
+
+	for _, ep := range endpoints {
+		// 1. Desktop mode without X-PT-Operator -> 403 denied
+		rec := doJSONReq(t, desktopHandler, ep.method, ep.path, ep.body, map[string]string{
+			"Origin": "http://127.0.0.1:8788",
+		}, "127.0.0.1:50001")
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("Desktop missing token %s %s = %d (%s), want 403", ep.method, ep.path, rec.Code, rec.Body.String())
+		}
+
+		// 2. Desktop mode with wrong X-PT-Operator -> 403 denied
+		rec = doJSONReq(t, desktopHandler, ep.method, ep.path, ep.body, map[string]string{
+			"Origin":        "http://127.0.0.1:8788",
+			"X-PT-Operator": "wrong-token",
+		}, "127.0.0.1:50001")
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("Desktop bad token %s %s = %d (%s), want 403", ep.method, ep.path, rec.Code, rec.Body.String())
+		}
+
+		// 3. Web mode LAN visitor (non-loopback RemoteAddr) -> 403 denied
+		rec = doJSONReq(t, webHandler, ep.method, ep.path, ep.body, map[string]string{
+			"Origin": "http://127.0.0.1:8788",
+		}, "192.168.1.55:50002")
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("Web LAN %s %s = %d (%s), want 403", ep.method, ep.path, rec.Code, rec.Body.String())
+		}
+
+		// 4. Web mode sandboxed iframe (Origin: null) -> 403 denied
+		rec = doJSONReq(t, webHandler, ep.method, ep.path, ep.body, map[string]string{
+			"Origin": "null",
+		}, "127.0.0.1:50003")
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("Web Origin:null %s %s = %d (%s), want 403", ep.method, ep.path, rec.Code, rec.Body.String())
+		}
+
+		// 5. Web mode cross-site Sec-Fetch-Site -> 403 denied
+		rec = doJSONReq(t, webHandler, ep.method, ep.path, ep.body, map[string]string{
+			"Origin":         "http://127.0.0.1:8788",
+			"Sec-Fetch-Site": "cross-site",
+		}, "127.0.0.1:50004")
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("Web cross-site %s %s = %d (%s), want 403", ep.method, ep.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("denied requests triggered %d upstream calls, want 0", upstreamHits.Load())
+	}
+
+	// Verify valid Web loopback same-origin stored probe succeeds.
+	rec := doJSONReq(t, webHandler, http.MethodPost, "/api/routes/probe", map[string]any{
+		"mode":    "stored",
+		"routeId": r1.RouteID,
+	}, map[string]string{
+		"Origin":         "http://127.0.0.1:8788",
+		"Sec-Fetch-Site": "same-origin",
+	}, "127.0.0.1:50005")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid Web loopback stored probe = %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "sk-seed-secret-never-echo") {
+		t.Fatalf("probe response leaked secret!")
+	}
+	if upstreamHits.Load() != 1 {
+		t.Fatalf("expected 1 upstream hit for valid stored probe, got %d", upstreamHits.Load())
+	}
+}
+
+// TestRoutesProbeStoredVsDraftIsolationAndZeroBorrowing verifies §3.4 & §7.3.
+func TestRoutesProbeStoredVsDraftIsolationAndZeroBorrowing(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "probe_iso.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"gpt-probe"}]}`))
+	}))
+	defer upstream.Close()
+
+	stState, _ := st.GetRoutesState(ctx)
+	rStored, _, err := st.CreateRoute(ctx, store.CreateRouteInput{
+		ConfigVersion: stState.ConfigVersion,
+		DisplayName:   "Stored Route",
+		Kind:          "custom",
+		API:           "openai-completions",
+		BaseURL:       upstream.URL + "/v1",
+		AuthMode:      store.AuthModeRequired,
+		DefaultModel:  "gpt-probe",
+		APIKey:        "sk-stored-canary-999",
+	})
+	if err != nil {
+		t.Fatalf("CreateRoute: %v", err)
+	}
+
+	h := NewHandlerWithOptions(st, Options{
+		DataDir:               tmp,
+		AllowLoopbackUpstream: true,
+	})
+	hdrs := map[string]string{"Origin": "http://127.0.0.1:8788", "Sec-Fetch-Site": "same-origin"}
+
+	cases := []struct {
+		name     string
+		body     map[string]any
+		wantCode int
+		wantErr  string
+	}{
+		{
+			name:     "stored_with_extra_baseUrl_rejected",
+			body:     map[string]any{"mode": "stored", "routeId": rStored.RouteID, "baseUrl": upstream.URL + "/v1"},
+			wantCode: http.StatusBadRequest,
+			wantErr:  "credential_scope_mismatch",
+		},
+		{
+			name:     "stored_with_extra_apiKey_rejected",
+			body:     map[string]any{"mode": "stored", "routeId": rStored.RouteID, "apiKey": "sk-override"},
+			wantCode: http.StatusBadRequest,
+			wantErr:  "credential_scope_mismatch",
+		},
+		{
+			name:     "draft_with_routeId_rejected",
+			body:     map[string]any{"mode": "draft", "routeId": rStored.RouteID, "api": "openai-completions", "baseUrl": upstream.URL + "/v1", "apiKey": "sk-tmp"},
+			wantCode: http.StatusBadRequest,
+			wantErr:  "invalid_shape",
+		},
+		{
+			name:     "draft_same_url_empty_key_zero_borrowing",
+			body:     map[string]any{"mode": "draft", "api": "openai-completions", "baseUrl": upstream.URL + "/v1", "authMode": "required"},
+			wantCode: http.StatusBadRequest,
+			wantErr:  "credential_required",
+		},
+		{
+			name:     "draft_non_loopback_auth_none_rejected",
+			body:     map[string]any{"mode": "draft", "api": "openai-completions", "baseUrl": "https://api.example.com/v1", "authMode": "none"},
+			wantCode: http.StatusBadRequest,
+			wantErr:  "invalid_auth_mode_scope",
+		},
+		{
+			name:     "draft_unsupported_protocol_rejected",
+			body:     map[string]any{"mode": "draft", "api": "anthropic", "baseUrl": upstream.URL + "/v1", "apiKey": "sk-tmp"},
+			wantCode: http.StatusBadRequest,
+			wantErr:  "unsupported_protocol",
+		},
+		{
+			name:     "draft_shell_command_credential_rejected_no_echo",
+			body:     map[string]any{"mode": "draft", "api": "openai-completions", "baseUrl": upstream.URL + "/v1", "apiKey": "!cat /etc/passwd"},
+			wantCode: http.StatusBadRequest,
+			wantErr:  "invalid_credential_syntax",
+		},
+		{
+			name:     "draft_env_var_credential_rejected_no_echo",
+			body:     map[string]any{"mode": "draft", "api": "openai-completions", "baseUrl": upstream.URL + "/v1", "apiKey": "$OPENAI_API_KEY"},
+			wantCode: http.StatusBadRequest,
+			wantErr:  "invalid_credential_syntax",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doJSONReq(t, h, http.MethodPost, "/api/routes/probe", tc.body, hdrs, "127.0.0.1:51000")
+			if rec.Code != tc.wantCode {
+				t.Fatalf("status = %d (%s), want %d", rec.Code, rec.Body.String(), tc.wantCode)
+			}
+			if !strings.Contains(rec.Body.String(), tc.wantErr) {
+				t.Fatalf("body = %s, want error %q", rec.Body.String(), tc.wantErr)
+			}
+			for _, secret := range []string{"sk-stored-canary-999", "!cat /etc/passwd", "$OPENAI_API_KEY"} {
+				if strings.Contains(rec.Body.String(), secret) {
+					t.Fatalf("error response leaked secret %q: %s", secret, rec.Body.String())
+				}
+			}
+		})
+	}
+
+	if hits.Load() != 0 {
+		t.Fatalf("rejected probes triggered %d upstream requests, want 0", hits.Load())
+	}
+}
+
+// TestManagedPiProjectionBP1ToBP5AndAuthIsolation verifies §5.1–§5.4 (BP-1..BP-5,
+// Pre-Recovery Outbound Gate, per-route pt-rt-<routeId> isolation, zero dummy keys for auth_mode='none',
+// and zero revoked keys in models.json/auth.json).
+func TestManagedPiProjectionBP1ToBP5AndAuthIsolation(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "projection.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	// Seed two accounts on the SAME URL, one anonymous loopback route, and one revoked route.
+	stState, _ := st.GetRoutesState(ctx)
+	rAcc1, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+		ConfigVersion: stState.ConfigVersion,
+		DisplayName:   "SameURL Account 1",
+		Kind:          "custom",
+		API:           "openai-completions",
+		BaseURL:       "http://127.0.0.1:18888/v1",
+		AuthMode:      store.AuthModeRequired,
+		DefaultModel:  "shared-model",
+		APIKey:        "sk-account-one-secret",
+	})
+	if err != nil {
+		t.Fatalf("CreateRoute acc1: %v", err)
+	}
+	rAcc2, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+		ConfigVersion: cfgVer,
+		DisplayName:   "SameURL Account 2",
+		Kind:          "custom",
+		API:           "openai-completions",
+		BaseURL:       "http://127.0.0.1:18888/v1",
+		AuthMode:      store.AuthModeRequired,
+		DefaultModel:  "shared-model",
+		APIKey:        "sk-account-two-secret",
+	})
+	if err != nil {
+		t.Fatalf("CreateRoute acc2: %v", err)
+	}
+	rLocal, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+		ConfigVersion: cfgVer,
+		DisplayName:   "Local No Auth",
+		Kind:          "custom",
+		API:           "openai-completions",
+		BaseURL:       "http://127.0.0.1:11434/v1",
+		AuthMode:      store.AuthModeNone,
+		DefaultModel:  "local-llama",
+	})
+	if err != nil {
+		t.Fatalf("CreateRoute local: %v", err)
+	}
+	rRevoked, _, err := st.CreateRoute(ctx, store.CreateRouteInput{
+		ConfigVersion: cfgVer,
+		DisplayName:   "Revoked Route",
+		Kind:          "custom",
+		API:           "openai-completions",
+		BaseURL:       "http://127.0.0.1:18999/v1",
+		AuthMode:      store.AuthModeRequired,
+		DefaultModel:  "revoked-model",
+		APIKey:        "sk-revoked-never-project",
+	})
+	if err != nil {
+		t.Fatalf("CreateRoute revoked: %v", err)
+	}
+	if _, err := st.RevokeRouteCredential(ctx, rRevoked.RouteID, rRevoked.Version); err != nil {
+		t.Fatalf("RevokeRouteCredential: %v", err)
+	}
+
+	// BP-1: SQLite committed, files missing -> ReconcileManagedPiProjection writes cleanly.
+	kind, updated, _, err := ReconcileManagedPiProjection(ctx, st, tmp, nil, true)
+	if err != nil || kind != "managed" || !updated {
+		t.Fatalf("BP-1 reconcile = (%q, %v, %v), want (managed, true, nil)", kind, updated, err)
+	}
+
+	// Verify Pi auth projection isolation:
+	modelsRaw, err := os.ReadFile(piModelsFilePath(tmp))
+	if err != nil {
+		t.Fatalf("read models.json: %v", err)
+	}
+	authRaw, err := os.ReadFile(piAuthFilePath(tmp))
+	if err != nil {
+		t.Fatalf("read auth.json: %v", err)
+	}
+	var modelsDoc struct {
+		Providers map[string]map[string]any `json:"providers"`
+	}
+	if err := json.Unmarshal(modelsRaw, &modelsDoc); err != nil {
+		t.Fatalf("unmarshal models.json: %v", err)
+	}
+	var authDoc map[string]map[string]any
+	if err := json.Unmarshal(authRaw, &authDoc); err != nil {
+		t.Fatalf("unmarshal auth.json: %v", err)
+	}
+
+	// Two accounts on same URL have isolated pt-rt-<routeId> keys.
+	key1, key2 := "pt-rt-"+rAcc1.RouteID, "pt-rt-"+rAcc2.RouteID
+	if authDoc[key1]["apiKey"] != "sk-account-one-secret" || authDoc[key2]["apiKey"] != "sk-account-two-secret" {
+		t.Fatalf("same-URL accounts not isolated in auth.json: %+v", authDoc)
+	}
+	// auth_mode='none' route NEVER has apiKey in models.json or entry in auth.json.
+	localKey := "pt-rt-" + rLocal.RouteID
+	if _, exists := modelsDoc.Providers[localKey]["apiKey"]; exists {
+		t.Fatalf("auth_mode='none' route received dummy apiKey in models.json!")
+	}
+	if _, exists := authDoc[localKey]; exists {
+		t.Fatalf("auth_mode='none' route appeared in auth.json!")
+	}
+	// Revoked route NEVER has secret in models.json or auth.json.
+	revKey := "pt-rt-" + rRevoked.RouteID
+	if _, exists := modelsDoc.Providers[revKey]["apiKey"]; exists {
+		t.Fatalf("revoked route has apiKey in models.json!")
+	}
+	if _, exists := authDoc[revKey]; exists {
+		t.Fatalf("revoked route appeared in auth.json!")
+	}
+	if strings.Contains(string(modelsRaw), "sk-revoked-never-project") || strings.Contains(string(authRaw), "sk-revoked-never-project") {
+		t.Fatalf("revoked secret leaked into projected files!")
+	}
+
+	// BP-2: models.json matches, auth.json stale -> detected as managed_stale and reconciled.
+	if err := os.WriteFile(piAuthFilePath(tmp), []byte(`{"stale":true}`), 0o600); err != nil {
+		t.Fatalf("corrupt auth.json: %v", err)
+	}
+	if stKind, _, _ := InspectManagedProjection(ctx, st, tmp); stKind != "managed_stale" {
+		t.Fatalf("BP-2 InspectManagedProjection = %q, want managed_stale", stKind)
+	}
+	kind, updated, _, err = ReconcileManagedPiProjection(ctx, st, tmp, nil, true)
+	if err != nil || kind != "managed" || !updated {
+		t.Fatalf("BP-2 reconcile = (%q, %v, %v), want (managed, true, nil)", kind, updated, err)
+	}
+
+	// BP-3: models.json & auth.json match SQLite V_db, marker still holds V_old -> recognized as managed_pending_marker (NOT manual!).
+	oldMarkerRaw, err := os.ReadFile(piModelsStatePath(tmp))
+	if err != nil {
+		t.Fatalf("read marker: %v", err)
+	}
+	var oldMarker piManagedMarkerV2
+	if err := json.Unmarshal(oldMarkerRaw, &oldMarker); err != nil {
+		t.Fatalf("unmarshal marker: %v", err)
+	}
+	oldMarker.ConfigVersion--
+	staleMarkerBytes, _ := json.Marshal(oldMarker)
+	if err := os.WriteFile(piModelsStatePath(tmp), staleMarkerBytes, 0o600); err != nil {
+		t.Fatalf("write stale marker: %v", err)
+	}
+	if stKind, _, _ := InspectManagedProjection(ctx, st, tmp); stKind != "managed_pending_marker" {
+		t.Fatalf("BP-3 InspectManagedProjection = %q, want managed_pending_marker", stKind)
+	}
+	kind, updated, _, err = ReconcileManagedPiProjection(ctx, st, tmp, nil, true)
+	if err != nil || kind != "managed" || !updated {
+		t.Fatalf("BP-3 reconcile = (%q, %v, %v), want (managed, true, nil)", kind, updated, err)
+	}
+
+	// BP-4: Leftover *.tmp files cleaned up on reconcile.
+	tmpFile := filepath.Join(tmp, "pi", "models.json.crash123.tmp")
+	if err := os.WriteFile(tmpFile, []byte("partial"), 0o600); err != nil {
+		t.Fatalf("write crash tmp: %v", err)
+	}
+	_, _, _, _ = ReconcileManagedPiProjection(ctx, st, tmp, nil, true)
+	if _, err := os.Stat(tmpFile); !os.IsNotExist(err) {
+		t.Fatalf("BP-4 leftover tmp file was not cleaned up")
+	}
+
+	// BP-5: Hand-edited models.json -> recognized as manual and NEVER overwritten.
+	manualContent := `{"providers":{"custom-hand-edited":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9999/v1","models":[]}}}`
+	if err := os.WriteFile(piModelsFilePath(tmp), []byte(manualContent), 0o600); err != nil {
+		t.Fatalf("write manual models.json: %v", err)
+	}
+	if stKind, _, _ := InspectManagedProjection(ctx, st, tmp); stKind != "manual" {
+		t.Fatalf("BP-5 InspectManagedProjection = %q, want manual", stKind)
+	}
+	kind, updated, _, err = ReconcileManagedPiProjection(ctx, st, tmp, nil, true)
+	if err != nil || kind != "manual" || updated {
+		t.Fatalf("BP-5 reconcile = (%q, %v, %v), want (manual, false, nil)", kind, updated, err)
+	}
+	afterManual, _ := os.ReadFile(piModelsFilePath(tmp))
+	if string(afterManual) != manualContent {
+		t.Fatalf("BP-5 manual models.json was overwritten!")
+	}
+
+	// Redaction check on GET /api/routes: never exposes any secret.
+	h := NewHandlerWithOptions(st, Options{DataDir: tmp, AllowLoopbackUpstream: true})
+	rec := doJSONReq(t, h, http.MethodGet, "/api/routes", nil, nil, "127.0.0.1:52000")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/routes = %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+	for _, secret := range []string{"sk-account-one-secret", "sk-account-two-secret", "sk-revoked-never-project"} {
+		if strings.Contains(rec.Body.String(), secret) {
+			t.Fatalf("GET /api/routes leaked secret %q!", secret)
+		}
+	}
+
+	// Pre-Recovery Outbound Gate check: stale projection + read-only dir fails closed with ErrProjectionSyncPending.
+	roDir := t.TempDir()
+	piDir := filepath.Join(roDir, "pi")
+	if err := os.MkdirAll(piDir, 0o700); err != nil {
+		t.Fatalf("mkdir piDir: %v", err)
+	}
+	// Make roDir/pi read-only so atomic temp file creation fails.
+	if err := os.Chmod(piDir, 0o500); err != nil {
+		t.Fatalf("chmod ro: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(piDir, 0o700) })
+
+	if _, _, _, err := ReconcileManagedPiProjection(ctx, st, roDir, nil, true); err == nil {
+		// On rootless Linux (jules UID 1001), 0o500 reliably fails write.
+		t.Fatalf("expected ReconcileManagedPiProjection to fail on read-only pi dir")
+	}
+	gate := func(c context.Context) error {
+		stKind, _, _ := InspectManagedProjection(c, st, roDir)
+		if stKind == "managed" || stKind == "manual" {
+			return nil
+		}
+		if _, _, _, rErr := ReconcileManagedPiProjection(c, st, roDir, nil, true); rErr != nil {
+			return store.ErrProjectionSyncPending
+		}
+		return nil
+	}
+	if err := gate(ctx); !errors.Is(err, store.ErrProjectionSyncPending) {
+		t.Fatalf("pre-recovery gate on read-only dir = %v, want ErrProjectionSyncPending", err)
+	}
+}

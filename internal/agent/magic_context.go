@@ -437,6 +437,11 @@ func (e *Engine) rollupSessionChapterLimited(ctx context.Context, sessionID stri
 		startFloor, endFloor, userName, charName, stateInstruction, transcript.String(),
 	)
 
+	// Branch C pre-dispatch summary gate: unresolved summary targets fail closed
+	// with 0 outbound calls and 0 catchup consumption, leaving main chat unaffected.
+	if _, sumErr := e.store.ResolveSummaryTarget(ctx); errors.Is(sumErr, store.ErrSummaryRouteUnresolved) {
+		return nil, sumErr
+	}
 	sumModel := strings.TrimSpace(cfg.SummaryModel)
 	if sumModel == "" {
 		sumModel = cfg.DefaultModel

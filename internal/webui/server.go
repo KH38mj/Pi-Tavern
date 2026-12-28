@@ -137,10 +137,19 @@ func buildPiModelsJSON(cfg store.AppSettings) ([]byte, bool) {
 		return nil, false
 	}
 	api := "openai-completions"
-	if strings.EqualFold(strings.TrimSpace(cfg.ProviderType), "gemini") {
+	switch strings.ToLower(strings.TrimSpace(cfg.ProviderType)) {
+	case "", "openai", "openai-completions":
+		api = w9OverridePiAPI("openai-completions")
+	case "openai-responses":
+		api = "openai-responses"
+	case "gemini", "google-generative-ai":
 		api = "google-generative-ai"
-	} else {
-		api = w9OverridePiAPI(api)
+	case "anthropic", "anthropic-messages":
+		api = "anthropic-messages"
+	case "mistral-conversations":
+		api = "mistral-conversations"
+	default:
+		return nil, false
 	}
 	split := func(spec string) (string, string) {
 		spec = strings.TrimSpace(spec)
@@ -372,6 +381,15 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			applyRuntimePolicy(cfg)
 		}
 	}
+	if strings.TrimSpace(opts.DataDir) != "" {
+		// Pre-Recovery Outbound Gate: reconcile BP-2/BP-3 managed projections on startup
+		// and before every Pi RPC turn; fail closed if recovery cannot complete.
+		_, _, _, _ = ReconcileManagedPiProjection(context.Background(), st, opts.DataDir, piCli, false)
+		eng.SetProjectionGate(func(ctx context.Context) error {
+			_, _, _, rErr := ReconcileManagedPiProjection(ctx, st, opts.DataDir, piCli, false)
+			return rErr
+		})
+	}
 
 	managedCardsCanonical := ""
 	if managedCardsDir != "" {
@@ -530,6 +548,22 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 	mux.HandleFunc("POST /api/sessions/world/knowledge", func(w http.ResponseWriter, r *http.Request) { worldKnowledge.serve(w, r, st, opts.Operator) })
 	var catchups catchupBook
 	mux.HandleFunc("POST /api/sessions/catchup", func(w http.ResponseWriter, r *http.Request) { catchups.serve(w, r, st, eng, opts.Operator) })
+
+	routesAPI := &routesAPIContext{
+		st:       st,
+		eng:      eng,
+		piCli:    piCli,
+		op:       opts.Operator,
+		catchups: &catchups,
+		dataDir:  opts.DataDir,
+	}
+	mux.HandleFunc("GET /api/routes", routesAPI.handleGetRoutes)
+	mux.HandleFunc("POST /api/routes", routesAPI.handlePostRoutes)
+	mux.HandleFunc("PUT /api/routes", routesAPI.handlePutRoutes)
+	mux.HandleFunc("DELETE /api/routes", routesAPI.handleDeleteRoutes)
+	mux.HandleFunc("POST /api/routes/select", routesAPI.handlePostRoutesSelect)
+	mux.HandleFunc("POST /api/routes/credentials", routesAPI.handlePostRoutesCredentials)
+	mux.HandleFunc("POST /api/routes/probe", routesAPI.handlePostRoutesProbe)
 
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -974,6 +1008,24 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		if activeModel != "" {
 			stInfo.ActiveModel = activeModel
 		}
+		if rs, rErr := st.GetRoutesState(r.Context()); rErr == nil && len(rs.Routes) > 0 {
+			routeByProv := make(map[string]store.ProviderRouteView, len(rs.Routes))
+			for _, rt := range rs.Routes {
+				routeByProv["pt-rt-"+rt.RouteID] = rt
+				if rt.Kind == "native" && rt.NativeProvider != "" {
+					if _, exists := routeByProv[rt.NativeProvider]; !exists {
+						routeByProv[rt.NativeProvider] = rt
+					}
+				}
+			}
+			for i := range models {
+				if rt, ok := routeByProv[models[i].Provider]; ok {
+					models[i].RouteID = rt.RouteID
+					models[i].API = rt.API
+					models[i].CredentialStatus = rt.CredentialStatus
+				}
+			}
+		}
 		flat := make([]string, 0, len(models))
 		for _, m := range models {
 			flat = append(flat, m.ID)
@@ -1035,12 +1087,17 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		if piCli != nil && r.URL.Query().Get("startup") != "1" {
 			status = piCli.GetStatus(r.Context())
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
+		resp := map[string]any{
 			"settings":             cfg,
 			"effectiveRuntimeMode": eff,
 			"pi":                   status,
 			"piModelsConfig":       inspectPiModelsConfig(opts.DataDir),
-		})
+		}
+		if rs, rErr := st.GetRoutesState(r.Context()); rErr == nil {
+			resp["configVersion"] = rs.ConfigVersion
+			resp["activeSelection"] = rs.ActiveSelection
+		}
+		writeJSON(w, http.StatusOK, resp)
 	})
 
 	mux.HandleFunc("POST /api/settings", func(w http.ResponseWriter, r *http.Request) {
@@ -1048,6 +1105,26 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		if err := json.NewDecoder(r.Body).Decode(&next); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid payload"})
 			return
+		}
+		if pt := strings.TrimSpace(next.ProviderType); pt != "" {
+			_, isLegacy := store.NormalizeLegacyProviderToAPI(pt)
+			isP3AnthropicPi := strings.EqualFold(pt, "anthropic") && strings.EqualFold(strings.TrimSpace(next.RuntimeMode), "pi_rpc")
+			if !isLegacy && !store.IsSupportedProtocol(pt) && !isP3AnthropicPi {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "unsupported_protocol"})
+				return
+			}
+		}
+		// Multi-route isolation (§4.1): when multi-route config exists, old form submissions
+		// only update global RP/runtime preferences and never overwrite legacy provider/key fields.
+		if multi, mErr := st.HasMultipleOrCustomRoutes(r.Context()); mErr == nil && multi {
+			curr, _ := st.GetSettings(r.Context(), true)
+			next.ProviderType = curr.ProviderType
+			next.BaseURL = curr.BaseURL
+			next.APIKey = curr.APIKey
+			next.DefaultModel = curr.DefaultModel
+			next.Models = curr.Models
+			next.ModelsSource = curr.ModelsSource
+			next.SummaryModel = curr.SummaryModel
 		}
 		saved, err := st.SaveSettings(r.Context(), next)
 		if err != nil {
@@ -1061,13 +1138,22 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		piModelsNotice := ""
 		if eng.UsePiRPC(saved) {
 			eff = "pi_rpc"
-			full, _ := st.GetSettings(r.Context(), true)
-			kind, updated, notice, pErr := syncManagedPiModels(opts.DataDir, full)
-			if pErr != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "写入隔离 Pi 配置失败: " + pErr.Error()})
-				return
+			if multi, mErr := st.HasMultipleOrCustomRoutes(r.Context()); mErr == nil && multi {
+				kind, updated, notice, pErr := ReconcileManagedPiProjection(r.Context(), st, opts.DataDir, piCli, false)
+				if pErr != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "写入隔离 Pi 配置失败: " + pErr.Error()})
+					return
+				}
+				piModelsConfig, piModelsUpdated, piModelsNotice = kind, updated, notice
+			} else {
+				full, _ := st.GetSettings(r.Context(), true)
+				kind, updated, notice, pErr := syncManagedPiModels(opts.DataDir, full)
+				if pErr != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "写入隔离 Pi 配置失败: " + pErr.Error()})
+					return
+				}
+				piModelsConfig, piModelsUpdated, piModelsNotice = kind, updated, notice
 			}
-			piModelsConfig, piModelsUpdated, piModelsNotice = kind, updated, notice
 		}
 		var status any
 		if piCli != nil {
@@ -1084,15 +1170,28 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 	})
 
 	mux.HandleFunc("POST /api/settings/models", func(w http.ResponseWriter, r *http.Request) {
+		if !allowsTrustedRouteOp(r, opts.Operator, http.MethodPost, false) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "denied"})
+			return
+		}
 		var probe store.AppSettings
 		_ = json.NewDecoder(r.Body).Decode(&probe)
+		if pt := strings.TrimSpace(probe.ProviderType); pt != "" {
+			_, isLegacy := store.NormalizeLegacyProviderToAPI(pt)
+			if !isLegacy && !store.IsDirectSupportedProtocol(pt) {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "unsupported_protocol"})
+				return
+			}
+		}
 		stored, _ := st.GetSettings(r.Context(), true)
 		if strings.TrimSpace(probe.BaseURL) == "" {
 			probe.BaseURL = stored.BaseURL
 		}
 		// Credentials are strictly scoped to the same endpoint and protocol.
-		// A blank key from a changed address/protocol must never reuse a saved key.
-		if strings.TrimSpace(probe.APIKey) == "" && store.CredentialScopeMatches(stored.BaseURL, stored.ProviderType, probe.BaseURL, probe.ProviderType) {
+		// Never borrow stored credentials when multi-route configuration is active
+		// or when endpoint/protocol do not match exactly.
+		multi, _ := st.HasMultipleOrCustomRoutes(r.Context())
+		if !multi && strings.TrimSpace(probe.APIKey) == "" && store.CredentialScopeMatches(stored.BaseURL, stored.ProviderType, probe.BaseURL, probe.ProviderType) {
 			probe.APIKey = stored.APIKey
 		}
 		if strings.TrimSpace(probe.BaseURL) == "" {
@@ -1104,7 +1203,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		models, err := eng.FetchModels(r.Context(), probe)
 		if err != nil {
 			status := http.StatusBadGateway
-			if errors.Is(err, agent.ErrInvalidOutboundURL) || errors.Is(err, agent.ErrOutboundBlocked) {
+			if errors.Is(err, agent.ErrInvalidOutboundURL) || errors.Is(err, agent.ErrOutboundBlocked) || errors.Is(err, store.ErrUnsupportedProtocol) {
 				status = http.StatusBadRequest
 			}
 			writeJSON(w, status, map[string]any{"error": sanitizeProbeError(err, probe.APIKey, stored.APIKey)})

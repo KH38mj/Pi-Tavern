@@ -1,0 +1,506 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/pi-tavern/pi-tavern/internal/card"
+	"github.com/pi-tavern/pi-tavern/internal/store"
+)
+
+func newAgentRouteTestEnv(t *testing.T) (*store.Store, *Engine, *store.Session) {
+	t.Helper()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "agent_routes.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	cardPath := filepath.Join(dir, "p1_card.json")
+	cardJSON := `{"spec":"chara_card_v2","spec_version":"2.0","data":{"name":"P1 Tester","description":"Synthetic test card","first_mes":"Hello traveler"}}`
+	if err := os.WriteFile(cardPath, []byte(cardJSON), 0o600); err != nil {
+		t.Fatalf("write synthetic card: %v", err)
+	}
+
+	eng := NewEngine(st)
+	eng.SetAllowLoopbackUpstream(true)
+
+	ctx := context.Background()
+	if err := st.UpsertCardSummaries(ctx, []card.CardSummary{{
+		ID:       "p1-card",
+		Name:     "P1 Tester",
+		FilePath: cardPath,
+	}}); err != nil {
+		t.Fatalf("UpsertCardSummaries: %v", err)
+	}
+
+	sess, err := st.CreateSession(ctx, "sess-p1", "p1-card", "P1 Route Test Session", "Hello traveler", `{"hp":10}`)
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if _, err := st.AppendTurn(ctx, sess.ID, "user", "hello traveler", ""); err != nil {
+		t.Fatalf("AppendTurn: %v", err)
+	}
+	return st, eng, sess
+}
+
+// TestAuthP1AnonymousLoopbackTwoStepToolContinuation verifies AUTH-P1:
+// Direct mode with custom loopback auth_mode='none' executes a 2-step tool continuation
+// with 0 Authorization / x-goog-api-key headers on both attempts and commits normally.
+func TestAuthP1AnonymousLoopbackTwoStepToolContinuation(t *testing.T) {
+	ctx := context.Background()
+	st, eng, sess := newAgentRouteTestEnv(t)
+
+	var hits atomic.Int32
+	var sawAuthHeader atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		if r.Header.Get("Authorization") != "" || r.Header.Get("x-goog-api-key") != "" {
+			sawAuthHeader.Store(true)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n == 1 {
+			// Step 1: request a tool call (update_vars)
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"update_vars\",\"arguments\":\"{\\\"ops\\\":[{\\\"op\\\":\\\"set\\\",\\\"path\\\":\\\"hp\\\",\\\"value\\\":20}]}\"}}]},\"finish_reason\":null}]}\n\n")
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n")
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			return
+		}
+		// Step 2: final narrative reply
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"You feel restored!\"},\"finish_reason\":null}]}\n\n")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	cfg := store.DefaultAppSettings()
+	cfg.RuntimeMode = "direct"
+	if _, err := st.SaveSettings(ctx, cfg); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+
+	state, err := st.GetRoutesState(ctx)
+	if err != nil {
+		t.Fatalf("GetRoutesState: %v", err)
+	}
+	rLocal, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+		ConfigVersion: state.ConfigVersion,
+		DisplayName:   "Local Anonymous",
+		Kind:          "custom",
+		API:           "openai-completions",
+		BaseURL:       srv.URL + "/v1",
+		AuthMode:      store.AuthModeNone,
+		DefaultModel:  "local-model",
+	})
+	if err != nil {
+		t.Fatalf("CreateRoute: %v", err)
+	}
+	if _, err := st.SelectRoute(ctx, store.SelectRouteInput{
+		ConfigVersion: cfgVer,
+		RouteID:       rLocal.RouteID,
+		ModelID:       "local-model",
+	}); err != nil {
+		t.Fatalf("SelectRoute: %v", err)
+	}
+
+	var reply strings.Builder
+	err = eng.RunTurn(ctx, sess.ID, "", false, func(ev StreamEvent) {
+		if ev.Type == "delta" {
+			reply.WriteString(ev.Delta)
+		}
+	})
+	if err != nil {
+		t.Fatalf("RunTurn AUTH-P1 failed: %v", err)
+	}
+	if hits.Load() < 2 {
+		t.Fatalf("expected 2-step tool continuation (>=2 upstream calls), got %d", hits.Load())
+	}
+	if sawAuthHeader.Load() {
+		t.Fatalf("auth_mode='none' leaked Authorization or x-goog-api-key header")
+	}
+	if !strings.Contains(reply.String(), "You feel restored!") {
+		t.Fatalf("unexpected reply: %q", reply.String())
+	}
+}
+
+// TestAuthNegativeFailClosedZeroOutbound verifies AUTH-N1, AUTH-N2, AUTH-N3 (mid-turn revocation),
+// and AUTH-N4 (direct mode rejects Pi-only protocols).
+func TestAuthNegativeFailClosedZeroOutbound(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("AUTH-N1_missing_credential_zero_outbound", func(t *testing.T) {
+		st, eng, sess := newAgentRouteTestEnv(t)
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			http.Error(w, "should not be called", http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		cfg := store.DefaultAppSettings()
+		cfg.RuntimeMode = "direct"
+		_, _ = st.SaveSettings(ctx, cfg)
+
+		state, _ := st.GetRoutesState(ctx)
+		r, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+			ConfigVersion: state.ConfigVersion,
+			DisplayName:   "Missing Cred",
+			Kind:          "custom",
+			API:           "openai-completions",
+			BaseURL:       srv.URL + "/v1",
+			AuthMode:      store.AuthModeRequired,
+			DefaultModel:  "m1",
+		})
+		if err != nil {
+			t.Fatalf("CreateRoute: %v", err)
+		}
+		_, err = st.SelectRoute(ctx, store.SelectRouteInput{
+			ConfigVersion: cfgVer,
+			RouteID:       r.RouteID,
+			ModelID:       "m1",
+		})
+		if err != nil {
+			t.Fatalf("SelectRoute: %v", err)
+		}
+
+		err = eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {})
+		if !errors.Is(err, store.ErrCredentialMissing) {
+			t.Fatalf("RunTurn(missing cred) = %v, want ErrCredentialMissing", err)
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("expected 0 outbound requests, got %d", hits.Load())
+		}
+	})
+
+	t.Run("AUTH-N2_revoked_credential_zero_outbound", func(t *testing.T) {
+		st, eng, sess := newAgentRouteTestEnv(t)
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			http.Error(w, "should not be called", http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		cfg := store.DefaultAppSettings()
+		cfg.RuntimeMode = "direct"
+		_, _ = st.SaveSettings(ctx, cfg)
+
+		state, _ := st.GetRoutesState(ctx)
+		r, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+			ConfigVersion: state.ConfigVersion,
+			DisplayName:   "Revoked Cred",
+			Kind:          "custom",
+			API:           "openai-completions",
+			BaseURL:       srv.URL + "/v1",
+			AuthMode:      store.AuthModeRequired,
+			DefaultModel:  "m1",
+			APIKey:        "sk-temp",
+		})
+		if err != nil {
+			t.Fatalf("CreateRoute: %v", err)
+		}
+		_, err = st.SelectRoute(ctx, store.SelectRouteInput{
+			ConfigVersion: cfgVer,
+			RouteID:       r.RouteID,
+			ModelID:       "m1",
+		})
+		if err != nil {
+			t.Fatalf("SelectRoute: %v", err)
+		}
+		if _, err := st.RevokeRouteCredential(ctx, r.RouteID, r.Version); err != nil {
+			t.Fatalf("RevokeRouteCredential: %v", err)
+		}
+
+		err = eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {})
+		if !errors.Is(err, store.ErrCredentialRevoked) {
+			t.Fatalf("RunTurn(revoked cred) = %v, want ErrCredentialRevoked", err)
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("expected 0 outbound requests, got %d", hits.Load())
+		}
+	})
+
+	t.Run("AUTH-N3_mid_turn_revoke_blocks_second_attempt", func(t *testing.T) {
+		st, eng, sess := newAgentRouteTestEnv(t)
+		var hits atomic.Int32
+		var targetRouteID string
+		var targetRouteVer int64
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := hits.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			if n == 1 {
+				// Revoke the route credential while step 1 is in flight!
+				if _, err := st.RevokeRouteCredential(ctx, targetRouteID, targetRouteVer); err != nil {
+					t.Errorf("mid-turn RevokeRouteCredential: %v", err)
+				}
+				fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"update_vars\",\"arguments\":\"{\\\"ops\\\":[{\\\"op\\\":\\\"set\\\",\\\"path\\\":\\\"hp\\\",\\\"value\\\":25}]}\"}}]},\"finish_reason\":null}]}\n\n")
+				fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n")
+				fmt.Fprint(w, "data: [DONE]\n\n")
+				return
+			}
+			// Step 2 must NEVER be reached!
+			http.Error(w, "step 2 should have been blocked", http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		cfg := store.DefaultAppSettings()
+		cfg.RuntimeMode = "direct"
+		_, _ = st.SaveSettings(ctx, cfg)
+
+		state, _ := st.GetRoutesState(ctx)
+		r, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+			ConfigVersion: state.ConfigVersion,
+			DisplayName:   "Mid-Turn Revoke",
+			Kind:          "custom",
+			API:           "openai-completions",
+			BaseURL:       srv.URL + "/v1",
+			AuthMode:      store.AuthModeRequired,
+			DefaultModel:  "m1",
+			APIKey:        "sk-step1-valid",
+		})
+		if err != nil {
+			t.Fatalf("CreateRoute: %v", err)
+		}
+		targetRouteID = r.RouteID
+		targetRouteVer = r.Version
+		_, err = st.SelectRoute(ctx, store.SelectRouteInput{
+			ConfigVersion: cfgVer,
+			RouteID:       r.RouteID,
+			ModelID:       "m1",
+		})
+		if err != nil {
+			t.Fatalf("SelectRoute: %v", err)
+		}
+
+		err = eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {})
+		if !errors.Is(err, store.ErrCredentialRevoked) {
+			t.Fatalf("RunTurn(mid-turn revoke) = %v, want ErrCredentialRevoked", err)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("expected exactly 1 outbound request before step 2 fail-closed, got %d", hits.Load())
+		}
+	})
+
+	t.Run("AUTH-N4_direct_mode_rejects_pi_only_protocol", func(t *testing.T) {
+		st, eng, sess := newAgentRouteTestEnv(t)
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			http.Error(w, "should not be called", http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		cfg := store.DefaultAppSettings()
+		cfg.RuntimeMode = "direct"
+		_, _ = st.SaveSettings(ctx, cfg)
+
+		state, _ := st.GetRoutesState(ctx)
+		r, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+			ConfigVersion: state.ConfigVersion,
+			DisplayName:   "Anthropic Pi Only",
+			Kind:          "custom",
+			API:           "anthropic-messages",
+			BaseURL:       srv.URL,
+			AuthMode:      store.AuthModeRequired,
+			DefaultModel:  "claude-3-5-sonnet",
+			APIKey:        "sk-ant-test",
+		})
+		if err != nil {
+			t.Fatalf("CreateRoute: %v", err)
+		}
+		_, err = st.SelectRoute(ctx, store.SelectRouteInput{
+			ConfigVersion: cfgVer,
+			RouteID:       r.RouteID,
+			ModelID:       "claude-3-5-sonnet",
+		})
+		if err != nil {
+			t.Fatalf("SelectRoute: %v", err)
+		}
+
+		err = eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {})
+		if !errors.Is(err, store.ErrUnsupportedProtocol) {
+			t.Fatalf("RunTurn(direct anthropic-messages) = %v, want ErrUnsupportedProtocol", err)
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("expected 0 outbound requests, got %d", hits.Load())
+		}
+	})
+}
+
+// TestSummaryTargetFailClosedMatrix verifies SUM-P1, SUM-N1, and SUM-N2.
+func TestSummaryTargetFailClosedMatrix(t *testing.T) {
+	ctx := context.Background()
+	st, eng, sess := newAgentRouteTestEnv(t)
+
+	// Add enough turns so RollupOldestChunk would normally run.
+	for i := 0; i < 10; i++ {
+		_, _ = st.AppendTurn(ctx, sess.ID, "user", fmt.Sprintf("user turn %d", i), "")
+		_, _ = st.AppendTurn(ctx, sess.ID, "assistant", fmt.Sprintf("assistant turn %d", i), "")
+	}
+
+	var chatHits atomic.Int32
+	var summaryHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if tools, ok := body["tools"].([]any); ok && len(tools) > 0 {
+			chatHits.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"main chat ok\"},\"finish_reason\":null}]}\n\n")
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			return
+		}
+		summaryHits.Add(1)
+		if stream, _ := body["stream"].(bool); stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"title\\\":\\\"Ch1\\\",\\\"summary\\\":\\\"Short summary\\\",\\\"stateNote\\\":\\\"\\\",\\\"hooks\\\":\\\"\\\"}\"},\"finish_reason\":null}]}\n\n")
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"title\":\"Ch1\",\"summary\":\"Short summary\",\"stateNote\":\"\",\"hooks\":\"\"}"}}]}`))
+	}))
+	defer srv.Close()
+
+	cfg := store.DefaultAppSettings()
+	cfg.RuntimeMode = "direct"
+	cfg.MagicContextEnabled = true
+	cfg.HotWindowTurns = 4
+	cfg.RollupChunkTurns = 4
+	if _, err := st.SaveSettings(ctx, cfg); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+
+	state, _ := st.GetRoutesState(ctx)
+	rMain, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+		ConfigVersion: state.ConfigVersion,
+		DisplayName:   "Main Route",
+		Kind:          "custom",
+		API:           "openai-completions",
+		BaseURL:       srv.URL + "/v1",
+		AuthMode:      store.AuthModeRequired,
+		DefaultModel:  "main-model",
+		APIKey:        "sk-main",
+	})
+	if err != nil {
+		t.Fatalf("CreateRoute main: %v", err)
+	}
+	rSum, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+		ConfigVersion: cfgVer,
+		DisplayName:   "Summary Route",
+		Kind:          "custom",
+		API:           "openai-completions",
+		BaseURL:       srv.URL + "/v1",
+		AuthMode:      store.AuthModeRequired,
+		DefaultModel:  "sum-model",
+		APIKey:        "sk-sum",
+	})
+	if err != nil {
+		t.Fatalf("CreateRoute sum: %v", err)
+	}
+
+	// SUM-P1: follow_active summary works.
+	selRes, err := st.SelectRoute(ctx, store.SelectRouteInput{
+		ConfigVersion: cfgVer,
+		RouteID:       rMain.RouteID,
+		ModelID:       "main-model",
+		SummaryMode:   store.SummaryStatusFollowActive,
+	})
+	if err != nil {
+		t.Fatalf("SelectRoute follow_active: %v", err)
+	}
+	cfgVer = selRes.ConfigVersion
+
+	if _, err := eng.RollupSessionChapter(ctx, sess.ID, true); err != nil {
+		t.Fatalf("SUM-P1 RollupSessionChapter failed: %v", err)
+	}
+	if summaryHits.Load() != 1 {
+		t.Fatalf("SUM-P1 expected 1 summary hit, got %d", summaryHits.Load())
+	}
+
+	// SUM-N2: Configure explicit summary route, then delete it -> summary_status becomes unresolved,
+	// main chat still works, summary fails closed with ErrSummaryRouteUnresolved & 0 outbound.
+	selRes, err = st.SelectRoute(ctx, store.SelectRouteInput{
+		ConfigVersion:  cfgVer,
+		RouteID:        rMain.RouteID,
+		ModelID:        "main-model",
+		SummaryMode:    store.SummaryStatusExplicit,
+		SummaryRouteID: rSum.RouteID,
+		SummaryModelID: "sum-model",
+	})
+	if err != nil {
+		t.Fatalf("SelectRoute explicit: %v", err)
+	}
+	cfgVer = selRes.ConfigVersion
+
+	delRes, err := st.DeleteRoute(ctx, rSum.RouteID, rSum.Version)
+	if err != nil {
+		t.Fatalf("DeleteRoute rSum: %v", err)
+	}
+	cfgVer = delRes.ConfigVersion
+	if delRes.ActiveSelection.SummaryStatus != store.SummaryStatusUnresolved {
+		t.Fatalf("after deleting explicit summary route, status = %q, want unresolved", delRes.ActiveSelection.SummaryStatus)
+	}
+	if !strings.HasPrefix(delRes.ActiveSelection.SummaryUnresolvedRaw, "deleted:"+rSum.RouteID) {
+		t.Fatalf("summaryUnresolvedRaw = %q, want deleted:%s/...", delRes.ActiveSelection.SummaryUnresolvedRaw, rSum.RouteID)
+	}
+
+	// Main chat MUST still succeed.
+	if err := eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {}); err != nil {
+		t.Fatalf("SUM-N2 main chat should remain unaffected, got: %v", err)
+	}
+	if chatHits.Load() != 1 {
+		t.Fatalf("expected 1 main chat hit, got %d", chatHits.Load())
+	}
+
+	// Summary rollup MUST fail closed with ErrSummaryRouteUnresolved and 0 additional summary hits.
+	beforeSumHits := summaryHits.Load()
+	if _, err := eng.RollupSessionChapter(ctx, sess.ID, true); !errors.Is(err, store.ErrSummaryRouteUnresolved) {
+		t.Fatalf("SUM-N2 RollupSessionChapter = %v, want ErrSummaryRouteUnresolved", err)
+	}
+	if summaryHits.Load() != beforeSumHits {
+		t.Fatalf("SUM-N2 unresolved summary sent outbound request!")
+	}
+
+	// Switching main route without explicit summaryMode must NOT clear unresolved.
+	selRes, err = st.SelectRoute(ctx, store.SelectRouteInput{
+		ConfigVersion: cfgVer,
+		RouteID:       rMain.RouteID,
+		ModelID:       "main-model",
+	})
+	if err != nil {
+		t.Fatalf("SelectRoute main only: %v", err)
+	}
+	cfgVer = selRes.ConfigVersion
+	if selRes.ActiveSelection.SummaryStatus != store.SummaryStatusUnresolved {
+		t.Fatalf("switching main route cleared unresolved summary status!")
+	}
+
+	// Explicit summaryMode=follow_active unblocks summary.
+	selRes, err = st.SelectRoute(ctx, store.SelectRouteInput{
+		ConfigVersion: cfgVer,
+		RouteID:       rMain.RouteID,
+		ModelID:       "main-model",
+		SummaryMode:   store.SummaryStatusFollowActive,
+	})
+	if err != nil {
+		t.Fatalf("SelectRoute follow_active unblock: %v", err)
+	}
+	if selRes.ActiveSelection.SummaryStatus != store.SummaryStatusFollowActive {
+		t.Fatalf("explicit follow_active did not unblock summary: %+v", selRes.ActiveSelection)
+	}
+}

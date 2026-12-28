@@ -1,0 +1,318 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/pi-tavern/pi-tavern/internal/store"
+)
+
+// SetProjectionGate registers a pre-recovery Fail-Closed gate executed before
+// Pi RPC turns and GenerateRaw calls so stale/unreconciled projections never send.
+func (e *Engine) SetProjectionGate(fn func(context.Context) error) {
+	e.projectionGate = fn
+}
+
+// AllowLoopbackUpstream reports whether loopback upstreams are explicitly permitted.
+func (e *Engine) AllowLoopbackUpstream() bool {
+	return e != nil && e.allowLoopback.Load()
+}
+
+func (e *Engine) checkProjectionGate(ctx context.Context) error {
+	if e != nil && e.projectionGate != nil {
+		return e.projectionGate(ctx)
+	}
+	return nil
+}
+
+func (e *Engine) isManagedPiV2Active() bool {
+	if e == nil || strings.TrimSpace(e.dataDir) == "" {
+		return false
+	}
+	raw, err := os.ReadFile(filepath.Join(e.dataDir, "pi-models-managed.json"))
+	if err != nil {
+		return false
+	}
+	var marker struct {
+		Version int  `json:"version"`
+		Managed bool `json:"managed"`
+	}
+	return json.Unmarshal(raw, &marker) == nil && marker.Managed && marker.Version >= 2
+}
+
+// resolveDirectAPI resolves the canonical direct HTTP protocol from a verified route
+// or legacy cfg.ProviderType. Unknown or Pi-only protocols are explicitly rejected.
+func resolveDirectAPI(verified *store.VerifiedOutboundRoute, cfg store.AppSettings) (string, error) {
+	if verified != nil {
+		if !store.IsDirectSupportedProtocol(verified.API) {
+			return "", fmt.Errorf("%w: %s", store.ErrUnsupportedProtocol, verified.API)
+		}
+		return verified.API, nil
+	}
+	raw := strings.TrimSpace(cfg.ProviderType)
+	if store.IsSupportedProtocol(raw) {
+		if !store.IsDirectSupportedProtocol(raw) {
+			return "", fmt.Errorf("%w: %s", store.ErrUnsupportedProtocol, raw)
+		}
+		return raw, nil
+	}
+	if api, ok := store.NormalizeLegacyProviderToAPI(raw); ok {
+		return api, nil
+	}
+	return "", fmt.Errorf("%w: %s", store.ErrUnsupportedProtocol, raw)
+}
+
+func (e *Engine) resolveTurnOutboundRoute(
+	ctx context.Context,
+	cfg *store.AppSettings,
+	modelOverride string,
+	usePi bool,
+	isSummary bool,
+) (*store.VerifiedOutboundRoute, *store.OutboundRouteSnapshot, string, error) {
+	state, err := e.store.GetRoutesState(ctx)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	hasRouteState := state.ConfigVersion > 1 || len(state.Routes) > 0
+
+	if isSummary {
+		target, sErr := e.store.ResolveSummaryTarget(ctx)
+		if errors.Is(sErr, store.ErrSummaryRouteUnresolved) {
+			return nil, nil, "", sErr
+		}
+		if hasRouteState {
+			if sErr != nil {
+				return nil, nil, "", sErr
+			}
+			verified, vErr := e.store.VerifyRouteForOutbound(ctx, target.RouteID, nil, e.AllowLoopbackUpstream(), !usePi)
+			if vErr != nil {
+				return nil, nil, "", vErr
+			}
+			snap := &store.OutboundRouteSnapshot{
+				RouteID:           verified.RouteID,
+				CredentialRef:     verified.CredentialRef,
+				CredentialVersion: verified.CredentialVersion,
+				ConfigVersion:     verified.ConfigVersion,
+			}
+			applyVerifiedRouteToSettings(cfg, verified)
+			model := target.ModelID
+			if usePi && (verified.RouteID != store.LegacyRouteID || e.isManagedPiV2Active()) {
+				model = formatManagedPiRouteModel(verified.RouteID, model)
+			} else if usePi {
+				model = resolveRequestedModel(*cfg, model, true)
+			}
+			return verified, snap, model, nil
+		}
+		return nil, nil, resolveRequestedModel(*cfg, modelOverride, usePi), nil
+	}
+
+	if state.ActiveSelection.RouteID != "" {
+		if rv, rErr := e.store.GetRouteView(ctx, state.ActiveSelection.RouteID); rErr == nil {
+			if urlErr := e.validateRuntimeOutboundURL(rv.BaseURL, usePi); urlErr != nil {
+				return nil, nil, "", urlErr
+			}
+		}
+		verified, vErr := e.store.VerifyRouteForOutbound(ctx, state.ActiveSelection.RouteID, nil, e.AllowLoopbackUpstream(), !usePi)
+		if vErr != nil {
+			return nil, nil, "", vErr
+		}
+		snap := &store.OutboundRouteSnapshot{
+			RouteID:           verified.RouteID,
+			CredentialRef:     verified.CredentialRef,
+			CredentialVersion: verified.CredentialVersion,
+			ConfigVersion:     verified.ConfigVersion,
+		}
+		applyVerifiedRouteToSettings(cfg, verified)
+
+		override := strings.TrimSpace(modelOverride)
+		if override == "default" {
+			override = ""
+		}
+		var model string
+		if verified.RouteID == store.LegacyRouteID && !e.isManagedPiV2Active() {
+			model = resolveRequestedModel(*cfg, modelOverride, usePi)
+		} else {
+			model = override
+			if model == "" {
+				model = strings.TrimSpace(state.ActiveSelection.ModelID)
+			}
+			if model == "" {
+				model = strings.TrimSpace(verified.DefaultModel)
+			}
+			if usePi && model != "" && !strings.HasPrefix(model, "pt-rt-") {
+				model = formatManagedPiRouteModel(verified.RouteID, model)
+			}
+		}
+		return verified, snap, model, nil
+	}
+
+	if hasRouteState {
+		return nil, nil, "", store.ErrNoActiveRoute
+	}
+
+	return nil, nil, resolveRequestedModel(*cfg, modelOverride, usePi), nil
+}
+
+func applyVerifiedRouteToSettings(cfg *store.AppSettings, v *store.VerifiedOutboundRoute) {
+	if cfg == nil || v == nil {
+		return
+	}
+	cfg.BaseURL = v.BaseURL
+	cfg.APIKey = v.Secret
+	if v.API == "google-generative-ai" {
+		cfg.ProviderType = "gemini"
+	} else {
+		cfg.ProviderType = v.API
+	}
+}
+
+func formatManagedPiRouteModel(routeID, modelID string) string {
+	routeID = strings.TrimSpace(routeID)
+	modelID = strings.TrimSpace(modelID)
+	if routeID == "" || modelID == "" {
+		return modelID
+	}
+	return "pt-rt-" + routeID + "/" + modelID
+}
+
+// verifyOutboundBeforeAttempt re-reads SQLite before EVERY outbound attempt
+// (initial packet, retry, tool continuation) to enforce rotation/revocation/deletion/tampering.
+func (e *Engine) verifyOutboundBeforeAttempt(
+	ctx context.Context,
+	snap *store.OutboundRouteSnapshot,
+	cfg *store.AppSettings,
+	directMode bool,
+) error {
+	if snap == nil {
+		return nil
+	}
+	verified, err := e.store.VerifyRouteForOutbound(ctx, snap.RouteID, snap, e.AllowLoopbackUpstream(), directMode)
+	if err != nil {
+		return err
+	}
+	applyVerifiedRouteToSettings(cfg, verified)
+	return nil
+}
+
+// ProbeModels probes an upstream endpoint's model listing using explicit canonical API
+// and authMode without ever consulting stored credentials.
+func (e *Engine) ProbeModels(ctx context.Context, api, baseURL, authMode, apiKey string) ([]string, error) {
+	api = strings.TrimSpace(api)
+	if !store.IsSupportedProtocol(api) {
+		return nil, fmt.Errorf("%w: %s", store.ErrUnsupportedProtocol, api)
+	}
+	if _, err := e.validateOutboundURL(baseURL); err != nil {
+		return nil, err
+	}
+	authMode = strings.TrimSpace(authMode)
+	if authMode == "" {
+		authMode = store.AuthModeRequired
+	}
+	if authMode == store.AuthModeNone {
+		if !store.IsLoopbackBaseURL(baseURL) || !e.AllowLoopbackUpstream() {
+			return nil, store.ErrInvalidAuthModeScope
+		}
+		apiKey = ""
+	} else if authMode == store.AuthModeRequired {
+		if strings.TrimSpace(apiKey) == "" {
+			return nil, store.ErrCredentialMissing
+		}
+	} else {
+		return nil, store.ErrInvalidRouteShape
+	}
+
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	switch api {
+	case "google-generative-ai":
+		u := base
+		if !strings.Contains(u, "/v1beta") {
+			u += "/v1beta"
+		}
+		u += "/models"
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return nil, sanitizeOutboundError(err, apiKey)
+		}
+		if authMode == store.AuthModeRequired && apiKey != "" {
+			req.Header.Set("x-goog-api-key", apiKey)
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+		resp, err := e.httpClient.Do(req)
+		if err != nil {
+			return nil, sanitizeOutboundError(err, apiKey)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 300 {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			return nil, fmt.Errorf("上游返回 HTTP %d (%s)", resp.StatusCode, http.StatusText(resp.StatusCode))
+		}
+		var body struct {
+			Models []struct {
+				Name string `json:"name"`
+			} `json:"models"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+			return nil, errors.New("上游返回了无效的模型列表响应")
+		}
+		out := make([]string, 0, len(body.Models))
+		for _, m := range body.Models {
+			id := strings.TrimPrefix(m.Name, "models/")
+			if id != "" {
+				out = append(out, id)
+			}
+		}
+		sort.Strings(out)
+		return out, nil
+
+	case "openai-completions", "openai-responses", "anthropic-messages", "mistral-conversations":
+		u := base + "/models"
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return nil, sanitizeOutboundError(err, apiKey)
+		}
+		if authMode == store.AuthModeRequired && apiKey != "" {
+			if api == "anthropic-messages" {
+				req.Header.Set("x-api-key", apiKey)
+				req.Header.Set("anthropic-version", "2023-06-01")
+			} else {
+				req.Header.Set("Authorization", "Bearer "+apiKey)
+			}
+		}
+		resp, err := e.httpClient.Do(req)
+		if err != nil {
+			return nil, sanitizeOutboundError(err, apiKey)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 300 {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			return nil, fmt.Errorf("上游返回 HTTP %d (%s)", resp.StatusCode, http.StatusText(resp.StatusCode))
+		}
+		var body struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+			return nil, errors.New("上游返回了无效的模型列表响应")
+		}
+		out := make([]string, 0, len(body.Data))
+		for _, m := range body.Data {
+			if m.ID != "" {
+				out = append(out, m.ID)
+			}
+		}
+		sort.Strings(out)
+		return out, nil
+
+	default:
+		return nil, fmt.Errorf("%w: %s", store.ErrUnsupportedProtocol, api)
+	}
+}

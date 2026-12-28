@@ -65,6 +65,11 @@ func isLocalhostName(host string) bool {
 	return h == "localhost" || strings.HasSuffix(h, ".localhost")
 }
 
+// ValidateOutboundURL validates an outbound LLM base URL against SSRF policy.
+func (e *Engine) ValidateOutboundURL(raw string) (*neturl.URL, error) {
+	return e.validateOutboundURL(raw)
+}
+
 // validateOutboundURL validates an outbound LLM base URL before constructing any request.
 // It requires an http or https scheme, rejects opaque URLs and embedded userinfo,
 // and blocks literal private/link-local/loopback IPs (unless loopback is explicitly opted in).

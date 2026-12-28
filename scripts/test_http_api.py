@@ -31,7 +31,7 @@ class HttpApiCheckerTests(unittest.TestCase):
 
     def test_real_spec_and_doc_pass(self):
         self.assertEqual(self.parse_issues, [])
-        self.assertEqual(len(self.go_routes), 76)
+        self.assertEqual(len(self.go_routes), 83)
         self.assertEqual(checker.validate_spec(self.spec, self.go_routes, self.doc), [])
 
     def _message_state_route(self):
@@ -378,6 +378,63 @@ class HttpApiCheckerTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("漏项", proc.stderr)
         self.assertIn("/api/health", proc.stderr)
+
+    def test_routes_and_credentials_contract(self):
+        expected_routes = [
+            ("GET", "/api/routes"),
+            ("POST", "/api/routes"),
+            ("PUT", "/api/routes"),
+            ("DELETE", "/api/routes"),
+            ("POST", "/api/routes/select"),
+            ("POST", "/api/routes/credentials"),
+            ("POST", "/api/routes/probe"),
+        ]
+        for method, path in expected_routes:
+            route = self._find_route(method, path)
+            self.assertEqual(route["group"], "Pi 与设置")
+            self.assertIn(f"`{method} {path}`", self.doc)
+
+        # Read routes must never expose plaintext apiKey or secret fields
+        get_routes = self._find_route("GET", "/api/routes")
+        self.assertFalse(get_routes["mutating"])
+        read_fields = {f.lower() for f in get_routes["success"]["fields"]}
+        self.assertNotIn("apikey", read_fields)
+        self.assertNotIn("secret", read_fields)
+        self.assertNotIn("secretvalue", read_fields)
+
+        # Credential write route contract
+        creds = self._find_route("POST", "/api/routes/credentials")
+        self.assertTrue(creds["mutating"])
+        cred_errors = {(e["status"], e["error"]) for e in creds["errors"]}
+        for required_err in (
+            (403, "denied"),
+            (400, "invalid_credential_syntax"),
+            (409, "revision_conflict"),
+        ):
+            self.assertIn(required_err, cred_errors)
+
+        # Probe route contract
+        probe = self._find_route("POST", "/api/routes/probe")
+        self.assertFalse(probe["mutating"])
+        probe_errors = {(e["status"], e["error"]) for e in probe["errors"]}
+        for required_err in (
+            (403, "denied"),
+            (400, "credential_scope_mismatch"),
+            (400, "credential_required"),
+            (400, "unsupported_protocol"),
+        ):
+            self.assertIn(required_err, probe_errors)
+
+        # Key security markers in HTTP_API.md
+        for marker in (
+            "X-PT-Operator",
+            "invalid_credential_syntax",
+            "credential_scope_mismatch",
+            "summary_status=unresolved",
+            "unsupported_protocol",
+            "Origin: null",
+        ):
+            self.assertIn(marker, self.doc)
 
 
 if __name__ == "__main__":

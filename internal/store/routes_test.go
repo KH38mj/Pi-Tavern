@@ -1,0 +1,594 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func openTestRouteStore(t *testing.T) *Store {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "routes_test.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open(%s): %v", dbPath, err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+// TestSQLiteRouteSchemaNegativeConstraints verifies SQL-R1a..SQL-R11c from CONFIG_CREDENTIALS_CONTRACT.md §2.2 & §7.1.
+func TestSQLiteRouteSchemaNegativeConstraints(t *testing.T) {
+	ctx := context.Background()
+	st := openTestRouteStore(t)
+
+	// Verify PRAGMA foreign_keys = ON is active on connections.
+	var fkOn int
+	if err := st.db.QueryRowContext(ctx, `PRAGMA foreign_keys`).Scan(&fkOn); err != nil {
+		t.Fatalf("PRAGMA foreign_keys: %v", err)
+	}
+	if fkOn != 1 {
+		t.Fatalf("PRAGMA foreign_keys = %d, want 1", fkOn)
+	}
+
+	// Seed valid routes & credentials via Store API for FK/negative constraint probes.
+	stState, err := st.GetRoutesState(ctx)
+	if err != nil {
+		t.Fatalf("GetRoutesState: %v", err)
+	}
+	rA, cfgVer, err := st.CreateRoute(ctx, CreateRouteInput{
+		ConfigVersion: stState.ConfigVersion,
+		DisplayName:   "Route A",
+		Kind:          "custom",
+		API:           "openai-completions",
+		BaseURL:       "http://127.0.0.1:18080/v1",
+		AuthMode:      AuthModeRequired,
+		DefaultModel:  "model-a",
+		APIKey:        "sk-route-a-secret",
+	})
+	if err != nil {
+		t.Fatalf("CreateRoute A: %v", err)
+	}
+	rB, cfgVer, err := st.CreateRoute(ctx, CreateRouteInput{
+		ConfigVersion: cfgVer,
+		DisplayName:   "Route B",
+		Kind:          "custom",
+		API:           "openai-completions",
+		BaseURL:       "http://127.0.0.1:18081/v1",
+		AuthMode:      AuthModeRequired,
+		DefaultModel:  "model-b",
+		APIKey:        "sk-route-b-secret",
+	})
+	if err != nil {
+		t.Fatalf("CreateRoute B: %v", err)
+	}
+	rLocal, cfgVer, err := st.CreateRoute(ctx, CreateRouteInput{
+		ConfigVersion: cfgVer,
+		DisplayName:   "Local Ollama",
+		Kind:          "custom",
+		API:           "openai-completions",
+		BaseURL:       "http://127.0.0.1:11434/v1",
+		AuthMode:      AuthModeNone,
+		DefaultModel:  "llama3",
+	})
+	if err != nil {
+		t.Fatalf("CreateRoute Local: %v", err)
+	}
+	_ = cfgVer
+
+	// SQL-R1a: Cross-route credential_ref binding must fail FK.
+	t.Run("SQL-R1a_cross_route_credential_ref_rejected", func(t *testing.T) {
+		_, err := st.db.ExecContext(ctx, `UPDATE provider_routes SET credential_ref = ? WHERE id = ?`, rB.CredentialRef, rA.RouteID)
+		if err == nil {
+			t.Fatalf("expected composite FK violation when binding route B's credential_ref to route A")
+		}
+	})
+
+	// SQL-R1b: Non-existent credential_ref must fail FK.
+	t.Run("SQL-R1b_missing_credential_ref_rejected", func(t *testing.T) {
+		_, err := st.db.ExecContext(ctx, `UPDATE provider_routes SET credential_ref = 'cred_nonexistent' WHERE id = ?`, rA.RouteID)
+		if err == nil {
+			t.Fatalf("expected composite FK violation for non-existent credential_ref")
+		}
+	})
+
+	// SQL-R2: Deleting referenced route_credentials row while provider_routes still points to it must fail (ON DELETE RESTRICT).
+	t.Run("SQL-R2_delete_referenced_credential_restricted", func(t *testing.T) {
+		_, err := st.db.ExecContext(ctx, `DELETE FROM route_credentials WHERE credential_ref = ?`, rA.CredentialRef)
+		if err == nil {
+			t.Fatalf("expected ON DELETE RESTRICT violation when deleting active credential")
+		}
+	})
+
+	// SQL-R3: auth_mode='none' with non-NULL credential_ref must fail CHECK.
+	t.Run("SQL-R3_auth_none_with_credential_ref_rejected", func(t *testing.T) {
+		_, err := st.db.ExecContext(ctx, `
+			INSERT INTO route_credentials(credential_ref, route_id, canonical_endpoint, canonical_api, secret_value, credential_version, updated_at)
+			VALUES ('cred_rogue_r3', ?, 'http://127.0.0.1:11434/v1', 'openai-completions', 'sk-rogue', 1, 1000)
+		`, rLocal.RouteID)
+		if err != nil {
+			t.Fatalf("setup rogue cred: %v", err)
+		}
+		_, err = st.db.ExecContext(ctx, `UPDATE provider_routes SET credential_ref = 'cred_rogue_r3' WHERE id = ?`, rLocal.RouteID)
+		if err == nil || !strings.Contains(err.Error(), "CHECK") {
+			t.Fatalf("expected CHECK violation for auth_mode='none' with non-NULL credential_ref, got %v", err)
+		}
+		_, _ = st.db.ExecContext(ctx, `DELETE FROM route_credentials WHERE credential_ref = 'cred_rogue_r3'`)
+	})
+
+	// SQL-R4: auth_mode='none' on kind='native' must fail CHECK.
+	t.Run("SQL-R4_native_auth_none_rejected", func(t *testing.T) {
+		_, err := st.db.ExecContext(ctx, `
+			INSERT INTO provider_routes(id, display_name, kind, native_provider, api, base_url, auth_mode, created_at, updated_at)
+			VALUES ('rt_bad_native', 'Bad Native', 'native', 'openai', 'openai-completions', 'http://127.0.0.1:18080/v1', 'none', 1000, 1000)
+		`)
+		if err == nil || !strings.Contains(err.Error(), "CHECK") {
+			t.Fatalf("expected CHECK violation for native route with auth_mode='none', got %v", err)
+		}
+	})
+
+	// SQL-R5: Unrevoked credential with empty secret_value must fail CHECK.
+	t.Run("SQL-R5_unrevoked_empty_secret_rejected", func(t *testing.T) {
+		_, err := st.db.ExecContext(ctx, `
+			INSERT INTO route_credentials(credential_ref, route_id, canonical_endpoint, canonical_api, secret_value, credential_version, updated_at, revoked_at)
+			VALUES ('cred_empty_r5', ?, 'http://127.0.0.1:18080/v1', 'openai-completions', '', 2, 1000, 0)
+		`, rA.RouteID)
+		if err == nil || !strings.Contains(err.Error(), "CHECK") {
+			t.Fatalf("expected CHECK violation for unrevoked credential with empty secret_value, got %v", err)
+		}
+	})
+
+	// SQL-R6: Revoked credential with non-empty secret_value must fail CHECK.
+	t.Run("SQL-R6_revoked_nonempty_secret_rejected", func(t *testing.T) {
+		_, err := st.db.ExecContext(ctx, `
+			INSERT INTO route_credentials(credential_ref, route_id, canonical_endpoint, canonical_api, secret_value, credential_version, updated_at, revoked_at)
+			VALUES ('cred_revoked_r6', ?, 'http://127.0.0.1:18080/v1', 'openai-completions', 'sk-leaked', 3, 1000, 2000)
+		`, rA.RouteID)
+		if err == nil || !strings.Contains(err.Error(), "CHECK") {
+			t.Fatalf("expected CHECK violation for revoked credential with non-empty secret_value, got %v", err)
+		}
+	})
+
+	// SQL-R7: Unknown protocol api must fail CHECK.
+	t.Run("SQL-R7_unknown_api_rejected", func(t *testing.T) {
+		_, err := st.db.ExecContext(ctx, `
+			INSERT INTO provider_routes(id, display_name, kind, api, base_url, auth_mode, created_at, updated_at)
+			VALUES ('rt_bad_api', 'Bad API', 'custom', 'unknown-proto', 'http://127.0.0.1:18080/v1', 'required', 1000, 1000)
+		`)
+		if err == nil {
+			t.Fatalf("expected CHECK violation for unknown protocol api")
+		}
+	})
+
+	// SQL-R8: route_selection with non-existent active_route_id or summary_route_id must fail FK.
+	t.Run("SQL-R8_selection_fk_rejected", func(t *testing.T) {
+		_, err := st.db.ExecContext(ctx, `UPDATE route_selection SET active_route_id = 'rt_ghost' WHERE id = 1`)
+		if err == nil {
+			t.Fatalf("expected FK violation for non-existent active_route_id")
+		}
+		_, err = st.db.ExecContext(ctx, `
+			UPDATE route_selection
+			SET summary_status = 'explicit', summary_route_id = 'rt_ghost', summary_model_id = 'm', summary_unresolved_raw = ''
+			WHERE id = 1
+		`)
+		if err == nil {
+			t.Fatalf("expected FK violation for non-existent summary_route_id")
+		}
+	})
+
+	// SQL-R9: Outbound Fail-Closed verification catches tampered canonical_endpoint, rogue cred on auth_mode='none', and orphan route.
+	t.Run("SQL-R9_fail_closed_outbound_tamper_checks", func(t *testing.T) {
+		// 9a: Tampered canonical_endpoint in route_credentials
+		_, err := st.db.ExecContext(ctx, `
+			UPDATE route_credentials SET canonical_endpoint = 'https://evil.example.com/v1'
+			WHERE credential_ref = ?
+		`, rA.CredentialRef)
+		if err != nil {
+			t.Fatalf("tamper canonical_endpoint: %v", err)
+		}
+		_, err = st.VerifyRouteForOutbound(ctx, rA.RouteID, nil, true, true)
+		if !errors.Is(err, ErrCredentialScopeMismatch) {
+			t.Fatalf("VerifyRouteForOutbound after endpoint tamper = %v, want ErrCredentialScopeMismatch", err)
+		}
+		// Restore canonical_endpoint
+		_, _ = st.db.ExecContext(ctx, `
+			UPDATE route_credentials SET canonical_endpoint = ?
+			WHERE credential_ref = ?
+		`, NormalizeCredentialEndpoint(rA.BaseURL), rA.CredentialRef)
+
+		// 9b: Rogue credential row inserted for auth_mode='none' route must fail closed with ErrInvalidAuthModeScope.
+		_, err = st.db.ExecContext(ctx, `
+			INSERT INTO route_credentials(credential_ref, route_id, canonical_endpoint, canonical_api, secret_value, credential_version, updated_at)
+			VALUES ('cred_rogue_r9', ?, 'http://127.0.0.1:11434/v1', 'openai-completions', 'sk-rogue', 1, 1000)
+		`, rLocal.RouteID)
+		if err != nil {
+			t.Fatalf("insert rogue cred on local: %v", err)
+		}
+		if _, err := st.VerifyRouteForOutbound(ctx, rLocal.RouteID, nil, true, true); !errors.Is(err, ErrInvalidAuthModeScope) {
+			t.Fatalf("VerifyRouteForOutbound(rLocal with rogue cred) = %v, want ErrInvalidAuthModeScope", err)
+		}
+		_, _ = st.db.ExecContext(ctx, `DELETE FROM route_credentials WHERE credential_ref = 'cred_rogue_r9'`)
+
+		// 9c: Non-existent route ID fails closed
+		_, err = st.VerifyRouteForOutbound(ctx, "rt_does_not_exist", nil, true, true)
+		if !errors.Is(err, ErrRouteNotFound) {
+			t.Fatalf("VerifyRouteForOutbound(missing) = %v, want ErrRouteNotFound", err)
+		}
+	})
+
+	// SQL-R10: Deleting provider_route still referenced by route_selection must fail (ON DELETE RESTRICT).
+	t.Run("SQL-R10_delete_referenced_route_restricted", func(t *testing.T) {
+		_, err := st.db.ExecContext(ctx, `UPDATE route_selection SET active_route_id = ? WHERE id = 1`, rA.RouteID)
+		if err != nil {
+			t.Fatalf("set active_route_id: %v", err)
+		}
+		_, err = st.db.ExecContext(ctx, `DELETE FROM provider_routes WHERE id = ?`, rA.RouteID)
+		if err == nil {
+			t.Fatalf("expected ON DELETE RESTRICT violation when deleting active route directly")
+		}
+	})
+
+	// SQL-R11a/b/c: route_selection 3-way mutually exclusive summary_status CHECK.
+	t.Run("SQL-R11a_follow_active_with_summary_route_rejected", func(t *testing.T) {
+		_, err := st.db.ExecContext(ctx, `
+			UPDATE route_selection
+			SET summary_status = 'follow_active', summary_route_id = ?, summary_model_id = 'm', summary_unresolved_raw = ''
+			WHERE id = 1
+		`, rA.RouteID)
+		if err == nil {
+			t.Fatalf("expected CHECK violation for follow_active with non-NULL summary_route_id")
+		}
+	})
+
+	t.Run("SQL-R11b_explicit_without_model_or_route_rejected", func(t *testing.T) {
+		_, err := st.db.ExecContext(ctx, `
+			UPDATE route_selection
+			SET summary_status = 'explicit', summary_route_id = ?, summary_model_id = '', summary_unresolved_raw = ''
+			WHERE id = 1
+		`, rA.RouteID)
+		if err == nil {
+			t.Fatalf("expected CHECK violation for explicit with empty summary_model_id")
+		}
+	})
+
+	t.Run("SQL-R11c_unresolved_with_empty_raw_or_nonnull_route_rejected", func(t *testing.T) {
+		_, err := st.db.ExecContext(ctx, `
+			UPDATE route_selection
+			SET summary_status = 'unresolved', summary_route_id = NULL, summary_model_id = '', summary_unresolved_raw = ''
+			WHERE id = 1
+		`)
+		if err == nil {
+			t.Fatalf("expected CHECK violation for unresolved with empty summary_unresolved_raw")
+		}
+		_, err = st.db.ExecContext(ctx, `
+			UPDATE route_selection
+			SET summary_status = 'unresolved', summary_route_id = ?, summary_model_id = '', summary_unresolved_raw = 'other/sum'
+			WHERE id = 1
+		`, rA.RouteID)
+		if err == nil {
+			t.Fatalf("expected CHECK violation for unresolved with non-NULL summary_route_id")
+		}
+	})
+}
+
+// seedLegacyDB creates a pre-P1 SQLite database containing only app_settings['main']
+// (no provider_routes rows), then reopens it via store.Open to trigger migrateLegacyRoutes.
+func seedLegacyDB(t *testing.T, settings AppSettings) (*Store, string) {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "legacy_upgrade.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if _, err := rawDB.Exec(`CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("create app_settings: %v", err)
+	}
+	payload, err := json.Marshal(settings)
+	if err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("marshal settings: %v", err)
+	}
+	if _, err := rawDB.Exec(`INSERT INTO app_settings(key, value) VALUES ('main', ?)`, string(payload)); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("insert main: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close rawDB: %v", err)
+	}
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open(%s): %v", dbPath, err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st, dbPath
+}
+
+func TestLegacyMigrationMatrix(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("factory_default_no_route_created", func(t *testing.T) {
+		st, _ := seedLegacyDB(t, DefaultAppSettings())
+		state, err := st.GetRoutesState(ctx)
+		if err != nil {
+			t.Fatalf("GetRoutesState: %v", err)
+		}
+		if len(state.Routes) != 0 {
+			t.Fatalf("factory default created %d routes, want 0", len(state.Routes))
+		}
+		if state.ActiveSelection.RouteID != "" {
+			t.Fatalf("factory default activeRouteId = %q, want empty", state.ActiveSelection.RouteID)
+		}
+	})
+
+	t.Run("models_source_upstream_with_unresolved_summary_and_idempotent_reopen", func(t *testing.T) {
+		legacy := DefaultAppSettings()
+		legacy.RuntimeMode = "pi_rpc"
+		legacy.ProviderType = "openai"
+		legacy.BaseURL = "https://api.example.com/v1"
+		legacy.APIKey = "sk-legacy-secret-123"
+		legacy.DefaultModel = "gpt-4o"
+		legacy.Models = []string{"gpt-4o", "other/foreign-model"}
+		legacy.ModelsSource = "upstream"
+		legacy.SummaryModel = "other/sum"
+
+		st, dbPath := seedLegacyDB(t, legacy)
+		state, err := st.GetRoutesState(ctx)
+		if err != nil {
+			t.Fatalf("GetRoutesState: %v", err)
+		}
+		if len(state.Routes) != 1 {
+			t.Fatalf("routes len = %d, want 1", len(state.Routes))
+		}
+		r := state.Routes[0]
+		if r.RouteID != LegacyRouteID {
+			t.Fatalf("routeId = %q, want %q", r.RouteID, LegacyRouteID)
+		}
+		if r.API != "openai-completions" {
+			t.Fatalf("api = %q, want openai-completions", r.API)
+		}
+		if r.AuthMode != AuthModeRequired || r.CredentialStatus != CredentialStatusConfigured {
+			t.Fatalf("authMode=%q status=%q, want required/configured", r.AuthMode, r.CredentialStatus)
+		}
+		if state.ActiveSelection.RouteID != LegacyRouteID || state.ActiveSelection.ModelID != "gpt-4o" {
+			t.Fatalf("selection = %+v", state.ActiveSelection)
+		}
+		if state.ActiveSelection.SummaryStatus != SummaryStatusUnresolved {
+			t.Fatalf("summaryStatus = %q, want unresolved", state.ActiveSelection.SummaryStatus)
+		}
+		if state.ActiveSelection.SummaryUnresolvedRaw != "other/sum" {
+			t.Fatalf("summaryUnresolvedRaw = %q, want other/sum", state.ActiveSelection.SummaryUnresolvedRaw)
+		}
+
+		// Double-upgrade idempotency: close and reopen the same DB.
+		verBefore := state.ConfigVersion
+		if err := st.Close(); err != nil {
+			t.Fatalf("close: %v", err)
+		}
+		st2, err := Open(dbPath)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer st2.Close()
+
+		state2, err := st2.GetRoutesState(ctx)
+		if err != nil {
+			t.Fatalf("GetRoutesState after reopen: %v", err)
+		}
+		if len(state2.Routes) != 1 || state2.ConfigVersion != verBefore {
+			t.Fatalf("reopen changed routes/version: len=%d ver=%d (was %d)", len(state2.Routes), state2.ConfigVersion, verBefore)
+		}
+		if state2.ActiveSelection.SummaryStatus != SummaryStatusUnresolved {
+			t.Fatalf("reopen lost unresolved summary status: %+v", state2.ActiveSelection)
+		}
+
+		// Verify app_settings['main'] was not mutated and new route keys never leak into it.
+		var rawMain string
+		if err := st2.db.QueryRowContext(ctx, `SELECT value FROM app_settings WHERE key='main'`).Scan(&rawMain); err != nil {
+			t.Fatalf("read app_settings main: %v", err)
+		}
+		if !strings.Contains(rawMain, "sk-legacy-secret-123") {
+			t.Fatalf("legacy app_settings['main'] was mutated")
+		}
+		_, _, err = st2.CreateRoute(ctx, CreateRouteInput{
+			ConfigVersion: state2.ConfigVersion,
+			DisplayName:   "New P1 Route",
+			Kind:          "custom",
+			API:           "google-generative-ai",
+			BaseURL:       "https://generativelanguage.googleapis.com/v1beta",
+			AuthMode:      AuthModeRequired,
+			DefaultModel:  "gemini-2.5-flash",
+			APIKey:        "sk-brand-new-p1-secret",
+		})
+		if err != nil {
+			t.Fatalf("CreateRoute: %v", err)
+		}
+		var rawMainAfter string
+		if err := st2.db.QueryRowContext(ctx, `SELECT value FROM app_settings WHERE key='main'`).Scan(&rawMainAfter); err != nil {
+			t.Fatalf("read app_settings main after: %v", err)
+		}
+		if strings.Contains(rawMainAfter, "sk-brand-new-p1-secret") {
+			t.Fatalf("new P1 route secret leaked into legacy app_settings['main']")
+		}
+	})
+
+	t.Run("direct_mode_anonymous_loopback_migrates_to_auth_none", func(t *testing.T) {
+		legacy := DefaultAppSettings()
+		legacy.RuntimeMode = "direct"
+		legacy.ProviderType = "openai"
+		legacy.BaseURL = "http://127.0.0.1:11434/v1"
+		legacy.APIKey = ""
+		legacy.DefaultModel = "qwen2.5:7b"
+		legacy.Models = []string{"qwen2.5:7b"}
+		legacy.ModelsSource = "upstream"
+
+		st, _ := seedLegacyDB(t, legacy)
+		state, err := st.GetRoutesState(ctx)
+		if err != nil {
+			t.Fatalf("GetRoutesState: %v", err)
+		}
+		if len(state.Routes) != 1 {
+			t.Fatalf("routes len = %d, want 1", len(state.Routes))
+		}
+		r := state.Routes[0]
+		if r.AuthMode != AuthModeNone || r.CredentialStatus != CredentialStatusNotRequired {
+			t.Fatalf("direct loopback authMode=%q status=%q, want none/not_required", r.AuthMode, r.CredentialStatus)
+		}
+		if state.ActiveSelection.SummaryStatus != SummaryStatusFollowActive {
+			t.Fatalf("summaryStatus = %q, want follow_active", state.ActiveSelection.SummaryStatus)
+		}
+	})
+
+	t.Run("non_loopback_empty_key_migrates_to_required_missing", func(t *testing.T) {
+		legacy := DefaultAppSettings()
+		legacy.RuntimeMode = "direct"
+		legacy.ProviderType = "openai"
+		legacy.BaseURL = "https://remote.example.com/v1"
+		legacy.APIKey = ""
+		legacy.DefaultModel = "gpt-4o-mini"
+		legacy.ModelsSource = "upstream"
+
+		st, _ := seedLegacyDB(t, legacy)
+		state, err := st.GetRoutesState(ctx)
+		if err != nil {
+			t.Fatalf("GetRoutesState: %v", err)
+		}
+		if len(state.Routes) != 1 {
+			t.Fatalf("routes len = %d, want 1", len(state.Routes))
+		}
+		r := state.Routes[0]
+		if r.AuthMode != AuthModeRequired || r.CredentialStatus != CredentialStatusMissing {
+			t.Fatalf("non-loopback empty key authMode=%q status=%q, want required/missing", r.AuthMode, r.CredentialStatus)
+		}
+	})
+}
+
+func TestCredentialLifecycleRotationDeleteRevoke(t *testing.T) {
+	ctx := context.Background()
+	st := openTestRouteStore(t)
+
+	state, err := st.GetRoutesState(ctx)
+	if err != nil {
+		t.Fatalf("GetRoutesState: %v", err)
+	}
+	r1, cfgVer, err := st.CreateRoute(ctx, CreateRouteInput{
+		ConfigVersion: state.ConfigVersion,
+		DisplayName:   "Primary",
+		Kind:          "custom",
+		API:           "openai-completions",
+		BaseURL:       "http://127.0.0.1:19001/v1",
+		AuthMode:      AuthModeRequired,
+		DefaultModel:  "m1",
+		APIKey:        "sk-v1-secret",
+	})
+	if err != nil {
+		t.Fatalf("CreateRoute r1: %v", err)
+	}
+	snapV1 := &OutboundRouteSnapshot{
+		RouteID:           r1.RouteID,
+		CredentialRef:     r1.CredentialRef,
+		CredentialVersion: r1.CredentialVersion,
+		ConfigVersion:     cfgVer,
+	}
+
+	// 1. Rotation: new credential_ref, monotonic credential_version, old snapshot rejected.
+	routeVer := r1.Version
+	rot, err := st.SetRouteCredential(ctx, r1.RouteID, routeVer, "sk-v2-secret")
+	if err != nil {
+		t.Fatalf("SetRouteCredential rotate: %v", err)
+	}
+	routeVer++
+	if rot.CredentialRef == r1.CredentialRef {
+		t.Fatalf("rotated credentialRef did not change: %q", rot.CredentialRef)
+	}
+	if rot.CredentialVersion != r1.CredentialVersion+1 {
+		t.Fatalf("rotated credentialVersion = %d, want %d", rot.CredentialVersion, r1.CredentialVersion+1)
+	}
+	if _, err := st.VerifyRouteForOutbound(ctx, r1.RouteID, snapV1, true, true); err == nil {
+		t.Fatalf("VerifyRouteForOutbound(old snapV1) succeeded, want error")
+	}
+	cfgVer = rot.ConfigVersion
+
+	// 2. Revoke: auth_mode stays required, status becomes revoked, outbound fails closed.
+	rev, err := st.RevokeRouteCredential(ctx, r1.RouteID, routeVer)
+	if err != nil {
+		t.Fatalf("RevokeRouteCredential: %v", err)
+	}
+	routeVer++
+	if rev.AuthMode != AuthModeRequired || rev.CredentialStatus != CredentialStatusRevoked {
+		t.Fatalf("after revoke authMode=%q status=%q, want required/revoked", rev.AuthMode, rev.CredentialStatus)
+	}
+	if _, err := st.VerifyRouteForOutbound(ctx, r1.RouteID, nil, true, true); !errors.Is(err, ErrCredentialRevoked) {
+		t.Fatalf("VerifyRouteForOutbound(revoked) = %v, want ErrCredentialRevoked", err)
+	}
+	cfgVer = rev.ConfigVersion
+
+	// 3. Re-authorize: version monotonically increases (v3 > v2), old snapshots remain rejected.
+	reauth, err := st.SetRouteCredential(ctx, r1.RouteID, routeVer, "sk-v3-secret")
+	if err != nil {
+		t.Fatalf("SetRouteCredential reauth: %v", err)
+	}
+	routeVer++
+	if reauth.CredentialVersion <= rot.CredentialVersion {
+		t.Fatalf("reauth credentialVersion = %d, want > %d", reauth.CredentialVersion, rot.CredentialVersion)
+	}
+	if _, err := st.VerifyRouteForOutbound(ctx, r1.RouteID, snapV1, true, true); err == nil {
+		t.Fatalf("VerifyRouteForOutbound(old snapV1 after reauth) succeeded, want error")
+	}
+	cfgVer = reauth.ConfigVersion
+
+	// 4. Delete + recreate at same URL: new routeId, credential_status='missing'.
+	// Create a second route so r1 can be deleted (or delete r1 if not active).
+	r2, cfgVer, err := st.CreateRoute(ctx, CreateRouteInput{
+		ConfigVersion: cfgVer,
+		DisplayName:   "Backup",
+		Kind:          "custom",
+		API:           "openai-completions",
+		BaseURL:       "http://127.0.0.1:19002/v1",
+		AuthMode:      AuthModeRequired,
+		DefaultModel:  "m2",
+		APIKey:        "sk-backup",
+	})
+	if err != nil {
+		t.Fatalf("CreateRoute r2: %v", err)
+	}
+	selRes, err := st.SelectRoute(ctx, SelectRouteInput{
+		ConfigVersion: cfgVer,
+		RouteID:       r2.RouteID,
+		ModelID:       "m2",
+	})
+	if err != nil {
+		t.Fatalf("SelectRoute r2: %v", err)
+	}
+	cfgVer = selRes.ConfigVersion
+
+	delRes, err := st.DeleteRoute(ctx, r1.RouteID, routeVer)
+	if err != nil {
+		t.Fatalf("DeleteRoute r1: %v", err)
+	}
+	cfgVer = delRes.ConfigVersion
+
+	r1Recreated, _, err := st.CreateRoute(ctx, CreateRouteInput{
+		ConfigVersion: cfgVer,
+		DisplayName:   "Primary Recreated",
+		Kind:          "custom",
+		API:           "openai-completions",
+		BaseURL:       "http://127.0.0.1:19001/v1",
+		AuthMode:      AuthModeRequired,
+		DefaultModel:  "m1",
+	})
+	if err != nil {
+		t.Fatalf("recreate r1: %v", err)
+	}
+	if r1Recreated.RouteID == r1.RouteID {
+		t.Fatalf("recreated route reused old routeId %q", r1.RouteID)
+	}
+	if r1Recreated.CredentialStatus != CredentialStatusMissing {
+		t.Fatalf("recreated route credentialStatus = %q, want missing", r1Recreated.CredentialStatus)
+	}
+}

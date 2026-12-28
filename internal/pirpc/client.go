@@ -223,14 +223,17 @@ type ToolHandlers struct {
 }
 
 type ModelInfo struct {
-	ID            string   `json:"id"`            // "<provider>/<modelId>"
-	Provider      string   `json:"provider"`      // e.g. "ayori基米", "one"
-	ModelID       string   `json:"modelId"`       // raw model ID
-	Name          string   `json:"name"`          // display label
-	ContextWindow int      `json:"contextWindow"` // declared context window
-	Reasoning     bool     `json:"reasoning"`
-	Input         []string `json:"input,omitempty"`
-	Source        string   `json:"source,omitempty"` // "profile" (provider-profiles.json group) or "pi" (live Pi registry)
+	ID               string   `json:"id"`            // "<provider>/<modelId>"
+	Provider         string   `json:"provider"`      // e.g. "ayori基米", "one"
+	ModelID          string   `json:"modelId"`       // raw model ID
+	Name             string   `json:"name"`          // display label
+	ContextWindow    int      `json:"contextWindow"` // declared context window
+	Reasoning        bool     `json:"reasoning"`
+	Input            []string `json:"input,omitempty"`
+	Source           string   `json:"source,omitempty"`           // "profile" (provider-profiles.json group) or "pi" (live Pi registry)
+	RouteID          string   `json:"routeId,omitempty"`          // P1 stable route identity when mapped from a route
+	API              string   `json:"api,omitempty"`              // P1 canonical protocol identifier
+	CredentialStatus string   `json:"credentialStatus,omitempty"` // P1 credential status ("not_required"|"missing"|"configured"|"revoked")
 }
 
 type RuntimeCapabilities struct {
@@ -1199,6 +1202,39 @@ func (c *Client) releaseWorker(w *rpcWorker, keep bool) {
 	})
 	c.notifyWaiterLocked()
 	c.poolMu.Unlock()
+}
+
+// RetireAllWorkers immediately terminates all idle Pi workers and marks busy
+// workers to retire at the end of their turn, ensuring revoked or rotated
+// credentials and updated projections can never be reused by stale processes.
+func (c *Client) RetireAllWorkers() {
+	if c == nil {
+		return
+	}
+	c.poolMu.Lock()
+	c.policyEpoch++
+	var idleToStop []*rpcWorker
+	kept := c.workers[:0]
+	for _, w := range c.workers {
+		if w.busy {
+			w.retireAfterTurn = true
+			kept = append(kept, w)
+			continue
+		}
+		w.stopIdleTimerLocked()
+		w.closed = true
+		idleToStop = append(idleToStop, w)
+	}
+	c.workers = kept
+	c.notifyAllWaitersLocked()
+	c.mirrorPrimaryCmdLocked()
+	c.poolMu.Unlock()
+
+	for _, w := range idleToStop {
+		c.unregisterWorkerToken(w)
+	}
+	stopWorkersConcurrently(idleToStop, "route or credential updated")
+	c.invalidateStatusMeta()
 }
 
 func (c *Client) Close() {

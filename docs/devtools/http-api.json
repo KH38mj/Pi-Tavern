@@ -830,7 +830,7 @@
       "sideEffects": [
         "Pi RPC 模式会向本地 Pi 进程发起模型列表请求；direct 模式不请求上游、不写入设置"
       ],
-      "notes": "piModelsConfig 取值 missing/managed/manual，只读检查 <data-dir>/pi/models.json。"
+      "notes": "piModelsConfig 取值 missing/managed/managed_stale/managed_pending_marker/manual，只读检查 <data-dir>/pi/models.json；每条 piModels 附带 routeId、api 与 credentialStatus。"
     },
     {
       "method": "GET",
@@ -1079,7 +1079,7 @@
       "sideEffects": [
         "按设置刷新内存运行时策略；未带 startup=1 且 piCli 可用时探测 Pi 状态"
       ],
-      "notes": "返回的 settings 不含明文 apiKey，只含 hasApiKey，并含 contextWindow（0 未知或 1024..10000000）与 contextRetry（默认 false）。"
+      "notes": "返回的 settings 不含明文 apiKey，只含 hasApiKey，并含 contextWindow（0 未知或 1024..10000000）与 contextRetry（默认 false）；多路由启用后作为兼容投影视图。"
     },
     {
       "method": "POST",
@@ -1129,6 +1129,11 @@
           "when": "请求 JSON 非法"
         },
         {
+          "status": 400,
+          "error": "unsupported_protocol",
+          "when": "providerType 非已支持协议或直连模式不支持该协议"
+        },
+        {
           "status": 500,
           "error": "<err.Error()>",
           "when": "保存设置失败"
@@ -1136,12 +1141,12 @@
         {
           "status": 500,
           "error": "写入隔离 Pi 配置失败: <err>",
-          "when": "Pi RPC 模式下同步托管 models.json 失败"
+          "when": "Pi RPC 模式下同步托管 models.json/auth.json 失败"
         }
       ],
       "sideEffects": [
-        "保存到 SQLite app_settings；刷新内存运行时策略",
-        "当 effectiveRuntimeMode=pi_rpc 时同步 <data-dir>/pi/models.json（手工维护的文件不覆盖，返回 notice）",
+        "保存到 SQLite app_settings；刷新内存运行时策略；仅当未启用多路由/自定义路由且存在旧路由迁移记录时同步 rt_legacy_v1",
+        "当 effectiveRuntimeMode=pi_rpc 时同步 <data-dir>/pi/models.json 与 auth.json（手工维护的文件不覆盖，返回 notice）并退休旧 Pi worker",
         "piCli 可用时探测 Pi 状态",
         "defaultModel、baseUrl、providerType、modelsSource、runtimeMode 或 runtimeSource 实际变化时清除 contextWindow 与 contextRetry（同一次请求携带也清除，需在新范围再次显式保存）"
       ]
@@ -1154,6 +1159,13 @@
       "mutating": false,
       "params": [
         {
+          "name": "X-PT-Operator",
+          "in": "header",
+          "type": "string",
+          "required": false,
+          "description": "桌面顶层可信窗口必填的每进程操作者凭证；Web 仅限本机回环同源访问，LAN 与 iframe(Origin: null) 拒绝返回 403 denied"
+        },
+        {
           "name": "baseUrl",
           "in": "body",
           "type": "string",
@@ -1165,14 +1177,14 @@
           "in": "body",
           "type": "string",
           "required": false,
-          "description": "上游密钥；留空仅在地址与协议匹配已存凭证时复用"
+          "description": "上游密钥；留空仅在地址与协议严格匹配当前已存配置时复用，严禁跨路由借用"
         },
         {
           "name": "providerType",
           "in": "body",
           "type": "string",
           "required": false,
-          "description": "openai 或 gemini"
+          "description": "显式协议或兼容别名（openai/gemini/openai-completions/openai-responses/google-generative-ai/anthropic-messages/mistral-conversations），未知协议返回 400 unsupported_protocol"
         },
         {
           "name": "defaultModel",
@@ -1203,6 +1215,21 @@
           "when": "未提供 baseUrl 且历史设置也无地址"
         },
         {
+          "status": 400,
+          "error": "unsupported_protocol",
+          "when": "providerType 为未知或不受支持协议"
+        },
+        {
+          "status": 400,
+          "error": "invalid_credential_syntax",
+          "when": "apiKey 含 !cmd、$VAR 或非法控制字符"
+        },
+        {
+          "status": 403,
+          "error": "denied",
+          "when": "桌面缺少/无效 X-PT-Operator、非本机回环 LAN 或跨站/Origin: null 请求"
+        },
+        {
           "status": 502,
           "error": "<err.Error()>",
           "when": "向上游拉取模型失败"
@@ -1211,7 +1238,729 @@
       "sideEffects": [
         "向指定上游发起模型列表 HTTP 请求；不修改设置、不读取 Pi 缓存列表"
       ],
-      "notes": "凭证复用严格限定同一 baseUrl 且同一 providerType；地址或协议变化时不复用旧 key。"
+      "notes": "受可信操作者边界保护；凭证复用严格限定同一 baseUrl 且同一 providerType；地址或协议变化时不复用旧 key。"
+    },
+    {
+      "method": "GET",
+      "path": "/api/routes",
+      "group": "Pi 与设置",
+      "summary": "读取模型路由清单、当前选择、摘要目标与脱敏凭证元数据",
+      "mutating": false,
+      "params": [],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "revision",
+          "activeRouteId",
+          "activeModel",
+          "summaryMode",
+          "summaryRouteId",
+          "summaryModel",
+          "summaryStatus",
+          "summaryUnresolvedReason",
+          "routes",
+          "piModelsConfig",
+          "piProjectionState"
+        ]
+      },
+      "errors": [
+        {
+          "status": 500,
+          "error": "routes_unavailable",
+          "when": "读取路由状态失败"
+        }
+      ],
+      "sideEffects": [],
+      "notes": "只读脱敏视图，永不返回 apiKey 或明文 secret，每条 route 仅包含 credentialRef、credentialStatus、credentialVersion、hasCredential 等元数据。"
+    },
+    {
+      "method": "POST",
+      "path": "/api/routes",
+      "group": "Pi 与设置",
+      "summary": "创建模型路由（不含密钥写入）",
+      "mutating": true,
+      "params": [
+        {
+          "name": "X-PT-Operator",
+          "in": "header",
+          "type": "string",
+          "required": false,
+          "description": "桌面顶层可信窗口必填的每进程操作者凭证；Web 仅限本机回环同源访问，LAN 与 iframe(Origin: null) 拒绝返回 403 denied"
+        },
+        {
+          "name": "revision",
+          "in": "body",
+          "type": "integer",
+          "required": true,
+          "description": "当前路由配置版本号，用于乐观锁"
+        },
+        {
+          "name": "name",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "路由显示名称"
+        },
+        {
+          "name": "kind",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "路由类别：native 或 custom"
+        },
+        {
+          "name": "api",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "显式协议白名单：openai-completions、openai-responses、google-generative-ai、anthropic-messages、mistral-conversations"
+        },
+        {
+          "name": "baseUrl",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "上游基础地址（http/https）"
+        },
+        {
+          "name": "authMode",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "认证模式：required 或 none（none 仅允许 custom 且 loopback 地址）"
+        },
+        {
+          "name": "defaultModel",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "默认模型名"
+        },
+        {
+          "name": "models",
+          "in": "body",
+          "type": "string[]",
+          "required": false,
+          "description": "模型名列表"
+        },
+        {
+          "name": "modelsSource",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "模型列表来源：''（manual）或 'upstream'"
+        },
+        {
+          "name": "compat",
+          "in": "body",
+          "type": "object",
+          "required": false,
+          "description": "协议兼容参数白名单对象"
+        },
+        {
+          "name": "customModels",
+          "in": "body",
+          "type": "array",
+          "required": false,
+          "description": "自定义模型规格数组"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "route",
+          "state"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "invalid_shape",
+          "when": "请求非严格 JSON、含未知字段或必填字段缺失"
+        },
+        {
+          "status": 400,
+          "error": "unsupported_protocol",
+          "when": "api 不在协议白名单中"
+        },
+        {
+          "status": 400,
+          "error": "invalid_auth_mode_scope",
+          "when": "对 native 或非 loopback 路由指定 authMode=none"
+        },
+        {
+          "status": 400,
+          "error": "invalid_base_url",
+          "when": "baseUrl 协议或格式非法"
+        },
+        {
+          "status": 403,
+          "error": "denied",
+          "when": "桌面缺少/无效 X-PT-Operator、LAN 非本机或跨站/Origin: null 请求"
+        },
+        {
+          "status": 409,
+          "error": "revision_conflict",
+          "when": "revision 过时"
+        },
+        {
+          "status": 500,
+          "error": "projection_sync_failed",
+          "when": "隔离 Pi 投影同步失败"
+        }
+      ],
+      "sideEffects": [
+        "在 SQLite BEGIN IMMEDIATE 事务中创建 provider_routes 行并递增 revision；authMode=required 初始为 credentialStatus=missing",
+        "原子同步 <data-dir>/pi/models.json、auth.json 与 pi-models-managed.json，并退休旧 Pi worker"
+      ],
+      "notes": "不接受明文密钥；响应及错误永不回显密钥。"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/routes",
+      "group": "Pi 与设置",
+      "summary": "更新模型路由元信息（端点/协议/认证模式变更时自动失效或解绑不匹配凭证）",
+      "mutating": true,
+      "params": [
+        {
+          "name": "X-PT-Operator",
+          "in": "header",
+          "type": "string",
+          "required": false,
+          "description": "桌面顶层可信窗口必填的每进程操作者凭证；Web 仅限本机回环同源访问，LAN 与 iframe(Origin: null) 拒绝返回 403 denied"
+        },
+        {
+          "name": "revision",
+          "in": "body",
+          "type": "integer",
+          "required": true,
+          "description": "当前路由配置版本号，用于乐观锁"
+        },
+        {
+          "name": "id",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "要更新的路由 id"
+        },
+        {
+          "name": "name",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "路由显示名称"
+        },
+        {
+          "name": "kind",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "路由类别：native 或 custom"
+        },
+        {
+          "name": "api",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "显式协议白名单"
+        },
+        {
+          "name": "baseUrl",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "上游基础地址"
+        },
+        {
+          "name": "authMode",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "认证模式：required 或 none"
+        },
+        {
+          "name": "defaultModel",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "默认模型名"
+        },
+        {
+          "name": "models",
+          "in": "body",
+          "type": "string[]",
+          "required": false,
+          "description": "模型名列表"
+        },
+        {
+          "name": "modelsSource",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "模型列表来源：'' 或 'upstream'"
+        },
+        {
+          "name": "compat",
+          "in": "body",
+          "type": "object",
+          "required": false,
+          "description": "协议兼容参数白名单对象"
+        },
+        {
+          "name": "customModels",
+          "in": "body",
+          "type": "array",
+          "required": false,
+          "description": "自定义模型规格数组"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "route",
+          "state"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "invalid_shape",
+          "when": "请求非严格 JSON 或字段非法"
+        },
+        {
+          "status": 400,
+          "error": "unsupported_protocol",
+          "when": "api 不在协议白名单中"
+        },
+        {
+          "status": 400,
+          "error": "invalid_auth_mode_scope",
+          "when": "对 native 或非 loopback 路由指定 authMode=none"
+        },
+        {
+          "status": 400,
+          "error": "invalid_base_url",
+          "when": "baseUrl 协议或格式非法"
+        },
+        {
+          "status": 403,
+          "error": "denied",
+          "when": "桌面缺少/无效 X-PT-Operator、LAN 非本机或跨站/Origin: null 请求"
+        },
+        {
+          "status": 404,
+          "error": "route_not_found",
+          "when": "目标路由不存在"
+        },
+        {
+          "status": 409,
+          "error": "revision_conflict",
+          "when": "revision 过时"
+        },
+        {
+          "status": 500,
+          "error": "projection_sync_failed",
+          "when": "隔离 Pi 投影同步失败"
+        }
+      ],
+      "sideEffects": [
+        "在 SQLite BEGIN IMMEDIATE 事务中更新路由；端点/协议变更或切换为 authMode=none 时清除/失效原绑定凭证并撤销当前追赶授权",
+        "原子同步 <data-dir>/pi/models.json、auth.json 与 pi-models-managed.json，并退休旧 Pi worker"
+      ],
+      "notes": "不接受明文密钥；返回脱敏路由视图。"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/routes",
+      "group": "Pi 与设置",
+      "summary": "删除模型路由并级联清理凭证与处理摘要引用",
+      "mutating": true,
+      "params": [
+        {
+          "name": "X-PT-Operator",
+          "in": "header",
+          "type": "string",
+          "required": false,
+          "description": "桌面顶层可信窗口必填的每进程操作者凭证；Web 仅限本机回环同源访问，LAN 与 iframe(Origin: null) 拒绝返回 403 denied"
+        },
+        {
+          "name": "id",
+          "in": "query",
+          "type": "string",
+          "required": true,
+          "description": "要删除的路由 id"
+        },
+        {
+          "name": "revision",
+          "in": "query",
+          "type": "integer",
+          "required": true,
+          "description": "当前路由配置版本号，用于乐观锁"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "ok",
+          "state"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "invalid_shape",
+          "when": "缺少 id 或 revision 非法"
+        },
+        {
+          "status": 403,
+          "error": "denied",
+          "when": "桌面缺少/无效 X-PT-Operator、LAN 非本机或跨站/Origin: null 请求"
+        },
+        {
+          "status": 404,
+          "error": "route_not_found",
+          "when": "目标路由不存在"
+        },
+        {
+          "status": 409,
+          "error": "revision_conflict",
+          "when": "revision 过时"
+        },
+        {
+          "status": 409,
+          "error": "cannot_delete_last_active_route",
+          "when": "尝试删除最后一个活动路由"
+        },
+        {
+          "status": 500,
+          "error": "projection_sync_failed",
+          "when": "隔离 Pi 投影同步失败"
+        }
+      ],
+      "sideEffects": [
+        "在 SQLite BEGIN IMMEDIATE 事务中删除路由及其 route_credentials；若被删路由为显式摘要目标，原子切为 summary_status=unresolved（记录 deleted:<id>/<model>）且不影响主对话；撤销当前追赶授权",
+        "原子同步 <data-dir>/pi/models.json、auth.json 与 pi-models-managed.json，并退休旧 Pi worker"
+      ],
+      "notes": "删除后旧路由凭证彻底清除，同 URL 重建会获得新 routeId 与 credentialStatus=missing。"
+    },
+    {
+      "method": "POST",
+      "path": "/api/routes/select",
+      "group": "Pi 与设置",
+      "summary": "切换主对话路由/模型或显式配置摘要目标模式",
+      "mutating": true,
+      "params": [
+        {
+          "name": "X-PT-Operator",
+          "in": "header",
+          "type": "string",
+          "required": false,
+          "description": "桌面顶层可信窗口必填的每进程操作者凭证；Web 仅限本机回环同源访问，LAN 与 iframe(Origin: null) 拒绝返回 403 denied"
+        },
+        {
+          "name": "revision",
+          "in": "body",
+          "type": "integer",
+          "required": true,
+          "description": "当前路由配置版本号，用于乐观锁"
+        },
+        {
+          "name": "activeRouteId",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "主对话路由 id"
+        },
+        {
+          "name": "activeModel",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "主对话默认模型名"
+        },
+        {
+          "name": "summaryMode",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "摘要目标模式：follow_active 或 explicit（仅显式传入时解除 unresolved）"
+        },
+        {
+          "name": "summaryRouteId",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "summaryMode=explicit 时必填的摘要路由 id"
+        },
+        {
+          "name": "summaryModel",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "summaryMode=explicit 时必填的摘要模型名"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "state"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "invalid_shape",
+          "when": "请求非严格 JSON、summaryMode 非法或 explicit 缺少路由/模型"
+        },
+        {
+          "status": 403,
+          "error": "denied",
+          "when": "桌面缺少/无效 X-PT-Operator、LAN 非本机或跨站/Origin: null 请求"
+        },
+        {
+          "status": 404,
+          "error": "route_not_found",
+          "when": "目标主路由或摘要路由不存在"
+        },
+        {
+          "status": 409,
+          "error": "revision_conflict",
+          "when": "revision 过时"
+        },
+        {
+          "status": 500,
+          "error": "projection_sync_failed",
+          "when": "隔离 Pi 投影同步失败"
+        }
+      ],
+      "sideEffects": [
+        "在 SQLite BEGIN IMMEDIATE 事务中更新 route_selection 并递增 revision；仅切换主路由时保持 summary_status=unresolved 不自动解除；撤销当前追赶授权",
+        "原子同步 <data-dir>/pi/models.json、auth.json 与 pi-models-managed.json，并退休旧 Pi worker"
+      ],
+      "notes": "摘要未解析状态必须由显式 summaryMode 变更解除。"
+    },
+    {
+      "method": "POST",
+      "path": "/api/routes/credentials",
+      "group": "Pi 与设置",
+      "summary": "设置、轮换或撤销指定路由的凭证（写只进不出）",
+      "mutating": true,
+      "params": [
+        {
+          "name": "X-PT-Operator",
+          "in": "header",
+          "type": "string",
+          "required": false,
+          "description": "桌面顶层可信窗口必填的每进程操作者凭证；Web 仅限本机回环同源访问，LAN 与 iframe(Origin: null) 拒绝返回 403 denied"
+        },
+        {
+          "name": "revision",
+          "in": "body",
+          "type": "integer",
+          "required": true,
+          "description": "当前路由配置版本号，用于乐观锁"
+        },
+        {
+          "name": "routeId",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "目标路由 id"
+        },
+        {
+          "name": "action",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "凭证动作：set（写入/轮换）或 revoke（撤销）"
+        },
+        {
+          "name": "apiKey",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "action=set 时必填的字面量密钥，拒绝 !cmd、$VAR 与控制字符；响应与错误永不回显"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "route",
+          "state"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "invalid_shape",
+          "when": "请求非严格 JSON、action 非法或缺少必填字段"
+        },
+        {
+          "status": 400,
+          "error": "invalid_credential_syntax",
+          "when": "apiKey 为空、以 ! 开头、含 $VAR/${VAR} 或控制字符"
+        },
+        {
+          "status": 400,
+          "error": "invalid_auth_mode_scope",
+          "when": "对 authMode=none 的路由写入凭证"
+        },
+        {
+          "status": 403,
+          "error": "denied",
+          "when": "桌面缺少/无效 X-PT-Operator、LAN 非本机或跨站/Origin: null 请求"
+        },
+        {
+          "status": 404,
+          "error": "route_not_found",
+          "when": "目标路由不存在"
+        },
+        {
+          "status": 409,
+          "error": "revision_conflict",
+          "when": "revision 过时"
+        },
+        {
+          "status": 500,
+          "error": "projection_sync_failed",
+          "when": "隔离 Pi 投影同步失败"
+        }
+      ],
+      "sideEffects": [
+        "在 SQLite BEGIN IMMEDIATE 事务中写入新 credential_ref/单调递增 credential_version（set）或置 revoked_at 并清空 secret_value（revoke，保持 auth_mode=required 不降级为 none）；撤销当前追赶授权",
+        "原子同步 <data-dir>/pi/models.json、auth.json 与 pi-models-managed.json，并退休旧 Pi worker"
+      ],
+      "notes": "写只进不出：响应与任何错误消息均不回显 apiKey 或 secret 原文。"
+    },
+    {
+      "method": "POST",
+      "path": "/api/routes/probe",
+      "group": "Pi 与设置",
+      "summary": "以 stored 或 draft 互斥模式探测上游模型列表（零跨路由借用凭证）",
+      "mutating": false,
+      "params": [
+        {
+          "name": "X-PT-Operator",
+          "in": "header",
+          "type": "string",
+          "required": false,
+          "description": "桌面顶层可信窗口必填的每进程操作者凭证；Web 仅限本机回环同源访问，LAN 与 iframe(Origin: null) 拒绝返回 403 denied"
+        },
+        {
+          "name": "mode",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "探测模式：stored（仅按 routeId 使用已存配置与凭证）或 draft（仅使用请求体显式字段，严禁借用已存凭证）"
+        },
+        {
+          "name": "routeId",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "mode=stored 必填；mode=draft 禁止传入"
+        },
+        {
+          "name": "api",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "mode=draft 必填的显式协议白名单；mode=stored 禁止传入"
+        },
+        {
+          "name": "baseUrl",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "mode=draft 必填的上游地址；mode=stored 禁止传入"
+        },
+        {
+          "name": "authMode",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "mode=draft 可选认证模式（required 或 none，none 仅限 loopback）；mode=stored 禁止传入"
+        },
+        {
+          "name": "apiKey",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "mode=draft 且 authMode=required 时必填的临时密钥；mode=stored 禁止传入；永不持久化或回显"
+        }
+      ],
+      "success": {
+        "status": 200,
+        "contentType": "application/json; charset=utf-8",
+        "fields": [
+          "models",
+          "api",
+          "baseUrl",
+          "authMode"
+        ]
+      },
+      "errors": [
+        {
+          "status": 400,
+          "error": "invalid_shape",
+          "when": "请求非严格 JSON、mode 非法或缺少必填字段"
+        },
+        {
+          "status": 400,
+          "error": "credential_scope_mismatch",
+          "when": "stored 与 draft 字段混用或尝试跨路由/跨端点借用已存凭证"
+        },
+        {
+          "status": 400,
+          "error": "credential_required",
+          "when": "所需凭证缺失或已撤销"
+        },
+        {
+          "status": 400,
+          "error": "invalid_auth_mode_scope",
+          "when": "非 loopback 地址使用 authMode=none"
+        },
+        {
+          "status": 400,
+          "error": "unsupported_protocol",
+          "when": "api 不在协议白名单中"
+        },
+        {
+          "status": 400,
+          "error": "invalid_credential_syntax",
+          "when": "apiKey 含 !cmd、$VAR 或非法控制字符"
+        },
+        {
+          "status": 400,
+          "error": "invalid_base_url",
+          "when": "baseUrl 非法或被 SSRF 策略拦截"
+        },
+        {
+          "status": 403,
+          "error": "denied",
+          "when": "桌面缺少/无效 X-PT-Operator、LAN 非本机或跨站/Origin: null 请求"
+        },
+        {
+          "status": 404,
+          "error": "route_not_found",
+          "when": "mode=stored 指定的 routeId 不存在"
+        },
+        {
+          "status": 502,
+          "error": "upstream_probe_failed",
+          "when": "向上游发起模型列表探测失败"
+        }
+      ],
+      "sideEffects": [
+        "仅向上游发起模型列表探测，不修改任何设置、路由或凭证"
+      ],
+      "notes": "stored 与 draft 严格互斥，零借用；受可信操作者边界保护；错误不回显密钥。"
     },
     {
       "method": "POST",

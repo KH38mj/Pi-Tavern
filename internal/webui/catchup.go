@@ -50,6 +50,20 @@ func parseCatchupRequest(raw []byte) (q catchupRequest, ok bool) {
 	}
 	return q, false
 }
+func (b *catchupBook) revokeAll(ctx context.Context, db *store.Store) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	revoked := false
+	for sid, x := range b.entries {
+		if x != nil && x.approval.Grant.ID != "" && db != nil {
+			_ = db.RevokeCatchupGrant(ctx, sid, x.approval.Grant.ID)
+			revoked = true
+		}
+		delete(b.entries, sid)
+	}
+	return revoked
+}
+
 func (b *catchupBook) serve(w http.ResponseWriter, r *http.Request, db *store.Store, e *agent.Engine, op *DesktopOperator) {
 	fail := func(code int, s string) { writeJSON(w, code, map[string]any{"error": s}) }
 	if !op.Allows(r) {
