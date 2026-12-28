@@ -375,11 +375,7 @@ def _configure_pi_settings(origin: str, runtime_source: str) -> None:
 
 def _expected_path_matches(spec: up.ProviderRouteSpec, path: str, expected_bare: str) -> bool:
     if spec.api == "google-generative-ai":
-        return (
-            path.startswith(f"{spec.base_path}/models/")
-            and path.endswith(spec.expected_endpoint_suffix)
-            and f"/models/{expected_bare}:" in path
-        )
+        return path == f"{spec.base_path}/models/{expected_bare}{spec.expected_endpoint_suffix}"
     return path == f"{spec.base_path}{spec.expected_endpoint_suffix}"
 
 
@@ -461,6 +457,7 @@ def evaluate_route_result(
             int(p1.get("status") or 0) == 200
             and str(p1.get("action") or "") == "tool_call"
             and bool(step1_call_id)
+            and p1.get("authPresent") is True
             and mistral_id_ok
             and packet_route_checks[0]
             and packet_model_checks[0]
@@ -485,6 +482,7 @@ def evaluate_route_result(
             and bool(step1_call_id)
             and step2_call_id == step1_call_id
             and correlation_mode in allowed_modes
+            and p2.get("authPresent") is True
             and packet_route_checks[1]
             and packet_model_checks[1]
         )
@@ -530,6 +528,7 @@ def evaluate_route_result(
         "actualModels": per_packet_models,
         "packetRoutesMatch": packet_routes_match,
         "packetModelsMatch": packet_models_match,
+        "packetAuthPresent": len(prov_recs) == 2 and all(r.get("authPresent") is True for r in prov_recs),
         "requestPaths": req_paths,
         "requestCount": len(prov_recs),
         "toolCallId": step1_call_id,
@@ -638,7 +637,9 @@ def evaluate_stream_drop_case(
         all(_packet_matches_route_and_model(r, spec, expected_bare)) for r in prov_recs
     )
     triggered_drop = any(
-        int(r.get("status") or 0) == 200 and str(r.get("action") or "") == "stream_drop"
+        int(r.get("status") or 0) == 200
+        and str(r.get("action") or "") == "stream_drop"
+        and r.get("partialDeltaEmitted") is True
         for r in prov_recs
     )
     no_other_route = received_target and (total_delta == len(prov_recs))
@@ -659,6 +660,7 @@ def evaluate_stream_drop_case(
         "targetRequestCount": len(prov_recs),
         "packetsMatchRouteAndModel": packets_match,
         "triggeredStreamDrop": triggered_drop,
+        "partialDeltaEmitted": triggered_drop,
         "noFallbackToOtherRoute": no_other_route,
         "newDbCommits": commit_delta,
         "partialMarkerTurns": partial_marker_turns,
@@ -709,7 +711,7 @@ def evaluate_cancel_case(
     }
 
 
-def evaluate_upstream_401_case(
+def evaluate_upstream_auth_401_case(
     *,
     spec: up.ProviderRouteSpec,
     expected_bare: str,
@@ -739,7 +741,7 @@ def evaluate_upstream_401_case(
         and no_partial_commit
     )
     return {
-        "case": "upstream_401",
+        "case": "upstream_auth_401",
         "status": "pass" if ok else "fail",
         "httpStatus": int(stream_res.get("httpStatus") or 0),
         "terminalState": str(stream_res.get("terminalType") or ""),
@@ -751,6 +753,9 @@ def evaluate_upstream_401_case(
         "partialMarkerTurns": partial_marker_turns,
         "noPartialCommit": no_partial_commit,
     }
+
+
+evaluate_upstream_401_case = evaluate_upstream_auth_401_case
 
 
 def evaluate_local_auth_revocation_case(
@@ -818,7 +823,7 @@ EXPECTED_FAILURE_CASES = (
     "wrong_tool_correlation",
     "stream_drop",
     "cancel",
-    "upstream_401",
+    "upstream_auth_401",
     "strict_view",
     "local_auth_revocation",
 )
@@ -996,7 +1001,7 @@ def run_baseline(
                         )
                     )
 
-                # 3. Failure & Isolation Cases (7 distinct cases: upstream_401 separated from local_auth_revocation)
+                # 3. Failure & Isolation Cases (7 distinct cases: upstream_auth_401 separated from local_auth_revocation)
                 # Case 1: Wrong model -> non-transport error terminal state, 0 new upstream requests, 0 commits
                 before_total = upstream.record_count()
                 before_commits, before_latest = _count_assistant_turns(data_dir, session_id)
@@ -1166,7 +1171,7 @@ def run_baseline(
                 rev_401_recs = upstream.records(rev_provider)[before_prov:]
                 rev_401_partial_turns = _count_partial_marker_turns(data_dir, session_id)
                 failure_cases.append(
-                    evaluate_upstream_401_case(
+                    evaluate_upstream_auth_401_case(
                         spec=rev_spec,
                         expected_bare=rev_bare,
                         stream_res=res_rev_401,

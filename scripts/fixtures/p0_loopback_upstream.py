@@ -886,7 +886,7 @@ class P0LoopbackUpstream:
             )
             record["status"] = 200
             record["action"] = "stream_drop"
-            save_record()
+            record["partialDeltaEmitted"] = False
             handler.send_response(200)
             handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
             handler.send_header("Cache-Control", "no-cache")
@@ -896,8 +896,11 @@ class P0LoopbackUpstream:
                 for chunk in chunks:
                     handler.wfile.write(chunk)
                     handler.wfile.flush()
+                record["partialDeltaEmitted"] = bool(chunks)
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
+            finally:
+                save_record()
             return
 
         # Handle hold-for-cancel fault.

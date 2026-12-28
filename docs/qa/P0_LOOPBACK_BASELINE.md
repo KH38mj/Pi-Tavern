@@ -75,8 +75,8 @@ python scripts/test-p0-loopback-baseline.py `
 | `python3 scripts/check_http_api.py` | **pass** | 76/76 HTTP 路由合同与 Go 注册一致（P0 未修改公开 HTTP API） |
 | `python3 -m unittest scripts/test_p0_loopback_upstream.py scripts/test_p0_loopback_baseline.py -v` | **pass** | 22/22 离线单元测试与负向回归通过（6 项接收端协议测试 + 16 项清理与证据破坏负向回归） |
 | 缺运行时失败关闭（无参数运行 `test-p0-loopback-baseline.py`） | **pass** | 返回退出码 `2`、`status: fail_closed_missing_runtime`，未降级 Direct HTTP |
-| Linux 独立 Pi 1.3.0 协议 E2E（11 条线路） | **pass** | **11/11 线路、22/22 回环请求、11/11 独立宿主 `recall_history` 工具追踪与执行、11/11 SQLite 正文提交**；逐包线路与模型全匹配；外部请求 `0` |
-| Linux 独立 Pi 1.3.0 失败与隔离用例（7 项） | **pass** | `wrong_model`、`wrong_tool_correlation`、`stream_drop`、`cancel`、`upstream_401`、`strict_view`、`local_auth_revocation` 全部通过（拒绝 `transport_error` 伪通过、证明接收端实收目标请求并触发故障、0 越权、0 旧线路回退、0 半截提交） |
+| Linux 独立 Pi 1.3.0 协议 E2E（11 条线路） | **pass** | **11/11 线路、22/22 回环请求、11/11 独立宿主 `recall_history` 工具追踪与执行、11/11 SQLite 正文提交**；逐包线路、模型与 `authPresent` 全匹配；外部请求 `0` |
+| Linux 独立 Pi 1.3.0 失败与隔离用例（7 项） | **pass** | `wrong_model`、`wrong_tool_correlation`、`stream_drop`、`cancel`、`upstream_auth_401`、`strict_view`、`local_auth_revocation` 全部通过（拒绝 `transport_error` 伪通过、证明接收端实收目标请求并触发故障、0 越权、0 旧线路回退、0 半截提交） |
 | 随包 Pi E2E（`PI_TAVERN_PI_RUNTIME` + `manifest.json`） | **unverified** | Linux 沙箱无 Windows 随包发行树，未执行随包模式 E2E |
 | Windows 平台复验（含桌面 WebView2 / 新建 Windows exe） | **unverified** | Linux 沙箱无 Windows 环境，待本地主审使用同一提交复验 |
 
@@ -102,9 +102,9 @@ python scripts/test-p0-loopback-baseline.py `
 |---|---|---|
 | `wrong_model` | 请求不存在模型 `openai/nonexistent-p0-model-xyz` → 非传输类 `error` 终态（拒绝 `transport_error`），旧线路新增请求 `0`，DB 提交 `0` | **pass** |
 | `wrong_tool_correlation` | 接收端实收第 1 包 + 宿主观测到 `recall_history` 追踪 + 第 2 包工具关联不匹配返回 HTTP 400 → `error` 终态，未回退其他线路，DB 提交 `0` | **pass** |
-| `stream_drop` | 接收端实收目标线路与模型请求并触发 `stream_drop`（无终态断流）→ 非传输类 `error` 终态，未回退其他线路，DB 提交 `0` 且无半截标记落库 | **pass** |
+| `stream_drop` | 接收端实收目标线路与模型请求、触发 `stream_drop` 并发送部分 delta（`partialDeltaEmitted: true`）后无终态断流 → 非传输类 `error` 终态，未回退其他线路，DB 提交 `0` 且无半截标记落库 | **pass** |
 | `cancel` | 接收端实收目标线路与模型请求并触发 `hold_for_cancel`，收到部分 delta 后客户端中断请求 → 未回退其他线路，DB 提交 `0` 且无半截标记落库 | **pass** |
-| `upstream_401` | 接收端实收目标线路与模型请求并返回 HTTP 401（`auth_revoked_401`）→ 非传输类 `error` 终态，未回退其他线路，DB 提交 `0` 且无半截标记落库 | **pass** |
+| `upstream_auth_401` | 接收端实收目标线路与模型请求并返回 HTTP 401（`auth_revoked_401`）→ 非传输类 `error` 终态，未回退其他线路，DB 提交 `0` 且无半截标记落库 | **pass** |
 | `strict_view` | `--web` 模式携带 `strictView: true` 失败关闭返回 HTTP 403，新增上游请求 `0`、私密哨兵泄漏 `0`、DB 提交 `0`（桌面算子内嵌严格视角隔离同时由 `internal/pirpc` 与 `internal/webui` 的 `TestStrictView*` 回归覆盖） | **pass** |
 | `local_auth_revocation` | 从隔离 `models.json` 移除目标线路后重启 → 目标 Provider 从 `/api/pi/models` 消失，发问失败关闭（非 `transport_error`），**撤权后新增上游请求 `0`**，DB 提交 `0` | **pass** |
 

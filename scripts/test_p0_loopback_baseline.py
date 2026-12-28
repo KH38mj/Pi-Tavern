@@ -74,6 +74,7 @@ def _make_valid_route_inputs(spec: up.ProviderRouteSpec, seq_base: int = 1) -> d
             "api": spec.api,
             "path": path,
             "model": bare_model,
+            "authPresent": True,
             "status": 200,
             "action": "tool_call",
             "toolCallId": call_id,
@@ -85,6 +86,7 @@ def _make_valid_route_inputs(spec: up.ProviderRouteSpec, seq_base: int = 1) -> d
             "api": spec.api,
             "path": path,
             "model": bare_model,
+            "authPresent": True,
             "status": 200,
             "action": "final_reply",
             "toolCallId": call_id,
@@ -174,7 +176,15 @@ def _make_all_valid_failure_cases() -> list[dict]:
             expected_bare=drop_model,
             stream_res={"httpStatus": 200, "terminalType": "error", "terminalError": "unexpected EOF"},
             prov_recs=[
-                {"provider": drop_spec.provider, "api": drop_spec.api, "path": drop_path, "model": drop_model, "status": 200, "action": "stream_drop"},
+                {
+                    "provider": drop_spec.provider,
+                    "api": drop_spec.api,
+                    "path": drop_path,
+                    "model": drop_model,
+                    "status": 200,
+                    "action": "stream_drop",
+                    "partialDeltaEmitted": True,
+                },
             ],
             total_delta=1,
             commit_delta=0,
@@ -193,7 +203,7 @@ def _make_all_valid_failure_cases() -> list[dict]:
             latest_unchanged=True,
             partial_marker_turns=0,
         ),
-        base.evaluate_upstream_401_case(
+        base.evaluate_upstream_auth_401_case(
             spec=rev_spec,
             expected_bare=rev_model,
             stream_res={"httpStatus": 200, "terminalType": "error", "terminalError": "401 unauthorized"},
@@ -283,6 +293,7 @@ class TestP0LoopbackBaselineCleanup(unittest.TestCase):
     def test_temp_dir_cleanup_does_not_ignore_errors(self) -> None:
         script_src = (SCRIPTS_DIR / "test-p0-loopback-baseline.py").read_text(encoding="utf-8")
         self.assertNotIn("ignore_cleanup_errors", script_src)
+        self.assertNotIn("ignore_errors", script_src)
 
 
 class TestP0LoopbackBaselineEvidence(unittest.TestCase):
@@ -368,6 +379,21 @@ class TestP0LoopbackBaselineEvidence(unittest.TestCase):
         inp3["total_delta_recs"] = 3
         self.assertEqual(base.evaluate_route_result(**inp3)["status"], "fail")
 
+        # Packet 1 or Packet 2 missing authPresent
+        inp4 = _make_valid_route_inputs(spec)
+        inp4["prov_recs"][0]["authPresent"] = False
+        self.assertEqual(base.evaluate_route_result(**inp4)["status"], "fail")
+
+        inp5 = _make_valid_route_inputs(spec)
+        inp5["prov_recs"][1]["authPresent"] = False
+        self.assertEqual(base.evaluate_route_result(**inp5)["status"], "fail")
+
+        # Google exact path mismatch (wrong model in path)
+        g_spec = up.SPECS_BY_PROVIDER["google"]
+        inp6 = _make_valid_route_inputs(g_spec)
+        inp6["prov_recs"][1]["path"] = "/google/v1beta/models/other-model:streamGenerateContent"
+        self.assertEqual(base.evaluate_route_result(**inp6)["status"], "fail")
+
     def test_tool_correlation_id_and_mode_mismatches_fail(self) -> None:
         # Step 2 toolCallId differs from step 1 toolCallId
         spec = up.SPECS_BY_PROVIDER["openai"]
@@ -419,7 +445,7 @@ class TestP0LoopbackBaselineEvidence(unittest.TestCase):
             spec=spec,
             expected_bare=model,
             stream_res={"httpStatus": 200, "terminalType": "error"},
-            prov_recs=[{"provider": spec.provider, "api": spec.api, "path": path, "model": "wrong-model", "status": 200, "action": "stream_drop"}],
+            prov_recs=[{"provider": spec.provider, "api": spec.api, "path": path, "model": "wrong-model", "status": 200, "action": "stream_drop", "partialDeltaEmitted": True}],
             total_delta=1,
             commit_delta=0,
             latest_unchanged=True,
@@ -432,7 +458,7 @@ class TestP0LoopbackBaselineEvidence(unittest.TestCase):
             spec=spec,
             expected_bare=model,
             stream_res={"httpStatus": 200, "terminalType": "error"},
-            prov_recs=[{"provider": spec.provider, "api": spec.api, "path": path, "model": model, "status": 200, "action": "final_reply"}],
+            prov_recs=[{"provider": spec.provider, "api": spec.api, "path": path, "model": model, "status": 200, "action": "final_reply", "partialDeltaEmitted": True}],
             total_delta=1,
             commit_delta=0,
             latest_unchanged=True,
@@ -440,12 +466,25 @@ class TestP0LoopbackBaselineEvidence(unittest.TestCase):
         )
         self.assertEqual(res_action["status"], "fail")
 
+        # Partial delta not emitted on receiver
+        res_no_delta = base.evaluate_stream_drop_case(
+            spec=spec,
+            expected_bare=model,
+            stream_res={"httpStatus": 200, "terminalType": "error"},
+            prov_recs=[{"provider": spec.provider, "api": spec.api, "path": path, "model": model, "status": 200, "action": "stream_drop", "partialDeltaEmitted": False}],
+            total_delta=1,
+            commit_delta=0,
+            latest_unchanged=True,
+            partial_marker_turns=0,
+        )
+        self.assertEqual(res_no_delta["status"], "fail")
+
         # Partial commit present in DB
         res_partial = base.evaluate_stream_drop_case(
             spec=spec,
             expected_bare=model,
             stream_res={"httpStatus": 200, "terminalType": "error"},
-            prov_recs=[{"provider": spec.provider, "api": spec.api, "path": path, "model": model, "status": 200, "action": "stream_drop"}],
+            prov_recs=[{"provider": spec.provider, "api": spec.api, "path": path, "model": model, "status": 200, "action": "stream_drop", "partialDeltaEmitted": True}],
             total_delta=1,
             commit_delta=0,
             latest_unchanged=True,
@@ -454,11 +493,11 @@ class TestP0LoopbackBaselineEvidence(unittest.TestCase):
         self.assertEqual(res_partial["status"], "fail")
         self.assertFalse(res_partial["noPartialCommit"])
 
-    def test_upstream_401_without_request_and_transport_error_fails(self) -> None:
-        """Negative regression: upstream_401 with 0 upstream requests + transport_error must fail."""
+    def test_upstream_auth_401_without_request_and_transport_error_fails(self) -> None:
+        """Negative regression: upstream_auth_401 with 0 upstream requests + transport_error must fail."""
         spec = up.SPECS_BY_PROVIDER["mistral"]
         model = spec.preferred_models[0]
-        res = base.evaluate_upstream_401_case(
+        res = base.evaluate_upstream_auth_401_case(
             spec=spec,
             expected_bare=model,
             stream_res={"httpStatus": 0, "terminalType": "transport_error", "terminalError": "connection refused"},
@@ -471,17 +510,17 @@ class TestP0LoopbackBaselineEvidence(unittest.TestCase):
         self.assertEqual(res["status"], "fail")
         self.assertFalse(res["triggeredUpstream401"])
 
-        failures = [f if f["case"] != "upstream_401" else res for f in _make_all_valid_failure_cases()]
+        failures = [f if f["case"] != "upstream_auth_401" else res for f in _make_all_valid_failure_cases()]
         _, ok = base.summarize_baseline_totals(_make_all_valid_routes(), failures)
         self.assertFalse(ok)
 
-    def test_upstream_401_non_401_wrong_model_or_partial_commit_fails(self) -> None:
+    def test_upstream_auth_401_non_401_wrong_model_or_partial_commit_fails(self) -> None:
         spec = up.SPECS_BY_PROVIDER["mistral"]
         model = spec.preferred_models[0]
         path = _expected_path(spec, model)
 
         # Upstream returned 500 instead of 401
-        res_500 = base.evaluate_upstream_401_case(
+        res_500 = base.evaluate_upstream_auth_401_case(
             spec=spec,
             expected_bare=model,
             stream_res={"httpStatus": 200, "terminalType": "error"},
@@ -494,7 +533,7 @@ class TestP0LoopbackBaselineEvidence(unittest.TestCase):
         self.assertEqual(res_500["status"], "fail")
 
         # Partial commit occurred
-        res_commit = base.evaluate_upstream_401_case(
+        res_commit = base.evaluate_upstream_auth_401_case(
             spec=spec,
             expected_bare=model,
             stream_res={"httpStatus": 200, "terminalType": "error"},
