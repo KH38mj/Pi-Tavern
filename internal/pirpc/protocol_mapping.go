@@ -370,3 +370,63 @@ func mergeCompatNotes(base, extra []ParamCompatNote) []ParamCompatNote {
 	add(extra)
 	return out
 }
+
+// PreSendConflict describes a sanitized, host-validated parameter conflict
+// detected after all clamping (model hard cap, explicit preset, window default
+// cap) and immediately before an outbound provider request is dispatched.
+type PreSendConflict struct {
+	Turn           uint64 `json:"turn,omitempty"`
+	API            string `json:"api"`
+	Code           string `json:"code"` // "thinking_budget_conflict"
+	MaxTokens      int    `json:"maxTokens"`
+	ThinkingBudget int    `json:"thinkingBudget"`
+	Source         string `json:"source"` // "preset" | "model_cap" | "window_default" | "provider_default"
+	Window         int    `json:"window,omitempty"`
+	ModelMaxTokens int    `json:"modelMaxTokens,omitempty"`
+}
+
+// FormatPreSendConflictError converts a sanitized PreSendConflict into an
+// accurate, actionable user-facing error. It is intentionally distinct from
+// contextbudget.ErrLocal so callers never misclassify parameter conflicts as
+// context_length_exceeded or retry by shrinking context.
+func FormatPreSendConflictError(c PreSendConflict) error {
+	api := NormalizeAPI(c.API)
+	maxField := "max_tokens"
+	budgetField := "thinking.budget_tokens"
+	if api == APIGoogleGenerativeAI {
+		maxField = "maxOutputTokens"
+		budgetField = "thinkingConfig.thinkingBudget"
+	}
+	budget := c.ThinkingBudget
+	if budget < 0 {
+		budget = 0
+	}
+	maxTok := c.MaxTokens
+	if maxTok < 0 {
+		maxTok = 0
+	}
+	minRequired := budget + 1
+
+	switch strings.TrimSpace(c.Source) {
+	case "preset":
+		return fmt.Errorf("请求参数冲突：预设最大输出上限 %s=%d 必须严格大于思考预算 %s=%d，已在本地拒绝发送。请将预设 %s 调高至 %d 以上，或降低思考强度/关闭思考",
+			maxField, maxTok, budgetField, budget, maxField, minRequired)
+	case "window_default":
+		if c.Window > 0 {
+			return fmt.Errorf("请求参数冲突：当前上下文窗口 %d 按默认规则裁剪后的最大输出上限 %s=%d 必须严格大于思考预算 %s=%d，已在本地拒绝发送。请增大上下文窗口、降低思考强度/关闭思考，或在预设中显式设置大于 %d 的 %s",
+				c.Window, maxField, maxTok, budgetField, budget, budget, maxField)
+		}
+		return fmt.Errorf("请求参数冲突：按上下文窗口裁剪后的默认最大输出上限 %s=%d 必须严格大于思考预算 %s=%d，已在本地拒绝发送。请增大上下文窗口、降低思考强度/关闭思考，或在预设中显式设置大于 %d 的 %s",
+			maxField, maxTok, budgetField, budget, budget, maxField)
+	case "model_cap":
+		if c.ModelMaxTokens > 0 {
+			return fmt.Errorf("请求参数冲突：按模型硬上限 %d 裁剪后的最大输出上限 %s=%d 必须严格大于思考预算 %s=%d，已在本地拒绝发送。请降低思考强度/关闭思考，或切换支持更大输出上限的模型",
+				c.ModelMaxTokens, maxField, maxTok, budgetField, budget)
+		}
+		return fmt.Errorf("请求参数冲突：按模型硬上限裁剪后的最大输出上限 %s=%d 必须严格大于思考预算 %s=%d，已在本地拒绝发送。请降低思考强度/关闭思考，或切换支持更大输出上限的模型",
+			maxField, maxTok, budgetField, budget)
+	default:
+		return fmt.Errorf("请求参数冲突：最终最大输出上限 %s=%d 必须严格大于思考预算 %s=%d，已在本地拒绝发送。请将最大输出调高至 %d 以上，或降低思考强度/关闭思考",
+			maxField, maxTok, budgetField, budget, minRequired)
+	}
+}

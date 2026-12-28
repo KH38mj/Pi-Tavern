@@ -38,6 +38,8 @@ type bridgeRunOutput struct {
 	Payload        map[string]any    `json:"payload"`
 	UpstreamStatus int               `json:"upstreamStatus"`
 	CompatNotes    []ParamCompatNote `json:"-"`
+	PreSendErr     error             `json:"-"`
+	OverBudget     bool              `json:"-"`
 }
 
 func runBridgeBeforeProviderRequest(t *testing.T, in bridgeRunInput) bridgeRunOutput {
@@ -129,6 +131,8 @@ console.log(JSON.stringify({ aborted, payload, upstreamStatus }));
 	}
 	st.mu.Lock()
 	out.CompatNotes = append([]ParamCompatNote(nil), st.compatNotes...)
+	out.PreSendErr = st.preSendErr
+	out.OverBudget = st.overBudget
 	st.mu.Unlock()
 	return out
 }
@@ -143,12 +147,12 @@ func hasCompatNote(notes []ParamCompatNote, param, action string) bool {
 }
 
 // TestP3OfficialPresetAnthropicMessagesAndControls verifies:
-// 1. Official preset import adding frequency_penalty=0.2, presence_penalty=0.3,
-//    seed=123, stop=["DONE_NOW"] never leaks any of the 4 raw fields to
-//    Anthropic Messages, maps stop -> stop_sequences, reports explicit compat
-//    notes, and succeeds (HTTP 200) against a strict Anthropic upstream.
-// 2. Controls: no preset, cleared preset, and switching back to Chat
-//    (openai-completions) all behave normally.
+//  1. Official preset import adding frequency_penalty=0.2, presence_penalty=0.3,
+//     seed=123, stop=["DONE_NOW"] never leaks any of the 4 raw fields to
+//     Anthropic Messages, maps stop -> stop_sequences, reports explicit compat
+//     notes, and succeeds (HTTP 200) against a strict Anthropic upstream.
+//  2. Controls: no preset, cleared preset, and switching back to Chat
+//     (openai-completions) all behave normally.
 func TestP3OfficialPresetAnthropicMessagesAndControls(t *testing.T) {
 	presetJSON := `{
 		"temperature": 0.7,
@@ -506,28 +510,45 @@ func TestP3FiveAPIClassesOriginalVsPresetAndInvariants(t *testing.T) {
 			t.Fatalf("anthropic system cache_control mutated by preset")
 		}
 
-		// With Pi native thinking active: temperature/top_p/top_k must NOT override
-		// Pi thinking, and max_tokens=512 <= budget_tokens=2048 must NOT break Pi's max_tokens=4096.
-		thinkingRes := runBridgeBeforeProviderRequest(t, bridgeRunInput{
+		// With Pi native thinking active and preset max_tokens=512 <= budget_tokens=2048:
+		// must NEVER silently expand user's 512 cap to Pi's 4096 — must reject locally
+		// with an actionable pre-send conflict error (0 upstream requests).
+		thinkingConflictRes := runBridgeBeforeProviderRequest(t, bridgeRunInput{
 			TurnCtx: TurnContext{Active: true, TurnAPI: APIAnthropicMessages, ProviderParams: fullPreset},
 			Payload: basePayload(true),
 		})
+		if !thinkingConflictRes.Aborted {
+			t.Fatalf("anthropic thinking payload with max_tokens=512 <= budget_tokens=2048 must abort locally, got payload=%v", thinkingConflictRes.Payload)
+		}
+		if thinkingConflictRes.PreSendErr == nil || !strings.Contains(thinkingConflictRes.PreSendErr.Error(), "512") || !strings.Contains(thinkingConflictRes.PreSendErr.Error(), "2048") {
+			t.Fatalf("expected actionable pre-send conflict error mentioning 512 and 2048, got %v", thinkingConflictRes.PreSendErr)
+		}
+
+		// With Pi native thinking active and compatible preset max_tokens=3072 > budget_tokens=2048:
+		// temperature/top_p/top_k must NOT override Pi thinking (with compat notes),
+		// max_tokens=3072 is applied, and stop_sequences is mapped.
+		compatPreset := *fullPreset
+		compatPreset.MaxTokens = p3Int(3072)
+		thinkingRes := runBridgeBeforeProviderRequest(t, bridgeRunInput{
+			TurnCtx: TurnContext{Active: true, TurnAPI: APIAnthropicMessages, ProviderParams: &compatPreset},
+			Payload: basePayload(true),
+		})
 		if thinkingRes.Aborted {
-			t.Fatalf("unexpected abort on anthropic thinking payload")
+			t.Fatalf("unexpected abort on compatible anthropic thinking payload: err=%v", thinkingRes.PreSendErr)
 		}
 		for _, forbidden := range []string{"temperature", "top_p", "top_k", "frequency_penalty", "presence_penalty", "seed", "stop", "reasoning_effort"} {
 			if _, exists := thinkingRes.Payload[forbidden]; exists {
 				t.Fatalf("anthropic thinking payload must not carry %q: %v", forbidden, thinkingRes.Payload)
 			}
 		}
-		if thinkingRes.Payload["max_tokens"] != float64(4096) {
-			t.Fatalf("anthropic thinking max_tokens should preserve 4096 (> budget_tokens=2048), got %v", thinkingRes.Payload["max_tokens"])
+		if thinkingRes.Payload["max_tokens"] != float64(3072) {
+			t.Fatalf("anthropic thinking max_tokens should be 3072 (> budget_tokens=2048), got %v", thinkingRes.Payload["max_tokens"])
 		}
 		if !reflect.DeepEqual(thinkingRes.Payload["stop_sequences"], []any{"DONE_NOW"}) {
 			t.Fatalf("anthropic thinking stop_sequences missing: %v", thinkingRes.Payload)
 		}
-		if !hasCompatNote(thinkingRes.CompatNotes, "temperature", "omitted") || !hasCompatNote(thinkingRes.CompatNotes, "max_tokens", "omitted") {
-			t.Fatalf("missing anthropic thinking compat notes: %+v", thinkingRes.CompatNotes)
+		if !hasCompatNote(thinkingRes.CompatNotes, "temperature", "omitted") {
+			t.Fatalf("missing anthropic thinking temperature compat note: %+v", thinkingRes.CompatNotes)
 		}
 	})
 
@@ -665,10 +686,10 @@ func TestP3NoGuessingByUnknownAPIOrNonGeminiFallback(t *testing.T) {
 }
 
 // TestP3FailClosedUnknownStructureAndAnthropicToolFiltering verifies:
-// 1. Unknown request/tool structures are aborted before sending (0 upstream hits).
-// 2. Anthropic tool format ({ name, description, input_schema, cache_control })
-//    is properly filtered under strictView and disabledTools without dropping
-//    allowed tools or relaxing permissions.
+//  1. Unknown request/tool structures are aborted before sending (0 upstream hits).
+//  2. Anthropic tool format ({ name, description, input_schema, cache_control })
+//     is properly filtered under strictView and disabledTools without dropping
+//     allowed tools or relaxing permissions.
 func TestP3FailClosedUnknownStructureAndAnthropicToolFiltering(t *testing.T) {
 	var upstreamHits int
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1001,5 +1022,219 @@ func TestP3OpenAICompletionsMaxTokensCapabilityGroups(t *testing.T) {
 	}
 	if _, exists := clearRes.Payload["max_tokens"]; exists {
 		t.Fatalf("cleared preset leaked max_tokens=%v", clearRes.Payload["max_tokens"])
+	}
+}
+
+// TestP3FinalOutputLimitWindowThinkingBudgetPriority verifies the unified
+// post-clamping validation across model hard cap, window default cap, explicit
+// preset max_tokens, native thinking budget, and /budget enforcement.
+func TestP3FinalOutputLimitWindowThinkingBudgetPriority(t *testing.T) {
+	var (
+		mu   sync.Mutex
+		hits int
+	)
+	strictUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		mu.Unlock()
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		if th, ok := body["thinking"].(map[string]any); ok && th["type"] != "disabled" {
+			budget, _ := th["budget_tokens"].(float64)
+			maxTok, _ := body["max_tokens"].(float64)
+			if budget > 0 && maxTok <= budget {
+				http.Error(w, "fixture max_tokens must exceed thinking.budget_tokens", http.StatusBadRequest)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"msg_ok"}`))
+	}))
+	defer strictUpstream.Close()
+
+	resetHits := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		n := hits
+		hits = 0
+		return n
+	}
+
+	anthropicPayload := func(withThinking bool) map[string]any {
+		p := map[string]any{
+			"model":      "claude-sonnet-4-5",
+			"max_tokens": 64000,
+			"messages":   []any{map[string]any{"role": "user", "content": "hello"}},
+		}
+		if withThinking {
+			p["thinking"] = map[string]any{"type": "enabled", "budget_tokens": 8192}
+		}
+		return p
+	}
+
+	// 1. Window 32768, NO preset, thinking=medium (budget_tokens=8192):
+	// defaultReplyLimit clamps 64000 -> floor(32768/4)=8192; post-clamping check
+	// catches 8192 <= 8192 and aborts locally with 0 upstream hits and actionable error.
+	res1 := runBridgeBeforeProviderRequest(t, bridgeRunInput{
+		TurnCtx: TurnContext{
+			Active:            true,
+			BudgetTurn:        1,
+			window:            32768,
+			DefaultReplyLimit: 32768,
+			TurnAPI:           APIAnthropicMessages,
+			ModelMaxTokens:    64000,
+			ProviderParams:    &ProviderParams{Temperature: p3Float(0.7)},
+		},
+		Payload:      anthropicPayload(true),
+		UpstreamURL:  strictUpstream.URL,
+		UpstreamPath: "/v1/messages",
+	})
+	if !res1.Aborted || resetHits() != 0 {
+		t.Fatalf("case 1 (window=32768, no preset, thinking=8192): expected local abort & 0 upstream hits, aborted=%v status=%d", res1.Aborted, res1.UpstreamStatus)
+	}
+	if res1.OverBudget {
+		t.Fatalf("case 1 must not be misclassified as overBudget/context_length_exceeded")
+	}
+	if res1.PreSendErr == nil || !strings.Contains(res1.PreSendErr.Error(), "32768") || !strings.Contains(res1.PreSendErr.Error(), "8192") {
+		t.Fatalf("case 1 expected actionable conflict error mentioning 32768 and 8192, got %v", res1.PreSendErr)
+	}
+
+	// 2. Window 32768, preset max_tokens=4096, thinking=medium (8192):
+	// must reject locally with preset conflict (NOT context_length_exceeded) and 0 upstream hits.
+	res2 := runBridgeBeforeProviderRequest(t, bridgeRunInput{
+		TurnCtx: TurnContext{
+			Active:         true,
+			BudgetTurn:     2,
+			window:         32768,
+			TurnAPI:        APIAnthropicMessages,
+			ModelMaxTokens: 64000,
+			ProviderParams: &ProviderParams{MaxTokens: p3Int(4096)},
+		},
+		Payload:      anthropicPayload(true),
+		UpstreamURL:  strictUpstream.URL,
+		UpstreamPath: "/v1/messages",
+	})
+	if !res2.Aborted || resetHits() != 0 {
+		t.Fatalf("case 2 (window=32768, preset=4096, thinking=8192): expected local abort & 0 upstream hits")
+	}
+	if res2.OverBudget {
+		t.Fatalf("case 2 must not be misclassified as overBudget/context_length_exceeded")
+	}
+	if res2.PreSendErr == nil || !strings.Contains(res2.PreSendErr.Error(), "4096") || !strings.Contains(res2.PreSendErr.Error(), "8192") {
+		t.Fatalf("case 2 expected preset conflict error mentioning 4096 and 8192, got %v", res2.PreSendErr)
+	}
+
+	// 3. Window 131072, preset max_tokens=4096, thinking=medium (8192):
+	// must NEVER silently expand 4096 to 64000; must reject locally with 0 upstream hits.
+	res3 := runBridgeBeforeProviderRequest(t, bridgeRunInput{
+		TurnCtx: TurnContext{
+			Active:         true,
+			BudgetTurn:     3,
+			window:         131072,
+			TurnAPI:        APIAnthropicMessages,
+			ModelMaxTokens: 64000,
+			ProviderParams: &ProviderParams{MaxTokens: p3Int(4096)},
+		},
+		Payload:      anthropicPayload(true),
+		UpstreamURL:  strictUpstream.URL,
+		UpstreamPath: "/v1/messages",
+	})
+	if !res3.Aborted || resetHits() != 0 {
+		t.Fatalf("case 3 (window=131072, preset=4096, thinking=8192): expected local abort & 0 upstream hits, payload=%v", res3.Payload)
+	}
+	if res3.PreSendErr == nil || !strings.Contains(res3.PreSendErr.Error(), "4096") || !strings.Contains(res3.PreSendErr.Error(), "8192") {
+		t.Fatalf("case 3 expected preset conflict error mentioning 4096 and 8192, got %v", res3.PreSendErr)
+	}
+
+	// 4. Window 32768, preset max_tokens=12000, thinking=medium (8192):
+	// compatible -> sends 12000/8192 and strict upstream returns 200.
+	res4 := runBridgeBeforeProviderRequest(t, bridgeRunInput{
+		TurnCtx: TurnContext{
+			Active:         true,
+			BudgetTurn:     4,
+			window:         32768,
+			TurnAPI:        APIAnthropicMessages,
+			ModelMaxTokens: 64000,
+			ProviderParams: &ProviderParams{MaxTokens: p3Int(12000)},
+		},
+		Payload:      anthropicPayload(true),
+		UpstreamURL:  strictUpstream.URL,
+		UpstreamPath: "/v1/messages",
+	})
+	if res4.Aborted || res4.UpstreamStatus != http.StatusOK || resetHits() != 1 {
+		t.Fatalf("case 4 (window=32768, preset=12000, thinking=8192): expected 200, aborted=%v status=%d err=%v", res4.Aborted, res4.UpstreamStatus, res4.PreSendErr)
+	}
+	if res4.Payload["max_tokens"] != float64(12000) {
+		t.Fatalf("case 4 max_tokens=%v want 12000", res4.Payload["max_tokens"])
+	}
+
+	// 5. Window 32768, preset max_tokens=4096, thinking OFF:
+	// compatible -> sends 4096 and strict upstream returns 200.
+	res5 := runBridgeBeforeProviderRequest(t, bridgeRunInput{
+		TurnCtx: TurnContext{
+			Active:         true,
+			BudgetTurn:     5,
+			window:         32768,
+			TurnAPI:        APIAnthropicMessages,
+			ModelMaxTokens: 64000,
+			ProviderParams: &ProviderParams{MaxTokens: p3Int(4096)},
+		},
+		Payload:      anthropicPayload(false),
+		UpstreamURL:  strictUpstream.URL,
+		UpstreamPath: "/v1/messages",
+	})
+	if res5.Aborted || res5.UpstreamStatus != http.StatusOK || resetHits() != 1 {
+		t.Fatalf("case 5 (window=32768, preset=4096, thinking=off): expected 200, aborted=%v status=%d err=%v", res5.Aborted, res5.UpstreamStatus, res5.PreSendErr)
+	}
+	if res5.Payload["max_tokens"] != float64(4096) {
+		t.Fatalf("case 5 max_tokens=%v want 4096", res5.Payload["max_tokens"])
+	}
+
+	// 6. Model hard cap 4096 + preset max_tokens=12000 + thinking=8192:
+	// model hard cap clamps 12000 -> 4096, then post-clamping check catches 4096 <= 8192.
+	res6 := runBridgeBeforeProviderRequest(t, bridgeRunInput{
+		TurnCtx: TurnContext{
+			Active:         true,
+			BudgetTurn:     6,
+			window:         131072,
+			TurnAPI:        APIAnthropicMessages,
+			ModelMaxTokens: 4096,
+			ProviderParams: &ProviderParams{MaxTokens: p3Int(12000)},
+		},
+		Payload:      anthropicPayload(true),
+		UpstreamURL:  strictUpstream.URL,
+		UpstreamPath: "/v1/messages",
+	})
+	if !res6.Aborted || resetHits() != 0 {
+		t.Fatalf("case 6 (modelCap=4096, preset=12000, thinking=8192): expected local abort & 0 hits")
+	}
+	if res6.PreSendErr == nil || !strings.Contains(res6.PreSendErr.Error(), "模型硬上限") || !strings.Contains(res6.PreSendErr.Error(), "4096") {
+		t.Fatalf("case 6 expected model_cap conflict error, got %v", res6.PreSendErr)
+	}
+
+	// 7. Window 131072, NO preset, thinking=8192:
+	// 64000 < 131072 (no window/4 clamp), 64000 > 8192 -> sends 64000/8192 and returns 200.
+	res7 := runBridgeBeforeProviderRequest(t, bridgeRunInput{
+		TurnCtx: TurnContext{
+			Active:            true,
+			BudgetTurn:        7,
+			window:            131072,
+			DefaultReplyLimit: 131072,
+			TurnAPI:           APIAnthropicMessages,
+			ModelMaxTokens:    64000,
+			ProviderParams:    &ProviderParams{Temperature: p3Float(0.7)},
+		},
+		Payload:      anthropicPayload(true),
+		UpstreamURL:  strictUpstream.URL,
+		UpstreamPath: "/v1/messages",
+	})
+	if res7.Aborted || res7.UpstreamStatus != http.StatusOK || resetHits() != 1 {
+		t.Fatalf("case 7 (window=131072, no preset, thinking=8192): expected 200, aborted=%v status=%d err=%v", res7.Aborted, res7.UpstreamStatus, res7.PreSendErr)
+	}
+	if res7.Payload["max_tokens"] != float64(64000) {
+		t.Fatalf("case 7 max_tokens=%v want 64000", res7.Payload["max_tokens"])
 	}
 }

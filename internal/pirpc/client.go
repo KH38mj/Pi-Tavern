@@ -791,6 +791,10 @@ func (c *Client) startBridgeHTTP() error {
 	mux.HandleFunc("/compat-notes", authWrap(func(t rpcBridgeRef, w http.ResponseWriter, r *http.Request) {
 		t.handleCompatNotes(w, r)
 	}))
+	// Sanitized pre-send parameter conflict rejection reported by the bridge.
+	mux.HandleFunc("/pre-send-reject", authWrap(func(t rpcBridgeRef, w http.ResponseWriter, r *http.Request) {
+		t.handlePreSendReject(w, r)
+	}))
 
 	// Pre-execution approval gate for every Pi tool call (native MCP, skills,
 	// host tools and proxy tools). Revocation is sticky for the turn snapshot.

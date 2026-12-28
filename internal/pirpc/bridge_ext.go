@@ -653,11 +653,8 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 		}
 		const params = ctx.providerParams;
 		const runtimeNotes: ParamCompatNote[] = [];
+		let approved = false;
 		try {
-			if (typeof ctx.promptCacheKey === "string" && ctx.promptCacheKey.length > 0 && "prompt_cache_key" in payload) {
-				payload.prompt_cache_key = ctx.promptCacheKey;
-			}
-			if (!params) return payload;
 			const isNum = (v: any) => typeof v === "number" && Number.isFinite(v);
 			const rawAPI = typeof ctx.turnAPI === "string" && ctx.turnAPI.trim().length > 0
 				? ctx.turnAPI
@@ -666,258 +663,353 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 			const addNote = (param: string, action: "mapped" | "omitted" | "clamped", target: string, reason: string) => {
 				runtimeNotes.push({ api: effectiveAPI || "unknown", param, action, ...(target ? { target } : {}), reason });
 			};
+			const modelCap = typeof ctx.modelMaxTokens === "number" && Number.isFinite(ctx.modelMaxTokens) && ctx.modelMaxTokens > 0
+				? Math.floor(ctx.modelMaxTokens)
+				: 0;
+			let maxTokensSource: "provider_default" | "preset" | "model_cap" | "window_default" = "provider_default";
+			let explicitPresetMaxApplied = false;
 			const clampMaxTokens = (val: number, targetField: string): number => {
-				const cap = typeof ctx.modelMaxTokens === "number" && Number.isFinite(ctx.modelMaxTokens) && ctx.modelMaxTokens > 0
-					? ctx.modelMaxTokens
-					: 0;
-				if (cap > 0 && val > cap) {
-					addNote("max_tokens", "clamped", targetField, "max_tokens=" + val + " 超过模型硬上限 " + cap + "，已截断为 " + cap);
-					return cap;
+				const cleanVal = Math.floor(val);
+				if (modelCap > 0 && cleanVal > modelCap) {
+					addNote("max_tokens", "clamped", targetField, "max_tokens=" + cleanVal + " 超过模型硬上限 " + modelCap + "，已截断为 " + modelCap);
+					maxTokensSource = "model_cap";
+					explicitPresetMaxApplied = true;
+					return modelCap;
 				}
-				return val;
+				maxTokensSource = "preset";
+				explicitPresetMaxApplied = true;
+				return cleanVal;
 			};
 
-			// Dispatch strictly by the actual turn API and model capabilities —
-			// never by provider brand, URL, or "non-Gemini => Chat".
-			switch (effectiveAPI) {
-				case "google-generative-ai": {
-					let cfg = payload.config && typeof payload.config === "object" ? payload.config : null;
-					if (!cfg && payload.generationConfig && typeof payload.generationConfig === "object") cfg = payload.generationConfig;
-					if (!cfg) {
-						addNote("providerParams", "omitted", "", "google-generative-ai 载荷缺少 config/generationConfig，未写入顶层采样字段");
+			if (typeof ctx.promptCacheKey === "string" && ctx.promptCacheKey.length > 0 && "prompt_cache_key" in payload) {
+				payload.prompt_cache_key = ctx.promptCacheKey;
+			}
+
+			// 1. Protocol-aware sampling parameter mapping (strictly by actual turn API).
+			// Never silently raise explicit user max_tokens to accommodate thinking.
+			if (params) {
+				switch (effectiveAPI) {
+					case "google-generative-ai": {
+						let cfg = payload.config && typeof payload.config === "object" ? payload.config : null;
+						if (!cfg && payload.generationConfig && typeof payload.generationConfig === "object") cfg = payload.generationConfig;
+						if (!cfg) {
+							addNote("providerParams", "omitted", "", "google-generative-ai 载荷缺少 config/generationConfig，未写入顶层采样字段");
+							break;
+						}
+						if (params.thinkingConfig) cfg.thinkingConfig = params.thinkingConfig;
+						if (params.reasoningEffort) {
+							addNote("reasoningEffort", "omitted", "", "google-generative-ai 使用 thinkingConfig，不发送 reasoning_effort");
+						}
+						if (isNum(params.temperature)) cfg.temperature = params.temperature;
+						if (isNum(params.top_p)) cfg.topP = params.top_p;
+						if (isNum(params.top_k) && params.top_k > 0) cfg.topK = params.top_k;
+						if (isNum(params.frequency_penalty)) cfg.frequencyPenalty = params.frequency_penalty;
+						if (isNum(params.presence_penalty)) cfg.presencePenalty = params.presence_penalty;
+						if (isNum(params.max_tokens) && params.max_tokens > 0) {
+							cfg.maxOutputTokens = clampMaxTokens(params.max_tokens, "maxOutputTokens");
+						}
+						if (Array.isArray(params.stop) && params.stop.length > 0) {
+							cfg.stopSequences = params.stop.slice();
+							addNote("stop", "mapped", "stopSequences", "google-generative-ai 已将 stop 映射为 stopSequences");
+						}
+						if (isNum(params.seed) && params.seed >= 0) cfg.seed = params.seed;
 						break;
 					}
-					if (params.thinkingConfig) cfg.thinkingConfig = params.thinkingConfig;
-					if (params.reasoningEffort) {
-						addNote("reasoningEffort", "omitted", "", "google-generative-ai 使用 thinkingConfig，不发送 reasoning_effort");
-					}
-					if (isNum(params.temperature)) cfg.temperature = params.temperature;
-					if (isNum(params.top_p)) cfg.topP = params.top_p;
-					if (isNum(params.top_k) && params.top_k > 0) cfg.topK = params.top_k;
-					if (isNum(params.frequency_penalty)) cfg.frequencyPenalty = params.frequency_penalty;
-					if (isNum(params.presence_penalty)) cfg.presencePenalty = params.presence_penalty;
-					if (isNum(params.max_tokens) && params.max_tokens > 0) {
-						cfg.maxOutputTokens = clampMaxTokens(params.max_tokens, "maxOutputTokens");
-					}
-					if (Array.isArray(params.stop) && params.stop.length > 0) {
-						cfg.stopSequences = params.stop.slice();
-						addNote("stop", "mapped", "stopSequences", "google-generative-ai 已将 stop 映射为 stopSequences");
-					}
-					if (isNum(params.seed) && params.seed >= 0) cfg.seed = params.seed;
-					break;
-				}
-				case "anthropic-messages": {
-					// Never allow raw OpenAI Chat fields to pass through to Anthropic Messages.
-					delete payload.frequency_penalty;
-					delete payload.presence_penalty;
-					delete payload.seed;
-					delete payload.stop;
-					delete payload.reasoning_effort;
-					if (params.reasoningEffort) {
-						addNote("reasoningEffort", "omitted", "", "anthropic-messages 复用 Pi 原生 thinking 格式，不发送 reasoning_effort");
-					}
-					if (isNum(params.frequency_penalty)) {
-						addNote("frequency_penalty", "omitted", "", "anthropic-messages 不支持 frequency_penalty，已省略以避免严格上游报 400");
-					}
-					if (isNum(params.presence_penalty)) {
-						addNote("presence_penalty", "omitted", "", "anthropic-messages 不支持 presence_penalty，已省略以避免严格上游报 400");
-					}
-					if (isNum(params.seed) && params.seed >= 0) {
-						addNote("seed", "omitted", "", "anthropic-messages 不支持 seed，已省略以避免严格上游报 400");
-					}
-					const thinkingActive = Boolean(
-						payload.thinking && typeof payload.thinking === "object" && payload.thinking.type !== "disabled",
-					);
-					if (thinkingActive) {
-						if (isNum(params.temperature)) {
-							addNote("temperature", "omitted", "", "anthropic-messages 启用 thinking 时不覆写 temperature，复用 Pi 原生思考配置");
+					case "anthropic-messages": {
+						// Never allow raw OpenAI Chat fields to pass through to Anthropic Messages.
+						delete payload.frequency_penalty;
+						delete payload.presence_penalty;
+						delete payload.seed;
+						delete payload.stop;
+						delete payload.reasoning_effort;
+						if (params.reasoningEffort) {
+							addNote("reasoningEffort", "omitted", "", "anthropic-messages 复用 Pi 原生 thinking 格式，不发送 reasoning_effort");
 						}
-						if (isNum(params.top_p)) {
-							addNote("top_p", "omitted", "", "anthropic-messages 启用 thinking 时不覆写 top_p，复用 Pi 原生思考配置");
+						if (isNum(params.frequency_penalty)) {
+							addNote("frequency_penalty", "omitted", "", "anthropic-messages 不支持 frequency_penalty，已省略以避免严格上游报 400");
 						}
-						if (isNum(params.top_k) && params.top_k > 0) {
-							addNote("top_k", "omitted", "", "anthropic-messages 启用 thinking 时不覆写 top_k，复用 Pi 原生思考配置");
+						if (isNum(params.presence_penalty)) {
+							addNote("presence_penalty", "omitted", "", "anthropic-messages 不支持 presence_penalty，已省略以避免严格上游报 400");
 						}
-					} else {
+						if (isNum(params.seed) && params.seed >= 0) {
+							addNote("seed", "omitted", "", "anthropic-messages 不支持 seed，已省略以避免严格上游报 400");
+						}
+						const thinkingActive = Boolean(
+							payload.thinking && typeof payload.thinking === "object" && payload.thinking.type !== "disabled",
+						);
+						if (thinkingActive) {
+							if (isNum(params.temperature)) {
+								addNote("temperature", "omitted", "", "anthropic-messages 启用 thinking 时不覆写 temperature，复用 Pi 原生思考配置");
+							}
+							if (isNum(params.top_p)) {
+								addNote("top_p", "omitted", "", "anthropic-messages 启用 thinking 时不覆写 top_p，复用 Pi 原生思考配置");
+							}
+							if (isNum(params.top_k) && params.top_k > 0) {
+								addNote("top_k", "omitted", "", "anthropic-messages 启用 thinking 时不覆写 top_k，复用 Pi 原生思考配置");
+							}
+						} else {
+							if (isNum(params.temperature)) payload.temperature = params.temperature;
+							if (isNum(params.top_p)) payload.top_p = params.top_p;
+							if (isNum(params.top_k) && params.top_k > 0) payload.top_k = params.top_k;
+						}
+						if (isNum(params.max_tokens) && params.max_tokens > 0) {
+							const nextMax = clampMaxTokens(params.max_tokens, "max_tokens");
+							delete payload.max_completion_tokens;
+							delete payload.max_output_tokens;
+							payload.max_tokens = nextMax;
+						}
+						if (Array.isArray(params.stop) && params.stop.length > 0) {
+							payload.stop_sequences = params.stop.slice();
+							addNote("stop", "mapped", "stop_sequences", "anthropic-messages 已将 stop 映射为 stop_sequences");
+						}
+						break;
+					}
+					case "openai-responses":
+					case "openai-codex-responses": {
+						if (params.reasoningEffort) {
+							payload.reasoning = { ...payload.reasoning, effort: params.reasoningEffort };
+						}
 						if (isNum(params.temperature)) payload.temperature = params.temperature;
 						if (isNum(params.top_p)) payload.top_p = params.top_p;
-						if (isNum(params.top_k) && params.top_k > 0) payload.top_k = params.top_k;
-					}
-					if (isNum(params.max_tokens) && params.max_tokens > 0) {
-						const nextMax = clampMaxTokens(params.max_tokens, "max_tokens");
-						const budget = isNum(payload.thinking?.budget_tokens) ? payload.thinking.budget_tokens : 0;
-						if (thinkingActive && budget > 0 && nextMax <= budget) {
-							addNote("max_tokens", "omitted", "max_tokens", "anthropic-messages 要求 max_tokens 大于 thinking.budget_tokens，已保留 Pi 原值");
-						} else {
-							delete payload.max_completion_tokens;
-							delete payload.max_output_tokens;
-							payload.max_tokens = nextMax;
+						if (isNum(params.top_k) && params.top_k > 0) {
+							addNote("top_k", "omitted", "", effectiveAPI + " 不支持 top_k，已省略");
 						}
-					}
-					if (Array.isArray(params.stop) && params.stop.length > 0) {
-						payload.stop_sequences = params.stop.slice();
-						addNote("stop", "mapped", "stop_sequences", "anthropic-messages 已将 stop 映射为 stop_sequences");
-					}
-					break;
-				}
-				case "openai-responses":
-				case "openai-codex-responses": {
-					if (params.reasoningEffort) {
-						payload.reasoning = { ...payload.reasoning, effort: params.reasoningEffort };
-					}
-					if (isNum(params.temperature)) payload.temperature = params.temperature;
-					if (isNum(params.top_p)) payload.top_p = params.top_p;
-					if (isNum(params.top_k) && params.top_k > 0) {
-						addNote("top_k", "omitted", "", effectiveAPI + " 不支持 top_k，已省略");
-					}
-					if (isNum(params.frequency_penalty)) {
-						addNote("frequency_penalty", "omitted", "", effectiveAPI + " 不支持 frequency_penalty，已省略");
-					}
-					if (isNum(params.presence_penalty)) {
-						addNote("presence_penalty", "omitted", "", effectiveAPI + " 不支持 presence_penalty，已省略");
-					}
-					if (isNum(params.max_tokens) && params.max_tokens > 0) {
-						delete payload.max_tokens;
-						delete payload.max_completion_tokens;
-						payload.max_output_tokens = clampMaxTokens(params.max_tokens, "max_output_tokens");
-					}
-					if (Array.isArray(params.stop) && params.stop.length > 0) {
-						addNote("stop", "omitted", "", effectiveAPI + " 不支持 stop 停止序列，已省略");
-					}
-					if (isNum(params.seed) && params.seed >= 0) {
-						addNote("seed", "omitted", "", effectiveAPI + " 不支持 seed，已省略");
-					}
-					break;
-				}
-				case "openai-completions": {
-					if (params.reasoningEffort) {
-						if (ctx.modelCompat && ctx.modelCompat.supportsReasoningEffort === false) {
-							addNote("reasoningEffort", "omitted", "", "当前模型声明不支持 reasoning_effort，已跳过");
-						} else {
-							payload.reasoning_effort = params.reasoningEffort;
+						if (isNum(params.frequency_penalty)) {
+							addNote("frequency_penalty", "omitted", "", effectiveAPI + " 不支持 frequency_penalty，已省略");
 						}
-					}
-					if (isNum(params.temperature)) payload.temperature = params.temperature;
-					if (isNum(params.top_p)) payload.top_p = params.top_p;
-					if (isNum(params.top_k) && params.top_k > 0) {
-						addNote("top_k", "omitted", "", "openai-completions 不支持 top_k，已省略以避免严格上游报 400");
-					}
-					if (isNum(params.frequency_penalty)) payload.frequency_penalty = params.frequency_penalty;
-					if (isNum(params.presence_penalty)) payload.presence_penalty = params.presence_penalty;
-					if (isNum(params.max_tokens) && params.max_tokens > 0) {
-						const compatMaxField = typeof ctx.modelCompat?.maxTokensField === "string" ? ctx.modelCompat.maxTokensField.trim() : "";
-						const useCompletionTokens =
-							compatMaxField === "max_completion_tokens" ||
-							(compatMaxField !== "max_tokens" && "max_completion_tokens" in payload);
-						if (useCompletionTokens) {
-							delete payload.max_tokens;
-							delete payload.max_output_tokens;
-							payload.max_completion_tokens = clampMaxTokens(params.max_tokens, "max_completion_tokens");
-						} else {
-							delete payload.max_completion_tokens;
-							delete payload.max_output_tokens;
-							payload.max_tokens = clampMaxTokens(params.max_tokens, "max_tokens");
+						if (isNum(params.presence_penalty)) {
+							addNote("presence_penalty", "omitted", "", effectiveAPI + " 不支持 presence_penalty，已省略");
 						}
-					}
-					if (Array.isArray(params.stop) && params.stop.length > 0) payload.stop = params.stop.slice();
-					if (isNum(params.seed) && params.seed >= 0) payload.seed = params.seed;
-					break;
-				}
-				case "mistral-conversations": {
-					const camel =
-						"maxTokens" in payload ||
-						"safePrompt" in payload ||
-						"toolChoice" in payload ||
-						"randomSeed" in payload ||
-						"topP" in payload;
-					if (params.reasoningEffort) {
-						addNote("reasoningEffort", "omitted", "", "mistral-conversations 复用 Pi 原生格式，不发送 reasoning_effort");
-					}
-					if (isNum(params.temperature)) payload.temperature = params.temperature;
-					if (isNum(params.top_p)) {
-						if (camel) payload.topP = params.top_p;
-						else payload.top_p = params.top_p;
-					}
-					if (isNum(params.top_k) && params.top_k > 0) {
-						addNote("top_k", "omitted", "", "mistral-conversations 不支持 top_k，已省略");
-					}
-					if (isNum(params.frequency_penalty)) {
-						if (camel) payload.frequencyPenalty = params.frequency_penalty;
-						else payload.frequency_penalty = params.frequency_penalty;
-					}
-					if (isNum(params.presence_penalty)) {
-						if (camel) payload.presencePenalty = params.presence_penalty;
-						else payload.presence_penalty = params.presence_penalty;
-					}
-					if (isNum(params.max_tokens) && params.max_tokens > 0) {
-						const targetField = camel ? "maxTokens" : "max_tokens";
-						const nextMax = clampMaxTokens(params.max_tokens, targetField);
-						if (camel) {
+						if (isNum(params.max_tokens) && params.max_tokens > 0) {
 							delete payload.max_tokens;
 							delete payload.max_completion_tokens;
-							delete payload.max_output_tokens;
-							payload.maxTokens = nextMax;
-						} else {
-							delete payload.maxTokens;
-							delete payload.max_completion_tokens;
-							delete payload.max_output_tokens;
-							payload.max_tokens = nextMax;
+							payload.max_output_tokens = clampMaxTokens(params.max_tokens, "max_output_tokens");
 						}
-					}
-					if (Array.isArray(params.stop) && params.stop.length > 0) payload.stop = params.stop.slice();
-					if (isNum(params.seed) && params.seed >= 0) {
-						delete payload.seed;
-						if (camel) {
-							payload.randomSeed = params.seed;
-							addNote("seed", "mapped", "randomSeed", "mistral-conversations 已将 seed 映射为 randomSeed");
-						} else {
-							payload.random_seed = params.seed;
-							addNote("seed", "mapped", "random_seed", "mistral-conversations 已将 seed 映射为 random_seed");
+						if (Array.isArray(params.stop) && params.stop.length > 0) {
+							addNote("stop", "omitted", "", effectiveAPI + " 不支持 stop 停止序列，已省略");
 						}
+						if (isNum(params.seed) && params.seed >= 0) {
+							addNote("seed", "omitted", "", effectiveAPI + " 不支持 seed，已省略");
+						}
+						break;
 					}
-					break;
-				}
-				default: {
-					// Unknown or unset API: never guess "non-Gemini => Chat".
-					const label = effectiveAPI || "unknown";
-					if (params.reasoningEffort) addNote("reasoningEffort", "omitted", "", "未知或未确认协议 " + label + "，未透传 reasoningEffort");
-					if (params.thinkingConfig) addNote("thinkingConfig", "omitted", "", "未知或未确认协议 " + label + "，未透传 thinkingConfig");
-					if (isNum(params.temperature)) addNote("temperature", "omitted", "", "未知或未确认协议 " + label + "，未透传 temperature");
-					if (isNum(params.top_p)) addNote("top_p", "omitted", "", "未知或未确认协议 " + label + "，未透传 top_p");
-					if (isNum(params.top_k) && params.top_k > 0) addNote("top_k", "omitted", "", "未知或未确认协议 " + label + "，未透传 top_k");
-					if (isNum(params.frequency_penalty)) addNote("frequency_penalty", "omitted", "", "未知或未确认协议 " + label + "，未透传 frequency_penalty");
-					if (isNum(params.presence_penalty)) addNote("presence_penalty", "omitted", "", "未知或未确认协议 " + label + "，未透传 presence_penalty");
-					if (isNum(params.max_tokens) && params.max_tokens > 0) addNote("max_tokens", "omitted", "", "未知或未确认协议 " + label + "，未透传 max_tokens");
-					if (Array.isArray(params.stop) && params.stop.length > 0) addNote("stop", "omitted", "", "未知或未确认协议 " + label + "，未透传 stop");
-					if (isNum(params.seed) && params.seed >= 0) addNote("seed", "omitted", "", "未知或未确认协议 " + label + "，未透传 seed");
-					break;
+					case "openai-completions": {
+						if (params.reasoningEffort) {
+							if (ctx.modelCompat && ctx.modelCompat.supportsReasoningEffort === false) {
+								addNote("reasoningEffort", "omitted", "", "当前模型声明不支持 reasoning_effort，已跳过");
+							} else {
+								payload.reasoning_effort = params.reasoningEffort;
+							}
+						}
+						if (isNum(params.temperature)) payload.temperature = params.temperature;
+						if (isNum(params.top_p)) payload.top_p = params.top_p;
+						if (isNum(params.top_k) && params.top_k > 0) {
+							addNote("top_k", "omitted", "", "openai-completions 不支持 top_k，已省略以避免严格上游报 400");
+						}
+						if (isNum(params.frequency_penalty)) payload.frequency_penalty = params.frequency_penalty;
+						if (isNum(params.presence_penalty)) payload.presence_penalty = params.presence_penalty;
+						if (isNum(params.max_tokens) && params.max_tokens > 0) {
+							const compatMaxField = typeof ctx.modelCompat?.maxTokensField === "string" ? ctx.modelCompat.maxTokensField.trim() : "";
+							const useCompletionTokens =
+								compatMaxField === "max_completion_tokens" ||
+								(compatMaxField !== "max_tokens" && "max_completion_tokens" in payload);
+							if (useCompletionTokens) {
+								delete payload.max_tokens;
+								delete payload.max_output_tokens;
+								payload.max_completion_tokens = clampMaxTokens(params.max_tokens, "max_completion_tokens");
+							} else {
+								delete payload.max_completion_tokens;
+								delete payload.max_output_tokens;
+								payload.max_tokens = clampMaxTokens(params.max_tokens, "max_tokens");
+							}
+						}
+						if (Array.isArray(params.stop) && params.stop.length > 0) payload.stop = params.stop.slice();
+						if (isNum(params.seed) && params.seed >= 0) payload.seed = params.seed;
+						break;
+					}
+					case "mistral-conversations": {
+						const camel =
+							"maxTokens" in payload ||
+							"safePrompt" in payload ||
+							"toolChoice" in payload ||
+							"randomSeed" in payload ||
+							"topP" in payload;
+						if (params.reasoningEffort) {
+							addNote("reasoningEffort", "omitted", "", "mistral-conversations 复用 Pi 原生格式，不发送 reasoning_effort");
+						}
+						if (isNum(params.temperature)) payload.temperature = params.temperature;
+						if (isNum(params.top_p)) {
+							if (camel) payload.topP = params.top_p;
+							else payload.top_p = params.top_p;
+						}
+						if (isNum(params.top_k) && params.top_k > 0) {
+							addNote("top_k", "omitted", "", "mistral-conversations 不支持 top_k，已省略");
+						}
+						if (isNum(params.frequency_penalty)) {
+							if (camel) payload.frequencyPenalty = params.frequency_penalty;
+							else payload.frequency_penalty = params.frequency_penalty;
+						}
+						if (isNum(params.presence_penalty)) {
+							if (camel) payload.presencePenalty = params.presence_penalty;
+							else payload.presence_penalty = params.presence_penalty;
+						}
+						if (isNum(params.max_tokens) && params.max_tokens > 0) {
+							const targetField = camel ? "maxTokens" : "max_tokens";
+							const nextMax = clampMaxTokens(params.max_tokens, targetField);
+							if (camel) {
+								delete payload.max_tokens;
+								delete payload.max_completion_tokens;
+								delete payload.max_output_tokens;
+								payload.maxTokens = nextMax;
+							} else {
+								delete payload.maxTokens;
+								delete payload.max_completion_tokens;
+								delete payload.max_output_tokens;
+								payload.max_tokens = nextMax;
+							}
+						}
+						if (Array.isArray(params.stop) && params.stop.length > 0) payload.stop = params.stop.slice();
+						if (isNum(params.seed) && params.seed >= 0) {
+							delete payload.seed;
+							if (camel) {
+								payload.randomSeed = params.seed;
+								addNote("seed", "mapped", "randomSeed", "mistral-conversations 已将 seed 映射为 randomSeed");
+							} else {
+								payload.random_seed = params.seed;
+								addNote("seed", "mapped", "random_seed", "mistral-conversations 已将 seed 映射为 random_seed");
+							}
+						}
+						break;
+					}
+					default: {
+						// Unknown or unset API: never guess "non-Gemini => Chat".
+						const label = effectiveAPI || "unknown";
+						if (params.reasoningEffort) addNote("reasoningEffort", "omitted", "", "未知或未确认协议 " + label + "，未透传 reasoningEffort");
+						if (params.thinkingConfig) addNote("thinkingConfig", "omitted", "", "未知或未确认协议 " + label + "，未透传 thinkingConfig");
+						if (isNum(params.temperature)) addNote("temperature", "omitted", "", "未知或未确认协议 " + label + "，未透传 temperature");
+						if (isNum(params.top_p)) addNote("top_p", "omitted", "", "未知或未确认协议 " + label + "，未透传 top_p");
+						if (isNum(params.top_k) && params.top_k > 0) addNote("top_k", "omitted", "", "未知或未确认协议 " + label + "，未透传 top_k");
+						if (isNum(params.frequency_penalty)) addNote("frequency_penalty", "omitted", "", "未知或未确认协议 " + label + "，未透传 frequency_penalty");
+						if (isNum(params.presence_penalty)) addNote("presence_penalty", "omitted", "", "未知或未确认协议 " + label + "，未透传 presence_penalty");
+						if (isNum(params.max_tokens) && params.max_tokens > 0) addNote("max_tokens", "omitted", "", "未知或未确认协议 " + label + "，未透传 max_tokens");
+						if (Array.isArray(params.stop) && params.stop.length > 0) addNote("stop", "omitted", "", "未知或未确认协议 " + label + "，未透传 stop");
+						if (isNum(params.seed) && params.seed >= 0) addNote("seed", "omitted", "", "未知或未确认协议 " + label + "，未透传 seed");
+						break;
+					}
 				}
 			}
+
+			// 2. Unified post-mapping clamping: model hard cap first, then window
+			// default reply cap (only when no explicit preset max_tokens was applied).
+			const replySlots: Array<[any, string]> = [
+				[payload, "max_completion_tokens"],
+				[payload, "max_output_tokens"],
+				[payload, "max_tokens"],
+				[payload, "maxTokens"],
+				[payload.config, "maxOutputTokens"],
+				[payload.generationConfig, "maxOutputTokens"],
+			];
+			if (modelCap > 0) {
+				for (const [obj, key] of replySlots) {
+					if (obj && Number.isSafeInteger(obj[key]) && obj[key] > modelCap) {
+						obj[key] = modelCap;
+						if (maxTokensSource === "provider_default") {
+							maxTokensSource = "model_cap";
+						}
+					}
+				}
+			}
+			const limit = ctx.defaultReplyLimit;
+			if (!singleBatch && !explicitPresetMaxApplied && limit && limit > 0) {
+				for (const [obj, key] of replySlots) {
+					if (obj && Number.isSafeInteger(obj[key]) && obj[key] >= limit) {
+						obj[key] = Math.floor(limit / 4);
+						maxTokensSource = "window_default";
+					}
+				}
+			}
+
+			// 3. Post-clamping final combination validation BEFORE /budget and BEFORE
+			// every outbound request (initial + tool-continuation). Never silently raise
+			// user/window limits, rewrite thinking level/budget, or relax budget.
+			const finalReply =
+				payload.max_completion_tokens ??
+				payload.max_output_tokens ??
+				payload.max_tokens ??
+				payload.maxTokens ??
+				payload.config?.maxOutputTokens ??
+				payload.generationConfig?.maxOutputTokens;
+			const finalReplyNum = isNum(finalReply) ? Math.floor(finalReply) : 0;
+
+			const anthropicThinkingActive = Boolean(
+				payload.thinking && typeof payload.thinking === "object" && payload.thinking.type !== "disabled",
+			);
+			const anthropicThinkingBudget =
+				anthropicThinkingActive && isNum(payload.thinking.budget_tokens) && payload.thinking.budget_tokens > 0
+					? Math.floor(payload.thinking.budget_tokens)
+					: 0;
+			if (anthropicThinkingBudget > 0 && finalReplyNum <= anthropicThinkingBudget) {
+				await callBridge("/pre-send-reject", {
+					turn: ctx.budgetTurn || 0,
+					api: effectiveAPI || "anthropic-messages",
+					code: "thinking_budget_conflict",
+					maxTokens: finalReplyNum,
+					thinkingBudget: anthropicThinkingBudget,
+					source: maxTokensSource,
+					window: limit && limit > 0 ? limit : 0,
+					modelMaxTokens: modelCap,
+				}).catch(() => {});
+				return payload;
+			}
+
+			if (effectiveAPI === "google-generative-ai") {
+				const cfg = (payload.config && typeof payload.config === "object")
+					? payload.config
+					: (payload.generationConfig && typeof payload.generationConfig === "object" ? payload.generationConfig : null);
+				const geminiThinkingBudget =
+					cfg?.thinkingConfig && isNum(cfg.thinkingConfig.thinkingBudget) && cfg.thinkingConfig.thinkingBudget > 0
+						? Math.floor(cfg.thinkingConfig.thinkingBudget)
+						: 0;
+				if (geminiThinkingBudget > 0 && finalReplyNum > 0 && finalReplyNum <= geminiThinkingBudget) {
+					await callBridge("/pre-send-reject", {
+						turn: ctx.budgetTurn || 0,
+						api: effectiveAPI,
+						code: "thinking_budget_conflict",
+						maxTokens: finalReplyNum,
+						thinkingBudget: geminiThinkingBudget,
+						source: maxTokensSource,
+						window: limit && limit > 0 ? limit : 0,
+						modelMaxTokens: modelCap,
+					}).catch(() => {});
+					return payload;
+				}
+			}
+
+			// 4. Report sanitized compatibility notes after final validation succeeds.
 			if (runtimeNotes.length > 0) {
 				await callBridge("/compat-notes", { notes: runtimeNotes }).catch(() => {});
 			}
+
+			// 5. Enforce host context budget gate before sending.
+			if (ctx?.budgetTurn || singleBatch) {
+				const result = await callBridge<{ allow: boolean }>("/budget", {
+					turn: ctx.budgetTurn,
+					bytes: Buffer.byteLength(JSON.stringify(payload), "utf8"),
+					reply: Number.isSafeInteger(finalReplyNum) && finalReplyNum > 0 ? finalReplyNum : 0,
+					tools: !!(payload.tools?.length || payload.config?.tools?.length || payload.generationConfig?.tools?.length),
+				});
+				if (result?.allow !== true) {
+					return payload;
+				}
+			}
+
+			approved = true;
 			return payload;
 		} finally {
-			// Pi catches extension errors. Abort explicitly if the host refuses
-			// the final payload or the authenticated check cannot complete.
-			if (ctx?.budgetTurn || singleBatch) {
-				let allowed = false;
-				try {
-					const limit = ctx.defaultReplyLimit;
-					if (!singleBatch && limit && limit > 0) {
-						for (const [obj, key] of [[payload, "max_completion_tokens"], [payload, "max_output_tokens"], [payload, "max_tokens"], [payload, "maxTokens"], [payload.config, "maxOutputTokens"], [payload.generationConfig, "maxOutputTokens"]]) {
-							if (obj && Number.isSafeInteger(obj[key]) && obj[key] >= limit) obj[key] = Math.floor(limit / 4);
-						}
-					}
-					const reply = payload.max_completion_tokens ?? payload.max_output_tokens ?? payload.max_tokens ?? payload.maxTokens ?? payload.config?.maxOutputTokens ?? payload.generationConfig?.maxOutputTokens;
-					const result = await callBridge<{allow: boolean}>("/budget", {
-						turn: ctx.budgetTurn, bytes: Buffer.byteLength(JSON.stringify(payload), "utf8"),
-						reply: Number.isSafeInteger(reply) && reply > 0 ? reply : 0, tools: !!(payload.tools?.length || payload.config?.tools?.length || payload.generationConfig?.tools?.length),
-					});
-					allowed = result?.allow === true;
-				} finally {
-					if (!allowed) extensionCtx.abort();
-				}
+			// Pi catches extension errors. Abort explicitly if any check refused
+			// the final payload or an authenticated check could not complete.
+			if (!approved) {
+				extensionCtx.abort();
 			}
 		}
 	});
