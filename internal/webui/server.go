@@ -139,6 +139,8 @@ func buildPiModelsJSON(cfg store.AppSettings) ([]byte, bool) {
 	api := "openai-completions"
 	if strings.EqualFold(strings.TrimSpace(cfg.ProviderType), "gemini") {
 		api = "google-generative-ai"
+	} else {
+		api = w9OverridePiAPI(api)
 	}
 	split := func(spec string) (string, string) {
 		spec = strings.TrimSpace(spec)

@@ -20,17 +20,43 @@ import (
 
 const (
 	envW9EvalToken       = "PI_TAVERN_W9_EVAL_TOKEN"
+	envW9MeterURL        = "PI_TAVERN_W9_METER_URL"
+	envW9MeterToken      = "PI_TAVERN_W9_METER_TOKEN"
+	envW9PiAPI           = "PI_TAVERN_W9_PI_API"
 	headerW9EvalToken    = "X-Pi-Tavern-W9-Eval-Token"
 	headerW9EvalGroup    = "X-Pi-Tavern-W9-Eval-Group"
 	headerW9EvalControls = "X-Pi-Tavern-W9-Eval-Controls"
 	headerW9EvalBudget   = "X-Pi-Tavern-W9-Eval-Budget"
+	headerW9EvalView     = "X-Pi-Tavern-W9-Eval-View"
 	minW9EvalTokenLen    = 16
 	maxW9EvalBatchIDLen  = 128
 	maxW9EvalBatches     = 1024
 )
 
+var (
+	w9PiAPIMu       sync.RWMutex
+	w9PiAPIOverride string
+)
+
+func w9OverridePiAPI(defaultAPI string) string {
+	w9PiAPIMu.RLock()
+	ov := w9PiAPIOverride
+	w9PiAPIMu.RUnlock()
+	if ov == "openai-completions" || ov == "openai-responses" {
+		return ov
+	}
+	return defaultAPI
+}
+
+type w9EvalViewSpec struct {
+	Strict         bool     `json:"strict"`
+	Present        []string `json:"present,omitempty"`
+	AllowRetrieval bool     `json:"allow_retrieval,omitempty"`
+}
+
 type w9EvalBudgetSpec struct {
 	BatchID string                      `json:"batch_id,omitempty"`
+	TurnID  string                      `json:"turn_id,omitempty"`
 	Caps    agent.W9BudgetCaps          `json:"caps"`
 	Price   agent.W9SyntheticPriceTable `json:"price"`
 	Bound   *agent.W9RequestUpperBound  `json:"bound,omitempty"`
@@ -55,9 +81,11 @@ type w9EvalBatchEntry struct {
 // Unsetting the env var immediately prevents child processes (e.g. bundled Pi)
 // from inheriting or reading the token.
 type w9EvalGate struct {
-	token   string
-	mu      *sync.Mutex
-	batches map[string]*w9EvalBatchEntry
+	token       string
+	mu          *sync.Mutex
+	batches     map[string]*w9EvalBatchEntry
+	extMeter    *agent.W9HTTPBatchMeterClient
+	extMeterErr error
 }
 
 func newW9EvalGate() w9EvalGate {
@@ -65,14 +93,40 @@ func newW9EvalGate() w9EvalGate {
 	if tok != "" {
 		_ = os.Unsetenv(envW9EvalToken)
 	}
+	meterURL := strings.TrimSpace(os.Getenv(envW9MeterURL))
+	if meterURL != "" {
+		_ = os.Unsetenv(envW9MeterURL)
+	}
+	meterTok := strings.TrimSpace(os.Getenv(envW9MeterToken))
+	if meterTok != "" {
+		_ = os.Unsetenv(envW9MeterToken)
+	}
+	piAPI := strings.TrimSpace(os.Getenv(envW9PiAPI))
+	if piAPI != "" {
+		_ = os.Unsetenv(envW9PiAPI)
+	}
+	if piAPI == "openai-completions" || piAPI == "openai-responses" {
+		w9PiAPIMu.Lock()
+		w9PiAPIOverride = piAPI
+		w9PiAPIMu.Unlock()
+	}
 	if len(tok) < minW9EvalTokenLen {
 		return w9EvalGate{}
 	}
-	return w9EvalGate{
+	gate := w9EvalGate{
 		token:   tok,
 		mu:      &sync.Mutex{},
 		batches: make(map[string]*w9EvalBatchEntry),
 	}
+	if meterURL != "" || meterTok != "" {
+		client, err := agent.NewW9HTTPBatchMeterClient(meterURL, meterTok)
+		if err != nil {
+			gate.extMeterErr = err
+		} else {
+			gate.extMeter = client
+		}
+	}
+	return gate
 }
 
 func (g w9EvalGate) attachContext(ctx context.Context, r *http.Request) (context.Context, error) {
@@ -109,8 +163,38 @@ func (g w9EvalGate) attachContext(ctx context.Context, r *http.Request) (context
 		}
 	}
 
+	// Optional w9eval-only strict view header (strictly AllowRetrieval=false;
+	// never opens tools restricted under strict view).
+	if rawViews := r.Header.Values(headerW9EvalView); len(rawViews) > 0 {
+		if len(rawViews) > 1 {
+			return ctx, fmt.Errorf("w9_eval_view_invalid: duplicate %s header", headerW9EvalView)
+		}
+		var viewSpec w9EvalViewSpec
+		dec := json.NewDecoder(strings.NewReader(strings.TrimSpace(rawViews[0])))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&viewSpec); err != nil {
+			return ctx, fmt.Errorf("w9_eval_view_invalid: %w", err)
+		}
+		if err := dec.Decode(&struct{}{}); err != io.EOF {
+			return ctx, fmt.Errorf("w9_eval_view_invalid: trailing data")
+		}
+		if viewSpec.AllowRetrieval {
+			return ctx, fmt.Errorf("w9_eval_view_invalid: allow_retrieval cannot be enabled via eval header")
+		}
+		if viewSpec.Strict {
+			ctx = agent.WithTurnView(ctx, agent.TurnView{
+				Strict:         true,
+				Present:        append([]string(nil), viewSpec.Present...),
+				AllowRetrieval: false,
+			})
+		}
+	}
+
 	rawBudgets := r.Header.Values(headerW9EvalBudget)
 	if len(rawBudgets) == 0 {
+		if g.extMeter != nil || g.extMeterErr != nil {
+			return ctx, fmt.Errorf("w9_eval_budget_invalid: %s header is required when cross-process meter is configured", headerW9EvalBudget)
+		}
 		return ctx, nil
 	}
 	if len(rawBudgets) > 1 {
@@ -125,7 +209,29 @@ func (g w9EvalGate) attachContext(ctx context.Context, r *http.Request) (context
 	if err != nil {
 		return ctx, err
 	}
+	if spec.TurnID != "" {
+		q.SetTurnID(spec.TurnID)
+	}
 	ctx = agent.WithW9BudgetGuard(ctx, q)
+	if g.extMeter != nil && spec.BatchID != "" {
+		batchID := spec.BatchID
+		turnID := spec.TurnID
+		extMeter := g.extMeter
+		ctx = agent.WithW9HostToolObserver(ctx, func(ev agent.W9HostToolReturnEvidence) {
+			tid := turnID
+			if tid == "" {
+				tid = ev.TurnID
+			}
+			_ = extMeter.RecordToolReturn(agent.W9ExternalToolReturnRecord{
+				BatchID:  batchID,
+				TurnID:   tid,
+				Step:     ev.Step,
+				CallID:   ev.CallID,
+				ToolName: ev.ToolName,
+				Output:   ev.Output,
+			})
+		})
+	}
 	return ctx, nil
 }
 
@@ -346,6 +452,11 @@ func validateW9EvalBudgetSpec(spec *w9EvalBudgetSpec) error {
 	}
 
 	p := spec.Price
+	if p.PricingMode != "" &&
+		p.PricingMode != agent.W9PricingModeSyntheticRehearsal &&
+		p.PricingMode != agent.W9PricingModeLiveAuthorized {
+		return fmt.Errorf("w9_eval_budget_invalid: unsupported pricing_mode %q", p.PricingMode)
+	}
 	if !validOptionalNonNegFloat(p.InputPerMillionUSD) ||
 		!validOptionalNonNegFloat(p.OutputPerMillionUSD) ||
 		!validOptionalNonNegFloat(p.CacheReadPerMillionUSD) ||
@@ -361,6 +472,9 @@ func validateW9EvalBudgetSpec(spec *w9EvalBudgetSpec) error {
 		}
 		if !validOptionalNonNegFloat(b.MediaSurcharge) {
 			return fmt.Errorf("w9_eval_budget_invalid: bound media_surcharge_usd must be finite and non-negative")
+		}
+		if b.FrozenProtocol != "" && b.FrozenProtocol != "openai-completions" && b.FrozenProtocol != "openai-responses" {
+			return fmt.Errorf("w9_eval_budget_invalid: unsupported bound frozen_protocol %q", b.FrozenProtocol)
 		}
 	}
 
@@ -386,6 +500,17 @@ func validateW9EvalBudgetSpec(spec *w9EvalBudgetSpec) error {
 }
 
 func (g w9EvalGate) acquireBudgetQuestion(spec w9EvalBudgetSpec) (*agent.W9QuestionBudget, error) {
+	if g.extMeterErr != nil {
+		return nil, fmt.Errorf("w9_eval_meter_invalid: %w", g.extMeterErr)
+	}
+	if g.extMeter != nil {
+		if spec.BatchID == "" {
+			return nil, fmt.Errorf("w9_eval_budget_invalid: batch_id is required when cross-process meter is configured")
+		}
+		q := agent.NewW9QuestionBudget(nil, spec.Caps, spec.Price, spec.Bound)
+		q.SetExternalBatchMeter(g.extMeter, spec.BatchID)
+		return q, nil
+	}
 	if spec.BatchID == "" {
 		return agent.NewW9QuestionBudget(nil, spec.Caps, spec.Price, spec.Bound), nil
 	}
@@ -472,6 +597,9 @@ func sameW9EvalBatchSpec(a, b w9EvalBudgetSpec) bool {
 			a.Bound.MaxOutputTokens != b.Bound.MaxOutputTokens ||
 			a.Bound.MaxPrefixTokens != b.Bound.MaxPrefixTokens ||
 			a.Bound.HasInlineMedia != b.Bound.HasInlineMedia ||
+			a.Bound.EnforcePayloadBounds != b.Bound.EnforcePayloadBounds ||
+			a.Bound.FrozenModel != b.Bound.FrozenModel ||
+			a.Bound.FrozenProtocol != b.Bound.FrozenProtocol ||
 			!equalFloatPtr(a.Bound.MediaSurcharge, b.Bound.MediaSurcharge) {
 			return false
 		}

@@ -197,6 +197,7 @@ type TurnContext struct {
 	ViewID             string   `json:"viewId,omitempty"`
 	StrictAllowedTools []string `json:"strictAllowedTools,omitempty"`
 	DisabledTools      []string `json:"disabledTools,omitempty"`
+	PromptCacheKey     string   `json:"promptCacheKey,omitempty"`
 }
 
 type ToolHandlers struct {
@@ -376,6 +377,7 @@ type TurnRequest struct {
 	ViewID             string   `json:"viewId,omitempty"`
 	StrictAllowedTools []string `json:"strictAllowedTools,omitempty"`
 	DisabledTools      []string `json:"disabledTools,omitempty"`
+	PromptCacheKey     string   `json:"promptCacheKey,omitempty"`
 	CardID             string
 	CardVersion        string
 	SessionID          string
@@ -1566,6 +1568,7 @@ func buildActiveTurn(req TurnRequest, isolated bool, providerParams *ProviderPar
 		HasRecall:       req.HasRecall,
 		HasPresetTools:  req.HasPresetTools,
 		DisabledTools:   append([]string(nil), req.DisabledTools...),
+		PromptCacheKey:  strings.TrimSpace(req.PromptCacheKey),
 		ProviderParams:  providerParams,
 	}
 	if req.SingleBatchInput > 0 {

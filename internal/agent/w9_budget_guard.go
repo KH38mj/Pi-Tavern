@@ -40,6 +40,7 @@ const (
 // cause mock-billed sends to be refused before sending.
 type W9SyntheticPriceTable struct {
 	Version                 string   `json:"version"`
+	PricingMode             string   `json:"pricing_mode,omitempty"`
 	InputPerMillionUSD      *float64 `json:"input_per_million_usd,omitempty"`
 	OutputPerMillionUSD     *float64 `json:"output_per_million_usd,omitempty"`
 	CacheReadPerMillionUSD  *float64 `json:"cache_read_per_million_usd,omitempty"`
@@ -50,14 +51,92 @@ type W9SyntheticPriceTable struct {
 	RequireCostBound bool `json:"require_cost_bound"`
 }
 
+const (
+	W9PricingModeSyntheticRehearsal = "synthetic_rehearsal"
+	W9PricingModeLiveAuthorized     = "live_authorized"
+)
+
+// W9ExternalReserveRequest is sent to a trusted cross-process batch meter
+// before any outbound provider HTTP packet is transmitted.
+type W9ExternalReserveRequest struct {
+	BatchID           string   `json:"batch_id"`
+	TurnID            string   `json:"turn_id,omitempty"`
+	PricingMode       string   `json:"pricing_mode"`
+	PriceVersion      string   `json:"price_version,omitempty"`
+	Protocol          string   `json:"protocol"`
+	Model             string   `json:"model,omitempty"`
+	Kind              string   `json:"kind"`
+	Step              int      `json:"step"`
+	IsNewLogicalStep  bool     `json:"is_new_logical_step"`
+	RawPayloadBytes   int      `json:"raw_payload_bytes"`
+	DeclaredMaxOut    int      `json:"declared_max_out,omitempty"`
+	InUpperTokens     int64    `json:"in_upper_tokens"`
+	OutUpperTokens    int64    `json:"out_upper_tokens"`
+	CostUpperUSD      float64  `json:"cost_upper_usd"`
+	HasCost           bool     `json:"has_cost"`
+	MaxBatchHTTP      int      `json:"max_batch_http,omitempty"`
+	MaxBatchUSD       *float64 `json:"max_batch_usd,omitempty"`
+	MaxBatchInTokens  int64    `json:"max_batch_in_tokens,omitempty"`
+	MaxBatchOutTokens int64    `json:"max_batch_out_tokens,omitempty"`
+}
+
+// W9ExternalToolReturnRecord captures an independent host-side tool execution
+// return forwarded to the trusted loopback meter in w9eval mode.
+type W9ExternalToolReturnRecord struct {
+	BatchID  string `json:"batch_id"`
+	TurnID   string `json:"turn_id,omitempty"`
+	Step     int    `json:"step"`
+	CallID   string `json:"call_id"`
+	ToolName string `json:"tool_name"`
+	Output   string `json:"output"`
+}
+
+// W9ExternalToolReturnReporter is an optional extension implemented by external
+// meters that independently collect host tool return evidence.
+type W9ExternalToolReturnReporter interface {
+	RecordToolReturn(rec W9ExternalToolReturnRecord) error
+}
+
+// W9ExternalSettleRequest finalizes a single cross-process reservation once.
+type W9ExternalSettleRequest struct {
+	BatchID         string  `json:"batch_id"`
+	ReservationID   string  `json:"reservation_id"`
+	Failed          bool    `json:"failed"`
+	InputTokens     int64   `json:"input_tokens"`
+	OutputTokens    int64   `json:"output_tokens"`
+	HeldInputTokens int64   `json:"held_input_tokens"`
+	HeldOutputTokens int64  `json:"held_output_tokens"`
+	CacheReadTokens int64   `json:"cache_read_tokens"`
+	CacheWriteTokens int64  `json:"cache_write_tokens"`
+	HasInput        bool    `json:"has_input"`
+	HasOutput       bool    `json:"has_output"`
+	HasCacheRead    bool    `json:"has_cache_read"`
+	HasCacheWrite   bool    `json:"has_cache_write"`
+	SettledUSD      float64 `json:"settled_usd"`
+	HeldUSD         float64 `json:"held_usd"`
+	HasCost         bool    `json:"has_cost"`
+	HasUnknown      bool    `json:"has_unknown"`
+}
+
+// W9ExternalBatchMeter is a trusted cross-process atomic reservation & settlement
+// coordinator. Implementations must fail closed if the meter is unreachable, the
+// batch_id is unknown, revoked, or any batch cap would be exceeded.
+type W9ExternalBatchMeter interface {
+	Reserve(ctx context.Context, req W9ExternalReserveRequest) (reservationID string, err error)
+	Settle(req W9ExternalSettleRequest) error
+}
+
 // W9RequestUpperBound carries the verified per-request billing upper bound
 // (never derived from contextbudget.TokensForBytes heuristic estimates).
 type W9RequestUpperBound struct {
-	MaxInputTokens  int64 `json:"max_input_tokens"`
-	MaxOutputTokens int64 `json:"max_output_tokens"`
-	MaxPrefixTokens int64 `json:"max_prefix_tokens,omitempty"`
-	HasInlineMedia  bool  `json:"has_inline_media,omitempty"`
-	MediaSurcharge  *float64 `json:"media_surcharge_usd,omitempty"`
+	MaxInputTokens       int64    `json:"max_input_tokens"`
+	MaxOutputTokens      int64    `json:"max_output_tokens"`
+	MaxPrefixTokens      int64    `json:"max_prefix_tokens,omitempty"`
+	HasInlineMedia       bool     `json:"has_inline_media,omitempty"`
+	MediaSurcharge       *float64 `json:"media_surcharge_usd,omitempty"`
+	EnforcePayloadBounds bool     `json:"enforce_payload_bounds,omitempty"`
+	FrozenModel          string   `json:"frozen_model,omitempty"`
+	FrozenProtocol       string   `json:"frozen_protocol,omitempty"`
 }
 
 // w9CostUpperBreakdown records the per-item provable upper bound in synthetic USD
@@ -273,11 +352,69 @@ type W9QuestionBudget struct {
 	bound *W9RequestUpperBound
 	snap  W9AccountingSnapshot
 
+	// Optional cross-process batch meter (w9eval only).
+	externalMu      sync.Mutex
+	externalMeter   W9ExternalBatchMeter
+	externalBatchID string
+	externalTurnID  string
+
 	// Pi-specific in-flight reservation tracking (matched with OnMeter / FinishPiTurn).
 	piReservations []*W9Reservation
 	piCurrentUsage []meter.Usage
 	piTurnStarts   int
 	toolOutputErr  error
+}
+
+// SetExternalBatchMeter binds this per-question guard to a trusted cross-process
+// batch metering point. When set, every Reserve atomically reserves against the
+// external meter BEFORE sending, and every Settle settles once against it.
+func (q *W9QuestionBudget) SetExternalBatchMeter(m W9ExternalBatchMeter, batchID string) {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	q.externalMeter = m
+	q.externalBatchID = batchID
+	q.mu.Unlock()
+}
+
+// SetTurnID associates this per-question budget guard with a logical turn identifier
+// so cross-process reservations and host tool returns align per turn.
+func (q *W9QuestionBudget) SetTurnID(turnID string) {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	q.externalTurnID = turnID
+	q.mu.Unlock()
+}
+
+// ExternalReservationID returns the cross-process reservation ID for this reservation, if any.
+func (r *W9Reservation) ExternalReservationID() string {
+	if r == nil {
+		return ""
+	}
+	return r.externalID
+}
+
+func w9ForcedProtocol(ctx context.Context) string {
+	q := w9BudgetGuardFromContext(ctx)
+	if q == nil || q.bound == nil {
+		return ""
+	}
+	return q.bound.FrozenProtocol
+}
+
+func w9EnforcedMaxOutputTokens(ctx context.Context, current int) int {
+	q := w9BudgetGuardFromContext(ctx)
+	if q == nil || q.bound == nil || !q.bound.EnforcePayloadBounds || q.bound.MaxOutputTokens <= 0 {
+		return current
+	}
+	limit := int(q.bound.MaxOutputTokens)
+	if current <= 0 || current > limit {
+		return limit
+	}
+	return current
 }
 
 // NewW9QuestionBudget creates a per-question budget guard (batch may be nil).
@@ -358,12 +495,13 @@ func w9AttemptMetaFromContext(ctx context.Context) w9AttemptMeta {
 
 // W9SendRequest describes one outbound provider request right before sending.
 type W9SendRequest struct {
-	Protocol        string
-	Kind            w9AttemptKind
-	Step            int
+	Protocol         string
+	Model            string
+	Kind             w9AttemptKind
+	Step             int
 	IsNewLogicalStep bool
-	RawPayloadBytes int
-	DeclaredMaxOut  int
+	RawPayloadBytes  int
+	DeclaredMaxOut   int
 }
 
 // W9SendOutcome describes the final result of an outbound provider request.
@@ -378,14 +516,17 @@ type W9SendOutcome struct {
 
 // W9Reservation represents one atomically reserved outbound request slot.
 type W9Reservation struct {
-	q         *W9QuestionBudget
-	inUpper   int64
-	outUpper  int64
-	costUpper float64
-	costBound w9CostUpperBreakdown
-	hasCost   bool
-	settled   bool
-	failed    bool
+	q             *W9QuestionBudget
+	inUpper       int64
+	outUpper      int64
+	costUpper     float64
+	costBound     w9CostUpperBreakdown
+	hasCost       bool
+	settled       bool
+	failed        bool
+	externalID    string
+	externalMeter W9ExternalBatchMeter
+	externalBatch string
 }
 
 func (q *W9QuestionBudget) lockBoth() func() {
@@ -430,8 +571,25 @@ func (q *W9QuestionBudget) Reserve(ctx context.Context, req W9SendRequest) (*W9R
 		return nil, ctx.Err()
 	}
 
+	q.mu.Lock()
+	extMeter := q.externalMeter
+	extBatchID := q.externalBatchID
+	extTurnID := q.externalTurnID
+	q.mu.Unlock()
+	if extMeter != nil {
+		q.externalMu.Lock()
+		defer q.externalMu.Unlock()
+	}
+
 	unlock := q.lockBoth()
-	defer unlock()
+	unlocked := false
+	releaseBoth := func() {
+		if !unlocked {
+			unlocked = true
+			unlock()
+		}
+	}
+	defer releaseBoth()
 
 	if q.toolOutputErr != nil {
 		q.recordInterceptionLocked(W9InterceptionRecord{
@@ -442,6 +600,62 @@ func (q *W9QuestionBudget) Reserve(ctx context.Context, req W9SendRequest) (*W9R
 			Reason:    q.toolOutputErr.Error(),
 		})
 		return nil, q.toolOutputErr
+	}
+
+	// 0. Frozen payload/model/protocol/output-limit verification (when EnforcePayloadBounds is active).
+	// Ensures the actual outgoing request provably fits within the frozen billing upper bound
+	// BEFORE any packet leaves the client (UTF-8 byte length is a provable upper bound on
+	// byte-level BPE input token count).
+	if q.bound != nil && q.bound.EnforcePayloadBounds {
+		if q.bound.MaxOutputTokens <= 0 || req.DeclaredMaxOut <= 0 || int64(req.DeclaredMaxOut) > q.bound.MaxOutputTokens {
+			q.recordInterceptionLocked(W9InterceptionRecord{
+				Dimension: "frozen_output_limit_violation",
+				Protocol:  req.Protocol,
+				Kind:      string(req.Kind),
+				Step:      req.Step,
+				Reason:    fmt.Sprintf("declared_max_out=%d frozen_max_out=%d", req.DeclaredMaxOut, q.bound.MaxOutputTokens),
+			})
+			return nil, fmt.Errorf("%w: %w: declared_max_out=%d exceeds or missing vs frozen_max_out=%d", ErrW9BudgetExceeded, ErrW9UnknownPriceOrBound, req.DeclaredMaxOut, q.bound.MaxOutputTokens)
+		}
+		if q.bound.MaxInputTokens <= 0 || req.RawPayloadBytes <= 0 || int64(req.RawPayloadBytes) > q.bound.MaxInputTokens {
+			q.recordInterceptionLocked(W9InterceptionRecord{
+				Dimension: "frozen_input_payload_bound_violation",
+				Protocol:  req.Protocol,
+				Kind:      string(req.Kind),
+				Step:      req.Step,
+				Reason:    fmt.Sprintf("raw_payload_bytes=%d frozen_max_input_tokens=%d", req.RawPayloadBytes, q.bound.MaxInputTokens),
+			})
+			return nil, fmt.Errorf("%w: %w: raw_payload_bytes=%d exceeds provable frozen_max_input_tokens=%d", ErrW9BudgetExceeded, ErrW9UnknownPriceOrBound, req.RawPayloadBytes, q.bound.MaxInputTokens)
+		}
+		if q.bound.FrozenModel != "" && req.Model != "" && req.Model != q.bound.FrozenModel {
+			q.recordInterceptionLocked(W9InterceptionRecord{
+				Dimension: "frozen_model_mismatch",
+				Protocol:  req.Protocol,
+				Kind:      string(req.Kind),
+				Step:      req.Step,
+				Reason:    fmt.Sprintf("model=%s frozen_model=%s", req.Model, q.bound.FrozenModel),
+			})
+			return nil, fmt.Errorf("%w: %w: model=%s frozen_model=%s", ErrW9BudgetExceeded, ErrW9UnknownPriceOrBound, req.Model, q.bound.FrozenModel)
+		}
+		if q.bound.FrozenProtocol != "" && req.Protocol != "pi" {
+			wantProto := ""
+			switch q.bound.FrozenProtocol {
+			case "openai-completions":
+				wantProto = "chat"
+			case "openai-responses":
+				wantProto = "responses"
+			}
+			if wantProto == "" || req.Protocol != wantProto {
+				q.recordInterceptionLocked(W9InterceptionRecord{
+					Dimension: "frozen_protocol_mismatch",
+					Protocol:  req.Protocol,
+					Kind:      string(req.Kind),
+					Step:      req.Step,
+					Reason:    fmt.Sprintf("protocol=%s frozen_protocol=%s", req.Protocol, q.bound.FrozenProtocol),
+				})
+				return nil, fmt.Errorf("%w: %w: protocol=%s frozen_protocol=%s", ErrW9BudgetExceeded, ErrW9UnknownPriceOrBound, req.Protocol, q.bound.FrozenProtocol)
+			}
+		}
 	}
 
 	// 1. Logical step cap (only for new logical steps, not same-step fallback/retry/rollup).
@@ -548,8 +762,10 @@ func (q *W9QuestionBudget) Reserve(ctx context.Context, req W9SendRequest) (*W9R
 		}
 	}
 
-	// 5. Synthetic cost upper-bound reservation (refuse if price/bound is unknown when cost control is active).
-	needCostCheck := q.price.RequireCostBound || q.caps.MaxQuestionSyntheticUSD != nil || (q.batch != nil && q.batch.caps.MaxBatchSyntheticUSD != nil)
+	// 5. Synthetic/live cost upper-bound reservation (refuse if price/bound is unknown when cost control is active).
+	needCostCheck := q.price.RequireCostBound || q.caps.MaxQuestionSyntheticUSD != nil ||
+		(q.batch != nil && q.batch.caps.MaxBatchSyntheticUSD != nil) ||
+		(extMeter != nil && q.caps.MaxBatchSyntheticUSD != nil)
 	var costUpper float64
 	var costBound w9CostUpperBreakdown
 	if needCostCheck {
@@ -605,6 +821,52 @@ func (q *W9QuestionBudget) Reserve(ctx context.Context, req W9SendRequest) (*W9R
 		}
 	}
 
+	// 6. Cross-process batch meter atomic reservation (fail-closed if unreachable,
+	// unknown batch, revoked, pricing mode mismatch, or cap exhausted).
+	var extID string
+	if extMeter != nil {
+		pricingMode := q.price.PricingMode
+		if pricingMode == "" {
+			pricingMode = W9PricingModeSyntheticRehearsal
+		}
+		extReq := W9ExternalReserveRequest{
+			BatchID:           extBatchID,
+			TurnID:            extTurnID,
+			PricingMode:       pricingMode,
+			PriceVersion:      q.price.Version,
+			Protocol:          req.Protocol,
+			Model:             req.Model,
+			Kind:              string(req.Kind),
+			Step:              req.Step,
+			IsNewLogicalStep:  req.IsNewLogicalStep,
+			RawPayloadBytes:   req.RawPayloadBytes,
+			DeclaredMaxOut:    req.DeclaredMaxOut,
+			InUpperTokens:     resvIn,
+			OutUpperTokens:    resvOut,
+			CostUpperUSD:      costUpper,
+			HasCost:           needCostCheck,
+			MaxBatchHTTP:      q.caps.MaxBatchHTTPAttempts,
+			MaxBatchUSD:       q.caps.MaxBatchSyntheticUSD,
+			MaxBatchInTokens:  q.caps.MaxInputTokens,
+			MaxBatchOutTokens: q.caps.MaxOutputTokens,
+		}
+		releaseBoth()
+		id, err := extMeter.Reserve(ctx, extReq)
+		unlock = q.lockBoth()
+		unlocked = false
+		if err != nil {
+			q.recordInterceptionLocked(W9InterceptionRecord{
+				Dimension: "external_batch_meter",
+				Protocol:  req.Protocol,
+				Kind:      string(req.Kind),
+				Step:      req.Step,
+				Reason:    err.Error(),
+			})
+			return nil, fmt.Errorf("%w: %w", ErrW9BudgetExceeded, err)
+		}
+		extID = id
+	}
+
 	// All checks passed: atomically commit reservation.
 	heurTok := int64(contextbudget.TokensForBytes(req.RawPayloadBytes))
 	applyReserve := func(s *W9AccountingSnapshot) {
@@ -643,12 +905,15 @@ func (q *W9QuestionBudget) Reserve(ctx context.Context, req W9SendRequest) (*W9R
 	}
 
 	return &W9Reservation{
-		q:         q,
-		inUpper:   resvIn,
-		outUpper:  resvOut,
-		costUpper: costUpper,
-		costBound: costBound,
-		hasCost:   needCostCheck,
+		q:             q,
+		inUpper:       resvIn,
+		outUpper:      resvOut,
+		costUpper:     costUpper,
+		costBound:     costBound,
+		hasCost:       needCostCheck,
+		externalID:    extID,
+		externalMeter: extMeter,
+		externalBatch: extBatchID,
 	}, nil
 }
 
@@ -664,8 +929,8 @@ func (r *W9Reservation) Settle(outcome W9SendOutcome) {
 	}
 	q := r.q
 	unlock := q.lockBoth()
-	defer unlock()
 	if r.settled {
+		unlock()
 		return
 	}
 	r.settled = true
@@ -730,6 +995,39 @@ func (r *W9Reservation) Settle(outcome W9SendOutcome) {
 	applySettle(&q.snap)
 	if q.batch != nil {
 		applySettle(&q.batch.snap)
+	}
+	extMeter := r.externalMeter
+	extID := r.externalID
+	extBatch := r.externalBatch
+	unlock()
+
+	if extMeter != nil && extID != "" {
+		var heldIn, heldOut int64
+		if !eu.hasInput {
+			heldIn = r.inUpper
+		}
+		if !eu.hasOutput {
+			heldOut = r.outUpper
+		}
+		_ = extMeter.Settle(W9ExternalSettleRequest{
+			BatchID:          extBatch,
+			ReservationID:    extID,
+			Failed:           outcome.Err != nil,
+			InputTokens:      eu.inTok,
+			OutputTokens:     eu.outTok,
+			HeldInputTokens:  heldIn,
+			HeldOutputTokens: heldOut,
+			CacheReadTokens:  eu.readTok,
+			CacheWriteTokens: eu.writeTok,
+			HasInput:         eu.hasInput,
+			HasOutput:        eu.hasOutput,
+			HasCacheRead:     eu.hasRead,
+			HasCacheWrite:    eu.hasWrite,
+			SettledUSD:       costSettlement.settledUSD,
+			HeldUSD:          costSettlement.heldUSD,
+			HasCost:          r.hasCost,
+			HasUnknown:       costSettlement.hasUnknown || !eu.complete,
+		})
 	}
 }
 
@@ -1109,7 +1407,7 @@ func (q *W9QuestionBudget) FinishPiTurn(ctx context.Context, runErr error) {
 }
 
 // w9ReserveBeforeSend is the surgical Direct HTTP pre-send hook invoked right before httpClient.Do.
-func w9ReserveBeforeSend(ctx context.Context, protocol string, rawBody []byte, maxOut int) (*W9Reservation, error) {
+func w9ReserveBeforeSend(ctx context.Context, protocol, model string, rawBody []byte, maxOut int) (*W9Reservation, error) {
 	q := w9BudgetGuardFromContext(ctx)
 	if q == nil {
 		return nil, nil
@@ -1120,6 +1418,7 @@ func w9ReserveBeforeSend(ctx context.Context, protocol string, rawBody []byte, m
 	}
 	return q.Reserve(ctx, W9SendRequest{
 		Protocol:         protocol,
+		Model:            model,
 		Kind:             meta.kind,
 		Step:             meta.step,
 		IsNewLogicalStep: meta.kind == w9AttemptMain,

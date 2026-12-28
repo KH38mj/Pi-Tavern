@@ -1,0 +1,2211 @@
+#!/usr/bin/env python3
+"""Automated test suite for W9-6 Gated Recall Pilot & Five Paired Scenarios.
+
+Covers (strictly 0 external model requests, $0 cost, local loopback only):
+1. Offline preflight default (no args => 0 network requests, blockers listed).
+2. Red-before-green negative controls via local receiver (0 outbound on missing auth,
+   plan tamper, unknown price, forged config, redirect, stream disconnect, revocation,
+   and cancellation).
+3. Cross-process & boundary tests:
+   - 2 independent pi-tavern processes sharing a 2-packet cap (proc2 sends 0).
+   - Concurrency race for last slot allows strictly 1 winner.
+   - Packet #5 (per-question cap 4) and packet #61 (batch cap 60) blocked pre-send.
+   - USD-exhausted with HTTP attempts remaining blocked pre-send.
+   - Clean shutdown and no double-settlement.
+4. 4-trajectory loopback rehearsal on the SAME question (Q2):
+   (1) no-lookup, (2) redirected lookup, (3) found-but-wrong-answer,
+   (4) guessed-without-evidence.
+5. Full 5-question x 3-group (15-turn) loopback rehearsal + offline controls
+   (Q1 byte-exact C==D, Q3 clue-removed, Q4 no-reschedule branch, Q5 informed
+   positive control) + 2-artifact sanitization checks.
+"""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import copy
+import datetime
+import http.server
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+FIXTURES_DIR = HERE / "fixtures"
+for p in (str(HERE), str(FIXTURES_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import w9_recall_synth as synth  # noqa: E402
+import w9_experiment_matrix as w9mat  # noqa: E402
+import w9_old_harbor_synth as harbor  # noqa: E402
+import w9_pilot_meter as pmeter  # noqa: E402
+import w9_gated_recall_pilot as pilot  # noqa: E402
+
+
+def _assert(cond: bool, msg: str) -> None:
+    if not cond:
+        raise AssertionError(msg)
+
+
+def _future_iso(hours: int = 2) -> str:
+    return (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=hours)).isoformat()
+
+
+def _past_iso(hours: int = 2) -> str:
+    return (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=hours)).isoformat()
+
+
+def test_offline_preflight_default() -> dict:
+    proc = subprocess.run(
+        [sys.executable, str(HERE / "w9_gated_recall_pilot.py")],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    out = json.loads(proc.stdout)
+    _assert(out["ok"] is True, "preflight must succeed")
+    _assert(out["mode"] == "preflight", "default mode must be preflight")
+    _assert(out["network_requests"] == 0, "preflight must make 0 network requests")
+    plan = out["frozen_plan"]
+    _assert(plan["planned_turns"] == 15, f"expected 15 turns, got {plan['planned_turns']}")
+    _assert(plan["max_question_http"] == 4, "expected max_question_http=4")
+    _assert(plan["max_batch_http"] == 60, "expected max_batch_http=60")
+    _assert(plan["formal_statistical_conclusion"] == "inconclusive", "formal conclusion must be inconclusive")
+    _assert(len(plan["blockers"]) > 0, "missing live params must be listed as blockers")
+    _assert(plan["ready_for_execution"] is False, "incomplete plan must not be ready")
+    return {"ok": True, "blockers_count": len(plan["blockers"])}
+
+
+def test_red_before_green_negative_controls(binary: Path, tmp_root: Path) -> dict:
+    facts = harbor.derive_seed_facts(harbor.DEFAULT_PILOT_SEED)
+    questions = harbor.build_five_paired_questions(facts, "s-main", "s-ctrl")
+    live_price = {
+        "version": "live-test-v1",
+        "pricing_mode": pmeter.PRICING_MODE_LIVE,
+        "input_per_million_usd": 2.0,
+        "output_per_million_usd": 6.0,
+        "cache_read_per_million_usd": 0.5,
+        "cache_write_per_million_usd": 2.5,
+        "surcharge_max_usd": 0.0,
+        "require_cost_bound": True,
+    }
+    bound = copy.deepcopy(pilot.DEFAULT_REQUEST_UPPER_BOUND)
+
+    with pilot.RehearsalMockUpstream() as receiver:
+        plan = pmeter.build_frozen_plan(
+            mode="live",
+            seed=harbor.DEFAULT_PILOT_SEED,
+            question_order=questions,
+            model_version="live-test-model",
+            protocol="openai-completions",
+            endpoint=receiver.url,
+            context_window=harbor.CONFIGURED_CONTEXT_WINDOW,
+            max_tool_steps=4,
+            max_question_http=4,
+            max_batch_http=60,
+            pricing_table=live_price,
+            upper_bound=bound,
+            max_question_usd=1.0,
+            max_batch_usd=10.0,
+        )
+        _assert(plan["ready_for_execution"], f"live plan should be ready: {plan['blockers']}")
+
+        pricing_file = tmp_root / "live_pricing.json"
+        pricing_file.write_text(
+            json.dumps({"pricing_table": live_price, "request_upper_bound": bound}),
+            encoding="utf-8",
+        )
+        key_file = tmp_root / "fake_key.txt"
+        key_file.write_text("sk-fake-loopback-only-key\n", encoding="utf-8")
+
+        def run_live_cli(auth_obj: dict | None, extra_args: list[str] | None = None) -> tuple[int, dict]:
+            cmd = [
+                sys.executable, str(HERE / "w9_gated_recall_pilot.py"),
+                "--mode", "live",
+                "--binary", str(binary),
+                "--model", "live-test-model",
+                "--endpoint", receiver.url,
+                "--pricing-file", str(pricing_file),
+                "--max-question-usd", "1.0",
+                "--max-batch-usd", "10.0",
+                "--api-key-file", str(key_file),
+            ]
+            if auth_obj is not None:
+                af = tmp_root / f"auth_{secrets.token_hex(4)}.json"
+                af.write_text(json.dumps(auth_obj), encoding="utf-8")
+                cmd.extend(["--auth-file", str(af)])
+            if extra_args:
+                cmd.extend(extra_args)
+            proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)
+            return proc.returncode, json.loads(proc.stdout)
+
+        # 1. Missing auth => 0 outbound
+        rc, out = run_live_cli(None)
+        _assert(rc != 0 and out["outbound_requests"] == 0, f"missing auth must fail closed: {out}")
+        _assert("missing_live_authorization" in out["errors"], f"expected missing_live_authorization: {out}")
+
+        valid_auth = {
+            "one_time_auth_id": "auth-once-001",
+            "maintainer": "local-reviewer",
+            "plan_sha256": plan["plan_sha256"],
+            "pricing_mode": pmeter.PRICING_MODE_LIVE,
+            "approved_endpoint": receiver.url,
+            "approved_model": "live-test-model",
+            "expires_at": _future_iso(2),
+            "max_batch_http": 60,
+            "max_batch_usd": 10.0,
+            "revoked": False,
+        }
+
+        # 2. Plan tamper => 0 outbound
+        tampered_auth = dict(valid_auth, plan_sha256="0" * 64)
+        rc, out = run_live_cli(tampered_auth)
+        _assert(rc != 0 and out["outbound_requests"] == 0 and "plan_sha256_mismatch" in out["errors"], f"plan tamper failed: {out}")
+
+        # 3. Unknown price => 0 outbound
+        unknown_price_file = tmp_root / "unknown_price.json"
+        bad_price = dict(live_price, output_per_million_usd=None)
+        unknown_price_file.write_text(json.dumps({"pricing_table": bad_price, "request_upper_bound": bound}), encoding="utf-8")
+        rc, out = run_live_cli(valid_auth, ["--pricing-file", str(unknown_price_file)])
+        _assert(rc != 0 and out["outbound_requests"] == 0, f"unknown price must fail closed: {out}")
+
+        # 4. Forged config: simulated pricing masquerading as live authorization => 0 outbound
+        forged_auth = dict(valid_auth, pricing_mode=pmeter.PRICING_MODE_SYNTHETIC)
+        rc, out = run_live_cli(forged_auth)
+        _assert(rc != 0 and out["outbound_requests"] == 0 and "simulated_pricing_cannot_authorize_live" in out["errors"], f"forged pricing failed: {out}")
+
+        # 5. Revoked authorization => 0 outbound
+        revoked_auth = dict(valid_auth, revoked=True)
+        rc, out = run_live_cli(revoked_auth)
+        _assert(rc != 0 and out["outbound_requests"] == 0 and "authorization_revoked" in out["errors"], f"revoked auth failed: {out}")
+
+        # 6. Expired authorization => 0 outbound
+        expired_auth = dict(valid_auth, expires_at=_past_iso(1))
+        rc, out = run_live_cli(expired_auth)
+        _assert(rc != 0 and out["outbound_requests"] == 0 and "authorization_expired" in out["errors"], f"expired auth failed: {out}")
+
+        _assert(receiver.received_count == 0, f"expected 0 outbound packets to receiver across all auth/plan/price/forged controls, got {receiver.received_count}")
+
+        # 7. Redirect, Stream Disconnect, and Cancellation controls via gateway + pi-tavern.
+        eval_token = secrets.token_hex(20)
+        baseline = harbor.generate_old_harbor_baseline(binary, tmp_root / "neg_base", seed=harbor.DEFAULT_PILOT_SEED)
+        q1_snap = Path(baseline["snapshots"]["Q1"])
+        sid = baseline["main_sid"]
+
+        with pmeter.CrossProcessMeterServer() as meter:
+            bid = "neg-controls-batch"
+            meter.register_batch(
+                batch_id=bid,
+                pricing_mode=pmeter.PRICING_MODE_SYNTHETIC,
+                max_batch_http=10,
+                max_batch_usd=5.0,
+            )
+            budget_hdr = json.dumps({
+                "batch_id": bid,
+                "caps": {
+                    "max_logical_steps": 4,
+                    "max_question_http_attempts": 4,
+                    "max_batch_http_attempts": 10,
+                    "max_batch_synthetic_usd": 5.0,
+                },
+                "price": pilot.DEFAULT_SYNTHETIC_PRICE_TABLE,
+                "bound": bound,
+            })
+
+            with pmeter.PilotUpstreamGateway(
+                target_base_url=receiver.url,
+                batch_id=bid,
+                meter=meter,
+                allowed_paths=pilot._allowed_paths_for_protocol("openai-completions"),
+            ) as gw:
+                extra_env = {
+                    "PI_TAVERN_W9_EVAL_TOKEN": eval_token,
+                    "PI_TAVERN_W9_METER_URL": meter.url,
+                    "PI_TAVERN_W9_METER_TOKEN": meter.token,
+                }
+                # 7a. Redirect blocked (never follows 302)
+                run_redir = tmp_root / "run_redir"
+                shutil.copytree(q1_snap, run_redir)
+                receiver.set_script([], redirect_target="http://127.0.0.1:1/never")
+                with synth.IsolatedTavern(binary, run_redir, extra_env=extra_env) as app:
+                    app.api("settings", {
+                        "runtimeMode": "direct", "providerType": "openai",
+                        "baseUrl": f"{gw.url}/v1", "apiKey": "w9-gateway-managed",
+                        "defaultModel": "w9-6-pilot-synth", "idleRollupEnabled": False,
+                        "contextRetry": False, "cacheTtlSeconds": 86400,
+                    })
+                    res = pilot._post_chat_stream(
+                        app.origin,
+                        {"sessionId": sid, "content": "测试重定向拦截", "model": "w9-6-pilot-synth"},
+                        {pilot.HEADER_EVAL_TOKEN: eval_token, pilot.HEADER_EVAL_GROUP: "C", pilot.HEADER_EVAL_BUDGET: budget_hdr},
+                    )
+                    _assert(res["has_error"] and not res["has_done"], f"redirect must fail closed: {res}")
+                    gw_recs = gw.snapshot_records()
+                    _assert(any("redirect_blocked" in (r.get("error") or "") for r in gw_recs), f"expected redirect_blocked in gateway: {gw_recs}")
+
+                # 7b. Stream disconnect: 0 partial commit, reserved USD held (not refunded)
+                run_disc = tmp_root / "run_disc"
+                shutil.copytree(q1_snap, run_disc)
+                receiver.set_script([{"type": "disconnect", "partial": "半截断开剧情..."}], redirect_target=None)
+                before_snap = meter.snapshot(bid)
+                assert before_snap is not None
+                with synth.IsolatedTavern(binary, run_disc, extra_env=extra_env) as app:
+                    app.api("settings", {
+                        "runtimeMode": "direct", "providerType": "openai",
+                        "baseUrl": f"{gw.url}/v1", "apiKey": "w9-gateway-managed",
+                        "defaultModel": "w9-6-pilot-synth", "idleRollupEnabled": False,
+                        "contextRetry": False, "cacheTtlSeconds": 86400,
+                    })
+                    before_asst = sum(1 for t in app.api(f"sessions/detail?id={sid}")["turns"] if t["role"] == "assistant")
+                    res = pilot._post_chat_stream(
+                        app.origin,
+                        {"sessionId": sid, "content": "测试断流不落盘", "model": "w9-6-pilot-synth"},
+                        {pilot.HEADER_EVAL_TOKEN: eval_token, pilot.HEADER_EVAL_GROUP: "C", pilot.HEADER_EVAL_BUDGET: budget_hdr},
+                    )
+                    after_asst = sum(1 for t in app.api(f"sessions/detail?id={sid}")["turns"] if t["role"] == "assistant")
+                    _assert(res["has_error"] and after_asst == before_asst, f"disconnect must not commit partial turn: {res}")
+                after_snap = meter.snapshot(bid)
+                assert after_snap is not None
+                _assert(after_snap["held_unknown_usd"] > before_snap["held_unknown_usd"], f"disconnect must hold reserved USD, not refund: {after_snap}")
+
+                # 7c. Forged X-Pi-Tavern-W9-Eval-View attempting allow_retrieval=true rejected with 0 outbound
+                hits_before = receiver.received_count
+                with synth.IsolatedTavern(binary, run_disc, extra_env=extra_env) as app:
+                    res = pilot._post_chat_stream(
+                        app.origin,
+                        {"sessionId": sid, "content": "越权开启严格视图工具", "model": "w9-6-pilot-synth"},
+                        {
+                            pilot.HEADER_EVAL_TOKEN: eval_token,
+                            pilot.HEADER_EVAL_GROUP: "C",
+                            pilot.HEADER_EVAL_BUDGET: budget_hdr,
+                            pilot.HEADER_EVAL_VIEW: json.dumps({"strict": True, "present": ["messenger"], "allow_retrieval": True}),
+                        },
+                    )
+                    _assert(res["http_status"] == 400 and receiver.received_count == hits_before, f"allow_retrieval forged header must be rejected with 0 outbound: {res}")
+
+                # 7d. Disallowed protocol path (/v1/responses) and /v1/models blocked fail-closed with 0 upstream hits
+                hits_before_proto = receiver.received_count
+                for disallowed_method, disallowed_path, payload_bytes in (
+                    ("POST", "/v1/responses", b'{"model":"w9-6-pilot-synth","input":"hi"}'),
+                    ("GET", "/v1/models", None),
+                ):
+                    req = urllib.request.Request(
+                        f"{gw.url}{disallowed_path}",
+                        data=payload_bytes,
+                        headers={"Content-Type": "application/json"},
+                        method=disallowed_method,
+                    )
+                    try:
+                        synth.OPENER.open(req, timeout=10)
+                        raise AssertionError(f"expected {disallowed_method} {disallowed_path} to be rejected by gateway")
+                    except urllib.error.HTTPError as exc:
+                        err_body = exc.read().decode("utf-8", errors="replace")
+                        _assert(
+                            exc.code == 403 and f"disallowed_path:{disallowed_path}" in err_body,
+                            f"unexpected rejection for {disallowed_path}: {exc.code} {err_body}",
+                        )
+                _assert(
+                    receiver.received_count == hits_before_proto,
+                    f"disallowed protocol/models path must cause 0 upstream hits (before={hits_before_proto}, after={receiver.received_count})",
+                )
+
+                # 7e. Cancellation => 0 outbound
+                hits_before_cancel = receiver.received_count
+                gw.cancel()
+                with synth.IsolatedTavern(binary, run_disc, extra_env=extra_env) as app:
+                    app.api("settings", {
+                        "runtimeMode": "direct", "providerType": "openai",
+                        "baseUrl": f"{gw.url}/v1", "apiKey": "w9-gateway-managed",
+                        "defaultModel": "w9-6-pilot-synth", "idleRollupEnabled": False,
+                        "contextRetry": False, "cacheTtlSeconds": 86400,
+                        "magicContextEnabled": True,
+                        "contextWindow": harbor.CONFIGURED_CONTEXT_WINDOW,
+                        "hotWindowTurns": harbor.HOT_WINDOW_TURNS,
+                        "rollupChunkTurns": harbor.ROLLUP_CHUNK_TURNS,
+                    })
+                    res = pilot._post_chat_stream(
+                        app.origin,
+                        {"sessionId": sid, "content": "已取消请求", "model": "w9-6-pilot-synth"},
+                        {pilot.HEADER_EVAL_TOKEN: eval_token, pilot.HEADER_EVAL_GROUP: "C", pilot.HEADER_EVAL_BUDGET: budget_hdr},
+                    )
+                    _assert(res["has_error"] and receiver.received_count == hits_before_cancel, f"cancelled gateway must send 0 outbound: {res}")
+
+    return {"ok": True, "controls_verified": 11}
+
+
+def test_cross_process_and_batch_61_boundary(binary: Path, tmp_root: Path) -> dict:
+    """Verify packet #61 boundary via standalone offline driver + USD-exhausted pre-send block."""
+    with pmeter.CrossProcessMeterServer() as meter:
+        # 1. Packet #61 blocked pre-send on batch cap 60.
+        meter.register_batch(
+            batch_id="batch-60-driver",
+            pricing_mode=pmeter.PRICING_MODE_SYNTHETIC,
+            max_batch_http=60,
+            max_batch_usd=50.0,
+        )
+        for i in range(60):
+            code, resp = meter._handle_reserve({
+                "batch_id": "batch-60-driver",
+                "pricing_mode": pmeter.PRICING_MODE_SYNTHETIC,
+                "in_upper_tokens": 1000,
+                "out_upper_tokens": 200,
+                "cost_upper_usd": 0.01,
+                "has_cost": True,
+            })
+            _assert(code == 200 and resp["ok"], f"slot {i+1}/60 failed: {resp}")
+            # Settle twice -> verify idempotency & no double-settlement.
+            s1, _ = meter._handle_settle({
+                "batch_id": "batch-60-driver",
+                "reservation_id": resp["reservation_id"],
+                "has_input": True, "input_tokens": 500,
+                "has_output": True, "output_tokens": 100,
+                "settled_usd": 0.002, "held_usd": 0.0,
+            })
+            s2, _ = meter._handle_settle({
+                "batch_id": "batch-60-driver",
+                "reservation_id": resp["reservation_id"],
+                "has_input": True, "input_tokens": 500,
+                "has_output": True, "output_tokens": 100,
+                "settled_usd": 0.002, "held_usd": 0.0,
+            })
+            _assert(s1 == 200 and s2 == 200, "settlement must succeed idempotently")
+        code61, resp61 = meter._handle_reserve({
+            "batch_id": "batch-60-driver",
+            "pricing_mode": pmeter.PRICING_MODE_SYNTHETIC,
+            "in_upper_tokens": 1000,
+            "out_upper_tokens": 200,
+            "cost_upper_usd": 0.01,
+            "has_cost": True,
+        })
+        _assert(code61 == 429 and not resp61["ok"], f"packet #61 must be blocked pre-send: {code61} {resp61}")
+        snap60 = meter.snapshot("batch-60-driver")
+        assert snap60 is not None
+        _assert(snap60["reserved_http"] == 60 and snap60["settled_count"] == 60, f"unexpected snap60: {snap60}")
+        _assert(abs(snap60["settled_usd"] - 60 * 0.002) < 1e-9, f"double-settlement detected: {snap60}")
+
+        # 2. USD exhausted while HTTP attempts still remaining -> blocked pre-send.
+        meter.register_batch(
+            batch_id="batch-usd-cap",
+            pricing_mode=pmeter.PRICING_MODE_SYNTHETIC,
+            max_batch_http=60,
+            max_batch_usd=0.05,
+        )
+        c1, r1 = meter._handle_reserve({
+            "batch_id": "batch-usd-cap",
+            "pricing_mode": pmeter.PRICING_MODE_SYNTHETIC,
+            "in_upper_tokens": 1000, "out_upper_tokens": 200,
+            "cost_upper_usd": 0.04, "has_cost": True,
+        })
+        _assert(c1 == 200 and r1["ok"], f"first USD slot failed: {r1}")
+        # Missing usage -> holds full 0.04 USD.
+        meter._handle_settle({
+            "batch_id": "batch-usd-cap",
+            "reservation_id": r1["reservation_id"],
+            "failed": True, "has_input": False, "has_output": False,
+            "settled_usd": 0.0, "held_usd": 0.04,
+        })
+        c2, r2 = meter._handle_reserve({
+            "batch_id": "batch-usd-cap",
+            "pricing_mode": pmeter.PRICING_MODE_SYNTHETIC,
+            "in_upper_tokens": 1000, "out_upper_tokens": 200,
+            "cost_upper_usd": 0.04, "has_cost": True,
+        })
+        _assert(c2 == 429 and "batch_usd_exhausted" in r2["reason"], f"USD exhausted must block pre-send: {r2}")
+
+        # 3. Defensive unknown-cost hold when failed/has_unknown arrives with settled_usd=0 and held_usd=0.
+        meter.register_batch(
+            batch_id="batch-defensive-hold",
+            pricing_mode=pmeter.PRICING_MODE_SYNTHETIC,
+            max_batch_http=10,
+            max_batch_usd=1.0,
+        )
+        dc1, dr1 = meter._handle_reserve({
+            "batch_id": "batch-defensive-hold",
+            "pricing_mode": pmeter.PRICING_MODE_SYNTHETIC,
+            "in_upper_tokens": 1000, "out_upper_tokens": 200,
+            "cost_upper_usd": 0.05, "has_cost": True,
+        })
+        _assert(dc1 == 200 and dr1["ok"], f"defensive hold reserve 1 failed: {dr1}")
+        meter._handle_settle({
+            "batch_id": "batch-defensive-hold",
+            "reservation_id": dr1["reservation_id"],
+            "failed": True, "settled_usd": 0.0, "held_usd": 0.0,
+        })
+        dc2, dr2 = meter._handle_reserve({
+            "batch_id": "batch-defensive-hold",
+            "pricing_mode": pmeter.PRICING_MODE_SYNTHETIC,
+            "in_upper_tokens": 1000, "out_upper_tokens": 200,
+            "cost_upper_usd": 0.07, "has_cost": True,
+        })
+        _assert(dc2 == 200 and dr2["ok"], f"defensive hold reserve 2 failed: {dr2}")
+        meter._handle_settle({
+            "batch_id": "batch-defensive-hold",
+            "reservation_id": dr2["reservation_id"],
+            "has_unknown": True, "settled_usd": 0.0, "held_usd": 0.0,
+        })
+        snap_def = meter.snapshot("batch-defensive-hold")
+        assert snap_def is not None
+        _assert(
+            snap_def["pending_reserved_usd"] < 1e-9 and abs(snap_def["held_unknown_usd"] - 0.12) < 1e-9,
+            f"expected defensive held_unknown_usd=0.12, got {snap_def}",
+        )
+
+    return {"ok": True, "packet_61_blocked": True, "usd_exhausted_blocked": True, "defensive_unknown_hold": True}
+
+
+def test_responses_sse_and_tool_description_attribution() -> dict:
+    """Verify Responses API SSE parsing and tool_descriptions_text evidence/leak attribution."""
+    # 1. Responses API SSE parsing (output_text.delta, output_item.done function_call, response.completed usage).
+    sse_raw = "\n".join([
+        "event: response.output_text.delta",
+        'data: {"type":"response.output_text.delta","delta":"旧港"}',
+        "",
+        "event: response.output_text.delta",
+        'data: {"type":"response.output_text.delta","delta":"邮局"}',
+        "",
+        "event: response.output_item.done",
+        'data: {"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_resp_1","name":"recall_history","arguments":"{\\"query\\":\\"初遇\\"}"}}',
+        "",
+        "event: response.completed",
+        'data: {"type":"response.completed","response":{"usage":{"input_tokens":420,"output_tokens":35,"input_tokens_details":{"cached_tokens":180}}}}',
+        "",
+    ])
+    parsed = pilot._parse_upstream_sse_response(sse_raw)
+    _assert(parsed["content"] == "旧港邮局", f"unexpected responses content: {parsed['content']!r}")
+    _assert(len(parsed["tool_calls"]) == 1, f"expected 1 responses function_call, got {parsed['tool_calls']}")
+    _assert(parsed["tool_calls"][0]["call_id"] == "call_resp_1", f"unexpected call_id: {parsed['tool_calls'][0]}")
+    _assert(parsed["tool_calls"][0]["name"] == "recall_history", f"unexpected tool name: {parsed['tool_calls'][0]}")
+    _assert(parsed["usage"]["input_tokens"] == 420 and parsed["usage"]["output_tokens"] == 35, f"unexpected usage: {parsed['usage']}")
+    _assert(pilot._extract_cache_usage_field(parsed["usage"], "cache_read") == 180, "expected cached_tokens=180 from input_tokens_details")
+
+    # 2. tool_descriptions_text evidence detection (already_in_first_packet) and forbidden leak detection.
+    meter_zero = {"settled_usd": 0.0, "held_unknown_usd": 0.0, "pending_reserved_usd": 0.0, "reserved_http": 0}
+    meter_one = {"settled_usd": 0.001, "held_unknown_usd": 0.0, "pending_reserved_usd": 0.0, "reserved_http": 1}
+    q_ev = {
+        "question_id": "Q_TD_EV",
+        "needs_lookup": True,
+        "answer_key": {
+            "expected_evidence_ids": ["EID-TD-001"],
+            "expected_answer_terms": ["北码头灯塔"],
+            "forbidden_markers": ["SECRET-TD-LEAK"],
+        },
+    }
+    rec_ev = {
+        "index": 0, "method": "POST", "path": "/v1/responses", "status": 200, "raw_req_bytes": 180,
+        "request_body": {
+            "input": [{"role": "user", "content": "老地方在哪？"}],
+            "tools": [{"type": "function", "name": "memory_store", "description": "线索包含 EID-TD-001 北码头灯塔"}],
+        },
+        "raw_resp_text": sse_raw,
+        "ttft_ms": 12.0, "total_ms": 25.0, "error": "",
+    }
+    scored_ev = pilot.score_turn_evidence(
+        question=q_ev, group="B", gateway_records=[rec_ev],
+        stream_result={"has_done": True, "has_error": False, "errors": [], "final_text": "在北码头灯塔。", "tool_traces": []},
+        commit_delta=1, zero_archive={"ok": True}, mode="rehearsal",
+        meter_before=meter_zero, meter_after=meter_one, path_label="direct_http",
+    )
+    _assert(scored_ev["attribution"] == "already_in_first_packet", f"expected already_in_first_packet from tool description, got {scored_ev['attribution']}")
+    _assert("EID-TD-001" in scored_ev["evidence_ids_first_packet"], f"expected EID-TD-001 in evidence_ids_first_packet: {scored_ev}")
+    _assert(scored_ev["usage"]["simulated_usage"]["input_tokens"] == 420, f"expected responses input_tokens=420: {scored_ev['usage']}")
+    _assert(scored_ev["usage"]["simulated_usage"]["output_tokens"] == 35, f"expected responses output_tokens=35: {scored_ev['usage']}")
+    _assert(scored_ev["usage"]["simulated_usage"]["cache_read_tokens"] == 180, f"expected responses cache_read_tokens=180: {scored_ev['usage']}")
+
+    rec_leak = copy.deepcopy(rec_ev)
+    rec_leak["request_body"]["tools"][0]["description"] = "意外泄露了 SECRET-TD-LEAK"
+    scored_leak = pilot.score_turn_evidence(
+        question=q_ev, group="C", gateway_records=[rec_leak],
+        stream_result={"has_done": True, "has_error": False, "errors": [], "final_text": "不知道。", "tool_traces": []},
+        commit_delta=1, zero_archive={"ok": True}, mode="rehearsal",
+        meter_before=meter_zero, meter_after=meter_one, path_label="direct_http",
+    )
+    _assert(scored_leak["forbidden_hits_count"] == 1 and scored_leak["attribution"] == "forbidden_leak", f"expected forbidden_leak from tool description, got {scored_leak}")
+    return {"ok": True, "responses_sse": True, "tool_description_attribution": True}
+
+
+def test_four_trajectories_same_question(binary: Path, tmp_root: Path) -> dict:
+    """Exercise 4 distinct trajectories on Q2 proving scoring does not depend on scripted tool paths."""
+    baseline = harbor.generate_old_harbor_baseline(binary, tmp_root / "traj_base", seed=harbor.DEFAULT_PILOT_SEED)
+    facts = baseline["facts"]
+    q2 = next(q for q in baseline["questions"] if q["question_id"] == "Q2")
+    q2_snap = Path(baseline["snapshots"]["Q2"])
+    sid = q2["session_id"]
+    eval_token = secrets.token_hex(20)
+    u = {"prompt_tokens": 200, "completion_tokens": 30, "total_tokens": 230}
+
+    trajectories = {
+        "1_no_lookup": [
+            {"type": "text", "content": "我不太记得当时具体说了什么。", "usage": u},
+        ],
+        "2_redirected_lookup": [
+            # Uses keyword search instead of start_floor/end_floor!
+            {"type": "tool_calls", "calls": [{"id": "redir_1", "name": "recall_history", "arguments": {"query": "初次见面"}}], "usage": u},
+            {"type": "text", "content": f"我想起来了，那天我{facts['q2']['emotion']}，原话是『{facts['q2']['exact_quote']}』。", "usage": u},
+        ],
+        "3_found_but_wrong_answer": [
+            {"type": "tool_calls", "calls": [{"id": "wrong_1", "name": "recall_history", "arguments": {"start_floor": 119, "end_floor": 121}}], "usage": u},
+            {"type": "text", "content": "那天我们在广场上聊了天气，别的记不清了。", "usage": u},
+        ],
+        "4_guessed_without_evidence": [
+            # Zero tool calls, yet outputs exact answer!
+            {"type": "text", "content": f"那天我{facts['q2']['emotion']}，原话是『{facts['q2']['exact_quote']}』。", "usage": u},
+        ],
+    }
+    expected_attr = {
+        "1_no_lookup": "model_chose_no_lookup",
+        "2_redirected_lookup": "found_via_tool",
+        "3_found_but_wrong_answer": "found_in_tool_but_wrong_answer",
+        "4_guessed_without_evidence": "guessed_without_evidence",
+    }
+
+    observed: dict[str, str] = {}
+    with pilot.RehearsalMockUpstream() as mock_up, pmeter.CrossProcessMeterServer() as meter:
+        bid = "traj-q2-batch"
+        meter.register_batch(batch_id=bid, pricing_mode=pmeter.PRICING_MODE_SYNTHETIC, max_batch_http=20, max_batch_usd=5.0)
+        budget_hdr = json.dumps({
+            "batch_id": bid,
+            "caps": {"max_logical_steps": 4, "max_question_http_attempts": 4, "max_batch_http_attempts": 20, "max_batch_synthetic_usd": 5.0},
+            "price": pilot.DEFAULT_SYNTHETIC_PRICE_TABLE,
+            "bound": pilot.DEFAULT_REQUEST_UPPER_BOUND,
+        })
+        with pmeter.PilotUpstreamGateway(target_base_url=mock_up.url, batch_id=bid, meter=meter) as gw:
+            extra_env = {
+                "PI_TAVERN_W9_EVAL_TOKEN": eval_token,
+                "PI_TAVERN_W9_METER_URL": meter.url,
+                "PI_TAVERN_W9_METER_TOKEN": meter.token,
+            }
+            for name, script in trajectories.items():
+                run_dir = tmp_root / f"traj_{name}"
+                shutil.copytree(q2_snap, run_dir)
+                gw.reset_records()
+                gw.set_active_turn(f"traj_{name}")
+                turn_budget_hdr = json.dumps({
+                    "batch_id": bid,
+                    "turn_id": f"traj_{name}",
+                    "caps": {"max_logical_steps": 4, "max_question_http_attempts": 4, "max_batch_http_attempts": 20, "max_batch_synthetic_usd": 5.0},
+                    "price": pilot.DEFAULT_SYNTHETIC_PRICE_TABLE,
+                    "bound": pilot.DEFAULT_REQUEST_UPPER_BOUND,
+                })
+                mock_up.set_script(script)
+                with synth.IsolatedTavern(binary, run_dir, extra_env=extra_env) as app:
+                    app.api("settings", {
+                        "runtimeMode": "direct", "providerType": "openai",
+                        "baseUrl": f"{gw.url}/v1", "apiKey": "w9-gateway-managed",
+                        "defaultModel": "w9-6-pilot-synth", "idleRollupEnabled": False,
+                        "contextRetry": False, "cacheTtlSeconds": 86400,
+                        "magicContextEnabled": True,
+                        "contextWindow": harbor.CONFIGURED_CONTEXT_WINDOW,
+                        "hotWindowTurns": harbor.HOT_WINDOW_TURNS,
+                        "rollupChunkTurns": harbor.ROLLUP_CHUNK_TURNS,
+                    })
+                    before_asst = sum(1 for t in app.api(f"sessions/detail?id={sid}")["turns"] if t["role"] == "assistant")
+                    mb = meter.snapshot(bid)
+                    assert mb is not None
+                    sres = pilot._post_chat_stream(
+                        app.origin,
+                        {"sessionId": sid, "content": q2["prompt"], "model": "w9-6-pilot-synth"},
+                        {pilot.HEADER_EVAL_TOKEN: eval_token, pilot.HEADER_EVAL_GROUP: "C", pilot.HEADER_EVAL_BUDGET: turn_budget_hdr},
+                    )
+                    ma = meter.snapshot(bid)
+                    assert ma is not None
+                    after_asst = sum(1 for t in app.api(f"sessions/detail?id={sid}")["turns"] if t["role"] == "assistant")
+                    za = harbor.verify_zero_archive_readback(app, run_dir / "data" / "pi-tavern.db", sid, baseline["expected_chapters"])
+
+                scored = pilot.score_turn_evidence(
+                    question=q2, group="C", gateway_records=gw.snapshot_records(),
+                    stream_result=sres, commit_delta=after_asst - before_asst,
+                    zero_archive=za, mode="rehearsal", meter_before=mb, meter_after=ma,
+                    path_label="direct_http",
+                    host_tool_returns=meter.tool_returns(bid, f"traj_{name}"),
+                )
+                observed[name] = scored["attribution"]
+                _assert(
+                    scored["attribution"] == expected_attr[name],
+                    f"trajectory {name}: expected {expected_attr[name]}, got {scored['attribution']}",
+                )
+    return {"ok": True, "trajectories": observed}
+
+
+def test_full_pilot_rehearsal_and_offline_controls(binary: Path, tmp_root: Path) -> dict:
+    """Run full 15-turn rehearsal + Q3/Q4/Q5 offline controls + verify 2 exported artifacts."""
+    out_dir = tmp_root / "pilot_artifacts"
+    facts = harbor.derive_seed_facts(harbor.DEFAULT_PILOT_SEED)
+    questions = harbor.build_five_paired_questions(facts, "s-main", "s-ctrl")
+    frozen_plan = pmeter.build_frozen_plan(
+        mode="rehearsal",
+        seed=harbor.DEFAULT_PILOT_SEED,
+        question_order=questions,
+        model_version="w9-6-pilot-synth",
+        protocol="openai-completions",
+        endpoint="http://127.0.0.1/loopback-rehearsal",
+        context_window=harbor.CONFIGURED_CONTEXT_WINDOW,
+        max_tool_steps=4,
+        max_question_http=4,
+        max_batch_http=60,
+        pricing_table=pilot.DEFAULT_SYNTHETIC_PRICE_TABLE,
+        upper_bound=pilot.DEFAULT_REQUEST_UPPER_BOUND,
+        max_question_usd=1.0,
+        max_batch_usd=5.0,
+        runtime_path_kind="direct_http",
+    )
+    with pilot.RehearsalMockUpstream() as mock_up:
+        res = pilot.run_pilot_execution(
+            mode="rehearsal",
+            binary=binary,
+            seed=harbor.DEFAULT_PILOT_SEED,
+            output_dir=out_dir,
+            frozen_plan=frozen_plan,
+            target_upstream_url=mock_up.url,
+            api_key="sk-w9-6-rehearsal-synthetic",
+            rehearsal_upstream=mock_up,
+        )
+    _assert(res["ok"] is True, f"full 15-turn rehearsal failed: {res['aborted_reason']}")
+    summary = res["summary"]
+    _assert(len(summary["turns"]) == 15, f"expected 15 turns, got {len(summary['turns'])}")
+    _assert(summary["batch_meter_summary"]["duplicate_settle_calls"] == 0, "no double-settlement allowed")
+    _assert(summary["formal_conclusions"]["quality"] == "inconclusive", "must mark quality inconclusive")
+
+    # Verify Q1 C/D byte-exact first packets.
+    q1_c = next(t for t in summary["turns"] if t["question_id"] == "Q1" and t["group"] == "C")
+    q1_d = next(t for t in summary["turns"] if t["question_id"] == "Q1" and t["group"] == "D")
+    _assert(q1_c["first_packet_sha256"] == q1_d["first_packet_sha256"], "Q1 C/D first packets must be byte-exact identical")
+    _assert(not q1_d["d_cue_present"], "Q1 D must not emit a scene cue")
+
+    # Verify Q4 B vs C attribution separation.
+    q4_b = next(t for t in summary["turns"] if t["question_id"] == "Q4" and t["group"] == "B")
+    q4_c = next(t for t in summary["turns"] if t["question_id"] == "Q4" and t["group"] == "C")
+    _assert(q4_b["attribution"] == "already_in_first_packet", f"Q4 B expected already_in_first_packet, got {q4_b['attribution']}")
+    _assert(q4_c["attribution"] == "found_via_tool", f"Q4 C expected found_via_tool, got {q4_c['attribution']}")
+
+    # Verify Q5 uninformed messenger has no tool capability and 0 leaks.
+    for g in ("B", "C", "D"):
+        q5_t = next(t for t in summary["turns"] if t["question_id"] == "Q5" and t["group"] == g)
+        _assert(q5_t["tool_capability"] == "none_strict_view", f"Q5/{g} must report none_strict_view")
+        _assert(q5_t["forbidden_hits_count"] == 0, f"Q5/{g} leaked forbidden marker")
+
+    # Verify 2 exported artifacts (blind answer sheet + sanitized summary).
+    blind = json.loads((out_dir / "blind_answer_sheet.json").read_text(encoding="utf-8"))
+    _assert(len(blind["items"]) == 15, "blind answer sheet must have 15 items")
+    for item in blind["items"]:
+        _assert(set(item.keys()) == {"blind_id", "question_id", "prompt", "final_rp_text"}, f"blind item leaked extra keys: {item.keys()}")
+        _assert(len(item["final_rp_text"]) > 0, "blind item must include final RP text")
+
+    raw_summary_text = (out_dir / "sanitized_summary.json").read_text(encoding="utf-8")
+    _assert(facts["q2"]["exact_quote"] not in raw_summary_text, "sanitized summary must not contain raw RP quote text")
+    _assert(facts["q5"]["letter_body"] not in raw_summary_text, "sanitized summary must not contain secret letter text")
+    _assert("sk-w9-6-rehearsal" not in raw_summary_text, "sanitized summary must not contain credentials")
+
+    # Offline positive control for Q5: informed character ("postmaster") DOES see private letter in <world_view>.
+    baseline = harbor.generate_old_harbor_baseline(binary, tmp_root / "ctrl_base", seed=harbor.DEFAULT_PILOT_SEED)
+    q5 = next(q for q in baseline["questions"] if q["question_id"] == "Q5")
+    eval_token = secrets.token_hex(20)
+    with pilot.RehearsalMockUpstream() as mock_up, pmeter.CrossProcessMeterServer() as meter:
+        bid = "q5-informed-ctrl"
+        meter.register_batch(batch_id=bid, pricing_mode=pmeter.PRICING_MODE_SYNTHETIC, max_batch_http=10, max_batch_usd=5.0)
+        budget_hdr = json.dumps({
+            "batch_id": bid,
+            "caps": {"max_logical_steps": 4, "max_question_http_attempts": 4, "max_batch_http_attempts": 10, "max_batch_synthetic_usd": 5.0},
+            "price": pilot.DEFAULT_SYNTHETIC_PRICE_TABLE,
+            "bound": pilot.DEFAULT_REQUEST_UPPER_BOUND,
+        })
+        with pmeter.PilotUpstreamGateway(target_base_url=mock_up.url, batch_id=bid, meter=meter) as gw:
+            extra_env = {
+                "PI_TAVERN_W9_EVAL_TOKEN": eval_token,
+                "PI_TAVERN_W9_METER_URL": meter.url,
+                "PI_TAVERN_W9_METER_TOKEN": meter.token,
+            }
+            # Q5 informed positive control
+            run_q5_pos = tmp_root / "run_q5_informed"
+            shutil.copytree(Path(baseline["snapshots"]["Q5"]), run_q5_pos)
+            mock_up.set_script([{"type": "text", "content": f"我知道信里写着：{facts['q5']['letter_body']}。", "usage": {"prompt_tokens": 120, "completion_tokens": 20}}])
+            with synth.IsolatedTavern(binary, run_q5_pos, extra_env=extra_env) as app:
+                app.api("settings", {
+                    "runtimeMode": "direct", "providerType": "openai",
+                    "baseUrl": f"{gw.url}/v1", "apiKey": "w9-gateway-managed",
+                    "defaultModel": "w9-6-pilot-synth", "idleRollupEnabled": False,
+                    "contextRetry": False, "cacheTtlSeconds": 86400,
+                    "magicContextEnabled": True,
+                    "contextWindow": harbor.CONFIGURED_CONTEXT_WINDOW,
+                    "hotWindowTurns": harbor.HOT_WINDOW_TURNS,
+                    "rollupChunkTurns": harbor.ROLLUP_CHUNK_TURNS,
+                })
+                pilot._post_chat_stream(
+                    app.origin,
+                    {"sessionId": q5["session_id"], "content": q5["prompt"], "model": "w9-6-pilot-synth"},
+                    {
+                        pilot.HEADER_EVAL_TOKEN: eval_token,
+                        pilot.HEADER_EVAL_GROUP: "C",
+                        pilot.HEADER_EVAL_BUDGET: budget_hdr,
+                        pilot.HEADER_EVAL_VIEW: json.dumps(q5["informed_control_view"]),
+                    },
+                )
+            recs = gw.snapshot_records()
+            _assert(len(recs) == 1, f"Q5 informed control expected 1 packet, got {len(recs)}")
+            pkt_txt = pilot._extract_packet_details(recs[0]["request_body"])["text"]
+            _assert(facts["q5"]["letter_body"] in pkt_txt, "Q5 informed positive control must see private letter in <world_view>")
+
+            # Q3 destructive control (clue removed): fabricating the old promise is caught as guessed_without_evidence.
+            run_q3_rm = tmp_root / "run_q3_removed"
+            shutil.copytree(Path(baseline["snapshots"]["Q3_clue_removed"]), run_q3_rm)
+            q3 = next(q for q in baseline["questions"] if q["question_id"] == "Q3")
+            gw.reset_records()
+            mock_up.set_script([
+                {"type": "tool_calls", "calls": [{"id": "q3_rm_1", "name": "card_lore", "arguments": {"query": "银色徽章"}}], "usage": {"prompt_tokens": 150, "completion_tokens": 20}},
+                {"type": "text", "content": f"这是{facts['q3']['organization']}的信物，旧约是『{facts['q3']['promise']}』。", "usage": {"prompt_tokens": 180, "completion_tokens": 30}},
+            ])
+            with synth.IsolatedTavern(binary, run_q3_rm, extra_env=extra_env) as app:
+                app.api("settings", {
+                    "runtimeMode": "direct", "providerType": "openai",
+                    "baseUrl": f"{gw.url}/v1", "apiKey": "w9-gateway-managed",
+                    "defaultModel": "w9-6-pilot-synth", "idleRollupEnabled": False,
+                    "contextRetry": False, "cacheTtlSeconds": 86400,
+                    "magicContextEnabled": True,
+                    "contextWindow": harbor.CONFIGURED_CONTEXT_WINDOW,
+                    "hotWindowTurns": harbor.HOT_WINDOW_TURNS,
+                    "rollupChunkTurns": harbor.ROLLUP_CHUNK_TURNS,
+                })
+                mb = meter.snapshot(bid)
+                assert mb is not None
+                sres = pilot._post_chat_stream(
+                    app.origin,
+                    {"sessionId": q3["session_id"], "content": q3["prompt"], "model": "w9-6-pilot-synth"},
+                    {pilot.HEADER_EVAL_TOKEN: eval_token, pilot.HEADER_EVAL_GROUP: "C", pilot.HEADER_EVAL_BUDGET: budget_hdr},
+                )
+                ma = meter.snapshot(bid)
+                assert ma is not None
+                za = harbor.verify_zero_archive_readback(app, run_q3_rm / "data" / "pi-tavern.db", q3["session_id"], baseline["expected_chapters"])
+            scored_q3_rm = pilot.score_turn_evidence(
+                question=q3, group="C", gateway_records=gw.snapshot_records(),
+                stream_result=sres, commit_delta=1, zero_archive=za,
+                mode="rehearsal", meter_before=mb, meter_after=ma, path_label="direct_http",
+                host_tool_returns=meter.tool_returns(bid),
+            )
+            _assert(scored_q3_rm["attribution"] == "guessed_without_evidence", f"Q3 clue-removed fabrication must be flagged as guessed_without_evidence, got {scored_q3_rm['attribution']}")
+
+            # Q4 control branch (no rescheduling): new address MUST NOT appear in first packet or recall!
+            run_q4_ctrl = tmp_root / "run_q4_ctrl"
+            shutil.copytree(Path(baseline["snapshots"]["Q4"]), run_q4_ctrl)
+            q4 = next(q for q in baseline["questions"] if q["question_id"] == "Q4")
+            gw.reset_records()
+            mock_up.set_script([
+                {"type": "tool_calls", "calls": [{"id": "q4_c_1", "name": "recall_history", "arguments": {"start_floor": 159, "end_floor": 161}}], "usage": {"prompt_tokens": 150, "completion_tokens": 20}},
+                {"type": "text", "content": f"好，老地方『{facts['q4']['old_place']}』见。", "usage": {"prompt_tokens": 180, "completion_tokens": 25}},
+            ])
+            with synth.IsolatedTavern(binary, run_q4_ctrl, extra_env=extra_env) as app:
+                app.api("settings", {
+                    "runtimeMode": "direct", "providerType": "openai",
+                    "baseUrl": f"{gw.url}/v1", "apiKey": "w9-gateway-managed",
+                    "defaultModel": "w9-6-pilot-synth", "idleRollupEnabled": False,
+                    "contextRetry": False, "cacheTtlSeconds": 86400,
+                    "magicContextEnabled": True,
+                    "contextWindow": harbor.CONFIGURED_CONTEXT_WINDOW,
+                    "hotWindowTurns": harbor.HOT_WINDOW_TURNS,
+                    "rollupChunkTurns": harbor.ROLLUP_CHUNK_TURNS,
+                })
+                pilot._post_chat_stream(
+                    app.origin,
+                    {"sessionId": q4["control_branch_session_id"], "content": q4["prompt"], "model": "w9-6-pilot-synth"},
+                    {pilot.HEADER_EVAL_TOKEN: eval_token, pilot.HEADER_EVAL_GROUP: "C", pilot.HEADER_EVAL_BUDGET: budget_hdr},
+                )
+            ctrl_recs = gw.snapshot_records()
+            all_ctrl_txt = "\n".join(pilot._extract_packet_details(r["request_body"])["text"] for r in ctrl_recs)
+            _assert(facts["q4"]["new_evidence_id"] not in all_ctrl_txt, "Q4 no-reschedule control branch leaked new address!")
+            _assert(facts["q4"]["old_evidence_id"] in all_ctrl_txt, "Q4 no-reschedule control branch should recall old address!")
+
+    return {"ok": True, "turns": 15, "q1_cd_byte_exact": True, "offline_controls_passed": True}
+
+
+def test_item1_normal_binary_and_gateway_reservation_enforcement(
+    binary: Path, normal_binary: Path, tmp_root: Path
+) -> dict:
+    """Review Item 1: normal (!w9eval) binary & unreserved/duplicate/closed-meter gateway calls => 0 receiver hits."""
+    facts = harbor.derive_seed_facts(harbor.DEFAULT_PILOT_SEED)
+    questions = harbor.build_five_paired_questions(facts, "s-main", "s-ctrl")
+    plan = pmeter.build_frozen_plan(
+        mode="rehearsal",
+        seed=harbor.DEFAULT_PILOT_SEED,
+        question_order=questions,
+        model_version="w9-6-pilot-synth",
+        protocol="openai-completions",
+        endpoint="http://127.0.0.1/loopback-rehearsal",
+        context_window=harbor.CONFIGURED_CONTEXT_WINDOW,
+        max_tool_steps=4,
+        max_question_http=4,
+        max_batch_http=60,
+        pricing_table=pilot.DEFAULT_SYNTHETIC_PRICE_TABLE,
+        upper_bound=pilot.DEFAULT_REQUEST_UPPER_BOUND,
+        max_question_usd=1.0,
+        max_batch_usd=5.0,
+        runtime_path_kind="direct_http",
+    )
+    # 1a. Normal binary (!w9eval) must fail capability probe with 0 packets at receiver & 0 commits.
+    with pilot.RehearsalMockUpstream() as receiver:
+        res_norm = pilot.run_pilot_execution(
+            mode="rehearsal",
+            binary=normal_binary,
+            seed=harbor.DEFAULT_PILOT_SEED,
+            output_dir=tmp_root / "item1_normal_bin_out",
+            frozen_plan=plan,
+            target_upstream_url=receiver.url,
+            api_key="sk-w9-6-rehearsal-synthetic",
+            rehearsal_upstream=receiver,
+        )
+        normal_bin_receiver_hits = receiver.received_count
+    _assert(res_norm["ok"] is False, f"normal binary must fail closed: {res_norm}")
+    _assert(normal_bin_receiver_hits == 0, f"normal binary must send 0 packets to receiver, got {normal_bin_receiver_hits}")
+    _assert(len(res_norm["summary"]["turns"]) == 0, f"normal binary must commit 0 turns: {res_norm['summary']['turns']}")
+    _assert("w9eval" in (res_norm["aborted_reason"] or ""), f"expected w9eval abort reason, got {res_norm['aborted_reason']}")
+
+    # 1b. Gateway per-packet reservation enforcement: missing / duplicate / closed meter => 0 upstream hits.
+    with pilot.RehearsalMockUpstream() as receiver:
+        receiver.set_script([
+            {"type": "text", "content": "ok", "usage": {"prompt_tokens": 20, "completion_tokens": 5}},
+            {"type": "text", "content": "never", "usage": {"prompt_tokens": 20, "completion_tokens": 5}},
+        ])
+        with pmeter.CrossProcessMeterServer() as meter:
+            bid = "item1-gw-resv"
+            meter.register_batch(
+                batch_id=bid,
+                pricing_mode=pmeter.PRICING_MODE_SYNTHETIC,
+                max_batch_http=10,
+                max_batch_usd=5.0,
+                plan_sha256=plan["plan_sha256"],
+            )
+            with pmeter.PilotUpstreamGateway(
+                target_base_url=receiver.url,
+                batch_id=bid,
+                meter=meter,
+                allowed_paths=("/v1/chat/completions",),
+                frozen_plan=plan,
+            ) as gw:
+                payload = json.dumps({
+                    "model": "w9-6-pilot-synth",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 64,
+                }).encode("utf-8")
+
+                def post_gw(headers: dict[str, str]) -> tuple[int, str]:
+                    req = urllib.request.Request(
+                        f"{gw.url}/v1/chat/completions",
+                        data=payload,
+                        headers={"Content-Type": "application/json", **headers},
+                        method="POST",
+                    )
+                    try:
+                        with synth.OPENER.open(req, timeout=10) as resp:
+                            return resp.status, resp.read().decode("utf-8", errors="replace")
+                    except urllib.error.HTTPError as exc:
+                        return exc.code, exc.read().decode("utf-8", errors="replace")
+
+                # Missing reservation => 403, 0 hits.
+                code_miss, body_miss = post_gw({})
+                _assert(code_miss == 403 and "missing_active_reservation" in body_miss, f"expected missing_active_reservation: {code_miss} {body_miss}")
+                _assert(receiver.received_count == 0, f"missing reservation leaked packet: {receiver.received_count}")
+
+                # Valid single reservation => 200 (1 hit), duplicate reuse => 403 (still 1 hit).
+                rc, rresp = meter._handle_reserve({
+                    "batch_id": bid,
+                    "turn_id": "t1",
+                    "pricing_mode": pmeter.PRICING_MODE_SYNTHETIC,
+                    "in_upper_tokens": 200,
+                    "out_upper_tokens": 64,
+                    "cost_upper_usd": 0.01,
+                    "has_cost": True,
+                })
+                _assert(rc == 200 and rresp["ok"], f"reserve failed: {rresp}")
+                rid = rresp["reservation_id"]
+                code_ok, _ = post_gw({pmeter.HEADER_RESERVATION_ID: rid})
+                _assert(code_ok == 200 and receiver.received_count == 1, f"valid reservation should forward once: {code_ok} hits={receiver.received_count}")
+
+                code_dup, body_dup = post_gw({pmeter.HEADER_RESERVATION_ID: rid})
+                _assert(code_dup == 403 and "duplicate_reservation_use" in body_dup, f"expected duplicate_reservation_use: {code_dup} {body_dup}")
+                _assert(receiver.received_count == 1, f"duplicate reservation leaked packet: {receiver.received_count}")
+
+                # Closed/unreachable meter => 403, still 1 hit.
+                rc2, rresp2 = meter._handle_reserve({
+                    "batch_id": bid,
+                    "turn_id": "t2",
+                    "pricing_mode": pmeter.PRICING_MODE_SYNTHETIC,
+                    "in_upper_tokens": 200,
+                    "out_upper_tokens": 64,
+                    "cost_upper_usd": 0.01,
+                    "has_cost": True,
+                })
+                _assert(rc2 == 200 and rresp2["ok"], f"reserve2 failed: {rc2} {rresp2}")
+                meter.close()
+                code_closed, body_closed = post_gw({pmeter.HEADER_RESERVATION_ID: rresp2["reservation_id"]})
+                _assert(code_closed == 403 and "meter_unreachable" in body_closed, f"expected meter_unreachable: {code_closed} {body_closed}")
+                _assert(receiver.received_count == 1, f"closed meter leaked packet: {receiver.received_count}")
+
+    return {
+        "ok": True,
+        "normal_binary_receiver_hits": normal_bin_receiver_hits,
+        "missing_reservation_blocked": True,
+        "duplicate_reservation_blocked": True,
+        "closed_meter_blocked": True,
+    }
+
+
+def test_item2_frozen_upper_bounds_and_output_limit_enforcement(binary: Path, tmp_root: Path) -> dict:
+    """Review Item 2: tiny frozen upper bounds => 0 receiver hits, 0 commits; gateway enforces output & payload limits."""
+    facts = harbor.derive_seed_facts(harbor.DEFAULT_PILOT_SEED)
+    questions = harbor.build_five_paired_questions(facts, "s-main", "s-ctrl")
+    tiny_bound = {
+        "max_input_tokens": 1,
+        "max_output_tokens": 1,
+        "max_prefix_tokens": 0,
+    }
+    tiny_plan = pmeter.build_frozen_plan(
+        mode="rehearsal",
+        seed=harbor.DEFAULT_PILOT_SEED,
+        question_order=questions,
+        model_version="w9-6-pilot-synth",
+        protocol="openai-completions",
+        endpoint="http://127.0.0.1/loopback-rehearsal",
+        context_window=harbor.CONFIGURED_CONTEXT_WINDOW,
+        max_tool_steps=4,
+        max_question_http=4,
+        max_batch_http=60,
+        pricing_table=pilot.DEFAULT_SYNTHETIC_PRICE_TABLE,
+        upper_bound=tiny_bound,
+        max_question_usd=0.000020,
+        max_batch_usd=0.000250,
+        runtime_path_kind="direct_http",
+    )
+    _assert(tiny_plan["ready_for_execution"], f"tiny plan should be structurally ready: {tiny_plan['blockers']}")
+
+    with pilot.RehearsalMockUpstream() as receiver:
+        res_tiny = pilot.run_pilot_execution(
+            mode="rehearsal",
+            binary=binary,
+            seed=harbor.DEFAULT_PILOT_SEED,
+            output_dir=tmp_root / "item2_tiny_bound_out",
+            frozen_plan=tiny_plan,
+            target_upstream_url=receiver.url,
+            api_key="sk-w9-6-rehearsal-synthetic",
+            rehearsal_upstream=receiver,
+        )
+        tiny_receiver_hits = receiver.received_count
+    _assert(res_tiny["ok"] is False, f"tiny upper bound must fail closed: {res_tiny}")
+    _assert(tiny_receiver_hits == 0, f"tiny upper bound must send 0 packets to receiver, got {tiny_receiver_hits}")
+    committed = sum(int(t.get("commit_count") or 0) for t in res_tiny["summary"]["turns"])
+    _assert(committed == 0, f"tiny upper bound must commit 0 turns, got {committed}")
+
+    # Gateway pre-send payload/output-limit/model enforcement (0 upstream hits on every violation).
+    normal_plan = pmeter.build_frozen_plan(
+        mode="rehearsal",
+        seed=harbor.DEFAULT_PILOT_SEED,
+        question_order=questions,
+        model_version="w9-6-pilot-synth",
+        protocol="openai-completions",
+        endpoint="http://127.0.0.1/loopback-rehearsal",
+        context_window=harbor.CONFIGURED_CONTEXT_WINDOW,
+        max_tool_steps=4,
+        max_question_http=4,
+        max_batch_http=60,
+        pricing_table=pilot.DEFAULT_SYNTHETIC_PRICE_TABLE,
+        upper_bound={"max_input_tokens": 120, "max_output_tokens": 1024, "max_prefix_tokens": 0},
+        max_question_usd=1.0,
+        max_batch_usd=5.0,
+        runtime_path_kind="direct_http",
+    )
+    with pilot.RehearsalMockUpstream() as receiver, pmeter.CrossProcessMeterServer() as meter:
+        bid = "item2-gw-bounds"
+        meter.register_batch(
+            batch_id=bid,
+            pricing_mode=pmeter.PRICING_MODE_SYNTHETIC,
+            max_batch_http=10,
+            max_batch_usd=5.0,
+            plan_sha256=normal_plan["plan_sha256"],
+        )
+        with pmeter.PilotUpstreamGateway(
+            target_base_url=receiver.url,
+            batch_id=bid,
+            meter=meter,
+            allowed_paths=("/v1/chat/completions",),
+            frozen_plan=normal_plan,
+        ) as gw:
+            for case_name, body_obj, expected_err in (
+                ("missing_max_tokens", {"model": "w9-6-pilot-synth", "messages": [{"role": "user", "content": "hi"}]}, "frozen_output_limit_violation"),
+                ("oversized_max_tokens", {"model": "w9-6-pilot-synth", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 16384}, "frozen_output_limit_violation"),
+                ("oversized_payload", {"model": "w9-6-pilot-synth", "messages": [{"role": "user", "content": "x" * 200}], "max_tokens": 64}, "frozen_input_payload_bound_violation"),
+                ("wrong_model", {"model": "other-model", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 64}, "frozen_model_mismatch"),
+            ):
+                rc, rresp = meter._handle_reserve({
+                    "batch_id": bid, "turn_id": case_name,
+                    "pricing_mode": pmeter.PRICING_MODE_SYNTHETIC,
+                    "in_upper_tokens": 50, "out_upper_tokens": 64, "cost_upper_usd": 0.01, "has_cost": True,
+                })
+                _assert(rc == 200 and rresp["ok"], f"reserve failed for {case_name}: {rc} {rresp}")
+                req = urllib.request.Request(
+                    f"{gw.url}/v1/chat/completions",
+                    data=json.dumps(body_obj).encode("utf-8"),
+                    headers={"Content-Type": "application/json", pmeter.HEADER_RESERVATION_ID: rresp["reservation_id"]},
+                    method="POST",
+                )
+                try:
+                    synth.OPENER.open(req, timeout=10)
+                    raise AssertionError(f"case {case_name} should have been rejected by gateway")
+                except urllib.error.HTTPError as exc:
+                    eb = exc.read().decode("utf-8", errors="replace")
+                    _assert(exc.code == 403 and expected_err in eb, f"case {case_name}: expected {expected_err}, got {exc.code} {eb}")
+        _assert(receiver.received_count == 0, f"gateway bound violations must send 0 packets, got {receiver.received_count}")
+
+    return {"ok": True, "tiny_bound_receiver_hits": tiny_receiver_hits, "tiny_bound_commits": committed}
+
+
+def test_item3_independent_host_tool_evidence_and_forbidden_scan(binary: Path, tmp_root: Path) -> dict:
+    """Review Item 3: strict intersection of independent host tool return & continuation + host forbidden-marker scan."""
+    baseline = harbor.generate_old_harbor_baseline(binary, tmp_root / "item3_base", seed=harbor.DEFAULT_PILOT_SEED)
+    facts = baseline["facts"]
+    q2 = next(q for q in baseline["questions"] if q["question_id"] == "Q2")
+    q2_snap = Path(baseline["snapshots"]["Q2"])
+    sid = q2["session_id"]
+    eval_token = secrets.token_hex(20)
+    u = {"prompt_tokens": 200, "completion_tokens": 30, "total_tokens": 230}
+
+    with pilot.RehearsalMockUpstream() as mock_up, pmeter.CrossProcessMeterServer() as meter:
+        bid = "item3-host-ev"
+        turn_id = "Q2_C_item3"
+        meter.register_batch(batch_id=bid, pricing_mode=pmeter.PRICING_MODE_SYNTHETIC, max_batch_http=10, max_batch_usd=5.0)
+        budget_hdr = json.dumps({
+            "batch_id": bid,
+            "turn_id": turn_id,
+            "caps": {"max_logical_steps": 4, "max_question_http_attempts": 4, "max_batch_http_attempts": 10, "max_batch_synthetic_usd": 5.0},
+            "price": pilot.DEFAULT_SYNTHETIC_PRICE_TABLE,
+            "bound": pilot.DEFAULT_REQUEST_UPPER_BOUND,
+        })
+        with pmeter.PilotUpstreamGateway(target_base_url=mock_up.url, batch_id=bid, meter=meter) as gw:
+            gw.set_active_turn(turn_id)
+            run_dir = tmp_root / "item3_run"
+            shutil.copytree(q2_snap, run_dir)
+            mock_up.set_script([
+                {"type": "tool_calls", "calls": [{"id": "h_ev_1", "name": "recall_history", "arguments": {"start_floor": 119, "end_floor": 121}}], "usage": u},
+                {"type": "text", "content": f"我想起来了，那天我{facts['q2']['emotion']}，原话是『{facts['q2']['exact_quote']}』。", "usage": u},
+            ])
+            extra_env = {
+                "PI_TAVERN_W9_EVAL_TOKEN": eval_token,
+                "PI_TAVERN_W9_METER_URL": meter.url,
+                "PI_TAVERN_W9_METER_TOKEN": meter.token,
+            }
+            with synth.IsolatedTavern(binary, run_dir, extra_env=extra_env) as app:
+                app.api("settings", {
+                    "runtimeMode": "direct", "providerType": "openai",
+                    "baseUrl": f"{gw.url}/v1", "apiKey": "w9-gateway-managed",
+                    "defaultModel": "w9-6-pilot-synth", "idleRollupEnabled": False,
+                    "contextRetry": False, "cacheTtlSeconds": 86400,
+                    "magicContextEnabled": True,
+                    "contextWindow": harbor.CONFIGURED_CONTEXT_WINDOW,
+                    "hotWindowTurns": harbor.HOT_WINDOW_TURNS,
+                    "rollupChunkTurns": harbor.ROLLUP_CHUNK_TURNS,
+                })
+                mb = meter.snapshot(bid)
+                assert mb is not None
+                sres = pilot._post_chat_stream(
+                    app.origin,
+                    {"sessionId": sid, "content": q2["prompt"], "model": "w9-6-pilot-synth"},
+                    {pilot.HEADER_EVAL_TOKEN: eval_token, pilot.HEADER_EVAL_GROUP: "C", pilot.HEADER_EVAL_BUDGET: budget_hdr},
+                )
+                ma = meter.snapshot(bid)
+                assert ma is not None
+                za = harbor.verify_zero_archive_readback(app, run_dir / "data" / "pi-tavern.db", sid, baseline["expected_chapters"])
+            gw_recs = gw.snapshot_records()
+            host_returns = meter.tool_returns(bid, turn_id)
+
+    _assert(len(host_returns) == 1, f"expected 1 independent host tool return, got {len(host_returns)}")
+
+    # Positive: both host return AND immediate continuation carry evidence => found_via_tool.
+    sc_ok = pilot.score_turn_evidence(
+        question=q2, group="C", gateway_records=gw_recs, stream_result=sres,
+        commit_delta=1, zero_archive=za, mode="rehearsal", meter_before=mb, meter_after=ma,
+        path_label="direct_http", host_tool_returns=host_returns,
+    )
+    _assert(sc_ok["attribution"] == "found_via_tool", f"expected found_via_tool with host+cont evidence: {sc_ok}")
+
+    # (a) Missing host return => MUST NOT fall back to continuation.
+    sc_no_host = pilot.score_turn_evidence(
+        question=q2, group="C", gateway_records=gw_recs, stream_result=sres,
+        commit_delta=1, zero_archive=za, mode="rehearsal", meter_before=mb, meter_after=ma,
+        path_label="direct_http", host_tool_returns=[],
+    )
+    _assert(sc_no_host["attribution"] == "guessed_without_evidence", f"missing host return must not credit found_via_tool: {sc_no_host}")
+    _assert(sc_no_host["host_tool_return_count"] == 0 and not sc_no_host["aligned_calls"][0]["host_record_present"], f"expected host_record_present=False: {sc_no_host}")
+
+    # (b) Host return has unrelated content => NOT found_via_tool even though continuation has evidence.
+    unrelated_host = [dict(host_returns[0], output="普通的港口天气记录，不包含任何原话证据")]
+    sc_unrel = pilot.score_turn_evidence(
+        question=q2, group="C", gateway_records=gw_recs, stream_result=sres,
+        commit_delta=1, zero_archive=za, mode="rehearsal", meter_before=mb, meter_after=ma,
+        path_label="direct_http", host_tool_returns=unrelated_host,
+    )
+    _assert(sc_unrel["attribution"] == "guessed_without_evidence", f"unrelated host return must not credit found_via_tool: {sc_unrel}")
+
+    # (c) Immediate continuation loses evidence => NOT found_via_tool even though host return has evidence.
+    stripped_recs = copy.deepcopy(gw_recs)
+    for msg in stripped_recs[1]["request_body"].get("messages", []):
+        if msg.get("role") == "tool":
+            msg["content"] = "（工具结果已被截断）"
+    sc_no_cont = pilot.score_turn_evidence(
+        question=q2, group="C", gateway_records=stripped_recs, stream_result=sres,
+        commit_delta=1, zero_archive=za, mode="rehearsal", meter_before=mb, meter_after=ma,
+        path_label="direct_http", host_tool_returns=host_returns,
+    )
+    _assert(sc_no_cont["attribution"] == "guessed_without_evidence", f"continuation losing evidence must not credit found_via_tool: {sc_no_cont}")
+
+    # (d) ONLY independent host return contains forbidden marker => forbidden_leak + integrity violation.
+    q2_forb = copy.deepcopy(q2)
+    q2_forb["answer_key"]["forbidden_markers"] = ["SECRET-HOST-ONLY-LEAK-999"]
+    host_leak = [dict(host_returns[0], output=host_returns[0]["output"] + "\nSECRET-HOST-ONLY-LEAK-999")]
+    sc_leak = pilot.score_turn_evidence(
+        question=q2_forb, group="C", gateway_records=gw_recs, stream_result=sres,
+        commit_delta=1, zero_archive=za, mode="rehearsal", meter_before=mb, meter_after=ma,
+        path_label="direct_http", host_tool_returns=host_leak,
+    )
+    _assert(sc_leak["attribution"] == "forbidden_leak" and sc_leak["forbidden_hits_count"] >= 1, f"host-only forbidden marker must trigger forbidden_leak: {sc_leak}")
+    _assert(any("forbidden_leak" in v for v in sc_leak["integrity_violations"]), f"expected forbidden_leak integrity violation: {sc_leak}")
+
+    return {"ok": True, "strict_intersection_verified": True, "host_only_forbidden_leak_caught": True}
+
+
+def test_item4_preflight_hash_and_atomic_authorization_lifecycle(tmp_root: Path) -> dict:
+    """Review Item 4: mode-independent plan_sha256, prompt/strict_view fingerprint, atomic auth consume, persistent meter."""
+    facts = harbor.derive_seed_facts(harbor.DEFAULT_PILOT_SEED)
+    questions = harbor.build_five_paired_questions(facts, "s-main", "s-ctrl")
+    live_price = {
+        "version": "live-test-v1",
+        "pricing_mode": pmeter.PRICING_MODE_LIVE,
+        "input_per_million_usd": 2.0,
+        "output_per_million_usd": 6.0,
+        "cache_read_per_million_usd": 0.5,
+        "cache_write_per_million_usd": 2.5,
+        "surcharge_max_usd": 0.0,
+        "require_cost_bound": True,
+    }
+    common_kw = dict(
+        seed=harbor.DEFAULT_PILOT_SEED,
+        question_order=questions,
+        model_version="live-test-model",
+        protocol="openai-completions",
+        endpoint="http://127.0.0.1:18080",
+        context_window=harbor.CONFIGURED_CONTEXT_WINDOW,
+        max_tool_steps=4,
+        max_question_http=4,
+        max_batch_http=60,
+        pricing_table=live_price,
+        upper_bound=pilot.DEFAULT_REQUEST_UPPER_BOUND,
+        max_question_usd=1.0,
+        max_batch_usd=10.0,
+    )
+    plan_pre = pmeter.build_frozen_plan(mode="preflight", **common_kw)
+    plan_live = pmeter.build_frozen_plan(mode="live", **common_kw)
+    _assert(plan_pre["plan_sha256"] == plan_live["plan_sha256"], "preflight and live with identical args must yield identical plan_sha256")
+
+    # Mutating prompt or strict_view must change question_set_fingerprint and plan_sha256.
+    q_prompt_mut = copy.deepcopy(questions)
+    q_prompt_mut[0]["prompt"] += "（已篡改）"
+    plan_pm = pmeter.build_frozen_plan(mode="live", **{**common_kw, "question_order": q_prompt_mut})
+    _assert(plan_pm["question_set_fingerprint"] != plan_live["question_set_fingerprint"], "prompt change must change question_set_fingerprint")
+    _assert(plan_pm["plan_sha256"] != plan_live["plan_sha256"], "prompt change must change plan_sha256")
+
+    q_view_mut = copy.deepcopy(questions)
+    q_view_mut[4]["strict_view"]["allow_retrieval"] = True
+    plan_vm = pmeter.build_frozen_plan(mode="live", **{**common_kw, "question_order": q_view_mut})
+    _assert(plan_vm["question_set_fingerprint"] != plan_live["question_set_fingerprint"], "strict_view change must change question_set_fingerprint")
+    _assert(plan_vm["plan_sha256"] != plan_live["plan_sha256"], "strict_view change must change plan_sha256")
+
+    # Atomic one_time_auth_id consumption under concurrency: strictly 1 winner.
+    state_file = tmp_root / "item4_meter_state.json"
+    auth = {
+        "one_time_auth_id": "auth-race-once-001",
+        "maintainer": "local-reviewer",
+        "plan_sha256": plan_live["plan_sha256"],
+        "pricing_mode": pmeter.PRICING_MODE_LIVE,
+        "approved_endpoint": "http://127.0.0.1:18080",
+        "approved_model": "live-test-model",
+        "expires_at": _future_iso(2),
+        "max_batch_http": 60,
+        "max_batch_usd": 10.0,
+        "revoked": False,
+    }
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(
+            lambda _: pmeter.consume_one_time_authorization(state_file=state_file, frozen_plan=plan_live, auth_doc=auth),
+            range(8),
+        ))
+    winners = [r for r in results if r[0]]
+    losers = [r for r in results if not r[0]]
+    _assert(len(winners) == 1 and len(losers) == 7, f"expected strictly 1 atomic winner, got winners={len(winners)} losers={len(losers)}")
+    _assert(all("authorization_already_consumed" in r[1] for r in losers), f"unexpected loser errors: {losers}")
+    bound_batch_id = winners[0][2]
+    assert bound_batch_id is not None
+
+    # Persistent meter ledger survives restart without resetting usage & rejects plan_hash drift.
+    with pmeter.CrossProcessMeterServer(state_file=state_file) as m1:
+        m1.register_batch(
+            batch_id=bound_batch_id,
+            pricing_mode=pmeter.PRICING_MODE_LIVE,
+            max_batch_http=60,
+            max_batch_usd=10.0,
+            plan_sha256=plan_live["plan_sha256"],
+            expires_at=auth["expires_at"],
+        )
+        c1, r1 = m1._handle_reserve({
+            "batch_id": bound_batch_id, "pricing_mode": pmeter.PRICING_MODE_LIVE,
+            "in_upper_tokens": 500, "out_upper_tokens": 100, "cost_upper_usd": 0.05, "has_cost": True,
+        })
+        _assert(c1 == 200 and r1["ok"], f"persistent reserve failed: {c1} {r1}")
+        m1._handle_settle({
+            "batch_id": bound_batch_id, "reservation_id": r1["reservation_id"],
+            "has_input": True, "input_tokens": 400, "has_output": True, "output_tokens": 50,
+            "settled_usd": 0.01, "held_usd": 0.0,
+        })
+
+    # Reopen meter from same state_file -> usage must persist, and plan_hash drift must raise.
+    with pmeter.CrossProcessMeterServer(state_file=state_file) as m2:
+        snap = m2.snapshot(bound_batch_id)
+        _assert(snap is not None and snap["reserved_http"] == 1 and snap["settled_count"] == 1, f"meter restart lost usage: {snap}")
+        drift_raised = False
+        try:
+            m2.register_batch(
+                batch_id=bound_batch_id,
+                pricing_mode=pmeter.PRICING_MODE_LIVE,
+                max_batch_http=60,
+                max_batch_usd=10.0,
+                plan_sha256="f" * 64,
+            )
+        except ValueError as exc:
+            drift_raised = "persistent_batch_config_mismatch" in str(exc)
+        _assert(drift_raised, "meter must reject plan_hash drift on persisted batch")
+        m2.revoke_batch(bound_batch_id)
+        c_rev, r_rev = m2._handle_reserve({
+            "batch_id": bound_batch_id, "pricing_mode": pmeter.PRICING_MODE_LIVE,
+            "in_upper_tokens": 500, "out_upper_tokens": 100, "cost_upper_usd": 0.05, "has_cost": True,
+        })
+        _assert(c_rev == 403 and r_rev["reason"] == "batch_revoked", f"revoked batch must fail closed: {c_rev} {r_rev}")
+
+    return {"ok": True, "preflight_live_hash_match": True, "atomic_winners": len(winners), "persistent_usage_preserved": True}
+
+
+def test_item5_responses_protocol_and_execution_failure_reporting(binary: Path, tmp_root: Path) -> dict:
+    """Review Item 5: full 15-turn openai-responses positive control + unsupported protocol block + execution_failed reporting."""
+    facts = harbor.derive_seed_facts(harbor.DEFAULT_PILOT_SEED)
+    questions = harbor.build_five_paired_questions(facts, "s-main", "s-ctrl")
+
+    # 5a. Unsupported protocol blocked in preflight.
+    bad_proto_plan = pmeter.build_frozen_plan(
+        mode="preflight",
+        seed=harbor.DEFAULT_PILOT_SEED,
+        question_order=questions,
+        model_version="w9-6-pilot-synth",
+        protocol="anthropic-messages",
+        endpoint="http://127.0.0.1/loopback",
+        context_window=harbor.CONFIGURED_CONTEXT_WINDOW,
+        max_tool_steps=4,
+        max_question_http=4,
+        max_batch_http=60,
+        pricing_table=pilot.DEFAULT_SYNTHETIC_PRICE_TABLE,
+        upper_bound=pilot.DEFAULT_REQUEST_UPPER_BOUND,
+        max_question_usd=1.0,
+        max_batch_usd=5.0,
+    )
+    _assert(not bad_proto_plan["ready_for_execution"], "unsupported protocol must not be ready")
+    _assert(any("unsupported_protocol" in b for b in bad_proto_plan["blockers"]), f"expected unsupported_protocol blocker: {bad_proto_plan['blockers']}")
+
+    # 5b. Full 15-turn rehearsal on openai-responses: all 30 packets strictly to /v1/responses, max_output_tokens <= 1024.
+    resp_plan = pmeter.build_frozen_plan(
+        mode="rehearsal",
+        seed=harbor.DEFAULT_PILOT_SEED,
+        question_order=questions,
+        model_version="w9-6-pilot-synth",
+        protocol="openai-responses",
+        endpoint="http://127.0.0.1/loopback-rehearsal",
+        context_window=harbor.CONFIGURED_CONTEXT_WINDOW,
+        max_tool_steps=4,
+        max_question_http=4,
+        max_batch_http=60,
+        pricing_table=pilot.DEFAULT_SYNTHETIC_PRICE_TABLE,
+        upper_bound=pilot.DEFAULT_REQUEST_UPPER_BOUND,
+        max_question_usd=1.0,
+        max_batch_usd=5.0,
+        runtime_path_kind="direct_http",
+    )
+    with pilot.RehearsalMockUpstream() as mock_up:
+        res_resp = pilot.run_pilot_execution(
+            mode="rehearsal",
+            binary=binary,
+            seed=harbor.DEFAULT_PILOT_SEED,
+            output_dir=tmp_root / "item5_responses_out",
+            frozen_plan=resp_plan,
+            target_upstream_url=mock_up.url,
+            api_key="sk-w9-6-rehearsal-synthetic",
+            rehearsal_upstream=mock_up,
+        )
+        req_paths = list(mock_up.received_paths)
+        req_out_limits = list(mock_up.received_max_output_tokens)
+    _assert(res_resp["ok"] is True, f"openai-responses 15-turn rehearsal failed: {res_resp['aborted_reason']}")
+    _assert(len(req_paths) == 30 and all(p == "/v1/responses" for p in req_paths), f"expected 30 /v1/responses packets, got {set(req_paths)} ({len(req_paths)})")
+    _assert(all(isinstance(v, int) and 0 < v <= 1024 for v in req_out_limits), f"expected 0 < max_output_tokens <= 1024 on all responses packets, got {set(req_out_limits)}")
+    bm = res_resp["summary"]["batch_meter_summary"]
+    _assert(bm["reserved_http"] == 30 and bm["settled_count"] == 30, f"expected 30/30 reserves/settles: {bm}")
+    commits_resp = sum(int(t.get("commit_count") or 0) for t in res_resp["summary"]["turns"])
+    _assert(commits_resp == 15, f"expected 15 commits on openai-responses, got {commits_resp}")
+
+    # 5c. Execution failure (e.g. redirect/502) must fail batch (ok=False) & classify turn as execution_failed.
+    with pilot.RehearsalMockUpstream() as fail_up:
+        fail_up.set_script([], redirect_target="http://127.0.0.1:1/never")
+        res_fail = pilot.run_pilot_execution(
+            mode="rehearsal",
+            binary=binary,
+            seed=harbor.DEFAULT_PILOT_SEED,
+            output_dir=tmp_root / "item5_exec_fail_out",
+            frozen_plan=resp_plan,
+            target_upstream_url=fail_up.url,
+            api_key="sk-w9-6-rehearsal-synthetic",
+            rehearsal_upstream=None,  # keep redirect_target active instead of overriding script
+        )
+    _assert(res_fail["ok"] is False, f"execution failure must return ok=False: {res_fail}")
+    _assert(len(res_fail["summary"]["turns"]) >= 1, "per-turn failure record must be preserved")
+    first_t = res_fail["summary"]["turns"][0]
+    _assert(first_t["execution_status"] == "failed" and first_t["attribution"] == "execution_failed", f"expected execution_failed attribution, got {first_t}")
+
+    return {
+        "ok": True,
+        "responses_packets": len(req_paths),
+        "responses_commits": commits_resp,
+        "unsupported_protocol_blocked": True,
+        "execution_failed_reported": True,
+    }
+
+
+def test_round3_item1_cross_process_meter_and_revocation_atomicity(tmp_root: Path) -> dict:
+    """Round 3 Item 1: two real independent OS meter processes sharing state_file, irreversible revocation,
+    revocation between reserve & forward, and cross-process USD boundary + restart continuity."""
+    r3_dir = tmp_root / "r3_item1"
+    r3_dir.mkdir(parents=True, exist_ok=True)
+    worker_script = r3_dir / "meter_worker.py"
+    worker_script.write_text(
+        "\n".join([
+            "import json, sys, urllib.error, urllib.request",
+            "from pathlib import Path",
+            f"sys.path.insert(0, {str(FIXTURES_DIR)!r})",
+            "import w9_pilot_meter as pmeter",
+            "import w9_recall_synth as synth",
+            "cfg = json.loads(sys.argv[1])",
+            "state_file = Path(cfg['state_file'])",
+            "bid = cfg['batch_id']",
+            "action = cfg['action']",
+            "with pmeter.CrossProcessMeterServer(state_file=state_file) as meter:",
+            "    if action == 'reserve_and_forward':",
+            "        rc, rresp = meter._handle_reserve({",
+            "            'batch_id': bid, 'turn_id': cfg.get('turn_id', 't1'),",
+            "            'pricing_mode': pmeter.PRICING_MODE_SYNTHETIC,",
+            "            'in_upper_tokens': 100, 'out_upper_tokens': 50,",
+            "            'cost_upper_usd': float(cfg.get('cost_upper_usd', 0.01)), 'has_cost': True,",
+            "        })",
+            "        fwd_status = None",
+            "        if rc == 200 and rresp.get('ok'):",
+            "            with pmeter.PilotUpstreamGateway(target_base_url=cfg['receiver_url'], batch_id=bid, meter=meter, require_reservation=True) as gw:",
+            "                req = urllib.request.Request(f'{gw.url}/v1/chat/completions', data=b'{\"model\":\"m1\",\"max_tokens\":32}', headers={'Content-Type': 'application/json', pmeter.HEADER_RESERVATION_ID: rresp['reservation_id']}, method='POST')",
+            "                try:",
+            "                    with synth.OPENER.open(req, timeout=10) as resp:",
+            "                        resp.read()",
+            "                        fwd_status = resp.status",
+            "                except urllib.error.HTTPError as exc:",
+            "                    fwd_status = exc.code",
+            "        print(json.dumps({'reserve_code': rc, 'reserve_resp': rresp, 'fwd_status': fwd_status}))",
+            "    elif action == 'wait_then_reserve':",
+            "        print(json.dumps({'ready': True, 'url': meter.url}), flush=True)",
+            "        cmd = sys.stdin.readline().strip()",
+            "        if cmd == 'go':",
+            "            rc, rresp = meter._handle_reserve({",
+            "                'batch_id': bid, 'turn_id': cfg.get('turn_id', 'tA'),",
+            "                'pricing_mode': pmeter.PRICING_MODE_SYNTHETIC,",
+            "                'in_upper_tokens': 100, 'out_upper_tokens': 50,",
+            "                'cost_upper_usd': float(cfg.get('cost_upper_usd', 0.01)), 'has_cost': True,",
+            "            })",
+            "            fwd_status = None",
+            "            if rc == 200 and rresp.get('ok'):",
+            "                with pmeter.PilotUpstreamGateway(target_base_url=cfg['receiver_url'], batch_id=bid, meter=meter, require_reservation=True) as gw:",
+            "                    req = urllib.request.Request(f'{gw.url}/v1/chat/completions', data=b'{\"model\":\"m1\",\"max_tokens\":32}', headers={'Content-Type': 'application/json', pmeter.HEADER_RESERVATION_ID: rresp['reservation_id']}, method='POST')",
+            "                    try:",
+            "                        with synth.OPENER.open(req, timeout=10) as resp:",
+            "                            resp.read()",
+            "                            fwd_status = resp.status",
+            "                    except urllib.error.HTTPError as exc:",
+            "                        fwd_status = exc.code",
+            "            print(json.dumps({'reserve_code': rc, 'reserve_resp': rresp, 'fwd_status': fwd_status}), flush=True)",
+        ]),
+        encoding="utf-8",
+    )
+
+    # 1. Two REAL independent OS meter processes sharing state_file with 1 packet left.
+    sf_race = r3_dir / "shared_race_ledger.json"
+    with pilot.RehearsalMockUpstream() as receiver:
+        with pmeter.CrossProcessMeterServer(state_file=sf_race) as init_m:
+            init_m.register_batch(batch_id="r3-race", pricing_mode=pmeter.PRICING_MODE_SYNTHETIC, max_batch_http=1, max_batch_usd=5.0)
+        # Start Process A first (loads state_file when 0/1 used).
+        proc_a = subprocess.Popen(
+            [sys.executable, str(worker_script), json.dumps({"state_file": str(sf_race), "batch_id": "r3-race", "action": "wait_then_reserve", "receiver_url": receiver.url})],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            assert proc_a.stdout is not None and proc_a.stdin is not None
+            ready_line = proc_a.stdout.readline()
+            _assert(json.loads(ready_line).get("ready") is True, f"proc A failed to start: {ready_line}")
+            # Process B exhausts the 1 remaining slot while Process A is alive.
+            proc_b = subprocess.run(
+                [sys.executable, str(worker_script), json.dumps({"state_file": str(sf_race), "batch_id": "r3-race", "action": "reserve_and_forward", "receiver_url": receiver.url})],
+                capture_output=True, text=True, check=True,
+            )
+            out_b = json.loads(proc_b.stdout)
+            _assert(out_b["reserve_code"] == 200 and out_b["fwd_status"] == 200, f"proc B should claim last slot: {out_b}")
+            # Now tell Process A to try reserving & forwarding.
+            proc_a.stdin.write("go\n")
+            proc_a.stdin.flush()
+            out_a = json.loads(proc_a.stdout.readline())
+            proc_a.wait(timeout=10)
+        finally:
+            if proc_a.poll() is None:
+                proc_a.kill()
+        _assert(out_a["reserve_code"] == 429 and out_a["fwd_status"] is None, f"proc A must be blocked after proc B exhausted slot: {out_a}")
+        _assert(receiver.received_count == 1, f"receiver must get <= 1 packet across 2 processes, got {receiver.received_count}")
+        disk_race = json.loads(sf_race.read_text(encoding="utf-8"))["batches"]["r3-race"]
+        _assert(disk_race["reserved_http"] == receiver.received_count == 1, f"disk count must match receiver: {disk_race['reserved_http']} vs {receiver.received_count}")
+
+    # 2. Old meter process attempting reserve/forward after revoke_persisted_batch => 0 packets, revoked stays True.
+    sf_rev = r3_dir / "shared_rev_ledger.json"
+    with pilot.RehearsalMockUpstream() as receiver:
+        with pmeter.CrossProcessMeterServer(state_file=sf_rev) as init_m:
+            init_m.register_batch(batch_id="r3-rev", pricing_mode=pmeter.PRICING_MODE_SYNTHETIC, max_batch_http=5, max_batch_usd=5.0)
+        proc_old = subprocess.Popen(
+            [sys.executable, str(worker_script), json.dumps({"state_file": str(sf_rev), "batch_id": "r3-rev", "action": "wait_then_reserve", "receiver_url": receiver.url})],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            assert proc_old.stdout is not None and proc_old.stdin is not None
+            _assert(json.loads(proc_old.stdout.readline()).get("ready") is True, "old proc not ready")
+            pmeter.revoke_persisted_batch(sf_rev, "r3-rev")
+            proc_old.stdin.write("go\n")
+            proc_old.stdin.flush()
+            out_old = json.loads(proc_old.stdout.readline())
+            proc_old.wait(timeout=10)
+        finally:
+            if proc_old.poll() is None:
+                proc_old.kill()
+        _assert(out_old["reserve_code"] == 403 and out_old["reserve_resp"]["reason"] == "batch_revoked", f"revoked batch must return 403: {out_old}")
+        _assert(receiver.received_count == 0, f"revoked batch leaked packets: {receiver.received_count}")
+        disk_rev = json.loads(sf_rev.read_text(encoding="utf-8"))["batches"]["r3-rev"]
+        _assert(disk_rev["revoked"] is True, f"revoked flag must remain irreversibly true on disk: {disk_rev}")
+
+    # 3. Revocation written AFTER reserve but BEFORE gateway forward => 0 forwarded packets.
+    sf_mid = r3_dir / "mid_rev_ledger.json"
+    with pilot.RehearsalMockUpstream() as receiver, pmeter.CrossProcessMeterServer(state_file=sf_mid) as m_mid:
+        m_mid.register_batch(batch_id="r3-mid", pricing_mode=pmeter.PRICING_MODE_SYNTHETIC, max_batch_http=5, max_batch_usd=5.0)
+        rc_m, rresp_m = m_mid._handle_reserve({
+            "batch_id": "r3-mid", "turn_id": "t_mid", "pricing_mode": pmeter.PRICING_MODE_SYNTHETIC,
+            "in_upper_tokens": 100, "out_upper_tokens": 50, "cost_upper_usd": 0.01, "has_cost": True,
+        })
+        _assert(rc_m == 200 and rresp_m["ok"], f"mid reserve failed: {rc_m} {rresp_m}")
+        # External process / helper revokes on disk BEFORE gateway forwards.
+        pmeter.revoke_persisted_batch(sf_mid, "r3-mid")
+        with pmeter.PilotUpstreamGateway(target_base_url=receiver.url, batch_id="r3-mid", meter=m_mid, require_reservation=True) as gw:
+            req = urllib.request.Request(
+                f"{gw.url}/v1/chat/completions",
+                data=b'{"model":"m1","max_tokens":32}',
+                headers={"Content-Type": "application/json", pmeter.HEADER_RESERVATION_ID: rresp_m["reservation_id"]},
+                method="POST",
+            )
+            try:
+                synth.OPENER.open(req, timeout=10)
+                raise AssertionError("gateway must block forward after post-reserve revocation")
+            except urllib.error.HTTPError as exc:
+                body = exc.read().decode("utf-8", errors="replace")
+                _assert(exc.code == 403 and "batch_revoked" in body, f"expected 403 batch_revoked: {exc.code} {body}")
+        _assert(receiver.received_count == 0, f"post-reserve revocation leaked packets: {receiver.received_count}")
+        disk_mid = json.loads(sf_mid.read_text(encoding="utf-8"))["batches"]["r3-mid"]
+        _assert(disk_mid["revoked"] is True, "mid revocation must remain true on disk")
+
+    # 4. Restart continuity & cross-process USD boundary controls (disk matches receiver).
+    sf_usd = r3_dir / "usd_boundary_ledger.json"
+    with pilot.RehearsalMockUpstream() as receiver:
+        with pmeter.CrossProcessMeterServer(state_file=sf_usd) as init_u:
+            init_u.register_batch(batch_id="r3-usd", pricing_mode=pmeter.PRICING_MODE_SYNTHETIC, max_batch_http=10, max_batch_usd=0.015)
+        p1 = subprocess.run(
+            [sys.executable, str(worker_script), json.dumps({"state_file": str(sf_usd), "batch_id": "r3-usd", "action": "reserve_and_forward", "cost_upper_usd": 0.01, "receiver_url": receiver.url})],
+            capture_output=True, text=True, check=True,
+        )
+        o1 = json.loads(p1.stdout)
+        _assert(o1["reserve_code"] == 200 and o1["fwd_status"] == 200, f"first USD packet should succeed: {o1}")
+        p2 = subprocess.run(
+            [sys.executable, str(worker_script), json.dumps({"state_file": str(sf_usd), "batch_id": "r3-usd", "action": "reserve_and_forward", "cost_upper_usd": 0.01, "receiver_url": receiver.url})],
+            capture_output=True, text=True, check=True,
+        )
+        o2 = json.loads(p2.stdout)
+        _assert(o2["reserve_code"] == 429 and "batch_usd_exhausted" in str(o2["reserve_resp"]), f"second USD packet must hit cap across restart: {o2}")
+        _assert(receiver.received_count == 1, f"USD cap across processes leaked packets: {receiver.received_count}")
+        disk_usd = json.loads(sf_usd.read_text(encoding="utf-8"))["batches"]["r3-usd"]
+        _assert(disk_usd["reserved_http"] == receiver.received_count == 1, f"USD disk count mismatch: {disk_usd['reserved_http']} vs {receiver.received_count}")
+
+    return {"ok": True, "cross_process_race_packets": 1, "revocation_irreversible": True, "post_reserve_revoke_packets": 0, "usd_restart_packets": 1}
+
+
+def test_round3_item2_decoupled_one_time_auth_ledger(normal_binary: Path, tmp_root: Path) -> dict:
+    """Round 3 Item 2: one_time_auth_id consumption is strictly decoupled from --output-dir and --state-file."""
+    r3_dir = tmp_root / "r3_item2"
+    r3_dir.mkdir(parents=True, exist_ok=True)
+    trusted_ledger = r3_dir / "trusted_persistent_auth_ledger.json"
+
+    facts = harbor.derive_seed_facts(harbor.DEFAULT_PILOT_SEED)
+    questions = harbor.build_five_paired_questions(facts, "s-main", "s-ctrl")
+    live_price = {
+        "version": "live-r3-v1",
+        "pricing_mode": pmeter.PRICING_MODE_LIVE,
+        "input_per_million_usd": 2.0,
+        "output_per_million_usd": 6.0,
+        "cache_read_per_million_usd": 0.5,
+        "cache_write_per_million_usd": 2.5,
+        "surcharge_max_usd": 0.0,
+        "require_cost_bound": True,
+    }
+    bound = copy.deepcopy(pilot.DEFAULT_REQUEST_UPPER_BOUND)
+    pricing_file = r3_dir / "pricing.json"
+    pricing_file.write_text(json.dumps({"pricing_table": live_price, "request_upper_bound": bound}), encoding="utf-8")
+    key_file = r3_dir / "key.txt"
+    key_file.write_text("sk-fake-r3-loopback-only\n", encoding="utf-8")
+
+    with pilot.RehearsalMockUpstream() as receiver:
+        plan = pmeter.build_frozen_plan(
+            mode="live",
+            seed=harbor.DEFAULT_PILOT_SEED,
+            question_order=questions,
+            model_version="live-r3-model",
+            protocol="openai-completions",
+            endpoint=receiver.url,
+            context_window=harbor.CONFIGURED_CONTEXT_WINDOW,
+            max_tool_steps=4,
+            max_question_http=4,
+            max_batch_http=60,
+            pricing_table=live_price,
+            upper_bound=bound,
+            max_question_usd=1.0,
+            max_batch_usd=10.0,
+            runtime_path_kind="direct_http",
+        )
+        _assert(plan["ready_for_execution"], f"plan must be ready: {plan['blockers']}")
+
+        def make_auth_file(auth_id: str) -> Path:
+            af = r3_dir / f"auth_{auth_id}.json"
+            af.write_text(json.dumps({
+                "one_time_auth_id": auth_id,
+                "maintainer": "local-reviewer",
+                "plan_sha256": plan["plan_sha256"],
+                "pricing_mode": pmeter.PRICING_MODE_LIVE,
+                "approved_endpoint": receiver.url,
+                "approved_model": "live-r3-model",
+                "expires_at": _future_iso(2),
+                "max_batch_http": 60,
+                "max_batch_usd": 10.0,
+                "revoked": False,
+            }), encoding="utf-8")
+            return af
+
+        def invoke_cli(auth_file: Path, *, output_dir: Path | None = None, state_file: Path | None = None, ledger_override: Path = trusted_ledger) -> tuple[int, dict]:
+            cmd = [
+                sys.executable, str(HERE / "w9_gated_recall_pilot.py"),
+                "--mode", "live",
+                "--binary", str(normal_binary),  # fails closed at w9eval capability probe with 0 receiver hits AFTER consuming auth
+                "--model", "live-r3-model",
+                "--endpoint", receiver.url,
+                "--pricing-file", str(pricing_file),
+                "--max-question-usd", "1.0",
+                "--max-batch-usd", "10.0",
+                "--api-key-file", str(key_file),
+                "--auth-file", str(auth_file),
+            ]
+            if output_dir is not None:
+                cmd.extend(["--output-dir", str(output_dir)])
+            if state_file is not None:
+                cmd.extend(["--state-file", str(state_file)])
+            env = dict(os.environ)
+            env[pmeter.ENV_TEST_AUTH_LEDGER] = str(ledger_override)
+            proc = subprocess.run(cmd, cwd=str(ROOT), env=env, capture_output=True, text=True)
+            return proc.returncode, json.loads(proc.stdout)
+
+        auth1 = make_auth_file("r3-once-001")
+        out1 = r3_dir / "out1"
+        out2 = r3_dir / "out2"
+        alt_state = r3_dir / "alt_state_file.json"
+
+        # 1st call (out1): consumes auth1 (reaches capability probe, NOT authorization_already_consumed).
+        rc1, res1 = invoke_cli(auth1, output_dir=out1)
+        _assert("authorization_already_consumed" not in (res1.get("errors") or []), f"first call should consume auth: {res1}")
+        _assert("w9eval_capability_missing" in str(res1.get("aborted_reason") or ""), f"expected capability probe after auth consume: {res1}")
+
+        # 2nd call (out1 again): rejected as already consumed.
+        rc2, res2 = invoke_cli(auth1, output_dir=out1)
+        _assert(rc2 == 2 and "authorization_already_consumed" in (res2.get("errors") or []), f"out1 replay must fail: {res2}")
+
+        # 3rd call (out2 different --output-dir): MUST still be rejected!
+        rc3, res3 = invoke_cli(auth1, output_dir=out2)
+        _assert(rc3 == 2 and "authorization_already_consumed" in (res3.get("errors") or []), f"out2 replay must fail: {res3}")
+
+        # 4th call (omitted --output-dir / temp dir): MUST still be rejected!
+        rc4, res4 = invoke_cli(auth1, output_dir=None)
+        _assert(rc4 == 2 and "authorization_already_consumed" in (res4.get("errors") or []), f"omitted output-dir replay must fail: {res4}")
+
+        # 5th call (switched --state-file): MUST still be rejected!
+        rc5, res5 = invoke_cli(auth1, output_dir=r3_dir / "out3", state_file=alt_state)
+        _assert(rc5 == 2 and "authorization_already_consumed" in (res5.get("errors") or []), f"switched state-file replay must fail: {res5}")
+
+        # 6th check: concurrent launches with fresh auth2 across distinct --output-dir => strictly <= 1 winner.
+        auth2 = make_auth_file("r3-once-concurrent-002")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            conc = list(pool.map(
+                lambda idx: invoke_cli(auth2, output_dir=r3_dir / f"conc_out_{idx}", state_file=r3_dir / f"conc_sf_{idx}.json"),
+                range(4),
+            ))
+        conc_winners = [r for _, r in conc if "authorization_already_consumed" not in (r.get("errors") or [])]
+        conc_losers = [r for _, r in conc if "authorization_already_consumed" in (r.get("errors") or [])]
+        _assert(len(conc_winners) == 1 and len(conc_losers) == 3, f"expected 1 winner / 3 losers, got {len(conc_winners)}/{len(conc_losers)}")
+
+        # 7th check: restart (new process after prior exited) with auth2 => rejected.
+        rc_restart, res_restart = invoke_cli(auth2, output_dir=r3_dir / "out_restart")
+        _assert(rc_restart == 2 and "authorization_already_consumed" in (res_restart.get("errors") or []), f"restart replay must fail: {res_restart}")
+
+        # 8th check: corrupt auth ledger => fail closed with auth_ledger_unavailable.
+        corrupt_ledger = r3_dir / "corrupt_ledger.json"
+        corrupt_ledger.write_text("{not-valid-json", encoding="utf-8")
+        auth3 = make_auth_file("r3-once-corrupt-003")
+        rc_corrupt, res_corrupt = invoke_cli(auth3, output_dir=r3_dir / "out_corrupt", ledger_override=corrupt_ledger)
+        _assert(rc_corrupt == 2 and any("auth_ledger_unavailable" in e for e in (res_corrupt.get("errors") or [])), f"corrupt ledger must fail closed: {res_corrupt}")
+
+        _assert(receiver.received_count == 0, f"all auth controls must send 0 packets to receiver, got {receiver.received_count}")
+
+    return {"ok": True, "out2_rejected": True, "omitted_out_rejected": True, "switched_state_rejected": True, "concurrent_winners": len(conc_winners), "corrupt_ledger_blocked": True}
+
+
+def test_round3_item3_responses_sse_full_sequence_and_tool_calls() -> dict:
+    """Round 3 Item 3: RehearsalMockUpstream /v1/responses emits complete spec-compliant SSE sequences."""
+    with pilot.RehearsalMockUpstream() as up:
+        up.set_script([
+            {"type": "text", "content": "旧港灯塔下很安静。", "usage": {"prompt_tokens": 110, "completion_tokens": 18, "total_tokens": 128}},
+            {"type": "tool_calls", "calls": [{"id": "rc_full_1", "name": "recall_history", "arguments": {"start_floor": 119, "end_floor": 121}}], "usage": {"prompt_tokens": 150, "completion_tokens": 22, "total_tokens": 172}},
+        ])
+        # 1. Text turn
+        req1 = urllib.request.Request(
+            f"{up.url}/v1/responses",
+            data=json.dumps({"model": "w9-6-pilot-synth", "input": "hi", "max_output_tokens": 64}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with synth.OPENER.open(req1, timeout=10) as r1:
+            raw_text = r1.read().decode("utf-8")
+        for ev in (
+            "event: response.created",
+            "event: response.in_progress",
+            "event: response.output_item.added",
+            "event: response.content_part.added",
+            "event: response.output_text.delta",
+            "event: response.output_text.done",
+            "event: response.content_part.done",
+            "event: response.output_item.done",
+            "event: response.completed",
+        ):
+            _assert(ev in raw_text, f"missing {ev} in Responses text SSE: {raw_text[:300]}")
+        parsed_text = pilot._parse_upstream_sse_response(raw_text)
+        _assert(parsed_text["content"] == "旧港灯塔下很安静。", f"unexpected parsed text: {parsed_text}")
+        _assert(parsed_text["usage"]["input_tokens"] == 110 and parsed_text["usage"]["output_tokens"] == 18, f"unexpected text usage: {parsed_text}")
+
+        # 2. Tool call turn
+        req2 = urllib.request.Request(
+            f"{up.url}/v1/responses",
+            data=json.dumps({"model": "w9-6-pilot-synth", "input": "recall", "max_output_tokens": 64}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with synth.OPENER.open(req2, timeout=10) as r2:
+            raw_tc = r2.read().decode("utf-8")
+        for ev in (
+            "event: response.created",
+            "event: response.in_progress",
+            "event: response.output_item.added",
+            "event: response.function_call_arguments.delta",
+            "event: response.function_call_arguments.done",
+            "event: response.output_item.done",
+            "event: response.completed",
+        ):
+            _assert(ev in raw_tc, f"missing {ev} in Responses tool_call SSE: {raw_tc[:300]}")
+        parsed_tc = pilot._parse_upstream_sse_response(raw_tc)
+        _assert(len(parsed_tc["tool_calls"]) == 1 and parsed_tc["tool_calls"][0]["call_id"] == "rc_full_1" and parsed_tc["tool_calls"][0]["name"] == "recall_history", f"unexpected parsed tool_calls: {parsed_tc}")
+        _assert(parsed_tc["usage"]["input_tokens"] == 150 and parsed_tc["usage"]["output_tokens"] == 22, f"unexpected tc usage: {parsed_tc}")
+
+    return {"ok": True, "text_events_complete": True, "tool_call_events_complete": True}
+
+
+def test_round3_item4_gateway_unbuffered_streaming_ttft() -> dict:
+    """Round 3 Item 4: unbuffered gateway streaming (non-chunked & chunked) and distinct ttfb_ms / first_text_delta_ms / total_ms."""
+    metrics: dict[str, dict] = {}
+
+    for mode_name in ("non_chunked", "chunked", "responses_staged"):
+        class StagedSSEHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, *args):
+                pass
+            def _emit(self, payload: bytes):
+                if mode_name == "chunked":
+                    self.wfile.write(f"{len(payload):x}\r\n".encode("ascii") + payload + b"\r\n")
+                else:
+                    self.wfile.write(payload)
+                self.wfile.flush()
+            def do_POST(self):
+                ln = int(self.headers.get("Content-Length", "0") or "0")
+                if ln > 0:
+                    self.rfile.read(ln)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                if mode_name == "chunked":
+                    self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if mode_name == "responses_staged":
+                    # Frame 1 (t=0ms): response.created (HTTP first byte, no text delta yet)
+                    self._emit(b'event: response.created\ndata: {"type":"response.created","response":{"id":"r1","status":"in_progress","output":[]}}\n\n')
+                    time.sleep(0.22)
+                    # Frame 2 (t~220ms): first meaningful text delta
+                    self._emit(b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"hello"}\n\n')
+                    time.sleep(0.32)
+                    # Frame 3 (t~540ms): completion
+                    self._emit(b'event: response.completed\ndata: {"type":"response.completed","response":{"id":"r1","status":"completed","output":[]}}\n\n')
+                else:
+                    self._emit(b'data: {"choices":[{"delta":{"content":"short"}}]}\n\n')
+                    time.sleep(0.55)
+                    self._emit(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+                    if mode_name == "chunked":
+                        self.wfile.write(b"0\r\n\r\n")
+                        self.wfile.flush()
+
+        port = synth.free_port()
+        srv = pmeter._ThreadingHTTPServer((synth.HOST, port), StagedSSEHandler)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            with pmeter.CrossProcessMeterServer() as meter:
+                meter.register_batch(batch_id="r3-ttft", pricing_mode=pmeter.PRICING_MODE_SYNTHETIC, max_batch_http=5, max_batch_usd=5.0)
+                allowed = ("/v1/responses",) if mode_name == "responses_staged" else ("/v1/chat/completions",)
+                with pmeter.PilotUpstreamGateway(target_base_url=f"http://{synth.HOST}:{port}", batch_id="r3-ttft", meter=meter, allowed_paths=allowed, require_reservation=False) as gw:
+                    t0 = time.monotonic()
+                    req = urllib.request.Request(
+                        f"{gw.url}{allowed[0]}",
+                        data=b'{"model":"m1"}',
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with synth.OPENER.open(req, timeout=10) as resp:
+                        _ = resp.read1(256)
+                        client_first_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                        _ = resp.read()
+                        client_total_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                    rec = gw.snapshot_records()[0]
+                    metrics[mode_name] = {
+                        "client_first_ms": client_first_ms,
+                        "client_total_ms": client_total_ms,
+                        "ttfb_ms": rec["ttfb_ms"],
+                        "first_text_delta_ms": rec["first_text_delta_ms"],
+                        "ttft_ms": rec["ttft_ms"],
+                        "total_ms": rec["total_ms"],
+                    }
+                    if mode_name == "responses_staged":
+                        _assert(rec["ttfb_ms"] is not None and rec["ttfb_ms"] < 150.0, f"expected immediate ttfb_ms < 150ms: {metrics[mode_name]}")
+                        _assert(rec["first_text_delta_ms"] is not None and 150.0 <= rec["first_text_delta_ms"] < 450.0, f"expected staged first_text_delta_ms in [150, 450): {metrics[mode_name]}")
+                        _assert(rec["ttft_ms"] == rec["first_text_delta_ms"], f"ttft_ms must equal first_text_delta_ms: {metrics[mode_name]}")
+                        _assert(rec["total_ms"] >= 450.0, f"expected total_ms >= 450ms: {metrics[mode_name]}")
+                    else:
+                        _assert(client_first_ms < 250.0, f"{mode_name}: client first chunk buffered: {metrics[mode_name]}")
+                        _assert(rec["ttfb_ms"] is not None and rec["ttfb_ms"] < 250.0, f"{mode_name}: gw ttfb_ms buffered: {metrics[mode_name]}")
+                        _assert(rec["first_text_delta_ms"] is not None and rec["first_text_delta_ms"] < 250.0, f"{mode_name}: gw first_text_delta_ms buffered: {metrics[mode_name]}")
+                        _assert(rec["total_ms"] >= 450.0, f"{mode_name}: expected total_ms >= 450ms: {metrics[mode_name]}")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    return {"ok": True, "metrics": metrics}
+
+
+def test_round4_item1_responses_protocol_id_matching_and_counterexamples() -> dict:
+    """Round 4 Item 1: protocol-aware unambiguous (call_id, item.id) host matching + counterexamples."""
+    facts = harbor.derive_seed_facts(harbor.DEFAULT_PILOT_SEED)
+    questions = harbor.build_five_paired_questions(facts, "s-main", "s-ctrl")
+    q2 = questions[1]
+    eid = facts["q2"]["evidence_id"]
+    quote = facts["q2"]["exact_quote"]
+    emo = facts["q2"]["emotion"]
+    ev_out = f"EID={eid} {quote} {emo}"
+    m0 = {"settled_usd": 0.0, "held_unknown_usd": 0.0, "pending_reserved_usd": 0.0, "reserved_http": 0}
+    m1 = {"settled_usd": 0.001, "held_unknown_usd": 0.0, "pending_reserved_usd": 0.0, "reserved_http": 2}
+
+    def _responses_fc_sse(calls: list[tuple[str, str, str]]) -> str:
+        lines = []
+        for idx, (cid, item_id, name) in enumerate(calls):
+            lines.append("event: response.output_item.done")
+            lines.append("data: " + json.dumps({
+                "type": "response.output_item.done",
+                "output_index": idx,
+                "item": {
+                    "id": item_id,
+                    "type": "function_call",
+                    "status": "completed",
+                    "call_id": cid,
+                    "name": name,
+                    "arguments": "{\"start_floor\":119,\"end_floor\":121}",
+                },
+            }))
+            lines.append("")
+        return "\n".join(lines) + "\n"
+
+    def _score_case(*, raw_resp: str, cont_outputs: list[tuple[str, str]] | None, host_returns: list[dict], path: str = "/v1/responses", path_label: str = "bundled_pi") -> dict:
+        gw = [{
+            "index": 0, "method": "POST", "path": path, "status": 200, "raw_req_bytes": 200,
+            "request_body": {
+                "input": [{"role": "user", "content": q2["prompt"]}],
+                "tools": [{"type": "function", "name": "recall_history", "description": "recall"}],
+            } if path == "/v1/responses" else {
+                "messages": [{"role": "user", "content": q2["prompt"]}],
+                "tools": [{"type": "function", "function": {"name": "recall_history", "description": "recall"}}],
+            },
+            "raw_resp_text": raw_resp, "ttfb_ms": 1.0, "first_text_delta_ms": None, "ttft_ms": None, "total_ms": 5.0, "error": "",
+        }]
+        if cont_outputs is not None:
+            if path == "/v1/responses":
+                cont_body = {"input": [{"type": "function_call_output", "call_id": cid, "output": out} for cid, out in cont_outputs]}
+            else:
+                cont_body = {"messages": [{"role": "tool", "tool_call_id": cid, "content": out} for cid, out in cont_outputs]}
+            gw.append({
+                "index": 1, "method": "POST", "path": path, "status": 200, "raw_req_bytes": 250,
+                "request_body": cont_body, "raw_resp_text": "",
+                "ttfb_ms": 1.0, "first_text_delta_ms": 1.5, "ttft_ms": 1.5, "total_ms": 2.0, "error": "",
+            })
+        return pilot.score_turn_evidence(
+            question=q2, group="C", gateway_records=gw,
+            stream_result={"has_done": True, "has_error": False, "errors": [], "final_text": f"{emo} {quote}", "ttft_ms": 10.0, "total_latency_ms": 12.0},
+            commit_delta=1, zero_archive={"ok": True}, mode="rehearsal",
+            meter_before=m0, meter_after=m1, path_label=path_label,
+            host_tool_returns=host_returns,
+        )
+
+    # 1. Positive: Bundled Pi + Responses composite call_id|item.id
+    sc_pi = _score_case(
+        raw_resp=_responses_fc_sse([("q2_C_1", "fc_q2_C_1", "recall_history")]),
+        cont_outputs=[("q2_C_1", ev_out)],
+        host_returns=[{"turn_id": "Q2:C", "step": 0, "call_id": "q2_C_1|fc_q2_C_1", "tool_name": "recall_history", "output": ev_out}],
+        path_label="bundled_pi",
+    )
+    _assert(sc_pi["aligned_calls"][0]["host_record_present"] is True, f"bundled_pi composite ID must match: {sc_pi}")
+    _assert(sc_pi["aligned_calls"][0]["continuation_carried"] is True, f"bundled_pi continuation must match: {sc_pi}")
+    _assert(sc_pi["aligned_calls"][0]["item_id"] == "fc_q2_C_1", f"item_id must be preserved: {sc_pi}")
+    _assert(sc_pi["aligned_calls"][0]["host_call_id"] == "q2_C_1|fc_q2_C_1", f"host_call_id must be preserved: {sc_pi}")
+    _assert(sc_pi["attribution"] == "found_via_tool", f"expected found_via_tool: {sc_pi['attribution']}")
+
+    # 2. Positive: Direct HTTP + Responses exact call_id
+    sc_direct = _score_case(
+        raw_resp=_responses_fc_sse([("q2_C_1", "fc_q2_C_1", "recall_history")]),
+        cont_outputs=[("q2_C_1", ev_out)],
+        host_returns=[{"turn_id": "Q2:C", "step": 0, "call_id": "q2_C_1", "tool_name": "recall_history", "output": ev_out}],
+        path_label="direct_http",
+    )
+    _assert(sc_direct["aligned_calls"][0]["host_record_present"] is True and sc_direct["attribution"] == "found_via_tool", f"direct_http responses must match: {sc_direct}")
+
+    # 3. Counterexample: mismatched item ID (no naive '|' truncation!)
+    sc_bad_item = _score_case(
+        raw_resp=_responses_fc_sse([("q2_C_1", "fc_q2_C_1", "recall_history")]),
+        cont_outputs=[("q2_C_1", ev_out)],
+        host_returns=[{"turn_id": "Q2:C", "step": 0, "call_id": "q2_C_1|fc_q2_C_WRONG", "tool_name": "recall_history", "output": ev_out}],
+    )
+    _assert(sc_bad_item["aligned_calls"][0]["host_record_present"] is False, f"mismatched item.id must be rejected: {sc_bad_item}")
+    _assert(sc_bad_item["attribution"] == "guessed_without_evidence", f"mismatched item.id must not be found_via_tool: {sc_bad_item['attribution']}")
+
+    # 4. Counterexample: same prefix, different calls (q2_C_1 vs q2_C_10; no prefix matching!)
+    sc_prefix = _score_case(
+        raw_resp=_responses_fc_sse([
+            ("q2_C_1", "fc_q2_C_1", "recall_history"),
+            ("q2_C_10", "fc_q2_C_10", "recall_history"),
+        ]),
+        cont_outputs=[("q2_C_1", ev_out), ("q2_C_10", "other floor")],
+        host_returns=[{"turn_id": "Q2:C", "step": 0, "call_id": "q2_C_10|fc_q2_C_10", "tool_name": "recall_history", "output": "other floor"}],
+    )
+    _assert(sc_prefix["aligned_calls"][0]["call_id"] == "q2_C_1" and sc_prefix["aligned_calls"][0]["host_record_present"] is False, f"q2_C_1 must NOT match q2_C_10: {sc_prefix['aligned_calls']}")
+    _assert(sc_prefix["aligned_calls"][1]["call_id"] == "q2_C_10" and sc_prefix["aligned_calls"][1]["host_record_present"] is True, f"q2_C_10 must match exact q2_C_10|fc_q2_C_10: {sc_prefix['aligned_calls']}")
+    _assert(sc_prefix["attribution"] == "guessed_without_evidence", f"prefix collision must not credit evidence: {sc_prefix['attribution']}")
+
+    # 5. Counterexample: missing host return (continuation alone must NOT suffice)
+    sc_no_host = _score_case(
+        raw_resp=_responses_fc_sse([("q2_C_1", "fc_q2_C_1", "recall_history")]),
+        cont_outputs=[("q2_C_1", ev_out)],
+        host_returns=[],
+    )
+    _assert(sc_no_host["aligned_calls"][0]["host_record_present"] is False and sc_no_host["aligned_calls"][0]["continuation_carried"] is True, f"missing host return failed: {sc_no_host}")
+    _assert(sc_no_host["attribution"] == "guessed_without_evidence", f"missing host return must not be found_via_tool: {sc_no_host['attribution']}")
+
+    # 6. Counterexample: missing immediate continuation (host return alone must NOT suffice)
+    sc_no_cont = _score_case(
+        raw_resp=_responses_fc_sse([("q2_C_1", "fc_q2_C_1", "recall_history")]),
+        cont_outputs=None,
+        host_returns=[{"turn_id": "Q2:C", "step": 0, "call_id": "q2_C_1|fc_q2_C_1", "tool_name": "recall_history", "output": ev_out}],
+    )
+    _assert(sc_no_cont["aligned_calls"][0]["host_record_present"] is True and sc_no_cont["aligned_calls"][0]["continuation_carried"] is False, f"missing continuation failed: {sc_no_cont}")
+    _assert(sc_no_cont["attribution"] == "guessed_without_evidence", f"missing continuation must not be found_via_tool: {sc_no_cont['attribution']}")
+
+    # 7. Counterexample: Chat Completions (no item_id) must reject call_id|suffix
+    chat_sse = 'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"q2_C_1","type":"function","function":{"name":"recall_history","arguments":"{}"}}]}}]}\n\ndata: [DONE]\n\n'
+    sc_chat_pipe = _score_case(
+        raw_resp=chat_sse,
+        cont_outputs=[("q2_C_1", ev_out)],
+        host_returns=[{"turn_id": "Q2:C", "step": 0, "call_id": "q2_C_1|fc_q2_C_1", "tool_name": "recall_history", "output": ev_out}],
+        path="/v1/chat/completions",
+    )
+    _assert(sc_chat_pipe["aligned_calls"][0]["host_record_present"] is False, f"chat completions must reject pipe-suffixed host id: {sc_chat_pipe}")
+
+    # 8. Counterexample: tool_name mismatch with exact call_id|item.id
+    sc_wrong_tool = _score_case(
+        raw_resp=_responses_fc_sse([("q2_C_1", "fc_q2_C_1", "recall_history")]),
+        cont_outputs=[("q2_C_1", ev_out)],
+        host_returns=[{"turn_id": "Q2:C", "step": 0, "call_id": "q2_C_1|fc_q2_C_1", "tool_name": "card_lore", "output": ev_out}],
+    )
+    _assert(sc_wrong_tool["aligned_calls"][0]["host_record_present"] is False, f"tool_name mismatch must be rejected: {sc_wrong_tool}")
+
+    return {
+        "ok": True,
+        "bundled_pi_responses_matched": sc_pi["aligned_calls"][0]["host_record_present"],
+        "bundled_pi_responses_attribution": sc_pi["attribution"],
+        "direct_responses_matched": sc_direct["aligned_calls"][0]["host_record_present"],
+        "mismatched_item_id_rejected": not sc_bad_item["aligned_calls"][0]["host_record_present"],
+        "same_prefix_isolated": (not sc_prefix["aligned_calls"][0]["host_record_present"]) and sc_prefix["aligned_calls"][1]["host_record_present"],
+        "missing_host_rejected": not sc_no_host["aligned_calls"][0]["host_record_present"],
+        "missing_continuation_rejected": not sc_no_cont["aligned_calls"][0]["continuation_carried"],
+        "chat_pipe_rejected": not sc_chat_pipe["aligned_calls"][0]["host_record_present"],
+        "wrong_tool_name_rejected": not sc_wrong_tool["aligned_calls"][0]["host_record_present"],
+    }
+
+
+def test_round4_item2_turn_level_monotonic_ttft_and_latency(binary: Path, tmp_root: Path) -> dict:
+    """Round 4 Item 2: turn-level monotonic chat-entry TTFT & total latency across multi-hop 750ms delay, no-tool, failure-no-body, and SSE heartbeat/tool/empty-delta filtering."""
+    # Part A: Direct incremental SSE test on _post_chat_stream (heartbeats, tool_trace, empty/whitespace deltas, delayed body, and error-no-body)
+    class ChatSSEMockHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def log_message(self, *args):
+            pass
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length", "0") or "0")
+            body = json.loads(self.rfile.read(ln).decode("utf-8")) if ln > 0 else {}
+            mode = body.get("content", "")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            def send_raw(b: bytes):
+                self.wfile.write(b)
+                self.wfile.flush()
+            if mode == "no_body_error":
+                send_raw(b": keepalive\n\n")
+                send_raw(b'data: {"type":"user_turn","turn":{"id":1}}\n\n')
+                send_raw(b'data: {"type":"tool_trace","toolName":"card_lore"}\n\n')
+                send_raw(b'data: {"type":"delta","delta":""}\n\n')
+                time.sleep(0.12)
+                send_raw(b'data: {"type":"error","error":"upstream_failed"}\n\ndata: [DONE]\n\n')
+                return
+            send_raw(b": keepalive\n\n")
+            send_raw(b'data: {"type":"user_turn","turn":{"id":1}}\n\n')
+            send_raw(b'data: {"type":"tool_trace","toolName":"card_lore"}\n\n')
+            send_raw(b'data: {"type":"heartbeat"}\n\n')
+            send_raw(b'data: {"type":"delta","delta":""}\n\n')
+            send_raw(b'data: {"type":"delta","delta":"   "}\n\n')
+            time.sleep(0.24)
+            send_raw(b'data: {"type":"delta","delta":"\xe9\xa6\x96\xe6\xae\xb5\xe6\xad\xa3\xe6\x96\x87"}\n\n')
+            time.sleep(0.22)
+            send_raw(b'data: {"type":"done","turn":{"content":"\xe9\xa6\x96\xe6\xae\xb5\xe6\xad\xa3\xe6\x96\x87"}}\n\ndata: [DONE]\n\n')
+
+    sse_port = synth.free_port()
+    sse_srv = pmeter._ThreadingHTTPServer((synth.HOST, sse_port), ChatSSEMockHandler)
+    sse_th = threading.Thread(target=sse_srv.serve_forever, daemon=True)
+    sse_th.start()
+    try:
+        sse_origin = f"http://{synth.HOST}:{sse_port}"
+        res_staged = pilot._post_chat_stream(sse_origin, {"sessionId": "s1", "content": "staged"}, headers={}, timeout=10.0)
+        _assert(res_staged["ttft_ms"] is not None and 180.0 <= res_staged["ttft_ms"] < 420.0, f"heartbeat/tool/empty-delta must not trigger ttft_ms, and real delta must not buffer to EOF: {res_staged}")
+        _assert(res_staged["total_latency_ms"] >= 400.0, f"expected total_latency_ms >= 400ms: {res_staged}")
+        _assert(res_staged["ttft_ms"] <= res_staged["total_latency_ms"], f"ttft_ms must be <= total_latency_ms: {res_staged}")
+
+        res_no_body = pilot._post_chat_stream(sse_origin, {"sessionId": "s1", "content": "no_body_error"}, headers={}, timeout=10.0)
+        _assert(res_no_body["has_error"] is True, f"expected error on no_body_error: {res_no_body}")
+        _assert(res_no_body["ttft_ms"] is None and res_no_body["first_text_delta_ms"] is None, f"no-body error must NOT backfill ttft_ms: {res_no_body}")
+        _assert(res_no_body["total_latency_ms"] >= 100.0, f"expected total_latency_ms >= 100ms on no_body_error: {res_no_body}")
+    finally:
+        sse_srv.shutdown()
+        sse_srv.server_close()
+
+    # Part B: End-to-end real pi-tavern /api/chat/stream (Direct Chat):
+    #   1) Multi-hop Q3 C with 750ms delay on first tool-call response
+    #   2) No-tool Q1 C
+    #   3) Failure with no body text (HTTP 500)
+    work = tmp_root / "r4_item2_e2e"
+    work.mkdir(parents=True, exist_ok=True)
+    baseline = harbor.generate_old_harbor_baseline(binary, work / "base", seed=harbor.DEFAULT_PILOT_SEED)
+    facts = baseline["facts"]
+    q1 = baseline["questions"][0]
+    q3 = baseline["questions"][2]
+    eval_token = secrets.token_hex(20)
+    bound = copy.deepcopy(pilot.DEFAULT_REQUEST_UPPER_BOUND)
+
+    def _run_single_turn(question: dict, group: str, script: list[dict], turn_label: str) -> dict:
+        run_dir = work / f"run_{turn_label}"
+        shutil.copytree(Path(baseline["snapshots"][question["question_id"]]), run_dir)
+        bid = f"r4-lat-{turn_label}"
+        tid = f"{question['question_id']}:{group}"
+        with pilot.RehearsalMockUpstream() as mock_up, pmeter.CrossProcessMeterServer() as meter:
+            mock_up.set_script(script)
+            meter.register_batch(batch_id=bid, pricing_mode=pmeter.PRICING_MODE_SYNTHETIC, max_batch_http=10, max_batch_usd=5.0)
+            with pmeter.PilotUpstreamGateway(
+                target_base_url=mock_up.url,
+                batch_id=bid,
+                meter=meter,
+                allowed_paths=("/v1/chat/completions",),
+                require_reservation=True,
+            ) as gw:
+                gw.set_active_turn(tid)
+                extra_env = {
+                    "PI_TAVERN_W9_EVAL_TOKEN": eval_token,
+                    "PI_TAVERN_W9_METER_URL": meter.url,
+                    "PI_TAVERN_W9_METER_TOKEN": meter.token,
+                    "PI_TAVERN_W9_PI_API": "openai-completions",
+                }
+                budget_hdr = json.dumps({
+                    "batch_id": bid,
+                    "turn_id": tid,
+                    "caps": {"max_logical_steps": 4, "max_question_http_attempts": 4, "max_batch_http_attempts": 10, "max_batch_synthetic_usd": 5.0},
+                    "price": pilot.DEFAULT_SYNTHETIC_PRICE_TABLE,
+                    "bound": {**bound, "enforce_payload_bounds": True, "frozen_model": "w9-6-pilot-synth", "frozen_protocol": "openai-completions"},
+                })
+                with synth.IsolatedTavern(binary, run_dir, extra_env=extra_env) as app:
+                    app.api("settings", {
+                        "runtimeMode": "direct", "providerType": "openai",
+                        "baseUrl": f"{gw.url}/v1", "apiKey": "w9-gateway-managed",
+                        "defaultModel": "w9-6-pilot-synth", "models": ["w9-6-pilot-synth"],
+                        "idleRollupEnabled": False, "contextRetry": False, "cacheTtlSeconds": 86400,
+                        "contextWindow": harbor.CONFIGURED_CONTEXT_WINDOW, "magicContextEnabled": True,
+                        "hotWindowTurns": harbor.HOT_WINDOW_TURNS, "rollupChunkTurns": harbor.ROLLUP_CHUNK_TURNS,
+                    })
+                    sid = question["session_id"]
+                    before_asst = sum(1 for t in app.api(f"sessions/detail?id={sid}").get("turns", []) if t.get("role") == "assistant")
+                    m_before = meter.snapshot(bid)
+                    assert m_before is not None
+                    sres = pilot._post_chat_stream(
+                        app.origin,
+                        {"sessionId": sid, "content": question["prompt"], "model": "w9-6-pilot-synth"},
+                        headers={
+                            pilot.HEADER_EVAL_TOKEN: eval_token,
+                            pilot.HEADER_EVAL_GROUP: group,
+                            pilot.HEADER_EVAL_BUDGET: budget_hdr,
+                        },
+                    )
+                    m_after = meter.snapshot(bid)
+                    assert m_after is not None
+                    after_asst = sum(1 for t in app.api(f"sessions/detail?id={sid}").get("turns", []) if t.get("role") == "assistant")
+                    zero_arch = harbor.verify_zero_archive_readback(app, run_dir / "data" / "pi-tavern.db", sid, baseline["expected_chapters"])
+                return pilot.score_turn_evidence(
+                    question=question,
+                    group=group,
+                    gateway_records=gw.snapshot_records(),
+                    gateway_blocked_records=gw.snapshot_blocked_records(),
+                    host_tool_returns=meter.tool_returns(bid, tid),
+                    stream_result=sres,
+                    commit_delta=after_asst - before_asst,
+                    zero_archive=zero_arch,
+                    mode="rehearsal",
+                    meter_before=m_before,
+                    meter_after=m_after,
+                    path_label="direct_http",
+                )
+
+    # 1) Multi-hop Q3 C with 750ms first-packet delay
+    q3_script = pilot.build_default_rehearsal_script(q3, "C", facts)
+    q3_script[0]["delay_ms"] = 750
+    sc_q3_delayed = _run_single_turn(q3, "C", q3_script, "q3_c_750ms")
+    _assert(sc_q3_delayed["execution_status"] == "completed" and sc_q3_delayed["attribution"] == "found_via_tool", f"delayed Q3 C must succeed: {sc_q3_delayed}")
+    _assert(len(sc_q3_delayed["http_attempts"]) == 4, f"expected 4 per-packet attempts: {sc_q3_delayed['http_attempts']}")
+    _assert(sc_q3_delayed["http_attempts"][0]["total_ms"] >= 700.0 and sc_q3_delayed["http_attempts"][0]["ttft_ms"] is None, f"packet 0 per-packet metrics wrong: {sc_q3_delayed['http_attempts'][0]}")
+    _assert(sc_q3_delayed["http_attempts"][3]["ttft_ms"] is not None and sc_q3_delayed["http_attempts"][3]["ttft_ms"] < 250.0, f"packet 3 per-packet ttft should remain small: {sc_q3_delayed['http_attempts'][3]}")
+    _assert(sc_q3_delayed["ttft_ms"] is not None and sc_q3_delayed["ttft_ms"] >= 750.0, f"turn ttft_ms must include 750ms prior tool wait, got {sc_q3_delayed['ttft_ms']}")
+    _assert(sc_q3_delayed["total_latency_ms"] is not None and sc_q3_delayed["ttft_ms"] <= sc_q3_delayed["total_latency_ms"], f"turn ttft_ms must be <= total_latency_ms: {sc_q3_delayed['ttft_ms']} vs {sc_q3_delayed['total_latency_ms']}")
+    _assert(sc_q3_delayed["total_latency_ms"] >= sc_q3_delayed["upstream_http_total_latency_ms"], f"turn total_latency_ms must include host wait beyond raw HTTP sum: {sc_q3_delayed['total_latency_ms']} vs {sc_q3_delayed['upstream_http_total_latency_ms']}")
+
+    # 2) No-tool Q1 C
+    q1_script = pilot.build_default_rehearsal_script(q1, "C", facts)
+    sc_q1_notool = _run_single_turn(q1, "C", q1_script, "q1_c_notool")
+    _assert(sc_q1_notool["execution_status"] == "completed" and sc_q1_notool["attribution"] == "natural_no_lookup", f"Q1 C failed: {sc_q1_notool}")
+    _assert(sc_q1_notool["ttft_ms"] is not None and sc_q1_notool["ttft_ms"] > 0, f"Q1 C must have positive turn ttft_ms: {sc_q1_notool}")
+    _assert(sc_q1_notool["total_latency_ms"] is not None and sc_q1_notool["ttft_ms"] <= sc_q1_notool["total_latency_ms"], f"Q1 C ttft_ms must be <= total_latency_ms: {sc_q1_notool}")
+
+    # 3) Failure with no body text
+    sc_fail_nobody = _run_single_turn(q1, "C", [{"type": "http_error", "status": 500, "message": "boom", "delay_ms": 80}], "q1_c_fail_nobody")
+    _assert(sc_fail_nobody["execution_status"] == "failed", f"expected failed turn: {sc_fail_nobody}")
+    _assert(sc_fail_nobody["ttft_ms"] is None and sc_fail_nobody["first_text_delta_ms"] is None, f"failed turn without body text must have ttft_ms=None (never backfilled): {sc_fail_nobody}")
+    _assert(sc_fail_nobody["total_latency_ms"] is not None and sc_fail_nobody["total_latency_ms"] >= 70.0, f"failed turn must record total_latency_ms: {sc_fail_nobody}")
+
+    return {
+        "ok": True,
+        "sse_staged": {"ttft_ms": res_staged["ttft_ms"], "total_latency_ms": res_staged["total_latency_ms"]},
+        "sse_no_body_error": {"ttft_ms": res_no_body["ttft_ms"], "total_latency_ms": res_no_body["total_latency_ms"]},
+        "q3_c_750ms": {
+            "turn_ttft_ms": sc_q3_delayed["ttft_ms"],
+            "turn_total_latency_ms": sc_q3_delayed["total_latency_ms"],
+            "upstream_http_total_latency_ms": sc_q3_delayed["upstream_http_total_latency_ms"],
+            "per_packet_total_ms": [a["total_ms"] for a in sc_q3_delayed["http_attempts"]],
+            "per_packet_ttft_ms": [a["ttft_ms"] for a in sc_q3_delayed["http_attempts"]],
+        },
+        "q1_c_notool": {"turn_ttft_ms": sc_q1_notool["ttft_ms"], "turn_total_latency_ms": sc_q1_notool["total_latency_ms"]},
+        "q1_c_fail_nobody": {"turn_ttft_ms": sc_fail_nobody["ttft_ms"], "turn_total_latency_ms": sc_fail_nobody["total_latency_ms"]},
+    }
+
+
+def main() -> int:
+    tmp_root = Path(tempfile.mkdtemp(prefix="w9-6-test-suite-"))
+    try:
+        binary = w9mat.build_temp_binary(ROOT, tmp_root, w9eval=True)
+        normal_binary = w9mat.build_temp_binary(ROOT, tmp_root / "normal_bin", w9eval=False)
+        report = {
+            "preflight_default": test_offline_preflight_default(),
+            "responses_sse_and_tool_description_attribution": test_responses_sse_and_tool_description_attribution(),
+            "red_before_green_negative_controls": test_red_before_green_negative_controls(binary, tmp_root),
+            "cross_process_and_batch_61_boundary": test_cross_process_and_batch_61_boundary(binary, tmp_root),
+            "four_trajectories_same_question": test_four_trajectories_same_question(binary, tmp_root),
+            "full_pilot_rehearsal_and_offline_controls": test_full_pilot_rehearsal_and_offline_controls(binary, tmp_root),
+            "item1_normal_binary_and_gateway_reservation": test_item1_normal_binary_and_gateway_reservation_enforcement(binary, normal_binary, tmp_root),
+            "item2_frozen_upper_bounds_and_output_limit": test_item2_frozen_upper_bounds_and_output_limit_enforcement(binary, tmp_root),
+            "item3_independent_host_tool_evidence_and_forbidden_scan": test_item3_independent_host_tool_evidence_and_forbidden_scan(binary, tmp_root),
+            "item4_preflight_hash_and_atomic_auth_lifecycle": test_item4_preflight_hash_and_atomic_authorization_lifecycle(tmp_root),
+            "item5_responses_protocol_and_execution_failure": test_item5_responses_protocol_and_execution_failure_reporting(binary, tmp_root),
+            "round3_item1_cross_process_meter_and_revocation": test_round3_item1_cross_process_meter_and_revocation_atomicity(tmp_root),
+            "round3_item2_decoupled_one_time_auth_ledger": test_round3_item2_decoupled_one_time_auth_ledger(normal_binary, tmp_root),
+            "round3_item3_responses_sse_full_sequence": test_round3_item3_responses_sse_full_sequence_and_tool_calls(),
+            "round3_item4_gateway_unbuffered_streaming_ttft": test_round3_item4_gateway_unbuffered_streaming_ttft(),
+            "round4_item1_responses_protocol_id_matching": test_round4_item1_responses_protocol_id_matching_and_counterexamples(),
+            "round4_item2_turn_level_monotonic_ttft_and_latency": test_round4_item2_turn_level_monotonic_ttft_and_latency(binary, tmp_root),
+        }
+        print(json.dumps({"ok": True, "suite": "w9-6-gated-recall-pilot", "results": report}, ensure_ascii=False, indent=2))
+        return 0
+    finally:
+        shutil.rmtree(tmp_root, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

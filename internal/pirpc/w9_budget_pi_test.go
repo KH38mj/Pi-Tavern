@@ -472,3 +472,118 @@ console.log(JSON.stringify({ sent, abortedAt, toolIsError: Boolean(toolRes?.isEr
 		t.Fatalf("expected sticky errToolCap on st.preSendErr (not ErrLocal), got %v", gotErr)
 	}
 }
+
+// TestW9BridgePromptCacheKeyDeterministic verifies that BridgeExtensionTS
+// deterministically normalizes payload.prompt_cache_key to TurnContext.PromptCacheKey
+// when set (preventing random Pi new_session UUIDs from breaking paired C/D
+// byte-exact first-packet identity on openai-responses), leaves it untouched
+// when PromptCacheKey is empty (normal !w9eval builds), and never adds a
+// spurious prompt_cache_key field to payloads that do not carry it.
+func TestW9BridgePromptCacheKeyDeterministic(t *testing.T) {
+	node := requireNode(t)
+
+	runOnce := func(promptCacheKey string, initialPayload map[string]any) map[string]any {
+		t.Helper()
+		c := &Client{bridgeToken: "w9-cache-key-token"}
+		if err := c.startBridgeHTTP(); err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+
+		c.turnMu.Lock()
+		c.activeTurn = TurnContext{
+			Active:         true,
+			PromptCacheKey: promptCacheKey,
+		}
+		c.turnMu.Unlock()
+
+		dir := t.TempDir()
+		bridgePath := filepath.Join(dir, "bridge.ts")
+		if err := os.WriteFile(bridgePath, []byte(BridgeExtensionTS), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		harnessPath := filepath.Join(dir, "harness_cache_key.mjs")
+		payloadJSON, err := json.Marshal(initialPayload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		harness := fmt.Sprintf(`import { pathToFileURL } from "node:url";
+const bridgePath = process.argv[2];
+const handlers = {};
+const pi = {
+  registerTool() {},
+  on(name, fn) { (handlers[name] ||= []).push(fn); },
+  getActiveTools() { return []; },
+  setActiveTools() {},
+};
+const mod = await import(pathToFileURL(bridgePath).href);
+mod.default(pi);
+const payload = %s;
+let aborted = false;
+await handlers["before_agent_start"][0]({ systemPromptOptions: { skills: [] } });
+const out = await handlers["before_provider_request"][0]({ payload }, { abort() { aborted = true; } });
+if (aborted) throw new Error("unexpected abort");
+console.log(JSON.stringify(out));
+`, string(payloadJSON))
+		if err := os.WriteFile(harnessPath, []byte(harness), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		cmd := exec.Command(node, "--experimental-strip-types", harnessPath, bridgePath)
+		cmd.Env = append(os.Environ(),
+			"PI_TAVERN_BRIDGE_URL="+c.bridgeURL,
+			"PI_TAVERN_BRIDGE_TOKEN="+c.bridgeToken,
+		)
+		var stdoutBuf, stderrBuf bytes.Buffer
+		cmd.Stdout = &stdoutBuf
+		cmd.Stderr = &stderrBuf
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("node cache-key harness failed: %v\nstderr=%s", err, stderrBuf.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(bytes.TrimSpace(stdoutBuf.Bytes()), &out); err != nil {
+			t.Fatalf("parse stdout %q: %v", stdoutBuf.String(), err)
+		}
+		return out
+	}
+
+	// Paired C and D runs with different random Pi UUIDs -> identical normalized payload.
+	pC := runOnce("sess-q1-shared", map[string]any{
+		"model":            "w9-6-pilot-synth",
+		"input":            []any{map[string]any{"role": "user", "content": "hi"}},
+		"prompt_cache_key": "random-uuid-c-1111",
+	})
+	pD := runOnce("sess-q1-shared", map[string]any{
+		"model":            "w9-6-pilot-synth",
+		"input":            []any{map[string]any{"role": "user", "content": "hi"}},
+		"prompt_cache_key": "random-uuid-d-9999",
+	})
+	bC, _ := json.Marshal(pC)
+	bD, _ := json.Marshal(pD)
+	if !bytes.Equal(bC, bD) {
+		t.Fatalf("expected byte-identical C/D payloads after prompt_cache_key normalization:\nC=%s\nD=%s", bC, bD)
+	}
+	if pC["prompt_cache_key"] != "sess-q1-shared" {
+		t.Fatalf("expected normalized prompt_cache_key=sess-q1-shared, got %v", pC["prompt_cache_key"])
+	}
+
+	// Normal build (PromptCacheKey == "") leaves prompt_cache_key untouched.
+	pNorm := runOnce("", map[string]any{
+		"model":            "w9-6-pilot-synth",
+		"input":            []any{map[string]any{"role": "user", "content": "hi"}},
+		"prompt_cache_key": "keep-original-uuid",
+	})
+	if pNorm["prompt_cache_key"] != "keep-original-uuid" {
+		t.Fatalf("expected untouched prompt_cache_key when unset, got %v", pNorm["prompt_cache_key"])
+	}
+
+	// Chat Completions payload without prompt_cache_key must NOT gain a spurious field.
+	pChat := runOnce("sess-q1-shared", map[string]any{
+		"model":    "w9-6-pilot-synth",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	if _, exists := pChat["prompt_cache_key"]; exists {
+		t.Fatalf("unexpected prompt_cache_key injected into chat completions payload: %v", pChat)
+	}
+}
+
