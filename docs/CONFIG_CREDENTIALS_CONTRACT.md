@@ -114,13 +114,13 @@ CREATE TABLE IF NOT EXISTS route_selection (
     active_route_id  TEXT DEFAULT NULL CHECK (active_route_id IS NULL OR length(active_route_id) > 0),  -- NULL 表示空选择（DTO 序列化为 ""）
     active_model_id  TEXT NOT NULL DEFAULT '',                     -- 空选择时必须为 ''
     summary_route_id TEXT DEFAULT NULL CHECK (summary_route_id IS NULL OR length(summary_route_id) > 0), -- NULL 表示跟随主选择（DTO 序列化为 ""）
-    summary_model_id TEXT NOT NULL DEFAULT '',                     -- 主选择为空时摘要模型也必须为 ''
+    summary_model_id TEXT NOT NULL DEFAULT '',                     -- summary_route_id 为 NULL 时必须为 ''
     config_version   INTEGER NOT NULL DEFAULT 1 CHECK (config_version >= 1), -- 全局配置代次，每次变更单调递增
     schema_version   INTEGER NOT NULL DEFAULT 1 CHECK (schema_version >= 1), -- 迁移版本号
     updated_at       INTEGER NOT NULL,
     CHECK (active_route_id IS NOT NULL OR active_model_id = ''),
+    CHECK (summary_route_id IS NOT NULL OR summary_model_id = ''),
     CHECK (summary_route_id IS NULL OR active_route_id IS NOT NULL),
-    CHECK (active_route_id IS NOT NULL OR summary_model_id = ''),
     -- 外键 + ON DELETE RESTRICT：禁止指向不存在的线路，也禁止在未原子清理 route_selection 前删除在用线路
     FOREIGN KEY (active_route_id)  REFERENCES provider_routes(id) ON DELETE RESTRICT,
     FOREIGN KEY (summary_route_id) REFERENCES provider_routes(id) ON DELETE RESTRICT
@@ -167,8 +167,8 @@ CREATE TABLE IF NOT EXISTS route_selection (
 | **SQL-R2** | `UPDATE provider_routes SET credential_ref = 'cred_ghost' WHERE id = 'rt_a';` | 复合外键 | 拒绝：`FOREIGN KEY constraint failed` |
 | **SQL-R3** | 为已有凭证的 `rt_b` 再插入第二行 `INSERT INTO route_credentials(..., route_id='rt_b', ...)` | `UNIQUE(route_id)` | 拒绝：`UNIQUE constraint failed: route_credentials.route_id` |
 | **SQL-R4** | `UPDATE route_selection SET active_route_id = 'rt_missing', active_model_id = 'm1' WHERE id = 1;`（或 `summary_route_id = 'rt_missing'`） | 外键 `REFERENCES provider_routes(id)` | 拒绝：`FOREIGN KEY constraint failed` |
-| **SQL-R5** | `UPDATE route_selection SET active_route_id = '', active_model_id = '' WHERE id = 1;` | `CHECK(active_route_id IS NULL OR length(active_route_id) > 0)` | 拒绝：`CHECK constraint failed` |
-| **SQL-R6** | `UPDATE route_selection SET active_route_id = NULL, active_model_id = 'm1' WHERE id = 1;` | `CHECK(active_route_id IS NOT NULL OR active_model_id = '')` | 拒绝：`CHECK constraint failed` |
+| **SQL-R5** | `UPDATE route_selection SET active_route_id = '', active_model_id = '' WHERE id = 1;`（或 `summary_route_id = ''`） | `CHECK(active_route_id IS NULL OR length(active_route_id) > 0)` / `CHECK(summary_route_id IS NULL OR length(summary_route_id) > 0)` | 拒绝：`CHECK constraint failed` |
+| **SQL-R6** | `UPDATE route_selection SET active_route_id = NULL, active_model_id = 'm1' WHERE id = 1;`（或主选择有效时 `summary_route_id = NULL, summary_model_id = 'm1'`） | `CHECK(active_route_id IS NOT NULL OR active_model_id = '')` / `CHECK(summary_route_id IS NOT NULL OR summary_model_id = '')` | 拒绝：`CHECK constraint failed` |
 | **SQL-R7** | 选中 `rt_b` 后直接执行 `DELETE FROM provider_routes WHERE id = 'rt_b';`（未先清空 `route_selection`） | `ON DELETE RESTRICT` | 拒绝：`FOREIGN KEY constraint failed` |
 | **SQL-R8** | `UPDATE route_credentials SET revoked_at = 100 WHERE credential_ref = 'cred_b1';`（未清空 `secret_value`） | `CHECK((revoked_at=0 AND length(secret_value)>0) OR (revoked_at>0 AND secret_value=''))` | 拒绝：`CHECK constraint failed` |
 | **SQL-R9** | 模拟外部工具关外键篡改 `route_credentials.canonical_endpoint` 或制造孤儿 `active_route_id` 后发起请求 | 服务端出站前 Fail-Closed 校验 | 拒绝发包（0 外网请求），不读取其他线路凭证，不回退其他线路 |
@@ -469,7 +469,7 @@ CREATE TABLE IF NOT EXISTS route_selection (
 
 1. `GET /api/settings`：继续返回无密钥的全局设置，补充当前激活线路只读摘要与 `configVersion`，保持既有字段兼容。
 2. `POST /api/settings`：明确收窄为全局 RP/运行时偏好更新；若请求体携带旧线路字段，受可信入口与旧表单隔离边界约束（禁止借旧表单改写多线路凭证或窃取另一线路密钥）。
-3. `POST /api/settings/models`：收紧协议校验，拒绝未知 `providerType`（不再默认按 OpenAI `/models` 发包）；保留三维凭证域不复用规则。
+3. `POST /api/settings/models`：收紧至可信操作入口（桌面 `DesktopOperator` / 本地回环同源，LAN 访客与脚本 `403 denied`，见 §4.1.1），收紧协议校验，拒绝未知 `providerType`（不再默认按 OpenAI `/models` 发包）；保留三维凭证域不复用规则。
 4. `GET /api/pi/models`：为 P2 预留字段对齐（每条模型可携带 `routeId`、`api`、`credentialStatus`，区分目录可见与凭证已配）。
 
 ### 6.3 P1 实施 PR 的 `check_http_api.py` 与 `test_http_api.py` 同步步骤
