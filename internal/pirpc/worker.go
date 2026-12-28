@@ -652,6 +652,102 @@ func (r rpcBridgeRef) handleTurnContext(w http.ResponseWriter, _ *http.Request) 
 	_ = json.NewEncoder(w).Encode(tc)
 }
 
+func (r rpcBridgeRef) handleCompatNotes(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		Notes []ParamCompatNote `json:"notes"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, 16*1024)).Decode(&body); err != nil {
+		http.Error(w, "invalid", http.StatusBadRequest)
+		return
+	}
+	if len(body.Notes) > 32 {
+		body.Notes = body.Notes[:32]
+	}
+	clean := make([]ParamCompatNote, 0, len(body.Notes))
+	for _, n := range body.Notes {
+		param := strings.TrimSpace(n.Param)
+		action := strings.TrimSpace(n.Action)
+		if param == "" || (action != "mapped" && action != "omitted" && action != "clamped") {
+			continue
+		}
+		clean = append(clean, ParamCompatNote{
+			API:    NormalizeAPI(n.API),
+			Param:  param,
+			Action: action,
+			Target: strings.TrimSpace(n.Target),
+			Reason: strings.TrimSpace(n.Reason),
+		})
+	}
+	r.turnMu.RLock()
+	st := *r.streamState
+	r.turnMu.RUnlock()
+	if st != nil && len(clean) > 0 {
+		st.mu.Lock()
+		st.compatNotes = mergeCompatNotes(st.compatNotes, clean)
+		st.mu.Unlock()
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+}
+
+func (r rpcBridgeRef) handlePreSendReject(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var body PreSendConflict
+	if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, 4*1024)).Decode(&body); err != nil {
+		http.Error(w, "invalid", http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(body.Code) != "thinking_budget_conflict" || body.MaxTokens < 0 || body.ThinkingBudget <= 0 {
+		http.Error(w, "invalid", http.StatusBadRequest)
+		return
+	}
+	switch strings.TrimSpace(body.Source) {
+	case "preset", "model_cap", "window_default", "provider_default":
+	default:
+		body.Source = "provider_default"
+	}
+
+	r.turnMu.RLock()
+	active := *r.activeTurn
+	streamActive := *r.streamActive
+	st := *r.streamState
+	r.turnMu.RUnlock()
+
+	if !streamActive || st == nil {
+		http.Error(w, "stale", http.StatusConflict)
+		return
+	}
+	if body.Turn != 0 && active.BudgetTurn != 0 && body.Turn != active.BudgetTurn {
+		http.Error(w, "stale", http.StatusConflict)
+		return
+	}
+	if active.window > 0 {
+		body.Window = active.window
+	} else if active.DefaultReplyLimit > 0 && body.Window <= 0 {
+		body.Window = active.DefaultReplyLimit
+	}
+	if active.ModelMaxTokens > 0 {
+		body.ModelMaxTokens = active.ModelMaxTokens
+	}
+	if active.TurnAPI != "" {
+		body.API = active.TurnAPI
+	}
+
+	conflictErr := FormatPreSendConflictError(body)
+	st.mu.Lock()
+	if st.preSendErr == nil {
+		st.preSendErr = conflictErr
+	}
+	st.mu.Unlock()
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+}
+
 func (r rpcBridgeRef) handleBudget(w http.ResponseWriter, req *http.Request) {
 	var v struct {
 		Turn  uint64

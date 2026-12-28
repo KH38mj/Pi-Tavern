@@ -488,6 +488,25 @@ func (e *Engine) runTurnViaPiRPC(
 	if parsedCard != nil {
 		cardVersion = parsedCard.Summary.Version
 	}
+	var compatEmitted bool
+	emitCompatNotes := func(notes []pirpc.ParamCompatNote) {
+		if ctx.Err() != nil || len(notes) == 0 {
+			return
+		}
+		tr, ok := formatParamCompatTrace(notes)
+		if !ok {
+			return
+		}
+		stateMu.Lock()
+		if compatEmitted {
+			stateMu.Unlock()
+			return
+		}
+		compatEmitted = true
+		*traces = append(*traces, tr)
+		stateMu.Unlock()
+		emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: tr.Title, ToolDetail: tr.Detail})
+	}
 	piReq := pirpc.TurnRequest{
 		ContextWindow: cfg.ContextWindow, OnEstimate: func(est contextbudget.Estimate) {
 			if report, ok := ctx.Value(estimateKey{}).(func(contextbudget.Estimate)); ok {
@@ -695,6 +714,7 @@ func (e *Engine) runTurnViaPiRPC(
 					})
 				}
 			},
+			OnCompatNotes: emitCompatNotes,
 		},
 	}
 	if strictView != nil {
@@ -774,6 +794,9 @@ func (e *Engine) runTurnViaPiRPC(
 	if res.Handled {
 		return true, nil
 	}
+	if len(res.CompatNotes) > 0 {
+		emitCompatNotes(res.CompatNotes)
+	}
 
 	stateMu.Lock()
 	if decoder != nil {
@@ -851,4 +874,147 @@ func piProviderParamsFromConfig(cfg store.AppSettings) *pirpc.ProviderParams {
 		params.Stop = append([]string(nil), s.Stop...)
 	}
 	return params
+}
+
+var (
+	allowedCompatAPIs = map[string]struct{}{
+		pirpc.APIOpenAICompletions:    {},
+		pirpc.APIOpenAIResponses:      {},
+		pirpc.APIOpenAICodexResponses: {},
+		pirpc.APIAnthropicMessages:    {},
+		pirpc.APIGoogleGenerativeAI:   {},
+		pirpc.APIMistralConversations: {},
+		"unknown":                     {},
+	}
+	allowedCompatParams = map[string]struct{}{
+		"temperature":       {},
+		"top_p":             {},
+		"top_k":             {},
+		"frequency_penalty": {},
+		"presence_penalty":  {},
+		"max_tokens":        {},
+		"stop":              {},
+		"seed":              {},
+		"reasoningEffort":   {},
+		"thinkingConfig":    {},
+		"providerParams":    {},
+	}
+	allowedCompatTargets = map[string]struct{}{
+		"max_tokens":            {},
+		"max_completion_tokens": {},
+		"max_output_tokens":     {},
+		"maxOutputTokens":       {},
+		"maxTokens":             {},
+		"stop_sequences":        {},
+		"stopSequences":         {},
+		"random_seed":           {},
+		"randomSeed":            {},
+	}
+)
+
+func sanitizeCompatOmitReason(reason string) string {
+	r := strings.TrimSpace(reason)
+	switch {
+	case strings.Contains(r, "thinking.budget_tokens"):
+		return "不超过思考预算"
+	case strings.Contains(r, "thinking"):
+		return "与原生思考冲突"
+	case strings.Contains(r, "未知或未确认协议"):
+		return "协议未确认"
+	case strings.Contains(r, "模型声明不支持"):
+		return "模型不支持"
+	case strings.Contains(r, "缺少 config"):
+		return "缺少配置段"
+	default:
+		return "协议不支持"
+	}
+}
+
+// formatParamCompatTrace builds a closed-vocabulary, strictly sanitized
+// non-prose TraceRecord from pirpc.ParamCompatNote entries for the current turn.
+func formatParamCompatTrace(notes []pirpc.ParamCompatNote) (TraceRecord, bool) {
+	if len(notes) == 0 {
+		return TraceRecord{}, false
+	}
+	api := ""
+	seen := make(map[string]struct{}, len(notes))
+	items := make([]string, 0, len(notes))
+	var mappedCount, omittedCount, clampedCount int
+	for _, n := range notes {
+		if len(items) >= 16 {
+			break
+		}
+		param := strings.TrimSpace(n.Param)
+		if _, ok := allowedCompatParams[param]; !ok {
+			continue
+		}
+		noteAPI := pirpc.NormalizeAPI(n.API)
+		if _, ok := allowedCompatAPIs[noteAPI]; !ok {
+			noteAPI = "unknown"
+		}
+		if api == "" {
+			api = noteAPI
+		}
+		target := strings.TrimSpace(n.Target)
+		if _, ok := allowedCompatTargets[target]; !ok {
+			target = ""
+		}
+		var item string
+		switch strings.TrimSpace(n.Action) {
+		case "mapped":
+			if target != "" {
+				item = param + " -> " + target + "（已映射）"
+			} else {
+				item = param + "（已映射）"
+			}
+			if _, dup := seen[item]; dup {
+				continue
+			}
+			seen[item] = struct{}{}
+			mappedCount++
+		case "clamped":
+			if target != "" {
+				item = param + " -> " + target + "（已截断：超过模型上限）"
+			} else {
+				item = param + "（已截断：超过模型上限）"
+			}
+			if _, dup := seen[item]; dup {
+				continue
+			}
+			seen[item] = struct{}{}
+			clampedCount++
+		case "omitted":
+			item = param + "（已忽略：" + sanitizeCompatOmitReason(n.Reason) + "）"
+			if _, dup := seen[item]; dup {
+				continue
+			}
+			seen[item] = struct{}{}
+			omittedCount++
+		default:
+			continue
+		}
+		items = append(items, item)
+	}
+	if len(items) == 0 {
+		return TraceRecord{}, false
+	}
+	if api == "" {
+		api = "unknown"
+	}
+	var summaryParts []string
+	if mappedCount > 0 {
+		summaryParts = append(summaryParts, fmt.Sprintf("映射 %d 项", mappedCount))
+	}
+	if omittedCount > 0 {
+		summaryParts = append(summaryParts, fmt.Sprintf("忽略 %d 项", omittedCount))
+	}
+	if clampedCount > 0 {
+		summaryParts = append(summaryParts, fmt.Sprintf("截断 %d 项", clampedCount))
+	}
+	tr := TraceRecord{
+		ToolName: "protocol_param_compat",
+		Title:    "协议参数兼容处理 · " + strings.Join(summaryParts, "，"),
+		Detail:   api + "：" + strings.Join(items, "；"),
+	}
+	return tr.Public(), true
 }

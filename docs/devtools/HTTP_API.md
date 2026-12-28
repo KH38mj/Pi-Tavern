@@ -148,6 +148,7 @@
 
 - 帧格式：每条业务事件为 `data: <JSON>\n\n`，结束标记为 `data: [DONE]\n\n`；`Content-Type: text/event-stream; charset=utf-8`。
 - `context_budget` 是非终态事件，`toolDetail` 仅给出请求大小估算和预留，不可累计为实际用量。超窗缩减另见 `tool_trace` 的 `context_reduce`。
+- `tool_trace` 的 `protocol_param_compat` 仅在当前回合发生协议参数映射、忽略或硬上限截断时输出脱敏说明（如 `stop -> stop_sequences`、省略不支持的 `frequency_penalty`/`presence_penalty`/`seed`、截断超限 `max_tokens`），不写入剧情正文、不含原始参数值或凭证，且仅绑定当前回合不跨轮残留。
 - 正式局 `run_started` 携带 `runId`，启用追赶时一次发送只发一个 `send_` 游标，跨重算保持不变。断流后按本局 `runId` 和 `after` 补读事务，最多一条 `{runId,seq,status,turnId?,batches?,archived?}`。追赶的 `batches` 是已占额批数，`archived` 是已提交归档数，零可省略；`seq` 是游标内单调水位。临时计划撤销仍为 `staging`，`revoked` 只代表主剧情未提交，不代表归档未扣额，无更新返回空数组。已提交不重发，未知不重试。
 - 事件 `type` 取值：`user_turn`、`run_started`、`delta`、`reset`、`tool_trace`、`context_budget`、`vars_updated`、`chapter_rollup`、`usage`、`extension_ui`、`done`、`error`。
 - 成功终态：收到 `type=done`（通常含已落库 `turn`；Pi 同步命令可不含）后再收 `data: [DONE]`。只有回合事务原子提交成功后才会写入 assistant 楼与暂存的世界状态；失败仍可能留下 user 楼和审计。
