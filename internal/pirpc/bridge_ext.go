@@ -24,6 +24,7 @@ interface BridgeTurnContext {
 	viewId?: string;
 	strictAllowedTools?: string[];
 	disabledTools?: string[];
+	promptCacheKey?: string;
 	providerParams?: {
 		reasoningEffort?: string;
 		thinkingConfig?: Record<string, unknown>;
@@ -495,6 +496,9 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 		}
 		const params = ctx.providerParams;
 		try {
+			if (typeof ctx.promptCacheKey === "string" && ctx.promptCacheKey.length > 0 && "prompt_cache_key" in payload) {
+				payload.prompt_cache_key = ctx.promptCacheKey;
+			}
 			if (!params) return payload;
 			const isNum = (v: any) => typeof v === "number" && Number.isFinite(v);
 			// Google Generative AI (Pi's google-generative-ai payload shape): sampling

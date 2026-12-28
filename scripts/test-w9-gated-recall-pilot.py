@@ -24,6 +24,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import datetime
+import http.server
 import json
 import os
 from pathlib import Path
@@ -32,6 +33,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -1385,6 +1388,460 @@ def test_item5_responses_protocol_and_execution_failure_reporting(binary: Path, 
     }
 
 
+def test_round3_item1_cross_process_meter_and_revocation_atomicity(tmp_root: Path) -> dict:
+    """Round 3 Item 1: two real independent OS meter processes sharing state_file, irreversible revocation,
+    revocation between reserve & forward, and cross-process USD boundary + restart continuity."""
+    r3_dir = tmp_root / "r3_item1"
+    r3_dir.mkdir(parents=True, exist_ok=True)
+    worker_script = r3_dir / "meter_worker.py"
+    worker_script.write_text(
+        "\n".join([
+            "import json, sys, urllib.error, urllib.request",
+            "from pathlib import Path",
+            f"sys.path.insert(0, {str(FIXTURES_DIR)!r})",
+            "import w9_pilot_meter as pmeter",
+            "import w9_recall_synth as synth",
+            "cfg = json.loads(sys.argv[1])",
+            "state_file = Path(cfg['state_file'])",
+            "bid = cfg['batch_id']",
+            "action = cfg['action']",
+            "with pmeter.CrossProcessMeterServer(state_file=state_file) as meter:",
+            "    if action == 'reserve_and_forward':",
+            "        rc, rresp = meter._handle_reserve({",
+            "            'batch_id': bid, 'turn_id': cfg.get('turn_id', 't1'),",
+            "            'pricing_mode': pmeter.PRICING_MODE_SYNTHETIC,",
+            "            'in_upper_tokens': 100, 'out_upper_tokens': 50,",
+            "            'cost_upper_usd': float(cfg.get('cost_upper_usd', 0.01)), 'has_cost': True,",
+            "        })",
+            "        fwd_status = None",
+            "        if rc == 200 and rresp.get('ok'):",
+            "            with pmeter.PilotUpstreamGateway(target_base_url=cfg['receiver_url'], batch_id=bid, meter=meter, require_reservation=True) as gw:",
+            "                req = urllib.request.Request(f'{gw.url}/v1/chat/completions', data=b'{\"model\":\"m1\",\"max_tokens\":32}', headers={'Content-Type': 'application/json', pmeter.HEADER_RESERVATION_ID: rresp['reservation_id']}, method='POST')",
+            "                try:",
+            "                    with synth.OPENER.open(req, timeout=10) as resp:",
+            "                        resp.read()",
+            "                        fwd_status = resp.status",
+            "                except urllib.error.HTTPError as exc:",
+            "                    fwd_status = exc.code",
+            "        print(json.dumps({'reserve_code': rc, 'reserve_resp': rresp, 'fwd_status': fwd_status}))",
+            "    elif action == 'wait_then_reserve':",
+            "        print(json.dumps({'ready': True, 'url': meter.url}), flush=True)",
+            "        cmd = sys.stdin.readline().strip()",
+            "        if cmd == 'go':",
+            "            rc, rresp = meter._handle_reserve({",
+            "                'batch_id': bid, 'turn_id': cfg.get('turn_id', 'tA'),",
+            "                'pricing_mode': pmeter.PRICING_MODE_SYNTHETIC,",
+            "                'in_upper_tokens': 100, 'out_upper_tokens': 50,",
+            "                'cost_upper_usd': float(cfg.get('cost_upper_usd', 0.01)), 'has_cost': True,",
+            "            })",
+            "            fwd_status = None",
+            "            if rc == 200 and rresp.get('ok'):",
+            "                with pmeter.PilotUpstreamGateway(target_base_url=cfg['receiver_url'], batch_id=bid, meter=meter, require_reservation=True) as gw:",
+            "                    req = urllib.request.Request(f'{gw.url}/v1/chat/completions', data=b'{\"model\":\"m1\",\"max_tokens\":32}', headers={'Content-Type': 'application/json', pmeter.HEADER_RESERVATION_ID: rresp['reservation_id']}, method='POST')",
+            "                    try:",
+            "                        with synth.OPENER.open(req, timeout=10) as resp:",
+            "                            resp.read()",
+            "                            fwd_status = resp.status",
+            "                    except urllib.error.HTTPError as exc:",
+            "                        fwd_status = exc.code",
+            "            print(json.dumps({'reserve_code': rc, 'reserve_resp': rresp, 'fwd_status': fwd_status}), flush=True)",
+        ]),
+        encoding="utf-8",
+    )
+
+    # 1. Two REAL independent OS meter processes sharing state_file with 1 packet left.
+    sf_race = r3_dir / "shared_race_ledger.json"
+    with pilot.RehearsalMockUpstream() as receiver:
+        with pmeter.CrossProcessMeterServer(state_file=sf_race) as init_m:
+            init_m.register_batch(batch_id="r3-race", pricing_mode=pmeter.PRICING_MODE_SYNTHETIC, max_batch_http=1, max_batch_usd=5.0)
+        # Start Process A first (loads state_file when 0/1 used).
+        proc_a = subprocess.Popen(
+            [sys.executable, str(worker_script), json.dumps({"state_file": str(sf_race), "batch_id": "r3-race", "action": "wait_then_reserve", "receiver_url": receiver.url})],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            assert proc_a.stdout is not None and proc_a.stdin is not None
+            ready_line = proc_a.stdout.readline()
+            _assert(json.loads(ready_line).get("ready") is True, f"proc A failed to start: {ready_line}")
+            # Process B exhausts the 1 remaining slot while Process A is alive.
+            proc_b = subprocess.run(
+                [sys.executable, str(worker_script), json.dumps({"state_file": str(sf_race), "batch_id": "r3-race", "action": "reserve_and_forward", "receiver_url": receiver.url})],
+                capture_output=True, text=True, check=True,
+            )
+            out_b = json.loads(proc_b.stdout)
+            _assert(out_b["reserve_code"] == 200 and out_b["fwd_status"] == 200, f"proc B should claim last slot: {out_b}")
+            # Now tell Process A to try reserving & forwarding.
+            proc_a.stdin.write("go\n")
+            proc_a.stdin.flush()
+            out_a = json.loads(proc_a.stdout.readline())
+            proc_a.wait(timeout=10)
+        finally:
+            if proc_a.poll() is None:
+                proc_a.kill()
+        _assert(out_a["reserve_code"] == 429 and out_a["fwd_status"] is None, f"proc A must be blocked after proc B exhausted slot: {out_a}")
+        _assert(receiver.received_count == 1, f"receiver must get <= 1 packet across 2 processes, got {receiver.received_count}")
+        disk_race = json.loads(sf_race.read_text(encoding="utf-8"))["batches"]["r3-race"]
+        _assert(disk_race["reserved_http"] == receiver.received_count == 1, f"disk count must match receiver: {disk_race['reserved_http']} vs {receiver.received_count}")
+
+    # 2. Old meter process attempting reserve/forward after revoke_persisted_batch => 0 packets, revoked stays True.
+    sf_rev = r3_dir / "shared_rev_ledger.json"
+    with pilot.RehearsalMockUpstream() as receiver:
+        with pmeter.CrossProcessMeterServer(state_file=sf_rev) as init_m:
+            init_m.register_batch(batch_id="r3-rev", pricing_mode=pmeter.PRICING_MODE_SYNTHETIC, max_batch_http=5, max_batch_usd=5.0)
+        proc_old = subprocess.Popen(
+            [sys.executable, str(worker_script), json.dumps({"state_file": str(sf_rev), "batch_id": "r3-rev", "action": "wait_then_reserve", "receiver_url": receiver.url})],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            assert proc_old.stdout is not None and proc_old.stdin is not None
+            _assert(json.loads(proc_old.stdout.readline()).get("ready") is True, "old proc not ready")
+            pmeter.revoke_persisted_batch(sf_rev, "r3-rev")
+            proc_old.stdin.write("go\n")
+            proc_old.stdin.flush()
+            out_old = json.loads(proc_old.stdout.readline())
+            proc_old.wait(timeout=10)
+        finally:
+            if proc_old.poll() is None:
+                proc_old.kill()
+        _assert(out_old["reserve_code"] == 403 and out_old["reserve_resp"]["reason"] == "batch_revoked", f"revoked batch must return 403: {out_old}")
+        _assert(receiver.received_count == 0, f"revoked batch leaked packets: {receiver.received_count}")
+        disk_rev = json.loads(sf_rev.read_text(encoding="utf-8"))["batches"]["r3-rev"]
+        _assert(disk_rev["revoked"] is True, f"revoked flag must remain irreversibly true on disk: {disk_rev}")
+
+    # 3. Revocation written AFTER reserve but BEFORE gateway forward => 0 forwarded packets.
+    sf_mid = r3_dir / "mid_rev_ledger.json"
+    with pilot.RehearsalMockUpstream() as receiver, pmeter.CrossProcessMeterServer(state_file=sf_mid) as m_mid:
+        m_mid.register_batch(batch_id="r3-mid", pricing_mode=pmeter.PRICING_MODE_SYNTHETIC, max_batch_http=5, max_batch_usd=5.0)
+        rc_m, rresp_m = m_mid._handle_reserve({
+            "batch_id": "r3-mid", "turn_id": "t_mid", "pricing_mode": pmeter.PRICING_MODE_SYNTHETIC,
+            "in_upper_tokens": 100, "out_upper_tokens": 50, "cost_upper_usd": 0.01, "has_cost": True,
+        })
+        _assert(rc_m == 200 and rresp_m["ok"], f"mid reserve failed: {rc_m} {rresp_m}")
+        # External process / helper revokes on disk BEFORE gateway forwards.
+        pmeter.revoke_persisted_batch(sf_mid, "r3-mid")
+        with pmeter.PilotUpstreamGateway(target_base_url=receiver.url, batch_id="r3-mid", meter=m_mid, require_reservation=True) as gw:
+            req = urllib.request.Request(
+                f"{gw.url}/v1/chat/completions",
+                data=b'{"model":"m1","max_tokens":32}',
+                headers={"Content-Type": "application/json", pmeter.HEADER_RESERVATION_ID: rresp_m["reservation_id"]},
+                method="POST",
+            )
+            try:
+                synth.OPENER.open(req, timeout=10)
+                raise AssertionError("gateway must block forward after post-reserve revocation")
+            except urllib.error.HTTPError as exc:
+                body = exc.read().decode("utf-8", errors="replace")
+                _assert(exc.code == 403 and "batch_revoked" in body, f"expected 403 batch_revoked: {exc.code} {body}")
+        _assert(receiver.received_count == 0, f"post-reserve revocation leaked packets: {receiver.received_count}")
+        disk_mid = json.loads(sf_mid.read_text(encoding="utf-8"))["batches"]["r3-mid"]
+        _assert(disk_mid["revoked"] is True, "mid revocation must remain true on disk")
+
+    # 4. Restart continuity & cross-process USD boundary controls (disk matches receiver).
+    sf_usd = r3_dir / "usd_boundary_ledger.json"
+    with pilot.RehearsalMockUpstream() as receiver:
+        with pmeter.CrossProcessMeterServer(state_file=sf_usd) as init_u:
+            init_u.register_batch(batch_id="r3-usd", pricing_mode=pmeter.PRICING_MODE_SYNTHETIC, max_batch_http=10, max_batch_usd=0.015)
+        p1 = subprocess.run(
+            [sys.executable, str(worker_script), json.dumps({"state_file": str(sf_usd), "batch_id": "r3-usd", "action": "reserve_and_forward", "cost_upper_usd": 0.01, "receiver_url": receiver.url})],
+            capture_output=True, text=True, check=True,
+        )
+        o1 = json.loads(p1.stdout)
+        _assert(o1["reserve_code"] == 200 and o1["fwd_status"] == 200, f"first USD packet should succeed: {o1}")
+        p2 = subprocess.run(
+            [sys.executable, str(worker_script), json.dumps({"state_file": str(sf_usd), "batch_id": "r3-usd", "action": "reserve_and_forward", "cost_upper_usd": 0.01, "receiver_url": receiver.url})],
+            capture_output=True, text=True, check=True,
+        )
+        o2 = json.loads(p2.stdout)
+        _assert(o2["reserve_code"] == 429 and "batch_usd_exhausted" in str(o2["reserve_resp"]), f"second USD packet must hit cap across restart: {o2}")
+        _assert(receiver.received_count == 1, f"USD cap across processes leaked packets: {receiver.received_count}")
+        disk_usd = json.loads(sf_usd.read_text(encoding="utf-8"))["batches"]["r3-usd"]
+        _assert(disk_usd["reserved_http"] == receiver.received_count == 1, f"USD disk count mismatch: {disk_usd['reserved_http']} vs {receiver.received_count}")
+
+    return {"ok": True, "cross_process_race_packets": 1, "revocation_irreversible": True, "post_reserve_revoke_packets": 0, "usd_restart_packets": 1}
+
+
+def test_round3_item2_decoupled_one_time_auth_ledger(normal_binary: Path, tmp_root: Path) -> dict:
+    """Round 3 Item 2: one_time_auth_id consumption is strictly decoupled from --output-dir and --state-file."""
+    r3_dir = tmp_root / "r3_item2"
+    r3_dir.mkdir(parents=True, exist_ok=True)
+    trusted_ledger = r3_dir / "trusted_persistent_auth_ledger.json"
+
+    facts = harbor.derive_seed_facts(harbor.DEFAULT_PILOT_SEED)
+    questions = harbor.build_five_paired_questions(facts, "s-main", "s-ctrl")
+    live_price = {
+        "version": "live-r3-v1",
+        "pricing_mode": pmeter.PRICING_MODE_LIVE,
+        "input_per_million_usd": 2.0,
+        "output_per_million_usd": 6.0,
+        "cache_read_per_million_usd": 0.5,
+        "cache_write_per_million_usd": 2.5,
+        "surcharge_max_usd": 0.0,
+        "require_cost_bound": True,
+    }
+    bound = copy.deepcopy(pilot.DEFAULT_REQUEST_UPPER_BOUND)
+    pricing_file = r3_dir / "pricing.json"
+    pricing_file.write_text(json.dumps({"pricing_table": live_price, "request_upper_bound": bound}), encoding="utf-8")
+    key_file = r3_dir / "key.txt"
+    key_file.write_text("sk-fake-r3-loopback-only\n", encoding="utf-8")
+
+    with pilot.RehearsalMockUpstream() as receiver:
+        plan = pmeter.build_frozen_plan(
+            mode="live",
+            seed=harbor.DEFAULT_PILOT_SEED,
+            question_order=questions,
+            model_version="live-r3-model",
+            protocol="openai-completions",
+            endpoint=receiver.url,
+            context_window=harbor.CONFIGURED_CONTEXT_WINDOW,
+            max_tool_steps=4,
+            max_question_http=4,
+            max_batch_http=60,
+            pricing_table=live_price,
+            upper_bound=bound,
+            max_question_usd=1.0,
+            max_batch_usd=10.0,
+            runtime_path_kind="direct_http",
+        )
+        _assert(plan["ready_for_execution"], f"plan must be ready: {plan['blockers']}")
+
+        def make_auth_file(auth_id: str) -> Path:
+            af = r3_dir / f"auth_{auth_id}.json"
+            af.write_text(json.dumps({
+                "one_time_auth_id": auth_id,
+                "maintainer": "local-reviewer",
+                "plan_sha256": plan["plan_sha256"],
+                "pricing_mode": pmeter.PRICING_MODE_LIVE,
+                "approved_endpoint": receiver.url,
+                "approved_model": "live-r3-model",
+                "expires_at": _future_iso(2),
+                "max_batch_http": 60,
+                "max_batch_usd": 10.0,
+                "revoked": False,
+            }), encoding="utf-8")
+            return af
+
+        def invoke_cli(auth_file: Path, *, output_dir: Path | None = None, state_file: Path | None = None, ledger_override: Path = trusted_ledger) -> tuple[int, dict]:
+            cmd = [
+                sys.executable, str(HERE / "w9_gated_recall_pilot.py"),
+                "--mode", "live",
+                "--binary", str(normal_binary),  # fails closed at w9eval capability probe with 0 receiver hits AFTER consuming auth
+                "--model", "live-r3-model",
+                "--endpoint", receiver.url,
+                "--pricing-file", str(pricing_file),
+                "--max-question-usd", "1.0",
+                "--max-batch-usd", "10.0",
+                "--api-key-file", str(key_file),
+                "--auth-file", str(auth_file),
+            ]
+            if output_dir is not None:
+                cmd.extend(["--output-dir", str(output_dir)])
+            if state_file is not None:
+                cmd.extend(["--state-file", str(state_file)])
+            env = dict(os.environ)
+            env[pmeter.ENV_TEST_AUTH_LEDGER] = str(ledger_override)
+            proc = subprocess.run(cmd, cwd=str(ROOT), env=env, capture_output=True, text=True)
+            return proc.returncode, json.loads(proc.stdout)
+
+        auth1 = make_auth_file("r3-once-001")
+        out1 = r3_dir / "out1"
+        out2 = r3_dir / "out2"
+        alt_state = r3_dir / "alt_state_file.json"
+
+        # 1st call (out1): consumes auth1 (reaches capability probe, NOT authorization_already_consumed).
+        rc1, res1 = invoke_cli(auth1, output_dir=out1)
+        _assert("authorization_already_consumed" not in (res1.get("errors") or []), f"first call should consume auth: {res1}")
+        _assert("w9eval_capability_missing" in str(res1.get("aborted_reason") or ""), f"expected capability probe after auth consume: {res1}")
+
+        # 2nd call (out1 again): rejected as already consumed.
+        rc2, res2 = invoke_cli(auth1, output_dir=out1)
+        _assert(rc2 == 2 and "authorization_already_consumed" in (res2.get("errors") or []), f"out1 replay must fail: {res2}")
+
+        # 3rd call (out2 different --output-dir): MUST still be rejected!
+        rc3, res3 = invoke_cli(auth1, output_dir=out2)
+        _assert(rc3 == 2 and "authorization_already_consumed" in (res3.get("errors") or []), f"out2 replay must fail: {res3}")
+
+        # 4th call (omitted --output-dir / temp dir): MUST still be rejected!
+        rc4, res4 = invoke_cli(auth1, output_dir=None)
+        _assert(rc4 == 2 and "authorization_already_consumed" in (res4.get("errors") or []), f"omitted output-dir replay must fail: {res4}")
+
+        # 5th call (switched --state-file): MUST still be rejected!
+        rc5, res5 = invoke_cli(auth1, output_dir=r3_dir / "out3", state_file=alt_state)
+        _assert(rc5 == 2 and "authorization_already_consumed" in (res5.get("errors") or []), f"switched state-file replay must fail: {res5}")
+
+        # 6th check: concurrent launches with fresh auth2 across distinct --output-dir => strictly <= 1 winner.
+        auth2 = make_auth_file("r3-once-concurrent-002")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            conc = list(pool.map(
+                lambda idx: invoke_cli(auth2, output_dir=r3_dir / f"conc_out_{idx}", state_file=r3_dir / f"conc_sf_{idx}.json"),
+                range(4),
+            ))
+        conc_winners = [r for _, r in conc if "authorization_already_consumed" not in (r.get("errors") or [])]
+        conc_losers = [r for _, r in conc if "authorization_already_consumed" in (r.get("errors") or [])]
+        _assert(len(conc_winners) == 1 and len(conc_losers) == 3, f"expected 1 winner / 3 losers, got {len(conc_winners)}/{len(conc_losers)}")
+
+        # 7th check: restart (new process after prior exited) with auth2 => rejected.
+        rc_restart, res_restart = invoke_cli(auth2, output_dir=r3_dir / "out_restart")
+        _assert(rc_restart == 2 and "authorization_already_consumed" in (res_restart.get("errors") or []), f"restart replay must fail: {res_restart}")
+
+        # 8th check: corrupt auth ledger => fail closed with auth_ledger_unavailable.
+        corrupt_ledger = r3_dir / "corrupt_ledger.json"
+        corrupt_ledger.write_text("{not-valid-json", encoding="utf-8")
+        auth3 = make_auth_file("r3-once-corrupt-003")
+        rc_corrupt, res_corrupt = invoke_cli(auth3, output_dir=r3_dir / "out_corrupt", ledger_override=corrupt_ledger)
+        _assert(rc_corrupt == 2 and any("auth_ledger_unavailable" in e for e in (res_corrupt.get("errors") or [])), f"corrupt ledger must fail closed: {res_corrupt}")
+
+        _assert(receiver.received_count == 0, f"all auth controls must send 0 packets to receiver, got {receiver.received_count}")
+
+    return {"ok": True, "out2_rejected": True, "omitted_out_rejected": True, "switched_state_rejected": True, "concurrent_winners": len(conc_winners), "corrupt_ledger_blocked": True}
+
+
+def test_round3_item3_responses_sse_full_sequence_and_tool_calls() -> dict:
+    """Round 3 Item 3: RehearsalMockUpstream /v1/responses emits complete spec-compliant SSE sequences."""
+    with pilot.RehearsalMockUpstream() as up:
+        up.set_script([
+            {"type": "text", "content": "旧港灯塔下很安静。", "usage": {"prompt_tokens": 110, "completion_tokens": 18, "total_tokens": 128}},
+            {"type": "tool_calls", "calls": [{"id": "rc_full_1", "name": "recall_history", "arguments": {"start_floor": 119, "end_floor": 121}}], "usage": {"prompt_tokens": 150, "completion_tokens": 22, "total_tokens": 172}},
+        ])
+        # 1. Text turn
+        req1 = urllib.request.Request(
+            f"{up.url}/v1/responses",
+            data=json.dumps({"model": "w9-6-pilot-synth", "input": "hi", "max_output_tokens": 64}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with synth.OPENER.open(req1, timeout=10) as r1:
+            raw_text = r1.read().decode("utf-8")
+        for ev in (
+            "event: response.created",
+            "event: response.in_progress",
+            "event: response.output_item.added",
+            "event: response.content_part.added",
+            "event: response.output_text.delta",
+            "event: response.output_text.done",
+            "event: response.content_part.done",
+            "event: response.output_item.done",
+            "event: response.completed",
+        ):
+            _assert(ev in raw_text, f"missing {ev} in Responses text SSE: {raw_text[:300]}")
+        parsed_text = pilot._parse_upstream_sse_response(raw_text)
+        _assert(parsed_text["content"] == "旧港灯塔下很安静。", f"unexpected parsed text: {parsed_text}")
+        _assert(parsed_text["usage"]["input_tokens"] == 110 and parsed_text["usage"]["output_tokens"] == 18, f"unexpected text usage: {parsed_text}")
+
+        # 2. Tool call turn
+        req2 = urllib.request.Request(
+            f"{up.url}/v1/responses",
+            data=json.dumps({"model": "w9-6-pilot-synth", "input": "recall", "max_output_tokens": 64}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with synth.OPENER.open(req2, timeout=10) as r2:
+            raw_tc = r2.read().decode("utf-8")
+        for ev in (
+            "event: response.created",
+            "event: response.in_progress",
+            "event: response.output_item.added",
+            "event: response.function_call_arguments.delta",
+            "event: response.function_call_arguments.done",
+            "event: response.output_item.done",
+            "event: response.completed",
+        ):
+            _assert(ev in raw_tc, f"missing {ev} in Responses tool_call SSE: {raw_tc[:300]}")
+        parsed_tc = pilot._parse_upstream_sse_response(raw_tc)
+        _assert(len(parsed_tc["tool_calls"]) == 1 and parsed_tc["tool_calls"][0]["call_id"] == "rc_full_1" and parsed_tc["tool_calls"][0]["name"] == "recall_history", f"unexpected parsed tool_calls: {parsed_tc}")
+        _assert(parsed_tc["usage"]["input_tokens"] == 150 and parsed_tc["usage"]["output_tokens"] == 22, f"unexpected tc usage: {parsed_tc}")
+
+    return {"ok": True, "text_events_complete": True, "tool_call_events_complete": True}
+
+
+def test_round3_item4_gateway_unbuffered_streaming_ttft() -> dict:
+    """Round 3 Item 4: unbuffered gateway streaming (non-chunked & chunked) and distinct ttfb_ms / first_text_delta_ms / total_ms."""
+    metrics: dict[str, dict] = {}
+
+    for mode_name in ("non_chunked", "chunked", "responses_staged"):
+        class StagedSSEHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, *args):
+                pass
+            def _emit(self, payload: bytes):
+                if mode_name == "chunked":
+                    self.wfile.write(f"{len(payload):x}\r\n".encode("ascii") + payload + b"\r\n")
+                else:
+                    self.wfile.write(payload)
+                self.wfile.flush()
+            def do_POST(self):
+                ln = int(self.headers.get("Content-Length", "0") or "0")
+                if ln > 0:
+                    self.rfile.read(ln)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                if mode_name == "chunked":
+                    self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if mode_name == "responses_staged":
+                    # Frame 1 (t=0ms): response.created (HTTP first byte, no text delta yet)
+                    self._emit(b'event: response.created\ndata: {"type":"response.created","response":{"id":"r1","status":"in_progress","output":[]}}\n\n')
+                    time.sleep(0.22)
+                    # Frame 2 (t~220ms): first meaningful text delta
+                    self._emit(b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"hello"}\n\n')
+                    time.sleep(0.32)
+                    # Frame 3 (t~540ms): completion
+                    self._emit(b'event: response.completed\ndata: {"type":"response.completed","response":{"id":"r1","status":"completed","output":[]}}\n\n')
+                else:
+                    self._emit(b'data: {"choices":[{"delta":{"content":"short"}}]}\n\n')
+                    time.sleep(0.55)
+                    self._emit(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+                    if mode_name == "chunked":
+                        self.wfile.write(b"0\r\n\r\n")
+                        self.wfile.flush()
+
+        port = synth.free_port()
+        srv = pmeter._ThreadingHTTPServer((synth.HOST, port), StagedSSEHandler)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            with pmeter.CrossProcessMeterServer() as meter:
+                meter.register_batch(batch_id="r3-ttft", pricing_mode=pmeter.PRICING_MODE_SYNTHETIC, max_batch_http=5, max_batch_usd=5.0)
+                allowed = ("/v1/responses",) if mode_name == "responses_staged" else ("/v1/chat/completions",)
+                with pmeter.PilotUpstreamGateway(target_base_url=f"http://{synth.HOST}:{port}", batch_id="r3-ttft", meter=meter, allowed_paths=allowed, require_reservation=False) as gw:
+                    t0 = time.monotonic()
+                    req = urllib.request.Request(
+                        f"{gw.url}{allowed[0]}",
+                        data=b'{"model":"m1"}',
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with synth.OPENER.open(req, timeout=10) as resp:
+                        _ = resp.read1(256)
+                        client_first_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                        _ = resp.read()
+                        client_total_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                    rec = gw.snapshot_records()[0]
+                    metrics[mode_name] = {
+                        "client_first_ms": client_first_ms,
+                        "client_total_ms": client_total_ms,
+                        "ttfb_ms": rec["ttfb_ms"],
+                        "first_text_delta_ms": rec["first_text_delta_ms"],
+                        "ttft_ms": rec["ttft_ms"],
+                        "total_ms": rec["total_ms"],
+                    }
+                    if mode_name == "responses_staged":
+                        _assert(rec["ttfb_ms"] is not None and rec["ttfb_ms"] < 150.0, f"expected immediate ttfb_ms < 150ms: {metrics[mode_name]}")
+                        _assert(rec["first_text_delta_ms"] is not None and 150.0 <= rec["first_text_delta_ms"] < 450.0, f"expected staged first_text_delta_ms in [150, 450): {metrics[mode_name]}")
+                        _assert(rec["ttft_ms"] == rec["first_text_delta_ms"], f"ttft_ms must equal first_text_delta_ms: {metrics[mode_name]}")
+                        _assert(rec["total_ms"] >= 450.0, f"expected total_ms >= 450ms: {metrics[mode_name]}")
+                    else:
+                        _assert(client_first_ms < 250.0, f"{mode_name}: client first chunk buffered: {metrics[mode_name]}")
+                        _assert(rec["ttfb_ms"] is not None and rec["ttfb_ms"] < 250.0, f"{mode_name}: gw ttfb_ms buffered: {metrics[mode_name]}")
+                        _assert(rec["first_text_delta_ms"] is not None and rec["first_text_delta_ms"] < 250.0, f"{mode_name}: gw first_text_delta_ms buffered: {metrics[mode_name]}")
+                        _assert(rec["total_ms"] >= 450.0, f"{mode_name}: expected total_ms >= 450ms: {metrics[mode_name]}")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    return {"ok": True, "metrics": metrics}
+
+
 def main() -> int:
     tmp_root = Path(tempfile.mkdtemp(prefix="w9-6-test-suite-"))
     try:
@@ -1402,6 +1859,10 @@ def main() -> int:
             "item3_independent_host_tool_evidence_and_forbidden_scan": test_item3_independent_host_tool_evidence_and_forbidden_scan(binary, tmp_root),
             "item4_preflight_hash_and_atomic_auth_lifecycle": test_item4_preflight_hash_and_atomic_authorization_lifecycle(tmp_root),
             "item5_responses_protocol_and_execution_failure": test_item5_responses_protocol_and_execution_failure_reporting(binary, tmp_root),
+            "round3_item1_cross_process_meter_and_revocation": test_round3_item1_cross_process_meter_and_revocation_atomicity(tmp_root),
+            "round3_item2_decoupled_one_time_auth_ledger": test_round3_item2_decoupled_one_time_auth_ledger(normal_binary, tmp_root),
+            "round3_item3_responses_sse_full_sequence": test_round3_item3_responses_sse_full_sequence_and_tool_calls(),
+            "round3_item4_gateway_unbuffered_streaming_ttft": test_round3_item4_gateway_unbuffered_streaming_ttft(),
         }
         print(json.dumps({"ok": True, "suite": "w9-6-gated-recall-pilot", "results": report}, ensure_ascii=False, indent=2))
         return 0

@@ -29,6 +29,7 @@ Provides:
 """
 from __future__ import annotations
 
+import codecs
 import contextlib
 import datetime
 import hashlib
@@ -41,6 +42,7 @@ import os
 from pathlib import Path
 import secrets
 import socketserver
+import sys
 import threading
 import time
 import urllib.parse
@@ -49,6 +51,7 @@ import w9_recall_synth as synth
 
 HEADER_METER_TOKEN = "X-Pi-Tavern-W9-Meter-Token"
 HEADER_RESERVATION_ID = "X-Pi-Tavern-W9-Reservation-Id"
+ENV_TEST_AUTH_LEDGER = "W9_PILOT_TEST_AUTH_LEDGER_PATH"
 PRICING_MODE_SYNTHETIC = "synthetic_rehearsal"
 PRICING_MODE_LIVE = "live_authorized"
 
@@ -374,14 +377,39 @@ def deterministic_auth_batch_id(one_time_auth_id: str) -> str:
     return f"w9-6-auth-{digest}"
 
 
+def resolve_auth_ledger_path() -> Path:
+    """Return the stable, trusted persistent ledger path for one-time live authorizations.
+
+    Strictly independent of --output-dir and --state-file so changing output directories,
+    omitting --output-dir, or switching --state-file can NEVER reset consumed_auth_ids.
+    Supports W9_PILOT_TEST_AUTH_LEDGER_PATH solely for automated test isolation.
+    """
+    test_override = os.environ.get(ENV_TEST_AUTH_LEDGER, "").strip()
+    if test_override:
+        return Path(test_override).expanduser().resolve()
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+        root = Path(base) if base else (Path.home() / "AppData" / "Local")
+        return (root / "pi-tavern" / "w9_pilot_auth_ledger.json").resolve()
+    if sys.platform == "darwin":
+        return (Path.home() / "Library" / "Application Support" / "pi-tavern" / "w9_pilot_auth_ledger.json").resolve()
+    xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
+    root = Path(xdg_state) if xdg_state else (Path.home() / ".local" / "state")
+    return (root / "pi-tavern" / "w9_pilot_auth_ledger.json").resolve()
+
+
 def _read_ledger_file(state_file: Path) -> dict:
     if not state_file.exists():
-        return {"batches": {}, "consumed_auth_ids": {}}
+        return {"batches": {}, "consumed_auth_ids": {}, "revoked_batches": {}}
     data = json.loads(state_file.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
-        return {"batches": {}, "consumed_auth_ids": {}}
-    data.setdefault("batches", {})
-    data.setdefault("consumed_auth_ids", {})
+        raise ValueError("corrupt_ledger_format:root_not_object")
+    for key in ("batches", "consumed_auth_ids", "revoked_batches"):
+        val = data.get(key)
+        if val is None:
+            data[key] = {}
+        elif not isinstance(val, dict):
+            raise ValueError(f"corrupt_ledger_format:{key}_not_object")
     return data
 
 
@@ -394,6 +422,29 @@ def _write_ledger_file(state_file: Path, data: dict) -> None:
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, state_file)
+
+
+def _sync_irreversible_revocations(data: dict) -> None:
+    """Enforce strictly irreversible revocation across batches, revoked_batches, and consumed_auth_ids."""
+    revoked_batches = data.setdefault("revoked_batches", {})
+    batches = data.setdefault("batches", {})
+    consumed = data.setdefault("consumed_auth_ids", {})
+    for bid, b in batches.items():
+        if isinstance(b, dict) and b.get("revoked") is True:
+            revoked_batches[bid] = True
+    for rec in consumed.values():
+        if isinstance(rec, dict) and rec.get("revoked") is True:
+            bid = str(rec.get("batch_id") or "").strip()
+            if bid:
+                revoked_batches[bid] = True
+    for bid, is_rev in list(revoked_batches.items()):
+        if is_rev:
+            b = batches.get(bid)
+            if isinstance(b, dict):
+                b["revoked"] = True
+            for rec in consumed.values():
+                if isinstance(rec, dict) and rec.get("batch_id") == bid:
+                    rec["revoked"] = True
 
 
 def consume_one_time_authorization(
@@ -409,6 +460,7 @@ def consume_one_time_authorization(
     - Concurrent processes or restarts presenting the same one_time_auth_id can succeed
       AT MOST ONCE; every subsequent attempt fails closed with authorization_already_consumed.
     - Persistently binds one_time_auth_id -> deterministic batch_id + plan_sha256 + expires_at.
+    - Fails closed if the consumption ledger cannot be read, parsed, locked, or verified.
     """
     ok, errs = verify_live_authorization(frozen_plan, auth_doc, now_utc=now_utc)
     if not ok or not isinstance(auth_doc, dict):
@@ -416,39 +468,49 @@ def consume_one_time_authorization(
 
     auth_id = str(auth_doc["one_time_auth_id"]).strip()
     batch_id = deterministic_auth_batch_id(auth_id)
-    state_file = Path(state_file).resolve()
-    lock_path = state_file.with_suffix(state_file.suffix + ".lock")
-
-    with _cross_process_file_lock(lock_path):
-        data = _read_ledger_file(state_file)
-        consumed = data["consumed_auth_ids"]
-        if auth_id in consumed:
-            return False, ["authorization_already_consumed"], None
-        now_dt = now_utc or datetime.datetime.now(datetime.timezone.utc)
-        consumed[auth_id] = {
-            "one_time_auth_id": auth_id,
-            "batch_id": batch_id,
-            "plan_sha256": frozen_plan["plan_sha256"],
-            "expires_at": str(auth_doc.get("expires_at") or ""),
-            "revoked": False,
-            "consumed_at": now_dt.isoformat(),
-        }
-        _write_ledger_file(state_file, data)
+    try:
+        state_file = Path(state_file).resolve()
+        lock_path = state_file.with_suffix(state_file.suffix + ".lock")
+        with _cross_process_file_lock(lock_path):
+            data = _read_ledger_file(state_file)
+            _sync_irreversible_revocations(data)
+            consumed = data["consumed_auth_ids"]
+            if auth_id in consumed:
+                return False, ["authorization_already_consumed"], None
+            if data["revoked_batches"].get(batch_id) is True:
+                return False, ["authorization_revoked"], None
+            existing_batch = data["batches"].get(batch_id)
+            if isinstance(existing_batch, dict) and existing_batch.get("revoked") is True:
+                return False, ["authorization_revoked"], None
+            now_dt = now_utc or datetime.datetime.now(datetime.timezone.utc)
+            consumed[auth_id] = {
+                "one_time_auth_id": auth_id,
+                "batch_id": batch_id,
+                "plan_sha256": frozen_plan["plan_sha256"],
+                "expires_at": str(auth_doc.get("expires_at") or ""),
+                "revoked": False,
+                "consumed_at": now_dt.isoformat(),
+            }
+            _write_ledger_file(state_file, data)
+    except Exception as exc:
+        return False, [f"auth_ledger_unavailable:{type(exc).__name__}"], None
     return True, [], batch_id
 
 
 def revoke_persisted_batch(state_file: Path, batch_id: str) -> None:
-    """Persistently mark a batch (and any bound auth record) as revoked under file lock."""
+    """Persistently and irreversibly mark a batch (and any bound auth record) as revoked under file lock."""
     state_file = Path(state_file).resolve()
     lock_path = state_file.with_suffix(state_file.suffix + ".lock")
     with _cross_process_file_lock(lock_path):
         data = _read_ledger_file(state_file)
+        data["revoked_batches"][batch_id] = True
         b = data["batches"].get(batch_id)
-        if b is not None:
+        if isinstance(b, dict):
             b["revoked"] = True
         for rec in data["consumed_auth_ids"].values():
-            if rec.get("batch_id") == batch_id:
+            if isinstance(rec, dict) and rec.get("batch_id") == batch_id:
                 rec["revoked"] = True
+        _sync_irreversible_revocations(data)
         _write_ledger_file(state_file, data)
 
 
@@ -464,30 +526,53 @@ class CrossProcessMeterServer:
         self.token = token or secrets.token_hex(24)
         self.state_file = Path(state_file).resolve() if state_file else None
         self.lock = threading.Lock()
-        self.batches: dict[str, dict] = {}
+        self._mem_state: dict = {"batches": {}, "consumed_auth_ids": {}, "revoked_batches": {}}
+        self.batches: dict[str, dict] = self._mem_state["batches"]
         self.closed = False
         self.port = synth.free_port()
         self.url = f"http://{synth.HOST}:{self.port}"
         if self.state_file and self.state_file.exists():
-            self._load_state_locked()
+            with self._with_state_locked(write=False):
+                pass
         self._httpd: _ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
-    def _load_state_locked(self) -> None:
-        assert self.state_file is not None
-        lock_path = self.state_file.with_suffix(self.state_file.suffix + ".lock")
-        with _cross_process_file_lock(lock_path):
-            data = _read_ledger_file(self.state_file)
-            self.batches = data.get("batches") or {}
+    @contextlib.contextmanager
+    def _with_state_locked(self, *, write: bool = False):
+        """Atomic cross-process read-validate-mutate-write under thread lock + file lock.
 
-    def _save_state_locked(self) -> None:
-        if not self.state_file:
-            return
-        lock_path = self.state_file.with_suffix(self.state_file.suffix + ".lock")
-        with _cross_process_file_lock(lock_path):
-            data = _read_ledger_file(self.state_file)
-            data["batches"] = self.batches
-            _write_ledger_file(self.state_file, data)
+        When state_file is configured, ALWAYS reads the latest state from disk before
+        validation/mutation and writes back atomically before releasing the lock,
+        enforcing strictly irreversible revocation and never overwriting other batches
+        or fields with stale in-memory snapshots.
+        """
+        with self.lock:
+            if self.state_file is None:
+                _sync_irreversible_revocations(self._mem_state)
+                yield self._mem_state
+                _sync_irreversible_revocations(self._mem_state)
+                self.batches = self._mem_state["batches"]
+                return
+
+            lock_path = self.state_file.with_suffix(self.state_file.suffix + ".lock")
+            with _cross_process_file_lock(lock_path):
+                data = _read_ledger_file(self.state_file)
+                _sync_irreversible_revocations(data)
+                revoked_before = {
+                    bid for bid, is_rev in data["revoked_batches"].items() if is_rev
+                }
+                for bid, b in data["batches"].items():
+                    if isinstance(b, dict) and b.get("revoked") is True:
+                        revoked_before.add(bid)
+                yield data
+                # Strictly irreversible revocation: never allow any previously revoked
+                # batch to revert back to revoked=False.
+                for bid in revoked_before:
+                    data["revoked_batches"][bid] = True
+                _sync_irreversible_revocations(data)
+                if write:
+                    _write_ledger_file(self.state_file, data)
+                self.batches = data["batches"]
 
     def register_batch(
         self,
@@ -501,10 +586,11 @@ class CrossProcessMeterServer:
         max_batch_out_tokens: int = 0,
         expires_at: str | None = None,
     ) -> None:
-        with self.lock:
-            if batch_id in self.batches:
-                existing = self.batches[batch_id]
-                # Never reset used counters on restart; fail closed if frozen config drifted.
+        with self._with_state_locked(write=True) as data:
+            batches = data["batches"]
+            if batch_id in batches:
+                existing = batches[batch_id]
+                # Never reset used counters or revocation on restart; fail closed if frozen config drifted.
                 if (
                     existing.get("pricing_mode") != pricing_mode
                     or int(existing.get("max_batch_http") or 0) != int(max_batch_http)
@@ -514,12 +600,13 @@ class CrossProcessMeterServer:
                     raise ValueError(f"persistent_batch_config_mismatch:{batch_id}")
                 existing.setdefault("tool_returns", [])
                 return
-            self.batches[batch_id] = {
+            is_revoked = bool(data["revoked_batches"].get(batch_id, False))
+            batches[batch_id] = {
                 "batch_id": batch_id,
                 "pricing_mode": pricing_mode,
                 "plan_hash": plan_sha256,
                 "expires_at": expires_at or "",
-                "revoked": False,
+                "revoked": is_revoked,
                 "max_batch_http": int(max_batch_http),
                 "max_batch_usd": float(max_batch_usd) if max_batch_usd is not None else None,
                 "max_batch_in_tokens": int(max_batch_in_tokens),
@@ -544,25 +631,27 @@ class CrossProcessMeterServer:
                 "reservations": {},
                 "tool_returns": [],
             }
-            self._save_state_locked()
 
     def revoke_batch(self, batch_id: str) -> None:
-        with self.lock:
-            b = self.batches.get(batch_id)
-            if b is not None:
+        with self._with_state_locked(write=True) as data:
+            data["revoked_batches"][batch_id] = True
+            b = data["batches"].get(batch_id)
+            if isinstance(b, dict):
                 b["revoked"] = True
-                self._save_state_locked()
+            for rec in data["consumed_auth_ids"].values():
+                if isinstance(rec, dict) and rec.get("batch_id") == batch_id:
+                    rec["revoked"] = True
 
     def snapshot(self, batch_id: str) -> dict | None:
-        with self.lock:
-            b = self.batches.get(batch_id)
+        with self._with_state_locked(write=False) as data:
+            b = data["batches"].get(batch_id)
             if b is None:
                 return None
             return {k: v for k, v in b.items() if k not in ("reservations", "next_seq", "tool_returns")}
 
     def tool_returns(self, batch_id: str, turn_id: str | None = None) -> list[dict]:
-        with self.lock:
-            b = self.batches.get(batch_id)
+        with self._with_state_locked(write=False) as data:
+            b = data["batches"].get(batch_id)
             if b is None:
                 return []
             items = list(b.get("tool_returns") or [])
@@ -570,9 +659,18 @@ class CrossProcessMeterServer:
                 return [dict(r) for r in items if r.get("turn_id") == turn_id]
             return [dict(r) for r in items]
 
-    def _check_batch_live_locked(self, b: dict, *, now_utc: datetime.datetime | None = None) -> tuple[bool, str]:
-        if b["revoked"]:
+    def _check_batch_live_locked(self, b: dict, *, data: dict | None = None, now_utc: datetime.datetime | None = None) -> tuple[bool, str]:
+        bid = str(b.get("batch_id") or "")
+        if b.get("revoked") is True:
             return False, "batch_revoked"
+        if data is not None and bid:
+            if data.get("revoked_batches", {}).get(bid) is True:
+                b["revoked"] = True
+                return False, "batch_revoked"
+            for rec in data.get("consumed_auth_ids", {}).values():
+                if isinstance(rec, dict) and rec.get("batch_id") == bid and rec.get("revoked") is True:
+                    b["revoked"] = True
+                    return False, "batch_revoked"
         exp_raw = str(b.get("expires_at") or "").strip()
         if exp_raw:
             exp_dt = _parse_iso_utc(exp_raw)
@@ -584,13 +682,16 @@ class CrossProcessMeterServer:
         return True, "ok"
 
     def is_batch_active(self, batch_id: str, *, now_utc: datetime.datetime | None = None) -> tuple[bool, str]:
-        with self.lock:
-            if self.closed:
-                return False, "meter_unreachable"
-            b = self.batches.get(batch_id)
-            if b is None:
-                return False, "unknown_batch_id"
-            return self._check_batch_live_locked(b, now_utc=now_utc)
+        try:
+            with self._with_state_locked(write=False) as data:
+                if self.closed:
+                    return False, "meter_unreachable"
+                b = data["batches"].get(batch_id)
+                if b is None:
+                    return False, "unknown_batch_id"
+                return self._check_batch_live_locked(b, data=data, now_utc=now_utc)
+        except Exception as exc:
+            return False, f"ledger_error:{type(exc).__name__}"
 
     def claim_forward_reservation(
         self,
@@ -606,99 +707,89 @@ class CrossProcessMeterServer:
         now_utc: datetime.datetime | None = None,
     ) -> tuple[bool, str, str | None]:
         """Atomically verify & consume a per-packet reservation BEFORE gateway forwarding."""
-        with self.lock:
-            if self.closed:
-                return False, "meter_unreachable", None
-            b = self.batches.get(batch_id)
-            if b is None:
-                return False, "unknown_batch_id", None
-            ok_live, live_reason = self._check_batch_live_locked(b, now_utc=now_utc)
-            if not ok_live:
+        try:
+            with self._with_state_locked(write=True) as data:
+                if self.closed:
+                    return False, "meter_unreachable", None
+                b = data["batches"].get(batch_id)
+                if b is None:
+                    return False, "unknown_batch_id", None
+                ok_live, live_reason = self._check_batch_live_locked(b, data=data, now_utc=now_utc)
+                if not ok_live:
+                    b["denied_count"] += 1
+                    return False, live_reason, None
+
+                if frozen_plan is not None:
+                    plan_hash = str(frozen_plan.get("plan_sha256") or "")
+                    if plan_hash and b.get("plan_hash") and b["plan_hash"] != plan_hash:
+                        b["denied_count"] += 1
+                        return False, "plan_sha256_mismatch", None
+                    want_proto = str(frozen_plan.get("protocol") or "")
+                    try:
+                        allowed = allowed_paths_for_protocol(want_proto)
+                    except ValueError:
+                        allowed = ()
+                    if path not in allowed:
+                        b["denied_count"] += 1
+                        return False, f"disallowed_protocol_path:{path}", None
+                    want_model = str(frozen_plan.get("model_version") or "")
+                    if want_model and model != want_model:
+                        b["denied_count"] += 1
+                        return False, f"frozen_model_mismatch:got={model},want={want_model}", None
+                    bound = frozen_plan.get("request_upper_bound") or {}
+                    bound_out = bound.get("max_output_tokens")
+                    bound_in = bound.get("max_input_tokens")
+                    if (
+                        not isinstance(bound_out, int)
+                        or bound_out <= 0
+                        or not isinstance(max_output_tokens, int)
+                        or isinstance(max_output_tokens, bool)
+                        or max_output_tokens <= 0
+                        or max_output_tokens > bound_out
+                    ):
+                        b["denied_count"] += 1
+                        return False, f"frozen_output_limit_violation:got={max_output_tokens},bound={bound_out}", None
+                    if (
+                        not isinstance(bound_in, int)
+                        or bound_in <= 0
+                        or raw_req_bytes <= 0
+                        or raw_req_bytes > bound_in
+                    ):
+                        b["denied_count"] += 1
+                        return False, f"frozen_input_payload_bound_violation:bytes={raw_req_bytes},bound={bound_in}", None
+
+                reservations = b["reservations"]
+                if reservation_id:
+                    resv = reservations.get(reservation_id)
+                    if resv is None:
+                        b["denied_count"] += 1
+                        return False, "unknown_reservation_id", None
+                    if turn_id and resv.get("turn_id") and resv["turn_id"] != turn_id:
+                        b["denied_count"] += 1
+                        return False, f"reservation_turn_mismatch:got={turn_id},want={resv['turn_id']}", None
+                    if resv.get("gateway_consumed"):
+                        b["denied_count"] += 1
+                        return False, "duplicate_reservation_use", None
+                    if resv.get("settled"):
+                        b["denied_count"] += 1
+                        return False, "reservation_already_settled", None
+                    resv["gateway_consumed"] = True
+                    return True, "ok", reservation_id
+
+                # Bundled Pi path (no custom reservation header): match earliest unconsumed,
+                # unsettled reservation for this batch (and turn_id when specified).
+                for rid, resv in reservations.items():
+                    if resv.get("gateway_consumed") or resv.get("settled"):
+                        continue
+                    if turn_id and resv.get("turn_id") and resv["turn_id"] != turn_id:
+                        continue
+                    resv["gateway_consumed"] = True
+                    return True, "ok", rid
+
                 b["denied_count"] += 1
-                self._save_state_locked()
-                return False, live_reason, None
-
-            if frozen_plan is not None:
-                plan_hash = str(frozen_plan.get("plan_sha256") or "")
-                if plan_hash and b.get("plan_hash") and b["plan_hash"] != plan_hash:
-                    b["denied_count"] += 1
-                    self._save_state_locked()
-                    return False, "plan_sha256_mismatch", None
-                want_proto = str(frozen_plan.get("protocol") or "")
-                try:
-                    allowed = allowed_paths_for_protocol(want_proto)
-                except ValueError:
-                    allowed = ()
-                if path not in allowed:
-                    b["denied_count"] += 1
-                    self._save_state_locked()
-                    return False, f"disallowed_protocol_path:{path}", None
-                want_model = str(frozen_plan.get("model_version") or "")
-                if want_model and model != want_model:
-                    b["denied_count"] += 1
-                    self._save_state_locked()
-                    return False, f"frozen_model_mismatch:got={model},want={want_model}", None
-                bound = frozen_plan.get("request_upper_bound") or {}
-                bound_out = bound.get("max_output_tokens")
-                bound_in = bound.get("max_input_tokens")
-                if (
-                    not isinstance(bound_out, int)
-                    or bound_out <= 0
-                    or not isinstance(max_output_tokens, int)
-                    or isinstance(max_output_tokens, bool)
-                    or max_output_tokens <= 0
-                    or max_output_tokens > bound_out
-                ):
-                    b["denied_count"] += 1
-                    self._save_state_locked()
-                    return False, f"frozen_output_limit_violation:got={max_output_tokens},bound={bound_out}", None
-                if (
-                    not isinstance(bound_in, int)
-                    or bound_in <= 0
-                    or raw_req_bytes <= 0
-                    or raw_req_bytes > bound_in
-                ):
-                    b["denied_count"] += 1
-                    self._save_state_locked()
-                    return False, f"frozen_input_payload_bound_violation:bytes={raw_req_bytes},bound={bound_in}", None
-
-            reservations = b["reservations"]
-            if reservation_id:
-                resv = reservations.get(reservation_id)
-                if resv is None:
-                    b["denied_count"] += 1
-                    self._save_state_locked()
-                    return False, "unknown_reservation_id", None
-                if turn_id and resv.get("turn_id") and resv["turn_id"] != turn_id:
-                    b["denied_count"] += 1
-                    self._save_state_locked()
-                    return False, f"reservation_turn_mismatch:got={turn_id},want={resv['turn_id']}", None
-                if resv.get("gateway_consumed"):
-                    b["denied_count"] += 1
-                    self._save_state_locked()
-                    return False, "duplicate_reservation_use", None
-                if resv.get("settled"):
-                    b["denied_count"] += 1
-                    self._save_state_locked()
-                    return False, "reservation_already_settled", None
-                resv["gateway_consumed"] = True
-                self._save_state_locked()
-                return True, "ok", reservation_id
-
-            # Bundled Pi path (no custom reservation header): match earliest unconsumed,
-            # unsettled reservation for this batch (and turn_id when specified).
-            for rid, resv in reservations.items():
-                if resv.get("gateway_consumed") or resv.get("settled"):
-                    continue
-                if turn_id and resv.get("turn_id") and resv["turn_id"] != turn_id:
-                    continue
-                resv["gateway_consumed"] = True
-                self._save_state_locked()
-                return True, "ok", rid
-
-            b["denied_count"] += 1
-            self._save_state_locked()
-            return False, "missing_active_reservation", None
+                return False, "missing_active_reservation", None
+        except Exception as exc:
+            return False, f"ledger_error:{type(exc).__name__}", None
 
     def start(self) -> "CrossProcessMeterServer":
         owner = self
@@ -793,136 +884,165 @@ class CrossProcessMeterServer:
 
     def _handle_tool_return(self, req: dict) -> tuple[int, dict]:
         bid = str(req.get("batch_id") or "")
-        with self.lock:
-            b = self.batches.get(bid)
-            if b is None:
-                return 404, {"ok": False, "reason": "unknown_batch_id"}
-            b.setdefault("tool_returns", []).append({
-                "batch_id": bid,
-                "turn_id": str(req.get("turn_id") or ""),
-                "step": int(req.get("step") or 0),
-                "call_id": str(req.get("call_id") or ""),
-                "tool_name": str(req.get("tool_name") or ""),
-                "output": str(req.get("output") or ""),
-            })
-            return 200, {"ok": True}
+        try:
+            with self._with_state_locked(write=True) as data:
+                b = data["batches"].get(bid)
+                if b is None:
+                    return 404, {"ok": False, "reason": "unknown_batch_id"}
+                b.setdefault("tool_returns", []).append({
+                    "batch_id": bid,
+                    "turn_id": str(req.get("turn_id") or ""),
+                    "step": int(req.get("step") or 0),
+                    "call_id": str(req.get("call_id") or ""),
+                    "tool_name": str(req.get("tool_name") or ""),
+                    "output": str(req.get("output") or ""),
+                })
+                return 200, {"ok": True}
+        except Exception as exc:
+            return 503, {"ok": False, "reason": f"ledger_error:{type(exc).__name__}"}
 
     def _handle_reserve(self, req: dict) -> tuple[int, dict]:
         bid = str(req.get("batch_id") or "")
-        with self.lock:
-            b = self.batches.get(bid)
-            if b is None:
-                return 404, {"ok": False, "reason": "unknown_batch_id"}
-            ok_live, live_reason = self._check_batch_live_locked(b)
-            if not ok_live:
-                b["denied_count"] += 1
-                self._save_state_locked()
-                return 403, {"ok": False, "reason": live_reason}
-            req_mode = str(req.get("pricing_mode") or PRICING_MODE_SYNTHETIC)
-            if req_mode != b["pricing_mode"]:
-                b["denied_count"] += 1
-                self._save_state_locked()
-                return 403, {"ok": False, "reason": f"pricing_mode_mismatch:{req_mode}!={b['pricing_mode']}"}
-            if b["reserved_http"] + 1 > b["max_batch_http"]:
-                b["denied_count"] += 1
-                self._save_state_locked()
-                return 429, {"ok": False, "reason": f"batch_http_exhausted:{b['reserved_http']}/{b['max_batch_http']}"}
+        try:
+            with self._with_state_locked(write=True) as data:
+                b = data["batches"].get(bid)
+                if b is None:
+                    return 404, {"ok": False, "reason": "unknown_batch_id"}
+                ok_live, live_reason = self._check_batch_live_locked(b, data=data)
+                if not ok_live:
+                    b["denied_count"] += 1
+                    return 403, {"ok": False, "reason": live_reason}
+                req_mode = str(req.get("pricing_mode") or PRICING_MODE_SYNTHETIC)
+                if req_mode != b["pricing_mode"]:
+                    b["denied_count"] += 1
+                    return 403, {"ok": False, "reason": f"pricing_mode_mismatch:{req_mode}!={b['pricing_mode']}"}
+                if b["reserved_http"] + 1 > b["max_batch_http"]:
+                    b["denied_count"] += 1
+                    return 429, {"ok": False, "reason": f"batch_http_exhausted:{b['reserved_http']}/{b['max_batch_http']}"}
 
-            in_up = int(req.get("in_upper_tokens") or 0)
-            out_up = int(req.get("out_upper_tokens") or 0)
-            cost_up = float(req.get("cost_upper_usd") or 0.0)
-            has_cost = bool(req.get("has_cost", False))
+                in_up = int(req.get("in_upper_tokens") or 0)
+                out_up = int(req.get("out_upper_tokens") or 0)
+                cost_up = float(req.get("cost_upper_usd") or 0.0)
+                has_cost = bool(req.get("has_cost", False))
 
-            if b["max_batch_in_tokens"] > 0:
-                comm_in = b["input_tokens"] + b["held_input_tokens"] + b["pending_input_tokens"]
-                if comm_in + in_up > b["max_batch_in_tokens"] or comm_in >= b["max_batch_in_tokens"]:
-                    b["denied_count"] += 1
-                    self._save_state_locked()
-                    return 429, {"ok": False, "reason": "batch_input_tokens_exhausted"}
-            if b["max_batch_out_tokens"] > 0:
-                comm_out = b["output_tokens"] + b["held_output_tokens"] + b["pending_output_tokens"]
-                if comm_out + out_up > b["max_batch_out_tokens"] or comm_out >= b["max_batch_out_tokens"]:
-                    b["denied_count"] += 1
-                    self._save_state_locked()
-                    return 429, {"ok": False, "reason": "batch_output_tokens_exhausted"}
-            if b["max_batch_usd"] is not None:
-                if not has_cost or math.isnan(cost_up) or math.isinf(cost_up) or cost_up < 0:
-                    b["denied_count"] += 1
-                    self._save_state_locked()
-                    return 400, {"ok": False, "reason": "missing_or_invalid_cost_upper"}
-                comm_usd = b["settled_usd"] + b["held_unknown_usd"] + b["pending_reserved_usd"]
-                if comm_usd + cost_up > float(b["max_batch_usd"]) + 1e-12:
-                    b["denied_count"] += 1
-                    self._save_state_locked()
-                    return 429, {"ok": False, "reason": f"batch_usd_exhausted:{comm_usd:.6f}+{cost_up:.6f}/{b['max_batch_usd']:.6f}"}
+                if b["max_batch_in_tokens"] > 0:
+                    comm_in = b["input_tokens"] + b["held_input_tokens"] + b["pending_input_tokens"]
+                    if comm_in + in_up > b["max_batch_in_tokens"] or comm_in >= b["max_batch_in_tokens"]:
+                        b["denied_count"] += 1
+                        return 429, {"ok": False, "reason": "batch_input_tokens_exhausted"}
+                if b["max_batch_out_tokens"] > 0:
+                    comm_out = b["output_tokens"] + b["held_output_tokens"] + b["pending_output_tokens"]
+                    if comm_out + out_up > b["max_batch_out_tokens"] or comm_out >= b["max_batch_out_tokens"]:
+                        b["denied_count"] += 1
+                        return 429, {"ok": False, "reason": "batch_output_tokens_exhausted"}
+                if b["max_batch_usd"] is not None:
+                    if not has_cost or math.isnan(cost_up) or math.isinf(cost_up) or cost_up < 0:
+                        b["denied_count"] += 1
+                        return 400, {"ok": False, "reason": "missing_or_invalid_cost_upper"}
+                    comm_usd = b["settled_usd"] + b["held_unknown_usd"] + b["pending_reserved_usd"]
+                    if comm_usd + cost_up > float(b["max_batch_usd"]) + 1e-12:
+                        b["denied_count"] += 1
+                        return 429, {"ok": False, "reason": f"batch_usd_exhausted:{comm_usd:.6f}+{cost_up:.6f}/{b['max_batch_usd']:.6f}"}
 
-            b["next_seq"] += 1
-            resv_id = f"{bid}-r{b['next_seq']:04d}"
-            b["reserved_http"] += 1
-            b["pending_input_tokens"] += in_up
-            b["pending_output_tokens"] += out_up
-            if has_cost:
-                b["pending_reserved_usd"] += cost_up
-            b["reservations"][resv_id] = {
-                "turn_id": str(req.get("turn_id") or ""),
-                "protocol": str(req.get("protocol") or ""),
-                "model": str(req.get("model") or ""),
-                "raw_payload_bytes": int(req.get("raw_payload_bytes") or 0),
-                "declared_max_out": int(req.get("declared_max_out") or 0),
-                "in_upper": in_up,
-                "out_upper": out_up,
-                "cost_upper": cost_up,
-                "has_cost": has_cost,
-                "gateway_consumed": False,
-                "settled": False,
-            }
-            self._save_state_locked()
-            return 200, {"ok": True, "reservation_id": resv_id}
+                b["next_seq"] += 1
+                resv_id = f"{bid}-r{b['next_seq']:04d}"
+                b["reserved_http"] += 1
+                b["pending_input_tokens"] += in_up
+                b["pending_output_tokens"] += out_up
+                if has_cost:
+                    b["pending_reserved_usd"] += cost_up
+                b["reservations"][resv_id] = {
+                    "turn_id": str(req.get("turn_id") or ""),
+                    "protocol": str(req.get("protocol") or ""),
+                    "model": str(req.get("model") or ""),
+                    "raw_payload_bytes": int(req.get("raw_payload_bytes") or 0),
+                    "declared_max_out": int(req.get("declared_max_out") or 0),
+                    "in_upper": in_up,
+                    "out_upper": out_up,
+                    "cost_upper": cost_up,
+                    "has_cost": has_cost,
+                    "gateway_consumed": False,
+                    "settled": False,
+                }
+                return 200, {"ok": True, "reservation_id": resv_id}
+        except Exception as exc:
+            return 503, {"ok": False, "reason": f"ledger_error:{type(exc).__name__}"}
 
     def _handle_settle(self, req: dict) -> tuple[int, dict]:
         bid = str(req.get("batch_id") or "")
         resv_id = str(req.get("reservation_id") or "")
-        with self.lock:
-            b = self.batches.get(bid)
-            if b is None:
-                return 404, {"ok": False, "reason": "unknown_batch_id"}
-            r = b["reservations"].get(resv_id)
-            if r is None:
-                return 404, {"ok": False, "reason": "unknown_reservation_id"}
-            if r["settled"]:
-                b["duplicate_settle_calls"] += 1
-                self._save_state_locked()
-                return 200, {"ok": True, "idempotent": True}
-            r["settled"] = True
-            b["settled_count"] += 1
-            if req.get("failed"):
-                b["failed_count"] += 1
-            b["pending_input_tokens"] = max(0, b["pending_input_tokens"] - r["in_upper"])
-            b["pending_output_tokens"] = max(0, b["pending_output_tokens"] - r["out_upper"])
-            if req.get("has_input"):
-                b["input_tokens"] += int(req.get("input_tokens") or 0)
-            else:
-                b["held_input_tokens"] += r["in_upper"]
-            if req.get("has_output"):
-                b["output_tokens"] += int(req.get("output_tokens") or 0)
-            else:
-                b["held_output_tokens"] += r["out_upper"]
-            if req.get("has_cache_read") and int(req.get("cache_read_tokens") or 0) > 0:
-                b["cache_read_tokens"] += int(req.get("cache_read_tokens") or 0)
-            if req.get("has_cache_write") and int(req.get("cache_write_tokens") or 0) > 0:
-                b["cache_write_tokens"] += int(req.get("cache_write_tokens") or 0)
-            if r["has_cost"]:
-                b["pending_reserved_usd"] = max(0.0, b["pending_reserved_usd"] - r["cost_upper"])
-                settled_usd = float(req.get("settled_usd") or 0.0)
-                held_usd = float(req.get("held_usd") or 0.0)
-                if settled_usd > 0:
-                    b["settled_usd"] += settled_usd
-                if held_usd > 0:
-                    b["held_unknown_usd"] += held_usd
-                elif (bool(req.get("failed")) or bool(req.get("has_unknown"))) and settled_usd <= 0:
-                    b["held_unknown_usd"] += float(r["cost_upper"])
-            self._save_state_locked()
-            return 200, {"ok": True}
+        try:
+            with self._with_state_locked(write=True) as data:
+                b = data["batches"].get(bid)
+                if b is None:
+                    return 404, {"ok": False, "reason": "unknown_batch_id"}
+                r = b["reservations"].get(resv_id)
+                if r is None:
+                    return 404, {"ok": False, "reason": "unknown_reservation_id"}
+                if r["settled"]:
+                    b["duplicate_settle_calls"] += 1
+                    return 200, {"ok": True, "idempotent": True}
+                r["settled"] = True
+                b["settled_count"] += 1
+                if req.get("failed"):
+                    b["failed_count"] += 1
+                b["pending_input_tokens"] = max(0, b["pending_input_tokens"] - r["in_upper"])
+                b["pending_output_tokens"] = max(0, b["pending_output_tokens"] - r["out_upper"])
+                if req.get("has_input"):
+                    b["input_tokens"] += int(req.get("input_tokens") or 0)
+                else:
+                    b["held_input_tokens"] += r["in_upper"]
+                if req.get("has_output"):
+                    b["output_tokens"] += int(req.get("output_tokens") or 0)
+                else:
+                    b["held_output_tokens"] += r["out_upper"]
+                if req.get("has_cache_read") and int(req.get("cache_read_tokens") or 0) > 0:
+                    b["cache_read_tokens"] += int(req.get("cache_read_tokens") or 0)
+                if req.get("has_cache_write") and int(req.get("cache_write_tokens") or 0) > 0:
+                    b["cache_write_tokens"] += int(req.get("cache_write_tokens") or 0)
+                if r["has_cost"]:
+                    b["pending_reserved_usd"] = max(0.0, b["pending_reserved_usd"] - r["cost_upper"])
+                    settled_usd = float(req.get("settled_usd") or 0.0)
+                    held_usd = float(req.get("held_usd") or 0.0)
+                    if settled_usd > 0:
+                        b["settled_usd"] += settled_usd
+                    if held_usd > 0:
+                        b["held_unknown_usd"] += held_usd
+                    elif (bool(req.get("failed")) or bool(req.get("has_unknown"))) and settled_usd <= 0:
+                        b["held_unknown_usd"] += float(r["cost_upper"])
+                return 200, {"ok": True}
+        except Exception as exc:
+            return 503, {"ok": False, "reason": f"ledger_error:{type(exc).__name__}"}
+
+
+def _extract_sse_text_delta(line: str) -> str:
+    """Return non-empty assistant text delta from a single SSE data line, or empty string."""
+    s = line.strip()
+    if not s.startswith("data:"):
+        return ""
+    payload_str = s[5:].strip()
+    if not payload_str or payload_str == "[DONE]":
+        return ""
+    try:
+        obj = json.loads(payload_str)
+    except Exception:
+        return ""
+    if not isinstance(obj, dict):
+        return ""
+    if obj.get("type") == "response.output_text.delta":
+        delta = obj.get("delta")
+        if isinstance(delta, str) and delta:
+            return delta
+        return ""
+    for ch in obj.get("choices") or []:
+        if not isinstance(ch, dict):
+            continue
+        delta = ch.get("delta")
+        if isinstance(delta, dict):
+            content = delta.get("content")
+            if isinstance(content, str) and content:
+                return content
+    return ""
 
 
 def _extract_request_output_limit(path: str, req_json: dict) -> int | None:
@@ -1095,8 +1215,11 @@ class PilotUpstreamGateway:
                 }
 
                 t0 = time.monotonic()
-                ttft_ms: float | None = None
+                ttfb_ms: float | None = None
+                first_text_delta_ms: float | None = None
                 resp_chunks: list[bytes] = []
+                utf8_dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                sse_line_buf = ""
                 status = 502
                 err_reason = ""
                 conn = conn_cls(target.hostname, port, timeout=60)
@@ -1116,15 +1239,32 @@ class PilotUpstreamGateway:
                     self.send_header("Content-Type", ct)
                     self.send_header("Connection", "close")
                     self.end_headers()
+                    # Use read1(4096) for immediate unbuffered incremental streaming on BOTH
+                    # chunked and non-chunked HTTP/1.1 streams so short SSE frames flush
+                    # immediately without waiting for 4096 bytes or EOF.
                     while True:
-                        chunk = up_resp.read(4096)
+                        chunk = up_resp.read1(4096)
                         if not chunk:
                             break
-                        if ttft_ms is None:
-                            ttft_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                        now_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                        if ttfb_ms is None:
+                            ttfb_ms = now_ms
                         resp_chunks.append(chunk)
                         self.wfile.write(chunk)
                         self.wfile.flush()
+                        if first_text_delta_ms is None:
+                            sse_line_buf += utf8_dec.decode(chunk, final=False)
+                            while "\n" in sse_line_buf:
+                                line, sse_line_buf = sse_line_buf.split("\n", 1)
+                                if _extract_sse_text_delta(line):
+                                    first_text_delta_ms = now_ms
+                                    break
+                    if first_text_delta_ms is None:
+                        tail = sse_line_buf + utf8_dec.decode(b"", final=True)
+                        for line in tail.splitlines():
+                            if _extract_sse_text_delta(line):
+                                first_text_delta_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                                break
                 except Exception as exc:
                     err_reason = f"upstream_error:{type(exc).__name__}"
                     if not resp_chunks:
@@ -1150,7 +1290,9 @@ class PilotUpstreamGateway:
                             "raw_req_bytes": len(raw_req),
                             "request_body": req_json,
                             "raw_resp_text": raw_resp.decode("utf-8", errors="replace"),
-                            "ttft_ms": ttft_ms,
+                            "ttfb_ms": ttfb_ms,
+                            "first_text_delta_ms": first_text_delta_ms,
+                            "ttft_ms": first_text_delta_ms,
                             "total_ms": total_ms,
                             "error": err_reason,
                             "timestamp_ms": int(time.time() * 1000),

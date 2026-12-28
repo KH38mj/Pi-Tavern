@@ -308,8 +308,11 @@ class RehearsalMockUpstream:
             def log_message(self, *args):
                 pass
 
-            def _write_sse(self, obj: dict):
-                raw = f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8")
+            def _write_sse(self, obj: dict, *, event: str | None = None):
+                if event:
+                    raw = f"event: {event}\ndata: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8")
+                else:
+                    raw = f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8")
                 self.wfile.write(raw)
                 self.wfile.flush()
 
@@ -329,14 +332,17 @@ class RehearsalMockUpstream:
                 length = int(self.headers.get("Content-Length", "0") or "0")
                 raw_req = self.rfile.read(length) if length > 0 else b""
                 out_lim: int | None = None
+                req_obj: dict = {}
                 try:
-                    req_obj = json.loads(raw_req.decode("utf-8")) if raw_req else {}
-                    if isinstance(req_obj, dict):
+                    parsed_req = json.loads(raw_req.decode("utf-8")) if raw_req else {}
+                    if isinstance(parsed_req, dict):
+                        req_obj = parsed_req
                         out_lim = pmeter._extract_request_output_limit(req_path, req_obj)
                 except Exception:
                     out_lim = None
                 with owner.lock:
                     owner.received_count += 1
+                    seq = owner.received_count
                     owner.received_paths.append(req_path)
                     owner.received_max_output_tokens.append(out_lim)
                     redir = owner.redirect_target
@@ -355,6 +361,9 @@ class RehearsalMockUpstream:
 
                 atype = action.get("type", "text")
                 is_responses = (req_path == "/v1/responses")
+                model_name = str(req_obj.get("model") or "w9-6-pilot-synth")
+                resp_id = f"resp_w9_{seq:04d}"
+                msg_id = f"msg_w9_{seq:04d}"
 
                 if atype == "disconnect":
                     self.send_response(200)
@@ -363,7 +372,28 @@ class RehearsalMockUpstream:
                     self.end_headers()
                     partial = action.get("partial", "半截断开...")
                     if is_responses:
-                        self._write_sse({"type": "response.output_text.delta", "delta": partial})
+                        base_resp = {"id": resp_id, "object": "response", "status": "in_progress", "model": model_name, "output": []}
+                        self._write_sse({"type": "response.created", "response": base_resp}, event="response.created")
+                        self._write_sse({"type": "response.in_progress", "response": base_resp}, event="response.in_progress")
+                        self._write_sse({
+                            "type": "response.output_item.added",
+                            "output_index": 0,
+                            "item": {"id": msg_id, "type": "message", "status": "in_progress", "role": "assistant", "content": []},
+                        }, event="response.output_item.added")
+                        self._write_sse({
+                            "type": "response.content_part.added",
+                            "item_id": msg_id,
+                            "output_index": 0,
+                            "content_index": 0,
+                            "part": {"type": "output_text", "text": "", "annotations": []},
+                        }, event="response.content_part.added")
+                        self._write_sse({
+                            "type": "response.output_text.delta",
+                            "item_id": msg_id,
+                            "output_index": 0,
+                            "content_index": 0,
+                            "delta": partial,
+                        }, event="response.output_text.delta")
                     else:
                         self._write_sse({"choices": [{"delta": {"content": partial}}]})
                     return
@@ -395,30 +425,123 @@ class RehearsalMockUpstream:
                             resp_usage["input_tokens_details"] = dict(usage["prompt_tokens_details"])
                         elif isinstance(usage.get("input_tokens_details"), dict):
                             resp_usage["input_tokens_details"] = dict(usage["input_tokens_details"])
+                    base_resp = {"id": resp_id, "object": "response", "status": "in_progress", "model": model_name, "output": []}
+                    self._write_sse({"type": "response.created", "response": base_resp}, event="response.created")
+                    self._write_sse({"type": "response.in_progress", "response": base_resp}, event="response.in_progress")
                     if atype == "tool_calls":
                         calls = action.get("calls") or []
+                        output_items: list[dict] = []
                         for idx, c in enumerate(calls):
                             cid = str(c.get("id") or f"call_{idx+1}")
+                            item_id = f"fc_{cid}"
+                            cname = str(c["name"])
+                            args_json = json.dumps(c.get("arguments", {}), ensure_ascii=False)
+                            self._write_sse({
+                                "type": "response.output_item.added",
+                                "output_index": idx,
+                                "item": {
+                                    "id": item_id,
+                                    "type": "function_call",
+                                    "status": "in_progress",
+                                    "call_id": cid,
+                                    "name": cname,
+                                    "arguments": "",
+                                },
+                            }, event="response.output_item.added")
+                            self._write_sse({
+                                "type": "response.function_call_arguments.delta",
+                                "item_id": item_id,
+                                "output_index": idx,
+                                "delta": args_json,
+                            }, event="response.function_call_arguments.delta")
+                            self._write_sse({
+                                "type": "response.function_call_arguments.done",
+                                "item_id": item_id,
+                                "output_index": idx,
+                                "arguments": args_json,
+                            }, event="response.function_call_arguments.done")
+                            done_item = {
+                                "id": item_id,
+                                "type": "function_call",
+                                "status": "completed",
+                                "call_id": cid,
+                                "name": cname,
+                                "arguments": args_json,
+                            }
                             self._write_sse({
                                 "type": "response.output_item.done",
-                                "item": {
-                                    "type": "function_call",
-                                    "id": f"fc_{cid}",
-                                    "call_id": cid,
-                                    "name": str(c["name"]),
-                                    "arguments": json.dumps(c.get("arguments", {}), ensure_ascii=False),
-                                },
-                            })
-                        comp: dict = {"status": "completed"}
+                                "output_index": idx,
+                                "item": done_item,
+                            }, event="response.output_item.done")
+                            output_items.append(done_item)
+                        comp: dict = {
+                            "id": resp_id,
+                            "object": "response",
+                            "status": "completed",
+                            "model": model_name,
+                            "output": output_items,
+                        }
                         if resp_usage is not None:
                             comp["usage"] = resp_usage
-                        self._write_sse({"type": "response.completed", "response": comp})
+                        self._write_sse({"type": "response.completed", "response": comp}, event="response.completed")
                         return
-                    self._write_sse({"type": "response.output_text.delta", "delta": str(action.get("content", ""))})
-                    comp = {"status": "completed"}
+
+                    text_content = str(action.get("content", ""))
+                    self._write_sse({
+                        "type": "response.output_item.added",
+                        "output_index": 0,
+                        "item": {"id": msg_id, "type": "message", "status": "in_progress", "role": "assistant", "content": []},
+                    }, event="response.output_item.added")
+                    self._write_sse({
+                        "type": "response.content_part.added",
+                        "item_id": msg_id,
+                        "output_index": 0,
+                        "content_index": 0,
+                        "part": {"type": "output_text", "text": "", "annotations": []},
+                    }, event="response.content_part.added")
+                    self._write_sse({
+                        "type": "response.output_text.delta",
+                        "item_id": msg_id,
+                        "output_index": 0,
+                        "content_index": 0,
+                        "delta": text_content,
+                    }, event="response.output_text.delta")
+                    self._write_sse({
+                        "type": "response.output_text.done",
+                        "item_id": msg_id,
+                        "output_index": 0,
+                        "content_index": 0,
+                        "text": text_content,
+                    }, event="response.output_text.done")
+                    self._write_sse({
+                        "type": "response.content_part.done",
+                        "item_id": msg_id,
+                        "output_index": 0,
+                        "content_index": 0,
+                        "part": {"type": "output_text", "text": text_content, "annotations": []},
+                    }, event="response.content_part.done")
+                    done_msg = {
+                        "id": msg_id,
+                        "type": "message",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": text_content, "annotations": []}],
+                    }
+                    self._write_sse({
+                        "type": "response.output_item.done",
+                        "output_index": 0,
+                        "item": done_msg,
+                    }, event="response.output_item.done")
+                    comp = {
+                        "id": resp_id,
+                        "object": "response",
+                        "status": "completed",
+                        "model": model_name,
+                        "output": [done_msg],
+                    }
                     if resp_usage is not None:
                         comp["usage"] = resp_usage
-                    self._write_sse({"type": "response.completed", "response": comp})
+                    self._write_sse({"type": "response.completed", "response": comp}, event="response.completed")
                     return
 
                 if atype == "tool_calls":
@@ -781,11 +904,15 @@ def score_turn_evidence(
             "path": rec["path"],
             "status": rec["status"],
             "raw_req_bytes": rec["raw_req_bytes"],
-            "ttft_ms": rec["ttft_ms"],
+            "ttfb_ms": rec.get("ttfb_ms"),
+            "first_text_delta_ms": rec.get("first_text_delta_ms"),
+            "ttft_ms": rec.get("ttft_ms"),
             "total_ms": rec["total_ms"],
             "error": rec["error"] or None,
         })
 
+    first_ttfb = next((a["ttfb_ms"] for a in http_attempts_summary if a["ttfb_ms"] is not None), None)
+    first_text_delta = next((a["first_text_delta_ms"] for a in http_attempts_summary if a["first_text_delta_ms"] is not None), None)
     first_ttft = next((a["ttft_ms"] for a in http_attempts_summary if a["ttft_ms"] is not None), None)
     total_latency = round(sum(float(a["total_ms"] or 0.0) for a in http_attempts_summary), 2)
 
@@ -825,6 +952,8 @@ def score_turn_evidence(
         "meter_reserved_http_delta": delta_reserved_http,
         "metering_matched": delta_reserved_http == len(post_records),
         "http_attempts": http_attempts_summary,
+        "ttfb_ms": first_ttfb,
+        "first_text_delta_ms": first_text_delta,
         "ttft_ms": first_ttft,
         "total_latency_ms": total_latency,
         "usage": {
@@ -1359,9 +1488,12 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"ok": False, "mode": "live", "outbound_requests": 0, "errors": ["missing_--binary_w9eval_path"]}, ensure_ascii=False, indent=2))
             return 2
         out_dir = Path(args.output_dir) if args.output_dir else Path(tempfile.mkdtemp(prefix="w9-6-live-out-"))
-        ledger_path = Path(args.state_file) if args.state_file else (out_dir / "w9_pilot_ledger.json")
+        # Strictly decouple one-time authorization & live batch budget ledger from
+        # --output-dir and --state-file so changing output dirs or state files can
+        # NEVER make an already-consumed one_time_auth_id reusable.
+        auth_ledger_path = pmeter.resolve_auth_ledger_path()
         ok_consume, consume_errs, bound_batch_id = pmeter.consume_one_time_authorization(
-            ledger_path, frozen_plan, auth_doc
+            auth_ledger_path, frozen_plan, auth_doc
         )
         if not ok_consume or not bound_batch_id:
             print(json.dumps({
@@ -1383,7 +1515,7 @@ def main(argv: list[str] | None = None) -> int:
             target_upstream_url=frozen_plan["endpoint"],
             api_key=api_key,
             runtime=Path(args.runtime) if args.runtime else None,
-            meter_state_file=ledger_path,
+            meter_state_file=auth_ledger_path,
             batch_id=bound_batch_id,
             expires_at=str(auth_doc.get("expires_at") or ""),
         )

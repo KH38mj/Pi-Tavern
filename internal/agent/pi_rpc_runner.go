@@ -514,6 +514,12 @@ func (e *Engine) runTurnViaPiRPC(
 		CardID:           sess.CardID,
 		CardVersion:      cardVersion,
 		SessionID:        sess.ID,
+		PromptCacheKey: func() string {
+			if w9BudgetGuardFromContext(ctx) != nil {
+				return strings.TrimSpace(sess.ID)
+			}
+			return ""
+		}(),
 		ProviderParams:   piProviderParamsFromConfig(cfg),
 		ResourceApproval: turnResourceApprovalFromContext(ctx),
 		Handlers:         handlers,
