@@ -545,6 +545,50 @@ def evaluate_route_result(
     }
 
 
+_SESSION_OR_DB_ERROR_MARKERS = (
+    "sql: no rows",
+    "no rows in result set",
+    "session not found",
+    "missing sessionid",
+    "foreign key constraint",
+    "database is locked",
+    "sqlite",
+)
+
+_MODEL_NOT_FOUND_PHRASES = (
+    "model not found",
+    "unknown model",
+    "no such model",
+    "invalid model",
+    "unsupported model",
+    "model does not exist",
+    "model is not available",
+    "model unavailable",
+    "模型不存在",
+    "未找到模型",
+    "找不到模型",
+    "未知模型",
+    "模型不可用",
+)
+
+_PROVIDER_OR_AUTH_UNAVAILABLE_PHRASES = (
+    "provider not found",
+    "unknown provider",
+    "provider unavailable",
+    "provider not configured",
+    "no api key",
+    "missing api key",
+    "api key not configured",
+    "credentials missing",
+    "credentials revoked",
+    "auth revoked",
+    "未配置密钥",
+    "缺少密钥",
+    "凭证已撤销",
+    "服务商不可用",
+)
+
+
 def _is_non_transport_error(stream_res: dict[str, Any]) -> bool:
     """Return True only when pi-tavern returned an actual HTTP/SSE error (not client transport_error)."""
     http_status = int(stream_res.get("httpStatus") or 0)
@@ -552,15 +596,123 @@ def _is_non_transport_error(stream_res: dict[str, Any]) -> bool:
     return http_status != 0 and term in ("error", "http_error")
 
 
+def _has_valid_session_user_turn(stream_res: dict[str, Any], expected_session_id: str) -> bool:
+    """Verify SSE `user_turn` event proving POST /api/chat/stream entered `expected_session_id`."""
+    if not expected_session_id:
+        return False
+    events = stream_res.get("events") or []
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        if str(ev.get("type") or "") != "user_turn":
+            continue
+        turn = ev.get("turn")
+        if not isinstance(turn, dict):
+            continue
+        if (
+            str(turn.get("sessionId") or "") == expected_session_id
+            and str(turn.get("role") or "") == "user"
+            and int(turn.get("id") or 0) > 0
+        ):
+            return True
+    return False
+
+
+def _error_mentions_target_model(error_text: str, target_model: str) -> bool:
+    """Verify the error message attributes the rejection to `target_model`."""
+    target = target_model.strip().lower()
+    err = error_text.strip().lower()
+    if not target or not err:
+        return False
+    if target in err:
+        return True
+    if "/" in target:
+        provider, bare = target.split("/", 1)
+        if provider and bare and provider in err and bare in err:
+            return True
+    return False
+
+
+def classify_stream_error(stream_res: dict[str, Any]) -> str:
+    """Classify a /api/chat/stream result into a stable structured error category."""
+    http_status = int(stream_res.get("httpStatus") or 0)
+    term = str(stream_res.get("terminalType") or "")
+    err_raw = str(stream_res.get("terminalError") or "")
+    err_low = err_raw.lower()
+
+    if term == "transport_error" or http_status == 0:
+        return "transport_error"
+    if term == "done":
+        return "none"
+
+    if any(marker in err_low for marker in _SESSION_OR_DB_ERROR_MARKERS):
+        if http_status >= 400 or term == "http_error":
+            return "session_not_found"
+        return "session_or_db_error"
+
+    if term == "http_error" or http_status != 200:
+        if http_status == 403:
+            return "http_forbidden"
+        if http_status >= 500:
+            return "http_server_error"
+        if http_status >= 400:
+            return "http_client_error"
+        return "http_error"
+
+    if term == "error":
+        if any(phrase in err_low for phrase in _MODEL_NOT_FOUND_PHRASES):
+            return "model_not_found"
+        has_model_token = ("model" in err_low) or ("模型" in err_raw) or ("set_model" in err_low)
+        has_absence_token = any(tok in err_low for tok in ("not found", "unknown", "does not exist", "unavailable")) or any(
+            tok in err_raw for tok in ("不存在", "未找到", "找不到", "不可用")
+        )
+        if has_model_token and has_absence_token:
+            return "model_not_found"
+        if any(phrase in err_low for phrase in _PROVIDER_OR_AUTH_UNAVAILABLE_PHRASES):
+            return "provider_or_auth_unavailable"
+        return "unrelated_sse_error"
+
+    return "other_non_error"
+
+
 def evaluate_wrong_model_case(
     *,
+    expected_session_id: str,
+    target_model: str,
     stream_res: dict[str, Any],
     total_delta: int,
     commit_delta: int,
     latest_unchanged: bool,
 ) -> dict[str, Any]:
+    http_status = int(stream_res.get("httpStatus") or 0)
+    term = str(stream_res.get("terminalType") or "")
+    err_text = str(stream_res.get("terminalError") or "")
+    valid_session = _has_valid_session_user_turn(stream_res, expected_session_id)
+    error_category = classify_stream_error(stream_res)
+    model_matched = _error_mentions_target_model(err_text, target_model)
+
+    failure_reasons: list[str] = []
+    if http_status != 200 or term != "error":
+        failure_reasons.append(f"expected_http_200_sse_error:http={http_status},terminal={term}")
+    if not valid_session:
+        failure_reasons.append("missing_valid_session_user_turn")
+    if error_category != "model_not_found":
+        failure_reasons.append(f"unexpected_error_category:{error_category}")
+    if not model_matched:
+        failure_reasons.append(f"error_missing_target_model:{target_model}")
+    if total_delta != 0:
+        failure_reasons.append(f"unexpected_upstream_requests:{total_delta}")
+    if commit_delta != 0:
+        failure_reasons.append(f"unexpected_db_commits:{commit_delta}")
+    if not latest_unchanged:
+        failure_reasons.append("latest_turn_changed")
+
     ok = (
-        _is_non_transport_error(stream_res)
+        http_status == 200
+        and term == "error"
+        and valid_session
+        and error_category == "model_not_found"
+        and model_matched
         and total_delta == 0
         and commit_delta == 0
         and latest_unchanged
@@ -568,11 +720,16 @@ def evaluate_wrong_model_case(
     return {
         "case": "wrong_model",
         "status": "pass" if ok else "fail",
-        "httpStatus": int(stream_res.get("httpStatus") or 0),
-        "terminalState": str(stream_res.get("terminalType") or ""),
+        "httpStatus": http_status,
+        "terminalState": term,
+        "validSession": valid_session,
+        "targetModel": target_model,
+        "errorCategory": error_category,
+        "errorMatchesTargetModel": model_matched,
         "newUpstreamRequests": total_delta,
         "newDbCommits": commit_delta,
         "latestTurnUnchanged": latest_unchanged,
+        "failureReasons": failure_reasons,
     }
 
 
@@ -760,17 +917,53 @@ evaluate_upstream_401_case = evaluate_upstream_auth_401_case
 
 def evaluate_local_auth_revocation_case(
     *,
+    available_before_revocation: bool,
     models_status: int,
     provider_absent_from_models: bool,
+    expected_session_id: str,
+    target_model: str,
     stream_res: dict[str, Any],
     total_delta: int,
     commit_delta: int,
     latest_unchanged: bool,
 ) -> dict[str, Any]:
+    http_status = int(stream_res.get("httpStatus") or 0)
+    term = str(stream_res.get("terminalType") or "")
+    err_text = str(stream_res.get("terminalError") or "")
     rev_absent = (models_status == 200) and provider_absent_from_models
+    valid_session = _has_valid_session_user_turn(stream_res, expected_session_id)
+    error_category = classify_stream_error(stream_res)
+    allowed_categories = ("model_not_found", "provider_or_auth_unavailable")
+    model_matched = _error_mentions_target_model(err_text, target_model)
+
+    failure_reasons: list[str] = []
+    if not available_before_revocation:
+        failure_reasons.append("provider_not_available_before_revocation")
+    if not rev_absent:
+        failure_reasons.append("provider_not_absent_from_models_after_revocation")
+    if http_status != 200 or term != "error":
+        failure_reasons.append(f"expected_http_200_sse_error:http={http_status},terminal={term}")
+    if not valid_session:
+        failure_reasons.append("missing_valid_session_user_turn")
+    if error_category not in allowed_categories:
+        failure_reasons.append(f"unexpected_error_category:{error_category}")
+    if not model_matched:
+        failure_reasons.append(f"error_missing_target_model:{target_model}")
+    if total_delta != 0:
+        failure_reasons.append(f"unexpected_upstream_requests:{total_delta}")
+    if commit_delta != 0:
+        failure_reasons.append(f"unexpected_db_commits:{commit_delta}")
+    if not latest_unchanged:
+        failure_reasons.append("latest_turn_changed")
+
     ok = (
-        rev_absent
-        and _is_non_transport_error(stream_res)
+        bool(available_before_revocation)
+        and rev_absent
+        and http_status == 200
+        and term == "error"
+        and valid_session
+        and error_category in allowed_categories
+        and model_matched
         and total_delta == 0
         and commit_delta == 0
         and latest_unchanged
@@ -778,12 +971,18 @@ def evaluate_local_auth_revocation_case(
     return {
         "case": "local_auth_revocation",
         "status": "pass" if ok else "fail",
-        "httpStatus": int(stream_res.get("httpStatus") or 0),
-        "terminalState": str(stream_res.get("terminalType") or ""),
+        "httpStatus": http_status,
+        "terminalState": term,
+        "availableBeforeRevocation": bool(available_before_revocation),
         "absentFromModels": rev_absent,
+        "validSession": valid_session,
+        "targetModel": target_model,
+        "errorCategory": error_category,
+        "errorMatchesTargetModel": model_matched,
         "newUpstreamRequests": total_delta,
         "newDbCommits": commit_delta,
         "latestTurnUnchanged": latest_unchanged,
+        "failureReasons": failure_reasons,
     }
 
 
@@ -1002,7 +1201,8 @@ def run_baseline(
                     )
 
                 # 3. Failure & Isolation Cases (7 distinct cases: upstream_auth_401 separated from local_auth_revocation)
-                # Case 1: Wrong model -> non-transport error terminal state, 0 new upstream requests, 0 commits
+                # Case 1: Wrong model -> HTTP 200 SSE error attributed to target model on valid session, 0 upstream, 0 commits
+                wrong_model_target = "openai/nonexistent-p0-model-xyz"
                 before_total = upstream.record_count()
                 before_commits, before_latest = _count_assistant_turns(data_dir, session_id)
                 res_wrong_model = _stream_chat(
@@ -1010,7 +1210,7 @@ def run_baseline(
                     {
                         "sessionId": session_id,
                         "content": "P0 wrong model negative test",
-                        "model": "openai/nonexistent-p0-model-xyz",
+                        "model": wrong_model_target,
                     },
                     timeout=30.0,
                 )
@@ -1018,6 +1218,8 @@ def run_baseline(
                 after_commits, after_latest = _count_assistant_turns(data_dir, session_id)
                 failure_cases.append(
                     evaluate_wrong_model_case(
+                        expected_session_id=session_id,
+                        target_model=wrong_model_target,
                         stream_res=res_wrong_model,
                         total_delta=after_total - before_total,
                         commit_delta=after_commits - before_commits,
@@ -1218,7 +1420,14 @@ def run_baseline(
                 )
 
             # Case 7: Local auth revocation (remove revoked provider from isolated models.json,
-            # restart pi-tavern -> provider absent from /api/pi/models, chat fails closed with 0 upstream packets, 0 commits)
+            # restart pi-tavern -> provider was available before revocation, absent from /api/pi/models after,
+            # chat enters valid session and fails closed with model/provider rejection for target model, 0 upstream, 0 commits)
+            rev_route = next((r for r in route_results if r.get("provider") == rev_provider), None)
+            rev_available_before = bool(
+                rev_provider in selected_by_provider
+                and rev_route is not None
+                and rev_route.get("status") == "pass"
+            )
             _write_models_json(
                 data_dir,
                 up.build_isolated_models_json(upstream.base_url, exclude_providers={rev_provider}),
@@ -1244,8 +1453,11 @@ def run_baseline(
                 after_commits, after_latest = _count_assistant_turns(data_dir, session_id)
                 failure_cases.append(
                     evaluate_local_auth_revocation_case(
+                        available_before_revocation=rev_available_before,
                         models_status=st_m2,
                         provider_absent_from_models=rev_absent,
+                        expected_session_id=session_id,
+                        target_model=rev_model,
                         stream_res=res_rev_cfg,
                         total_delta=after_total - before_total,
                         commit_delta=after_commits - before_commits,

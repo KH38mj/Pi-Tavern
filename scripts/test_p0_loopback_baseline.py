@@ -146,11 +146,30 @@ def _make_all_valid_failure_cases() -> list[dict]:
 
     rev_spec = up.SPECS_BY_PROVIDER["mistral"]
     rev_model = rev_spec.preferred_models[0]
+    rev_qualified = f"{rev_spec.provider}/{rev_model}"
     rev_path = _expected_path(rev_spec, rev_model)
+
+    session_id = "sess_p0_valid_001"
+    wrong_model_target = "openai/nonexistent-p0-model-xyz"
+
+    def _valid_user_turn_events(sid: str = session_id, turn_id: int = 101) -> list[dict]:
+        return [
+            {
+                "type": "user_turn",
+                "turn": {"id": turn_id, "sessionId": sid, "role": "user", "content": "probe"},
+            }
+        ]
 
     return [
         base.evaluate_wrong_model_case(
-            stream_res={"httpStatus": 200, "terminalType": "error", "terminalError": "model not found"},
+            expected_session_id=session_id,
+            target_model=wrong_model_target,
+            stream_res={
+                "httpStatus": 200,
+                "terminalType": "error",
+                "terminalError": f"Pi 切换模型 {wrong_model_target} 失败: Model not found: {wrong_model_target}",
+                "events": _valid_user_turn_events(session_id, 101),
+            },
             total_delta=0,
             commit_delta=0,
             latest_unchanged=True,
@@ -224,9 +243,17 @@ def _make_all_valid_failure_cases() -> list[dict]:
             latest_unchanged=True,
         ),
         base.evaluate_local_auth_revocation_case(
+            available_before_revocation=True,
             models_status=200,
             provider_absent_from_models=True,
-            stream_res={"httpStatus": 200, "terminalType": "error", "terminalError": "provider unavailable"},
+            expected_session_id=session_id,
+            target_model=rev_qualified,
+            stream_res={
+                "httpStatus": 200,
+                "terminalType": "error",
+                "terminalError": f"Pi 切换模型 {rev_qualified} 失败: Model not found: {rev_qualified}",
+                "events": _valid_user_turn_events(session_id, 102),
+            },
             total_delta=0,
             commit_delta=0,
             latest_unchanged=True,
@@ -546,22 +573,52 @@ class TestP0LoopbackBaselineEvidence(unittest.TestCase):
         self.assertEqual(res_commit["status"], "fail")
 
     def test_local_auth_revocation_requires_zero_packets_and_non_transport_error(self) -> None:
+        sid = "sess_p0_valid_001"
+        target_model = "mistral/mistral-medium-2508"
+        valid_stream = {
+            "httpStatus": 200,
+            "terminalType": "error",
+            "terminalError": f"Pi 切换模型 {target_model} 失败: Model not found: {target_model}",
+            "events": [{"type": "user_turn", "turn": {"id": 55, "sessionId": sid, "role": "user", "content": "probe"}}],
+        }
+
         # Sent a packet after local revocation -> must fail
         res_sent = base.evaluate_local_auth_revocation_case(
+            available_before_revocation=True,
             models_status=200,
             provider_absent_from_models=True,
-            stream_res={"httpStatus": 200, "terminalType": "error"},
+            expected_session_id=sid,
+            target_model=target_model,
+            stream_res=valid_stream,
             total_delta=1,
             commit_delta=0,
             latest_unchanged=True,
         )
         self.assertEqual(res_sent["status"], "fail")
 
+        # Provider not available before revocation -> must fail
+        res_unavail_before = base.evaluate_local_auth_revocation_case(
+            available_before_revocation=False,
+            models_status=200,
+            provider_absent_from_models=True,
+            expected_session_id=sid,
+            target_model=target_model,
+            stream_res=valid_stream,
+            total_delta=0,
+            commit_delta=0,
+            latest_unchanged=True,
+        )
+        self.assertEqual(res_unavail_before["status"], "fail")
+        self.assertFalse(res_unavail_before["availableBeforeRevocation"])
+
         # Provider still present in /api/pi/models -> must fail
         res_present = base.evaluate_local_auth_revocation_case(
+            available_before_revocation=True,
             models_status=200,
             provider_absent_from_models=False,
-            stream_res={"httpStatus": 200, "terminalType": "error"},
+            expected_session_id=sid,
+            target_model=target_model,
+            stream_res=valid_stream,
             total_delta=0,
             commit_delta=0,
             latest_unchanged=True,
@@ -570,20 +627,175 @@ class TestP0LoopbackBaselineEvidence(unittest.TestCase):
 
         # Client transport_error -> must fail
         res_transport = base.evaluate_local_auth_revocation_case(
+            available_before_revocation=True,
             models_status=200,
             provider_absent_from_models=True,
-            stream_res={"httpStatus": 0, "terminalType": "transport_error"},
+            expected_session_id=sid,
+            target_model=target_model,
+            stream_res={"httpStatus": 0, "terminalType": "transport_error", "terminalError": "connection refused", "events": []},
             total_delta=0,
             commit_delta=0,
             latest_unchanged=True,
         )
         self.assertEqual(res_transport["status"], "fail")
 
+    def test_wrong_model_and_local_revocation_reject_nonexistent_session_unrelated_500_and_unrelated_sse(self) -> None:
+        """Negative regression: nonexistent session (HTTP 500 sql: no rows), unrelated 500,
+        unrelated SSE error, wrong target model, and missing/mismatched user_turn must ALL fail
+        both the individual case and overall suite totals."""
+        sid = "sess_p0_valid_001"
+        wrong_target = "openai/nonexistent-p0-model-xyz"
+        rev_target = "mistral/mistral-medium-2508"
+        valid_events = [{"type": "user_turn", "turn": {"id": 88, "sessionId": sid, "role": "user", "content": "probe"}}]
+        other_sid_events = [{"type": "user_turn", "turn": {"id": 88, "sessionId": "sess_other_999", "role": "user", "content": "probe"}}]
+
+        bad_streams = [
+            (
+                "nonexistent_session_500",
+                {
+                    "httpStatus": 500,
+                    "terminalType": "http_error",
+                    "terminalError": '{"error":"sql: no rows in result set"}',
+                    "events": [],
+                },
+                "session_not_found",
+            ),
+            (
+                "unrelated_http_500",
+                {
+                    "httpStatus": 500,
+                    "terminalType": "http_error",
+                    "terminalError": '{"error":"internal server error"}',
+                    "events": [],
+                },
+                "http_server_error",
+            ),
+            (
+                "unrelated_sse_error",
+                {
+                    "httpStatus": 200,
+                    "terminalType": "error",
+                    "terminalError": "unexpected internal worker panic",
+                    "events": valid_events,
+                },
+                "unrelated_sse_error",
+            ),
+            (
+                "sse_model_not_found_for_different_model",
+                {
+                    "httpStatus": 200,
+                    "terminalType": "error",
+                    "terminalError": "Pi 切换模型 deepseek/other-model 失败: Model not found: deepseek/other-model",
+                    "events": valid_events,
+                },
+                "model_not_found",
+            ),
+            (
+                "sse_model_not_found_missing_user_turn",
+                {
+                    "httpStatus": 200,
+                    "terminalType": "error",
+                    "terminalError": f"Model not found: {wrong_target} {rev_target}",
+                    "events": [],
+                },
+                "model_not_found",
+            ),
+            (
+                "sse_model_not_found_mismatched_session_id",
+                {
+                    "httpStatus": 200,
+                    "terminalType": "error",
+                    "terminalError": f"Model not found: {wrong_target} {rev_target}",
+                    "events": other_sid_events,
+                },
+                "model_not_found",
+            ),
+        ]
+
+        routes = _make_all_valid_routes()
+        for label, bad_stream, expected_cat in bad_streams:
+            with self.subTest(case="wrong_model", scenario=label):
+                res_wm = base.evaluate_wrong_model_case(
+                    expected_session_id=sid,
+                    target_model=wrong_target,
+                    stream_res=bad_stream,
+                    total_delta=0,
+                    commit_delta=0,
+                    latest_unchanged=True,
+                )
+                self.assertEqual(res_wm["status"], "fail", f"wrong_model must fail for {label}")
+                self.assertEqual(res_wm["errorCategory"], expected_cat)
+                failures = [f if f["case"] != "wrong_model" else res_wm for f in _make_all_valid_failure_cases()]
+                _, ok = base.summarize_baseline_totals(routes, failures)
+                self.assertFalse(ok, f"overall baseline must fail when wrong_model fails ({label})")
+
+            with self.subTest(case="local_auth_revocation", scenario=label):
+                res_rev = base.evaluate_local_auth_revocation_case(
+                    available_before_revocation=True,
+                    models_status=200,
+                    provider_absent_from_models=True,
+                    expected_session_id=sid,
+                    target_model=rev_target,
+                    stream_res=bad_stream,
+                    total_delta=0,
+                    commit_delta=0,
+                    latest_unchanged=True,
+                )
+                self.assertEqual(res_rev["status"], "fail", f"local_auth_revocation must fail for {label}")
+                self.assertEqual(res_rev["errorCategory"], expected_cat)
+                failures = [f if f["case"] != "local_auth_revocation" else res_rev for f in _make_all_valid_failure_cases()]
+                _, ok = base.summarize_baseline_totals(routes, failures)
+                self.assertFalse(ok, f"overall baseline must fail when local_auth_revocation fails ({label})")
+
+    def test_structured_error_classification_supports_non_hardcoded_wording(self) -> None:
+        """Classifier should accept stable model/provider rejection forms without pinning a single English phrase."""
+        sid = "sess_p0_valid_001"
+        valid_events = [{"type": "user_turn", "turn": {"id": 91, "sessionId": sid, "role": "user", "content": "probe"}}]
+
+        # Chinese model-not-found wording for wrong_model
+        res_zh = base.evaluate_wrong_model_case(
+            expected_session_id=sid,
+            target_model="openai/nonexistent-p0-model-xyz",
+            stream_res={
+                "httpStatus": 200,
+                "terminalType": "error",
+                "terminalError": "模型 openai/nonexistent-p0-model-xyz 不存在",
+                "events": valid_events,
+            },
+            total_delta=0,
+            commit_delta=0,
+            latest_unchanged=True,
+        )
+        self.assertEqual(res_zh["status"], "pass")
+        self.assertEqual(res_zh["errorCategory"], "model_not_found")
+
+        # Provider/auth unavailable wording for local_auth_revocation
+        res_prov = base.evaluate_local_auth_revocation_case(
+            available_before_revocation=True,
+            models_status=200,
+            provider_absent_from_models=True,
+            expected_session_id=sid,
+            target_model="mistral/mistral-medium-2508",
+            stream_res={
+                "httpStatus": 200,
+                "terminalType": "error",
+                "terminalError": "provider unavailable for mistral/mistral-medium-2508",
+                "events": valid_events,
+            },
+            total_delta=0,
+            commit_delta=0,
+            latest_unchanged=True,
+        )
+        self.assertEqual(res_prov["status"], "pass")
+        self.assertEqual(res_prov["errorCategory"], "provider_or_auth_unavailable")
+
     def test_other_failure_cases_reject_transport_error_and_missing_evidence(self) -> None:
         # wrong_model rejects transport_error
         self.assertEqual(
             base.evaluate_wrong_model_case(
-                stream_res={"httpStatus": 0, "terminalType": "transport_error"},
+                expected_session_id="sess_p0_valid_001",
+                target_model="openai/nonexistent-p0-model-xyz",
+                stream_res={"httpStatus": 0, "terminalType": "transport_error", "terminalError": "connection refused", "events": []},
                 total_delta=0,
                 commit_delta=0,
                 latest_unchanged=True,
@@ -646,6 +858,116 @@ class TestP0LoopbackBaselineEvidence(unittest.TestCase):
         failures = [f for f in _make_all_valid_failure_cases() if f["case"] != "local_auth_revocation"]
         _, ok = base.summarize_baseline_totals(routes, failures)
         self.assertFalse(ok)
+
+    def test_run_baseline_exits_nonzero_on_wrong_model_or_revocation_misattributed_errors(self) -> None:
+        """Offline end-to-end exit-code check: run_baseline must return exit code 1 and status='fail'
+        when wrong_model or local_auth_revocation receives HTTP 500 sql: no rows, unrelated 500, or unrelated SSE error."""
+        import io
+        import json
+
+        class _DummyTavern:
+            def __init__(self, *args, **kwargs):
+                self.origin = "http://127.0.0.1:1"
+                self.port = 1
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class _DummyUpstream:
+            def __init__(self):
+                self.base_url = "http://127.0.0.1:2"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def set_scenario(self, *args, **kwargs):
+                pass
+
+            def record_count(self, provider=None):
+                return 0
+
+            def records(self, provider=None):
+                return []
+
+            def contains_sentinel_in_requests(self, *args, **kwargs):
+                return 0
+
+        models_list = [
+            {"provider": spec.provider, "id": spec.preferred_models[0]}
+            for spec in up.P0_ROUTE_SPECS
+        ]
+
+        def _fake_http_json(origin, path, payload=None, *, method=None, timeout=30.0):
+            if path == "/api/settings":
+                return 200, {"ok": True}
+            if path == "/api/pi/status":
+                return 200, {"effectiveRuntimeMode": "pi_rpc", "pi": {"source": "external"}}
+            if path == "/api/pi/models":
+                return 200, {"piModels": models_list}
+            return 200, {}
+
+        def _fake_stream_chat(origin, payload, *, timeout=60.0):
+            content = str(payload.get("content") or "")
+            if content in ("P0 wrong model negative test", "P0 local auth revocation fail-closed test"):
+                return {
+                    "httpStatus": 500,
+                    "terminalType": "http_error",
+                    "terminalError": '{"error":"sql: no rows in result set"}',
+                    "deltaText": "",
+                    "toolTraces": [],
+                    "events": [],
+                }
+            return {
+                "httpStatus": 403,
+                "terminalType": "http_error",
+                "terminalError": '{"error":"denied"}',
+                "deltaText": "",
+                "toolTraces": [],
+                "events": [],
+            }
+
+        with tempfile.TemporaryDirectory(prefix="pt-p0-exit-test-") as tmp_str:
+            report_path = Path(tmp_str) / "report.json"
+            with (
+                mock.patch.object(base.synth, "IsolatedTavern", _DummyTavern),
+                mock.patch.object(base.up, "P0LoopbackUpstream", _DummyUpstream),
+                mock.patch.object(base, "_http_json", side_effect=_fake_http_json),
+                mock.patch.object(base, "_seed_synthetic_session", return_value=("card_1", "sess_1")),
+                mock.patch.object(base, "_stream_chat", side_effect=_fake_stream_chat),
+                mock.patch.object(base, "_stream_chat_and_cancel", return_value={"httpStatus": 200, "sawUpstreamChunk": True}),
+                mock.patch.object(base, "_count_assistant_turns", return_value=(10, "latest")),
+                mock.patch.object(base, "_count_partial_marker_turns", return_value=0),
+                mock.patch.object(base, "evaluate_route_result", side_effect=lambda **kw: {
+                    "provider": kw["spec"].provider,
+                    "api": kw["spec"].api,
+                    "requestCount": 2,
+                    "toolExecuted": True,
+                    "dbCommitted": True,
+                    "status": "pass",
+                }),
+                mock.patch("sys.stdout", new_callable=io.StringIO),
+            ):
+                rc = base.run_baseline(
+                    binary=Path(tmp_str) / "fake-bin",
+                    runtime=None,
+                    pi_bin=Path(tmp_str) / "fake-pi",
+                    report_json=report_path,
+                )
+
+            self.assertEqual(rc, 1)
+            rep = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(rep["status"], "fail")
+            by_case = {c["case"]: c for c in rep["failureAndIsolationCases"]}
+            self.assertEqual(by_case["wrong_model"]["status"], "fail")
+            self.assertEqual(by_case["wrong_model"]["errorCategory"], "session_not_found")
+            self.assertEqual(by_case["local_auth_revocation"]["status"], "fail")
+            self.assertEqual(by_case["local_auth_revocation"]["errorCategory"], "session_not_found")
 
 
 if __name__ == "__main__":
