@@ -1842,6 +1842,341 @@ def test_round3_item4_gateway_unbuffered_streaming_ttft() -> dict:
     return {"ok": True, "metrics": metrics}
 
 
+def test_round4_item1_responses_protocol_id_matching_and_counterexamples() -> dict:
+    """Round 4 Item 1: protocol-aware unambiguous (call_id, item.id) host matching + counterexamples."""
+    facts = harbor.derive_seed_facts(harbor.DEFAULT_PILOT_SEED)
+    questions = harbor.build_five_paired_questions(facts, "s-main", "s-ctrl")
+    q2 = questions[1]
+    eid = facts["q2"]["evidence_id"]
+    quote = facts["q2"]["exact_quote"]
+    emo = facts["q2"]["emotion"]
+    ev_out = f"EID={eid} {quote} {emo}"
+    m0 = {"settled_usd": 0.0, "held_unknown_usd": 0.0, "pending_reserved_usd": 0.0, "reserved_http": 0}
+    m1 = {"settled_usd": 0.001, "held_unknown_usd": 0.0, "pending_reserved_usd": 0.0, "reserved_http": 2}
+
+    def _responses_fc_sse(calls: list[tuple[str, str, str]]) -> str:
+        lines = []
+        for idx, (cid, item_id, name) in enumerate(calls):
+            lines.append("event: response.output_item.done")
+            lines.append("data: " + json.dumps({
+                "type": "response.output_item.done",
+                "output_index": idx,
+                "item": {
+                    "id": item_id,
+                    "type": "function_call",
+                    "status": "completed",
+                    "call_id": cid,
+                    "name": name,
+                    "arguments": "{\"start_floor\":119,\"end_floor\":121}",
+                },
+            }))
+            lines.append("")
+        return "\n".join(lines) + "\n"
+
+    def _score_case(*, raw_resp: str, cont_outputs: list[tuple[str, str]] | None, host_returns: list[dict], path: str = "/v1/responses", path_label: str = "bundled_pi") -> dict:
+        gw = [{
+            "index": 0, "method": "POST", "path": path, "status": 200, "raw_req_bytes": 200,
+            "request_body": {
+                "input": [{"role": "user", "content": q2["prompt"]}],
+                "tools": [{"type": "function", "name": "recall_history", "description": "recall"}],
+            } if path == "/v1/responses" else {
+                "messages": [{"role": "user", "content": q2["prompt"]}],
+                "tools": [{"type": "function", "function": {"name": "recall_history", "description": "recall"}}],
+            },
+            "raw_resp_text": raw_resp, "ttfb_ms": 1.0, "first_text_delta_ms": None, "ttft_ms": None, "total_ms": 5.0, "error": "",
+        }]
+        if cont_outputs is not None:
+            if path == "/v1/responses":
+                cont_body = {"input": [{"type": "function_call_output", "call_id": cid, "output": out} for cid, out in cont_outputs]}
+            else:
+                cont_body = {"messages": [{"role": "tool", "tool_call_id": cid, "content": out} for cid, out in cont_outputs]}
+            gw.append({
+                "index": 1, "method": "POST", "path": path, "status": 200, "raw_req_bytes": 250,
+                "request_body": cont_body, "raw_resp_text": "",
+                "ttfb_ms": 1.0, "first_text_delta_ms": 1.5, "ttft_ms": 1.5, "total_ms": 2.0, "error": "",
+            })
+        return pilot.score_turn_evidence(
+            question=q2, group="C", gateway_records=gw,
+            stream_result={"has_done": True, "has_error": False, "errors": [], "final_text": f"{emo} {quote}", "ttft_ms": 10.0, "total_latency_ms": 12.0},
+            commit_delta=1, zero_archive={"ok": True}, mode="rehearsal",
+            meter_before=m0, meter_after=m1, path_label=path_label,
+            host_tool_returns=host_returns,
+        )
+
+    # 1. Positive: Bundled Pi + Responses composite call_id|item.id
+    sc_pi = _score_case(
+        raw_resp=_responses_fc_sse([("q2_C_1", "fc_q2_C_1", "recall_history")]),
+        cont_outputs=[("q2_C_1", ev_out)],
+        host_returns=[{"turn_id": "Q2:C", "step": 0, "call_id": "q2_C_1|fc_q2_C_1", "tool_name": "recall_history", "output": ev_out}],
+        path_label="bundled_pi",
+    )
+    _assert(sc_pi["aligned_calls"][0]["host_record_present"] is True, f"bundled_pi composite ID must match: {sc_pi}")
+    _assert(sc_pi["aligned_calls"][0]["continuation_carried"] is True, f"bundled_pi continuation must match: {sc_pi}")
+    _assert(sc_pi["aligned_calls"][0]["item_id"] == "fc_q2_C_1", f"item_id must be preserved: {sc_pi}")
+    _assert(sc_pi["aligned_calls"][0]["host_call_id"] == "q2_C_1|fc_q2_C_1", f"host_call_id must be preserved: {sc_pi}")
+    _assert(sc_pi["attribution"] == "found_via_tool", f"expected found_via_tool: {sc_pi['attribution']}")
+
+    # 2. Positive: Direct HTTP + Responses exact call_id
+    sc_direct = _score_case(
+        raw_resp=_responses_fc_sse([("q2_C_1", "fc_q2_C_1", "recall_history")]),
+        cont_outputs=[("q2_C_1", ev_out)],
+        host_returns=[{"turn_id": "Q2:C", "step": 0, "call_id": "q2_C_1", "tool_name": "recall_history", "output": ev_out}],
+        path_label="direct_http",
+    )
+    _assert(sc_direct["aligned_calls"][0]["host_record_present"] is True and sc_direct["attribution"] == "found_via_tool", f"direct_http responses must match: {sc_direct}")
+
+    # 3. Counterexample: mismatched item ID (no naive '|' truncation!)
+    sc_bad_item = _score_case(
+        raw_resp=_responses_fc_sse([("q2_C_1", "fc_q2_C_1", "recall_history")]),
+        cont_outputs=[("q2_C_1", ev_out)],
+        host_returns=[{"turn_id": "Q2:C", "step": 0, "call_id": "q2_C_1|fc_q2_C_WRONG", "tool_name": "recall_history", "output": ev_out}],
+    )
+    _assert(sc_bad_item["aligned_calls"][0]["host_record_present"] is False, f"mismatched item.id must be rejected: {sc_bad_item}")
+    _assert(sc_bad_item["attribution"] == "guessed_without_evidence", f"mismatched item.id must not be found_via_tool: {sc_bad_item['attribution']}")
+
+    # 4. Counterexample: same prefix, different calls (q2_C_1 vs q2_C_10; no prefix matching!)
+    sc_prefix = _score_case(
+        raw_resp=_responses_fc_sse([
+            ("q2_C_1", "fc_q2_C_1", "recall_history"),
+            ("q2_C_10", "fc_q2_C_10", "recall_history"),
+        ]),
+        cont_outputs=[("q2_C_1", ev_out), ("q2_C_10", "other floor")],
+        host_returns=[{"turn_id": "Q2:C", "step": 0, "call_id": "q2_C_10|fc_q2_C_10", "tool_name": "recall_history", "output": "other floor"}],
+    )
+    _assert(sc_prefix["aligned_calls"][0]["call_id"] == "q2_C_1" and sc_prefix["aligned_calls"][0]["host_record_present"] is False, f"q2_C_1 must NOT match q2_C_10: {sc_prefix['aligned_calls']}")
+    _assert(sc_prefix["aligned_calls"][1]["call_id"] == "q2_C_10" and sc_prefix["aligned_calls"][1]["host_record_present"] is True, f"q2_C_10 must match exact q2_C_10|fc_q2_C_10: {sc_prefix['aligned_calls']}")
+    _assert(sc_prefix["attribution"] == "guessed_without_evidence", f"prefix collision must not credit evidence: {sc_prefix['attribution']}")
+
+    # 5. Counterexample: missing host return (continuation alone must NOT suffice)
+    sc_no_host = _score_case(
+        raw_resp=_responses_fc_sse([("q2_C_1", "fc_q2_C_1", "recall_history")]),
+        cont_outputs=[("q2_C_1", ev_out)],
+        host_returns=[],
+    )
+    _assert(sc_no_host["aligned_calls"][0]["host_record_present"] is False and sc_no_host["aligned_calls"][0]["continuation_carried"] is True, f"missing host return failed: {sc_no_host}")
+    _assert(sc_no_host["attribution"] == "guessed_without_evidence", f"missing host return must not be found_via_tool: {sc_no_host['attribution']}")
+
+    # 6. Counterexample: missing immediate continuation (host return alone must NOT suffice)
+    sc_no_cont = _score_case(
+        raw_resp=_responses_fc_sse([("q2_C_1", "fc_q2_C_1", "recall_history")]),
+        cont_outputs=None,
+        host_returns=[{"turn_id": "Q2:C", "step": 0, "call_id": "q2_C_1|fc_q2_C_1", "tool_name": "recall_history", "output": ev_out}],
+    )
+    _assert(sc_no_cont["aligned_calls"][0]["host_record_present"] is True and sc_no_cont["aligned_calls"][0]["continuation_carried"] is False, f"missing continuation failed: {sc_no_cont}")
+    _assert(sc_no_cont["attribution"] == "guessed_without_evidence", f"missing continuation must not be found_via_tool: {sc_no_cont['attribution']}")
+
+    # 7. Counterexample: Chat Completions (no item_id) must reject call_id|suffix
+    chat_sse = 'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"q2_C_1","type":"function","function":{"name":"recall_history","arguments":"{}"}}]}}]}\n\ndata: [DONE]\n\n'
+    sc_chat_pipe = _score_case(
+        raw_resp=chat_sse,
+        cont_outputs=[("q2_C_1", ev_out)],
+        host_returns=[{"turn_id": "Q2:C", "step": 0, "call_id": "q2_C_1|fc_q2_C_1", "tool_name": "recall_history", "output": ev_out}],
+        path="/v1/chat/completions",
+    )
+    _assert(sc_chat_pipe["aligned_calls"][0]["host_record_present"] is False, f"chat completions must reject pipe-suffixed host id: {sc_chat_pipe}")
+
+    # 8. Counterexample: tool_name mismatch with exact call_id|item.id
+    sc_wrong_tool = _score_case(
+        raw_resp=_responses_fc_sse([("q2_C_1", "fc_q2_C_1", "recall_history")]),
+        cont_outputs=[("q2_C_1", ev_out)],
+        host_returns=[{"turn_id": "Q2:C", "step": 0, "call_id": "q2_C_1|fc_q2_C_1", "tool_name": "card_lore", "output": ev_out}],
+    )
+    _assert(sc_wrong_tool["aligned_calls"][0]["host_record_present"] is False, f"tool_name mismatch must be rejected: {sc_wrong_tool}")
+
+    return {
+        "ok": True,
+        "bundled_pi_responses_matched": sc_pi["aligned_calls"][0]["host_record_present"],
+        "bundled_pi_responses_attribution": sc_pi["attribution"],
+        "direct_responses_matched": sc_direct["aligned_calls"][0]["host_record_present"],
+        "mismatched_item_id_rejected": not sc_bad_item["aligned_calls"][0]["host_record_present"],
+        "same_prefix_isolated": (not sc_prefix["aligned_calls"][0]["host_record_present"]) and sc_prefix["aligned_calls"][1]["host_record_present"],
+        "missing_host_rejected": not sc_no_host["aligned_calls"][0]["host_record_present"],
+        "missing_continuation_rejected": not sc_no_cont["aligned_calls"][0]["continuation_carried"],
+        "chat_pipe_rejected": not sc_chat_pipe["aligned_calls"][0]["host_record_present"],
+        "wrong_tool_name_rejected": not sc_wrong_tool["aligned_calls"][0]["host_record_present"],
+    }
+
+
+def test_round4_item2_turn_level_monotonic_ttft_and_latency(binary: Path, tmp_root: Path) -> dict:
+    """Round 4 Item 2: turn-level monotonic chat-entry TTFT & total latency across multi-hop 750ms delay, no-tool, failure-no-body, and SSE heartbeat/tool/empty-delta filtering."""
+    # Part A: Direct incremental SSE test on _post_chat_stream (heartbeats, tool_trace, empty/whitespace deltas, delayed body, and error-no-body)
+    class ChatSSEMockHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def log_message(self, *args):
+            pass
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length", "0") or "0")
+            body = json.loads(self.rfile.read(ln).decode("utf-8")) if ln > 0 else {}
+            mode = body.get("content", "")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            def send_raw(b: bytes):
+                self.wfile.write(b)
+                self.wfile.flush()
+            if mode == "no_body_error":
+                send_raw(b": keepalive\n\n")
+                send_raw(b'data: {"type":"user_turn","turn":{"id":1}}\n\n')
+                send_raw(b'data: {"type":"tool_trace","toolName":"card_lore"}\n\n')
+                send_raw(b'data: {"type":"delta","delta":""}\n\n')
+                time.sleep(0.12)
+                send_raw(b'data: {"type":"error","error":"upstream_failed"}\n\ndata: [DONE]\n\n')
+                return
+            send_raw(b": keepalive\n\n")
+            send_raw(b'data: {"type":"user_turn","turn":{"id":1}}\n\n')
+            send_raw(b'data: {"type":"tool_trace","toolName":"card_lore"}\n\n')
+            send_raw(b'data: {"type":"heartbeat"}\n\n')
+            send_raw(b'data: {"type":"delta","delta":""}\n\n')
+            send_raw(b'data: {"type":"delta","delta":"   "}\n\n')
+            time.sleep(0.24)
+            send_raw(b'data: {"type":"delta","delta":"\xe9\xa6\x96\xe6\xae\xb5\xe6\xad\xa3\xe6\x96\x87"}\n\n')
+            time.sleep(0.22)
+            send_raw(b'data: {"type":"done","turn":{"content":"\xe9\xa6\x96\xe6\xae\xb5\xe6\xad\xa3\xe6\x96\x87"}}\n\ndata: [DONE]\n\n')
+
+    sse_port = synth.free_port()
+    sse_srv = pmeter._ThreadingHTTPServer((synth.HOST, sse_port), ChatSSEMockHandler)
+    sse_th = threading.Thread(target=sse_srv.serve_forever, daemon=True)
+    sse_th.start()
+    try:
+        sse_origin = f"http://{synth.HOST}:{sse_port}"
+        res_staged = pilot._post_chat_stream(sse_origin, {"sessionId": "s1", "content": "staged"}, headers={}, timeout=10.0)
+        _assert(res_staged["ttft_ms"] is not None and 180.0 <= res_staged["ttft_ms"] < 420.0, f"heartbeat/tool/empty-delta must not trigger ttft_ms, and real delta must not buffer to EOF: {res_staged}")
+        _assert(res_staged["total_latency_ms"] >= 400.0, f"expected total_latency_ms >= 400ms: {res_staged}")
+        _assert(res_staged["ttft_ms"] <= res_staged["total_latency_ms"], f"ttft_ms must be <= total_latency_ms: {res_staged}")
+
+        res_no_body = pilot._post_chat_stream(sse_origin, {"sessionId": "s1", "content": "no_body_error"}, headers={}, timeout=10.0)
+        _assert(res_no_body["has_error"] is True, f"expected error on no_body_error: {res_no_body}")
+        _assert(res_no_body["ttft_ms"] is None and res_no_body["first_text_delta_ms"] is None, f"no-body error must NOT backfill ttft_ms: {res_no_body}")
+        _assert(res_no_body["total_latency_ms"] >= 100.0, f"expected total_latency_ms >= 100ms on no_body_error: {res_no_body}")
+    finally:
+        sse_srv.shutdown()
+        sse_srv.server_close()
+
+    # Part B: End-to-end real pi-tavern /api/chat/stream (Direct Chat):
+    #   1) Multi-hop Q3 C with 750ms delay on first tool-call response
+    #   2) No-tool Q1 C
+    #   3) Failure with no body text (HTTP 500)
+    work = tmp_root / "r4_item2_e2e"
+    work.mkdir(parents=True, exist_ok=True)
+    baseline = harbor.generate_old_harbor_baseline(binary, work / "base", seed=harbor.DEFAULT_PILOT_SEED)
+    facts = baseline["facts"]
+    q1 = baseline["questions"][0]
+    q3 = baseline["questions"][2]
+    eval_token = secrets.token_hex(20)
+    bound = copy.deepcopy(pilot.DEFAULT_REQUEST_UPPER_BOUND)
+
+    def _run_single_turn(question: dict, group: str, script: list[dict], turn_label: str) -> dict:
+        run_dir = work / f"run_{turn_label}"
+        shutil.copytree(Path(baseline["snapshots"][question["question_id"]]), run_dir)
+        bid = f"r4-lat-{turn_label}"
+        tid = f"{question['question_id']}:{group}"
+        with pilot.RehearsalMockUpstream() as mock_up, pmeter.CrossProcessMeterServer() as meter:
+            mock_up.set_script(script)
+            meter.register_batch(batch_id=bid, pricing_mode=pmeter.PRICING_MODE_SYNTHETIC, max_batch_http=10, max_batch_usd=5.0)
+            with pmeter.PilotUpstreamGateway(
+                target_base_url=mock_up.url,
+                batch_id=bid,
+                meter=meter,
+                allowed_paths=("/v1/chat/completions",),
+                require_reservation=True,
+            ) as gw:
+                gw.set_active_turn(tid)
+                extra_env = {
+                    "PI_TAVERN_W9_EVAL_TOKEN": eval_token,
+                    "PI_TAVERN_W9_METER_URL": meter.url,
+                    "PI_TAVERN_W9_METER_TOKEN": meter.token,
+                    "PI_TAVERN_W9_PI_API": "openai-completions",
+                }
+                budget_hdr = json.dumps({
+                    "batch_id": bid,
+                    "turn_id": tid,
+                    "caps": {"max_logical_steps": 4, "max_question_http_attempts": 4, "max_batch_http_attempts": 10, "max_batch_synthetic_usd": 5.0},
+                    "price": pilot.DEFAULT_SYNTHETIC_PRICE_TABLE,
+                    "bound": {**bound, "enforce_payload_bounds": True, "frozen_model": "w9-6-pilot-synth", "frozen_protocol": "openai-completions"},
+                })
+                with synth.IsolatedTavern(binary, run_dir, extra_env=extra_env) as app:
+                    app.api("settings", {
+                        "runtimeMode": "direct", "providerType": "openai",
+                        "baseUrl": f"{gw.url}/v1", "apiKey": "w9-gateway-managed",
+                        "defaultModel": "w9-6-pilot-synth", "models": ["w9-6-pilot-synth"],
+                        "idleRollupEnabled": False, "contextRetry": False, "cacheTtlSeconds": 86400,
+                        "contextWindow": harbor.CONFIGURED_CONTEXT_WINDOW, "magicContextEnabled": True,
+                        "hotWindowTurns": harbor.HOT_WINDOW_TURNS, "rollupChunkTurns": harbor.ROLLUP_CHUNK_TURNS,
+                    })
+                    sid = question["session_id"]
+                    before_asst = sum(1 for t in app.api(f"sessions/detail?id={sid}").get("turns", []) if t.get("role") == "assistant")
+                    m_before = meter.snapshot(bid)
+                    assert m_before is not None
+                    sres = pilot._post_chat_stream(
+                        app.origin,
+                        {"sessionId": sid, "content": question["prompt"], "model": "w9-6-pilot-synth"},
+                        headers={
+                            pilot.HEADER_EVAL_TOKEN: eval_token,
+                            pilot.HEADER_EVAL_GROUP: group,
+                            pilot.HEADER_EVAL_BUDGET: budget_hdr,
+                        },
+                    )
+                    m_after = meter.snapshot(bid)
+                    assert m_after is not None
+                    after_asst = sum(1 for t in app.api(f"sessions/detail?id={sid}").get("turns", []) if t.get("role") == "assistant")
+                    zero_arch = harbor.verify_zero_archive_readback(app, run_dir / "data" / "pi-tavern.db", sid, baseline["expected_chapters"])
+                return pilot.score_turn_evidence(
+                    question=question,
+                    group=group,
+                    gateway_records=gw.snapshot_records(),
+                    gateway_blocked_records=gw.snapshot_blocked_records(),
+                    host_tool_returns=meter.tool_returns(bid, tid),
+                    stream_result=sres,
+                    commit_delta=after_asst - before_asst,
+                    zero_archive=zero_arch,
+                    mode="rehearsal",
+                    meter_before=m_before,
+                    meter_after=m_after,
+                    path_label="direct_http",
+                )
+
+    # 1) Multi-hop Q3 C with 750ms first-packet delay
+    q3_script = pilot.build_default_rehearsal_script(q3, "C", facts)
+    q3_script[0]["delay_ms"] = 750
+    sc_q3_delayed = _run_single_turn(q3, "C", q3_script, "q3_c_750ms")
+    _assert(sc_q3_delayed["execution_status"] == "completed" and sc_q3_delayed["attribution"] == "found_via_tool", f"delayed Q3 C must succeed: {sc_q3_delayed}")
+    _assert(len(sc_q3_delayed["http_attempts"]) == 4, f"expected 4 per-packet attempts: {sc_q3_delayed['http_attempts']}")
+    _assert(sc_q3_delayed["http_attempts"][0]["total_ms"] >= 700.0 and sc_q3_delayed["http_attempts"][0]["ttft_ms"] is None, f"packet 0 per-packet metrics wrong: {sc_q3_delayed['http_attempts'][0]}")
+    _assert(sc_q3_delayed["http_attempts"][3]["ttft_ms"] is not None and sc_q3_delayed["http_attempts"][3]["ttft_ms"] < 250.0, f"packet 3 per-packet ttft should remain small: {sc_q3_delayed['http_attempts'][3]}")
+    _assert(sc_q3_delayed["ttft_ms"] is not None and sc_q3_delayed["ttft_ms"] >= 750.0, f"turn ttft_ms must include 750ms prior tool wait, got {sc_q3_delayed['ttft_ms']}")
+    _assert(sc_q3_delayed["total_latency_ms"] is not None and sc_q3_delayed["ttft_ms"] <= sc_q3_delayed["total_latency_ms"], f"turn ttft_ms must be <= total_latency_ms: {sc_q3_delayed['ttft_ms']} vs {sc_q3_delayed['total_latency_ms']}")
+    _assert(sc_q3_delayed["total_latency_ms"] >= sc_q3_delayed["upstream_http_total_latency_ms"], f"turn total_latency_ms must include host wait beyond raw HTTP sum: {sc_q3_delayed['total_latency_ms']} vs {sc_q3_delayed['upstream_http_total_latency_ms']}")
+
+    # 2) No-tool Q1 C
+    q1_script = pilot.build_default_rehearsal_script(q1, "C", facts)
+    sc_q1_notool = _run_single_turn(q1, "C", q1_script, "q1_c_notool")
+    _assert(sc_q1_notool["execution_status"] == "completed" and sc_q1_notool["attribution"] == "natural_no_lookup", f"Q1 C failed: {sc_q1_notool}")
+    _assert(sc_q1_notool["ttft_ms"] is not None and sc_q1_notool["ttft_ms"] > 0, f"Q1 C must have positive turn ttft_ms: {sc_q1_notool}")
+    _assert(sc_q1_notool["total_latency_ms"] is not None and sc_q1_notool["ttft_ms"] <= sc_q1_notool["total_latency_ms"], f"Q1 C ttft_ms must be <= total_latency_ms: {sc_q1_notool}")
+
+    # 3) Failure with no body text
+    sc_fail_nobody = _run_single_turn(q1, "C", [{"type": "http_error", "status": 500, "message": "boom", "delay_ms": 80}], "q1_c_fail_nobody")
+    _assert(sc_fail_nobody["execution_status"] == "failed", f"expected failed turn: {sc_fail_nobody}")
+    _assert(sc_fail_nobody["ttft_ms"] is None and sc_fail_nobody["first_text_delta_ms"] is None, f"failed turn without body text must have ttft_ms=None (never backfilled): {sc_fail_nobody}")
+    _assert(sc_fail_nobody["total_latency_ms"] is not None and sc_fail_nobody["total_latency_ms"] >= 70.0, f"failed turn must record total_latency_ms: {sc_fail_nobody}")
+
+    return {
+        "ok": True,
+        "sse_staged": {"ttft_ms": res_staged["ttft_ms"], "total_latency_ms": res_staged["total_latency_ms"]},
+        "sse_no_body_error": {"ttft_ms": res_no_body["ttft_ms"], "total_latency_ms": res_no_body["total_latency_ms"]},
+        "q3_c_750ms": {
+            "turn_ttft_ms": sc_q3_delayed["ttft_ms"],
+            "turn_total_latency_ms": sc_q3_delayed["total_latency_ms"],
+            "upstream_http_total_latency_ms": sc_q3_delayed["upstream_http_total_latency_ms"],
+            "per_packet_total_ms": [a["total_ms"] for a in sc_q3_delayed["http_attempts"]],
+            "per_packet_ttft_ms": [a["ttft_ms"] for a in sc_q3_delayed["http_attempts"]],
+        },
+        "q1_c_notool": {"turn_ttft_ms": sc_q1_notool["ttft_ms"], "turn_total_latency_ms": sc_q1_notool["total_latency_ms"]},
+        "q1_c_fail_nobody": {"turn_ttft_ms": sc_fail_nobody["ttft_ms"], "turn_total_latency_ms": sc_fail_nobody["total_latency_ms"]},
+    }
+
+
 def main() -> int:
     tmp_root = Path(tempfile.mkdtemp(prefix="w9-6-test-suite-"))
     try:
@@ -1863,6 +2198,8 @@ def main() -> int:
             "round3_item2_decoupled_one_time_auth_ledger": test_round3_item2_decoupled_one_time_auth_ledger(normal_binary, tmp_root),
             "round3_item3_responses_sse_full_sequence": test_round3_item3_responses_sse_full_sequence_and_tool_calls(),
             "round3_item4_gateway_unbuffered_streaming_ttft": test_round3_item4_gateway_unbuffered_streaming_ttft(),
+            "round4_item1_responses_protocol_id_matching": test_round4_item1_responses_protocol_id_matching_and_counterexamples(),
+            "round4_item2_turn_level_monotonic_ttft_and_latency": test_round4_item2_turn_level_monotonic_ttft_and_latency(binary, tmp_root),
         }
         print(json.dumps({"ok": True, "suite": "w9-6-gated-recall-pilot", "results": report}, ensure_ascii=False, indent=2))
         return 0

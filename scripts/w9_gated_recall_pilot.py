@@ -18,6 +18,7 @@ Independent, offline-by-default evaluation entrypoint supporting 3 modes:
 from __future__ import annotations
 
 import argparse
+import codecs
 import copy
 import datetime
 import hashlib
@@ -208,8 +209,13 @@ def _parse_upstream_sse_response(raw_text: str) -> dict:
                     args_str = json.dumps(raw_args, ensure_ascii=False)
                 else:
                     args_str = ""
+                raw_call_id = str(item.get("call_id") or "")
+                raw_item_id = str(item.get("id") or "")
                 responses_calls.append({
-                    "call_id": str(item.get("call_id") or item.get("id") or ""),
+                    "protocol": "openai-responses",
+                    "call_id": raw_call_id or raw_item_id,
+                    "raw_call_id": raw_call_id,
+                    "item_id": raw_item_id,
                     "name": str(item.get("name") or ""),
                     "arguments": args_str,
                 })
@@ -233,9 +239,17 @@ def _parse_upstream_sse_response(raw_text: str) -> dict:
                 if not isinstance(tc, dict):
                     continue
                 idx = int(tc.get("index", 0))
-                slot = calls_by_idx.setdefault(idx, {"call_id": "", "name": "", "arguments": ""})
+                slot = calls_by_idx.setdefault(idx, {
+                    "protocol": "openai-completions",
+                    "call_id": "",
+                    "raw_call_id": "",
+                    "item_id": "",
+                    "name": "",
+                    "arguments": "",
+                })
                 if tc.get("id"):
                     slot["call_id"] = str(tc["id"])
+                    slot["raw_call_id"] = str(tc["id"])
                 fn = tc.get("function") or {}
                 if fn.get("name"):
                     slot["name"] += str(fn["name"])
@@ -351,6 +365,10 @@ class RehearsalMockUpstream:
                         owner.cursor += 1
                     else:
                         action = {"type": "text", "content": "旧港邮局傍晚很安静。"}
+
+                delay_ms = action.get("delay_ms")
+                if isinstance(delay_ms, (int, float)) and delay_ms > 0:
+                    time.sleep(float(delay_ms) / 1000.0)
 
                 if redir:
                     self.send_response(302)
@@ -604,11 +622,81 @@ def _post_chat_stream(
     raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req_headers = {"Content-Type": "application/json", **headers}
     req = urllib.request.Request(f"{origin}/api/chat/stream", data=raw, headers=req_headers, method="POST")
+    t0 = time.monotonic()
+    ttfb_ms: float | None = None
+    turn_ttft_ms: float | None = None
+    terminal_ms: float | None = None
+    deltas: list[str] = []
+    tool_traces: list[dict] = []
+    errors: list[str] = []
+    has_done = False
+    has_error = False
+
+    def _consume_sse_line(raw_line: str, now_ms: float) -> None:
+        nonlocal turn_ttft_ms, terminal_ms, has_done, has_error
+        line = raw_line.strip()
+        # Ignore blank lines, SSE comments/heartbeats (": ..."), and non-data fields.
+        if not line or line.startswith(":") or not line.startswith("data:"):
+            return
+        data = line[5:].strip()
+        if data == "[DONE]" or not data:
+            return
+        try:
+            ev = json.loads(data)
+        except Exception:
+            return
+        if not isinstance(ev, dict):
+            return
+        etype = str(ev.get("type", ""))
+        if etype == "delta":
+            chunk = ev.get("delta") if isinstance(ev.get("delta"), str) else (
+                ev.get("text") if isinstance(ev.get("text"), str) else ev.get("content")
+            )
+            if isinstance(chunk, str) and chunk != "":
+                deltas.append(chunk)
+                # Only valid non-empty assistant body text counts as TTFT;
+                # tool events, heartbeats, empty/whitespace deltas, and done/error do not.
+                if turn_ttft_ms is None and chunk.strip() != "":
+                    turn_ttft_ms = now_ms
+        elif etype == "tool_trace":
+            tool_traces.append(ev)
+        elif etype == "done":
+            has_done = True
+            if terminal_ms is None:
+                terminal_ms = now_ms
+            turn_obj = ev.get("turn")
+            if isinstance(turn_obj, dict) and isinstance(turn_obj.get("content"), str) and not deltas:
+                deltas.append(turn_obj["content"])
+        elif etype == "error":
+            has_error = True
+            if terminal_ms is None:
+                terminal_ms = now_ms
+            errors.append(str(ev.get("error") or ev.get("message") or "stream_error"))
+
     try:
         with synth.OPENER.open(req, timeout=timeout) as resp:
             status = resp.status
-            body = resp.read().decode("utf-8", errors="replace")
+            utf8_dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            sse_buf = ""
+            while True:
+                chunk = resp.read1(4096)
+                if not chunk:
+                    break
+                now_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                if ttfb_ms is None:
+                    ttfb_ms = now_ms
+                sse_buf += utf8_dec.decode(chunk, final=False)
+                while "\n" in sse_buf:
+                    line, sse_buf = sse_buf.split("\n", 1)
+                    _consume_sse_line(line, now_ms)
+            eof_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            tail = sse_buf + utf8_dec.decode(b"", final=True)
+            if tail:
+                for line in tail.splitlines():
+                    _consume_sse_line(line, eof_ms)
+            total_latency_ms = eof_ms
     except urllib.error.HTTPError as exc:
+        err_ms = round((time.monotonic() - t0) * 1000.0, 2)
         return {
             "http_status": exc.code,
             "has_done": False,
@@ -616,41 +704,14 @@ def _post_chat_stream(
             "errors": [exc.read().decode("utf-8", errors="replace")[:240]],
             "final_text": "",
             "tool_traces": [],
+            "ttfb_ms": None,
+            "first_text_delta_ms": None,
+            "ttft_ms": None,
+            "total_latency_ms": err_ms,
         }
 
-    deltas: list[str] = []
-    tool_traces: list[dict] = []
-    errors: list[str] = []
-    has_done = False
-    has_error = False
-    for line in body.splitlines():
-        line = line.strip()
-        if not line.startswith("data: "):
-            continue
-        data = line[6:].strip()
-        if data == "[DONE]" or not data:
-            continue
-        try:
-            ev = json.loads(data)
-        except Exception:
-            continue
-        etype = str(ev.get("type", ""))
-        if etype == "delta":
-            chunk = ev.get("delta") if isinstance(ev.get("delta"), str) else (
-                ev.get("text") if isinstance(ev.get("text"), str) else ev.get("content")
-            )
-            if isinstance(chunk, str):
-                deltas.append(chunk)
-        elif etype == "tool_trace":
-            tool_traces.append(ev)
-        elif etype == "done":
-            has_done = True
-            turn_obj = ev.get("turn")
-            if isinstance(turn_obj, dict) and isinstance(turn_obj.get("content"), str) and not deltas:
-                deltas.append(turn_obj["content"])
-        elif etype == "error":
-            has_error = True
-            errors.append(str(ev.get("error") or ev.get("message") or "stream_error"))
+    if turn_ttft_ms is not None and total_latency_ms < turn_ttft_ms:
+        total_latency_ms = turn_ttft_ms
 
     return {
         "http_status": status,
@@ -659,7 +720,33 @@ def _post_chat_stream(
         "errors": errors,
         "final_text": "".join(deltas),
         "tool_traces": tool_traces,
+        "ttfb_ms": ttfb_ms,
+        "first_text_delta_ms": turn_ttft_ms,
+        "ttft_ms": turn_ttft_ms,
+        "total_latency_ms": total_latency_ms,
     }
+
+
+def _expected_host_call_ids(tc: dict) -> tuple[str, ...]:
+    """Return exact unambiguous host call_id values for a single upstream tool-call event.
+
+    - For OpenAI Responses API (`openai-responses`), a single `function_call` item carries both
+      `call_id` and `item.id`: Direct HTTP records exact `call_id`, while Bundled Pi records the
+      exact composite `f"{call_id}|{item.id}"`. Both IDs come from the same upstream event.
+    - For OpenAI Chat Completions (`openai-completions`) or events without a distinct `item.id`,
+      ONLY exact `call_id` is accepted.
+    - Never splits host IDs on `|`, never prefix-matches, and never infers host records from
+      continuation packets.
+    """
+    cid = str(tc.get("call_id") or "")
+    if not cid:
+        return ()
+    proto = str(tc.get("protocol") or "")
+    raw_call_id = str(tc.get("raw_call_id") or cid)
+    item_id = str(tc.get("item_id") or "")
+    if proto == "openai-responses" and raw_call_id and item_id and raw_call_id != item_id:
+        return (f"{raw_call_id}|{item_id}", raw_call_id)
+    return (cid,)
 
 
 def _verify_w9eval_capability(
@@ -735,26 +822,37 @@ def score_turn_evidence(
     # Index INDEPENDENT host tool returns collected directly at host execution return sites.
     # NEVER backfill or substitute continuation packets for missing host records!
     host_returns_list = list(host_tool_returns or [])
-    host_by_call_id: dict[str, list[dict]] = {}
-    for hr in host_returns_list:
+    host_by_exact_id: dict[str, list[tuple[int, dict]]] = {}
+    for hr_idx, hr in enumerate(host_returns_list):
         cid = str(hr.get("call_id") or "")
         if cid:
-            host_by_call_id.setdefault(cid, []).append(hr)
+            host_by_exact_id.setdefault(cid, []).append((hr_idx, hr))
+    used_host_indices: set[int] = set()
 
     for step_idx, rec in enumerate(post_records):
         parsed_resp = _parse_upstream_sse_response(rec.get("raw_resp_text") or "")
         next_pkt = _extract_packet_details(post_records[step_idx + 1]["request_body"]) if step_idx + 1 < len(post_records) else None
         for tc in parsed_resp["tool_calls"]:
             cid = tc["call_id"]
+            item_id = str(tc.get("item_id") or "")
             tc_name = str(tc.get("name") or "")
             cont_carried = bool(next_pkt and cid in next_pkt["tool_results_by_id"])
             cont_text = next_pkt["tool_results_by_id"].get(cid, "") if cont_carried else ""
 
-            # Match independent host record by exact call_id AND tool_name.
+            # Match independent host record by exact protocol-preserving ID AND tool_name
+            # (consuming each host record at most once; never splitting on '|' or prefix-matching).
             matched_host = None
-            for cand in host_by_call_id.get(cid, []):
-                if not tc_name or str(cand.get("tool_name") or "") == tc_name:
-                    matched_host = cand
+            matched_host_call_id = None
+            for expected_hid in _expected_host_call_ids(tc):
+                for hr_idx, cand in host_by_exact_id.get(expected_hid, []):
+                    if hr_idx in used_host_indices:
+                        continue
+                    if not tc_name or str(cand.get("tool_name") or "") == tc_name:
+                        matched_host = cand
+                        matched_host_call_id = expected_hid
+                        used_host_indices.add(hr_idx)
+                        break
+                if matched_host is not None:
                     break
             host_present = matched_host is not None and bool(str(matched_host.get("output") or ""))
             host_ret = str(matched_host.get("output") or "") if host_present else ""
@@ -776,6 +874,8 @@ def score_turn_evidence(
             aligned_calls.append({
                 "step": step_idx,
                 "call_id": cid,
+                "item_id": item_id or None,
+                "host_call_id": matched_host_call_id if host_present else None,
                 "tool_name": tc_name,
                 "host_record_present": host_present,
                 "host_return_bytes": len(host_ret.encode("utf-8")),
@@ -912,9 +1012,25 @@ def score_turn_evidence(
         })
 
     first_ttfb = next((a["ttfb_ms"] for a in http_attempts_summary if a["ttfb_ms"] is not None), None)
-    first_text_delta = next((a["first_text_delta_ms"] for a in http_attempts_summary if a["first_text_delta_ms"] is not None), None)
-    first_ttft = next((a["ttft_ms"] for a in http_attempts_summary if a["ttft_ms"] is not None), None)
-    total_latency = round(sum(float(a["total_ms"] or 0.0) for a in http_attempts_summary), 2)
+    upstream_http_total_latency = round(sum(float(a["total_ms"] or 0.0) for a in http_attempts_summary), 2)
+
+    # Turn-level player-facing latency measured at POST /api/chat/stream entry with a
+    # monotonic clock from request initiation (including prior tool rounds and host wait).
+    # Never backfill turn_ttft_ms from per-packet TTFT or terminal/last-packet timestamp
+    # when no valid assistant body text was produced.
+    has_stream_timing = "total_latency_ms" in stream_result or "ttft_ms" in stream_result
+    turn_ttfb_ms = stream_result.get("ttfb_ms") if has_stream_timing else first_ttfb
+    turn_ttft_ms = stream_result.get("ttft_ms") if has_stream_timing else None
+    turn_first_text_delta_ms = (
+        stream_result.get("first_text_delta_ms")
+        if "first_text_delta_ms" in stream_result
+        else turn_ttft_ms
+    )
+    turn_total_latency_ms = (
+        stream_result.get("total_latency_ms")
+        if "total_latency_ms" in stream_result
+        else upstream_http_total_latency
+    )
 
     delta_settled = round(float(meter_after["settled_usd"]) - float(meter_before["settled_usd"]), 10)
     delta_held = round(float(meter_after["held_unknown_usd"]) - float(meter_before["held_unknown_usd"]), 10)
@@ -952,10 +1068,11 @@ def score_turn_evidence(
         "meter_reserved_http_delta": delta_reserved_http,
         "metering_matched": delta_reserved_http == len(post_records),
         "http_attempts": http_attempts_summary,
-        "ttfb_ms": first_ttfb,
-        "first_text_delta_ms": first_text_delta,
-        "ttft_ms": first_ttft,
-        "total_latency_ms": total_latency,
+        "ttfb_ms": turn_ttfb_ms,
+        "first_text_delta_ms": turn_first_text_delta_ms,
+        "ttft_ms": turn_ttft_ms,
+        "total_latency_ms": turn_total_latency_ms,
+        "upstream_http_total_latency_ms": upstream_http_total_latency,
         "usage": {
             "estimated": {
                 "heuristic_input_tokens": total_heur_in,
