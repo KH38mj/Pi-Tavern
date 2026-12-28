@@ -40,6 +40,7 @@ const (
 // cause mock-billed sends to be refused before sending.
 type W9SyntheticPriceTable struct {
 	Version                 string   `json:"version"`
+	PricingMode             string   `json:"pricing_mode,omitempty"`
 	InputPerMillionUSD      *float64 `json:"input_per_million_usd,omitempty"`
 	OutputPerMillionUSD     *float64 `json:"output_per_million_usd,omitempty"`
 	CacheReadPerMillionUSD  *float64 `json:"cache_read_per_million_usd,omitempty"`
@@ -48,6 +49,61 @@ type W9SyntheticPriceTable struct {
 	// RequireCostBound enforces fail-closed refusal whenever unit price or
 	// per-request cost upper bound is unknown before sending.
 	RequireCostBound bool `json:"require_cost_bound"`
+}
+
+const (
+	W9PricingModeSyntheticRehearsal = "synthetic_rehearsal"
+	W9PricingModeLiveAuthorized     = "live_authorized"
+)
+
+// W9ExternalReserveRequest is sent to a trusted cross-process batch meter
+// before any outbound provider HTTP packet is transmitted.
+type W9ExternalReserveRequest struct {
+	BatchID           string  `json:"batch_id"`
+	PricingMode       string  `json:"pricing_mode"`
+	PriceVersion      string  `json:"price_version,omitempty"`
+	Protocol          string  `json:"protocol"`
+	Kind              string  `json:"kind"`
+	Step              int     `json:"step"`
+	IsNewLogicalStep  bool    `json:"is_new_logical_step"`
+	RawPayloadBytes   int     `json:"raw_payload_bytes"`
+	InUpperTokens     int64   `json:"in_upper_tokens"`
+	OutUpperTokens    int64   `json:"out_upper_tokens"`
+	CostUpperUSD      float64 `json:"cost_upper_usd"`
+	HasCost           bool    `json:"has_cost"`
+	MaxBatchHTTP      int     `json:"max_batch_http,omitempty"`
+	MaxBatchUSD       *float64 `json:"max_batch_usd,omitempty"`
+	MaxBatchInTokens  int64   `json:"max_batch_in_tokens,omitempty"`
+	MaxBatchOutTokens int64   `json:"max_batch_out_tokens,omitempty"`
+}
+
+// W9ExternalSettleRequest finalizes a single cross-process reservation once.
+type W9ExternalSettleRequest struct {
+	BatchID         string  `json:"batch_id"`
+	ReservationID   string  `json:"reservation_id"`
+	Failed          bool    `json:"failed"`
+	InputTokens     int64   `json:"input_tokens"`
+	OutputTokens    int64   `json:"output_tokens"`
+	HeldInputTokens int64   `json:"held_input_tokens"`
+	HeldOutputTokens int64  `json:"held_output_tokens"`
+	CacheReadTokens int64   `json:"cache_read_tokens"`
+	CacheWriteTokens int64  `json:"cache_write_tokens"`
+	HasInput        bool    `json:"has_input"`
+	HasOutput       bool    `json:"has_output"`
+	HasCacheRead    bool    `json:"has_cache_read"`
+	HasCacheWrite   bool    `json:"has_cache_write"`
+	SettledUSD      float64 `json:"settled_usd"`
+	HeldUSD         float64 `json:"held_usd"`
+	HasCost         bool    `json:"has_cost"`
+	HasUnknown      bool    `json:"has_unknown"`
+}
+
+// W9ExternalBatchMeter is a trusted cross-process atomic reservation & settlement
+// coordinator. Implementations must fail closed if the meter is unreachable, the
+// batch_id is unknown, revoked, or any batch cap would be exceeded.
+type W9ExternalBatchMeter interface {
+	Reserve(ctx context.Context, req W9ExternalReserveRequest) (reservationID string, err error)
+	Settle(req W9ExternalSettleRequest) error
 }
 
 // W9RequestUpperBound carries the verified per-request billing upper bound
@@ -273,11 +329,29 @@ type W9QuestionBudget struct {
 	bound *W9RequestUpperBound
 	snap  W9AccountingSnapshot
 
+	// Optional cross-process batch meter (w9eval only).
+	externalMu      sync.Mutex
+	externalMeter   W9ExternalBatchMeter
+	externalBatchID string
+
 	// Pi-specific in-flight reservation tracking (matched with OnMeter / FinishPiTurn).
 	piReservations []*W9Reservation
 	piCurrentUsage []meter.Usage
 	piTurnStarts   int
 	toolOutputErr  error
+}
+
+// SetExternalBatchMeter binds this per-question guard to a trusted cross-process
+// batch metering point. When set, every Reserve atomically reserves against the
+// external meter BEFORE sending, and every Settle settles once against it.
+func (q *W9QuestionBudget) SetExternalBatchMeter(m W9ExternalBatchMeter, batchID string) {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	q.externalMeter = m
+	q.externalBatchID = batchID
+	q.mu.Unlock()
 }
 
 // NewW9QuestionBudget creates a per-question budget guard (batch may be nil).
@@ -378,14 +452,17 @@ type W9SendOutcome struct {
 
 // W9Reservation represents one atomically reserved outbound request slot.
 type W9Reservation struct {
-	q         *W9QuestionBudget
-	inUpper   int64
-	outUpper  int64
-	costUpper float64
-	costBound w9CostUpperBreakdown
-	hasCost   bool
-	settled   bool
-	failed    bool
+	q             *W9QuestionBudget
+	inUpper       int64
+	outUpper      int64
+	costUpper     float64
+	costBound     w9CostUpperBreakdown
+	hasCost       bool
+	settled       bool
+	failed        bool
+	externalID    string
+	externalMeter W9ExternalBatchMeter
+	externalBatch string
 }
 
 func (q *W9QuestionBudget) lockBoth() func() {
@@ -430,8 +507,24 @@ func (q *W9QuestionBudget) Reserve(ctx context.Context, req W9SendRequest) (*W9R
 		return nil, ctx.Err()
 	}
 
+	q.mu.Lock()
+	extMeter := q.externalMeter
+	extBatchID := q.externalBatchID
+	q.mu.Unlock()
+	if extMeter != nil {
+		q.externalMu.Lock()
+		defer q.externalMu.Unlock()
+	}
+
 	unlock := q.lockBoth()
-	defer unlock()
+	unlocked := false
+	releaseBoth := func() {
+		if !unlocked {
+			unlocked = true
+			unlock()
+		}
+	}
+	defer releaseBoth()
 
 	if q.toolOutputErr != nil {
 		q.recordInterceptionLocked(W9InterceptionRecord{
@@ -548,8 +641,10 @@ func (q *W9QuestionBudget) Reserve(ctx context.Context, req W9SendRequest) (*W9R
 		}
 	}
 
-	// 5. Synthetic cost upper-bound reservation (refuse if price/bound is unknown when cost control is active).
-	needCostCheck := q.price.RequireCostBound || q.caps.MaxQuestionSyntheticUSD != nil || (q.batch != nil && q.batch.caps.MaxBatchSyntheticUSD != nil)
+	// 5. Synthetic/live cost upper-bound reservation (refuse if price/bound is unknown when cost control is active).
+	needCostCheck := q.price.RequireCostBound || q.caps.MaxQuestionSyntheticUSD != nil ||
+		(q.batch != nil && q.batch.caps.MaxBatchSyntheticUSD != nil) ||
+		(extMeter != nil && q.caps.MaxBatchSyntheticUSD != nil)
 	var costUpper float64
 	var costBound w9CostUpperBreakdown
 	if needCostCheck {
@@ -605,6 +700,49 @@ func (q *W9QuestionBudget) Reserve(ctx context.Context, req W9SendRequest) (*W9R
 		}
 	}
 
+	// 6. Cross-process batch meter atomic reservation (fail-closed if unreachable,
+	// unknown batch, revoked, pricing mode mismatch, or cap exhausted).
+	var extID string
+	if extMeter != nil {
+		pricingMode := q.price.PricingMode
+		if pricingMode == "" {
+			pricingMode = W9PricingModeSyntheticRehearsal
+		}
+		extReq := W9ExternalReserveRequest{
+			BatchID:           extBatchID,
+			PricingMode:       pricingMode,
+			PriceVersion:      q.price.Version,
+			Protocol:          req.Protocol,
+			Kind:              string(req.Kind),
+			Step:              req.Step,
+			IsNewLogicalStep:  req.IsNewLogicalStep,
+			RawPayloadBytes:   req.RawPayloadBytes,
+			InUpperTokens:     resvIn,
+			OutUpperTokens:    resvOut,
+			CostUpperUSD:      costUpper,
+			HasCost:           needCostCheck,
+			MaxBatchHTTP:      q.caps.MaxBatchHTTPAttempts,
+			MaxBatchUSD:       q.caps.MaxBatchSyntheticUSD,
+			MaxBatchInTokens:  q.caps.MaxInputTokens,
+			MaxBatchOutTokens: q.caps.MaxOutputTokens,
+		}
+		releaseBoth()
+		id, err := extMeter.Reserve(ctx, extReq)
+		unlock = q.lockBoth()
+		unlocked = false
+		if err != nil {
+			q.recordInterceptionLocked(W9InterceptionRecord{
+				Dimension: "external_batch_meter",
+				Protocol:  req.Protocol,
+				Kind:      string(req.Kind),
+				Step:      req.Step,
+				Reason:    err.Error(),
+			})
+			return nil, fmt.Errorf("%w: %w", ErrW9BudgetExceeded, err)
+		}
+		extID = id
+	}
+
 	// All checks passed: atomically commit reservation.
 	heurTok := int64(contextbudget.TokensForBytes(req.RawPayloadBytes))
 	applyReserve := func(s *W9AccountingSnapshot) {
@@ -643,12 +781,15 @@ func (q *W9QuestionBudget) Reserve(ctx context.Context, req W9SendRequest) (*W9R
 	}
 
 	return &W9Reservation{
-		q:         q,
-		inUpper:   resvIn,
-		outUpper:  resvOut,
-		costUpper: costUpper,
-		costBound: costBound,
-		hasCost:   needCostCheck,
+		q:             q,
+		inUpper:       resvIn,
+		outUpper:      resvOut,
+		costUpper:     costUpper,
+		costBound:     costBound,
+		hasCost:       needCostCheck,
+		externalID:    extID,
+		externalMeter: extMeter,
+		externalBatch: extBatchID,
 	}, nil
 }
 
@@ -664,8 +805,8 @@ func (r *W9Reservation) Settle(outcome W9SendOutcome) {
 	}
 	q := r.q
 	unlock := q.lockBoth()
-	defer unlock()
 	if r.settled {
+		unlock()
 		return
 	}
 	r.settled = true
@@ -730,6 +871,39 @@ func (r *W9Reservation) Settle(outcome W9SendOutcome) {
 	applySettle(&q.snap)
 	if q.batch != nil {
 		applySettle(&q.batch.snap)
+	}
+	extMeter := r.externalMeter
+	extID := r.externalID
+	extBatch := r.externalBatch
+	unlock()
+
+	if extMeter != nil && extID != "" {
+		var heldIn, heldOut int64
+		if !eu.hasInput {
+			heldIn = r.inUpper
+		}
+		if !eu.hasOutput {
+			heldOut = r.outUpper
+		}
+		_ = extMeter.Settle(W9ExternalSettleRequest{
+			BatchID:          extBatch,
+			ReservationID:    extID,
+			Failed:           outcome.Err != nil,
+			InputTokens:      eu.inTok,
+			OutputTokens:     eu.outTok,
+			HeldInputTokens:  heldIn,
+			HeldOutputTokens: heldOut,
+			CacheReadTokens:  eu.readTok,
+			CacheWriteTokens: eu.writeTok,
+			HasInput:         eu.hasInput,
+			HasOutput:        eu.hasOutput,
+			HasCacheRead:     eu.hasRead,
+			HasCacheWrite:    eu.hasWrite,
+			SettledUSD:       costSettlement.settledUSD,
+			HeldUSD:          costSettlement.heldUSD,
+			HasCost:          r.hasCost,
+			HasUnknown:       costSettlement.hasUnknown || !eu.complete,
+		})
 	}
 }
 
