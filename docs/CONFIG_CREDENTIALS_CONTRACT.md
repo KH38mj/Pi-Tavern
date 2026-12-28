@@ -274,7 +274,7 @@ CREATE TABLE IF NOT EXISTS route_selection (
 | `AppSettings.DefaultModel` | `internal/store/sqlite.go:743` | 按 §5.1.1 区分 `ModelsSource` 与运行模式映射为 `route_selection.active_model_id` 与迁移线路的 `default_model`（`ModelsSource == ""` 托管 Pi 拆 `org/model` 为 `model`；`upstream` 与 `direct` 不拆 `/`）。工厂占位符 `"gemini-4-carbon"` 在未配置真实端点/密钥时不触发假迁移。 |
 | `AppSettings.Models` | `internal/store/sqlite.go:744` | 按 §5.1.1 映射为迁移线路 `model_overrides_json.models` 中的结构化自定义模型条目（`ModelsSource == ""` 托管 Pi 仅迁入同前缀/无前缀条目并去同前缀，不剥离异前缀；`upstream` 与 `direct` 全部原样保留，不自动注入未确认能力）。 |
 | `AppSettings.ModelsSource` (`"upstream"` / `""`) | `internal/store/sqlite.go:745`、`internal/agent/engine.go:199` | 迁移阶段作为**关键语义输入**决定 `DefaultModel`/`Models`/`SummaryModel` 是否按 `/` 拆分（详见 §5.1.1）；迁移完成后的新配置统一由线路 `kind` 与不透明 `modelId` 契约取代，Pi 托管投影为每条自定义线路分配独立 provider key（如 `pt-rt-<routeId>`），不再共用 `"tavern"`。 |
-| `AppSettings.SummaryModel` | `internal/store/sqlite.go:760` | 按 §5.1.1 区分 `ModelsSource` 与运行模式映射为 `route_selection.summary_route_id` / `summary_model_id`（空则 `NULL/''` 跟随主选择；异前缀或未命中项严禁静默改写目标）。 |
+| `AppSettings.SummaryModel` | `internal/store/sqlite.go:760` | 按 §5.1.1 与 §5.1.2 区分 `ModelsSource` 与运行模式映射为 `route_selection.summary_status` / `summary_route_id` / `summary_model_id` / `summary_unresolved_raw`（空则 `follow_active`；可解析则 `explicit`；异前缀或未命中项必须落入独立隔离态 `unresolved` 并保留原值，严禁静默改写目标或以主线路代发）。 |
 | `AppSettings.ContextWindow` / `ContextRetry` | `internal/store/sqlite.go:761-762, 775-792` | 保留语义，但 `SameBudgetScope` 升级为绑定 `(routeId, modelId, canonicalEndpoint, canonicalApi, runtimeMode, runtimeSource)`；切换线路或模型必然清零。 |
 | `AppSettings.RuntimeMode` / `RuntimeSource` / `RuntimePolicyVersion` / `ThinkingLevel` / RP 偏好字段 | `internal/store/sqlite.go:736-738, 746-759` | 继续作为全局偏好留在 `app_settings['main']`，不与单条线路强耦合。 |
 | `<data-dir>/pi/models.json` & `pi-models-managed.json` | `internal/webui/server.go:98-277` | 保留 `missing` / `managed` / `manual` 分类机制与 SHA-256 校验；`pi-models-managed.json` 升级至 `version: 2`，同时记录 `configVersion`、`modelsSha256` 与托管凭证投影摘要，确保手工文件永不被覆盖。 |
@@ -494,8 +494,9 @@ CREATE TABLE IF NOT EXISTS route_selection (
      3. `strings.TrimSpace(APIKey) == ""`；
      4. `BaseURL` 解析后为合法本地回环地址（`127.0.0.0/8`、`::1`、`localhost`、`*.localhost`，与 `internal/agent/outbound.go` 回环判定一致）。
    - 其他所有旧库空 Key 场景（例如非回环/公网/内网 `BaseURL`，或非 `direct` 模式）一律迁移为 `auth_mode = 'required', credential_ref = NULL`（`credentialStatus = "missing"`），出站 Fail-Closed。
-2. **可用范围（安全红线）**：
+2. **可用范围与运行时投影（安全红线）**：
    - `auth_mode = 'none'` **仅允许**用于 `kind = 'custom'` 且 `base_url` 为本地回环地址（`127.0.0.0/8`、`::1`、`localhost`、`*.localhost`）的线路，且运行时须满足 `allowLoopback == true`（不放宽 SSRF 策略）；`kind = 'native'`、公网、私网（RFC 1918）及链路本地地址一律**禁止**使用 `auth_mode = 'none'`（创建/编辑返回 `400 invalid_auth_mode_scope`，数据库层亦通过 `CHECK` 禁止 `native` 或带 `credential_ref` 的线路设为 `'none'`）。
+   - **运行时支持与 Pi 投影边界**：直连 HTTP（`openai-completions`、`openai-responses`、`google-generative-ai`）对核验通过的 `auth_mode = 'none'` 本地回环线路允许**不携带 `Authorization` 与 `x-goog-api-key` 请求头**完成首包及工具续轮；Pi RPC 托管投影（`<data-dir>/pi/models.json` 与托管凭证文件）对 `auth_mode = 'none'` 线路**严禁**写入占位/伪造 `apiKey`（如 `"dummy"`/`"sk-local"`）或借用宿主环境变量，若目标协议在 Pi RPC 中无法以无认证头方式运行则显式拒绝发包（Fail-Closed）。
    - **禁止自动降级匿名**：任何 `auth_mode = 'required'` 的线路在空 Key、凭证缺失（`missing`）、已撤权（`revoked`）、端点/协议失配或取凭证失败时，**严禁**自动转为 `auth_mode = 'none'` 或省略认证头继续发包。
 3. **修改地址 / 协议后的处理**：
    - `PUT /api/routes` 修改 `auth_mode = 'none'` 线路的 `baseUrl` 或 `api` 时，默认**自动重置**为 `auth_mode = 'required'`（`credentialStatus = "missing"`），除非操作者在同一次请求中显式传入 `authMode: "none"` 且新 `baseUrl` 仍为合法回环地址；若新 `baseUrl` 非回环却传 `authMode: "none"`，直接返回 `400 invalid_auth_mode_scope` 拒绝。
