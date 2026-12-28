@@ -1144,3 +1144,373 @@ func newP5ChatReasoningHelper(model, rc, rt string) *gateway.ChatReasoning {
 	acc.ObserveDelta(&rc, &rt)
 	return acc.Snapshot()
 }
+
+// TestP5GeminiSameEventDistinctTextSignatureOwnership verifies that independent
+// text parts within the same Gemini SSE event never merge or transfer
+// thoughtSignature ownership across parts (in either signature order), while
+// preserving call association, single commit on success, and zero commits on
+// upstream error or cancellation.
+func TestP5GeminiSameEventDistinctTextSignatureOwnership(t *testing.T) {
+	const (
+		sigText      = "p5-sig-text-part-opaque-v1=="
+		sigCall      = "p5-sig-recall-call-opaque-v2=="
+		callID       = "gem_recall_same_event_1"
+		floor1Record = "第一楼档案原文：北极星密钥在档案馆二层。"
+	)
+
+	type orderCase struct {
+		name              string
+		signFirstTextPart bool
+	}
+
+	assertPartSignature := func(part map[string]any, wantSigned bool, wantSig string) string {
+		raw, exists := part["thoughtSignature"]
+		if !wantSigned {
+			if exists {
+				return "unexpected thoughtSignature present on unsigned part"
+			}
+			return ""
+		}
+		got, ok := raw.(string)
+		if !exists || !ok || got != wantSig {
+			return "missing or mismatched thoughtSignature on signed part"
+		}
+		return ""
+	}
+
+	validateContinuationBody := func(body map[string]any, signFirst bool) (int, string) {
+		contents, _ := body["contents"].([]any)
+		modelIdx := -1
+		for i := len(contents) - 1; i >= 0; i-- {
+			c, _ := contents[i].(map[string]any)
+			if c["role"] == "model" {
+				modelIdx = i
+				break
+			}
+		}
+		if modelIdx < 0 || modelIdx+1 >= len(contents) {
+			return http.StatusBadRequest, "missing model/user continuation pair"
+		}
+		modelTurn, _ := contents[modelIdx].(map[string]any)
+		modelParts, _ := modelTurn["parts"].([]any)
+		if len(modelParts) != 3 {
+			return http.StatusBadRequest, fmt.Sprintf("source_parts=3, continued_parts=%d", len(modelParts))
+		}
+
+		// Part 0: visible text "alpha"
+		p0, _ := modelParts[0].(map[string]any)
+		if p0["thought"] == true || p0["functionCall"] != nil || p0["text"] != "alpha" {
+			return http.StatusBadRequest, "part[0] type or content mismatch"
+		}
+		if msg := assertPartSignature(p0, signFirst, sigText); msg != "" {
+			return http.StatusBadRequest, "part[0]: " + msg
+		}
+
+		// Part 1: visible text "beta"
+		p1, _ := modelParts[1].(map[string]any)
+		if p1["thought"] == true || p1["functionCall"] != nil || p1["text"] != "beta" {
+			return http.StatusBadRequest, "part[1] type or content mismatch"
+		}
+		if msg := assertPartSignature(p1, !signFirst, sigText); msg != "" {
+			return http.StatusBadRequest, "part[1]: " + msg
+		}
+
+		// Part 2: signed recall_history functionCall
+		p2, _ := modelParts[2].(map[string]any)
+		if p2["thought"] == true || p2["text"] != nil {
+			return http.StatusBadRequest, "part[2] unexpected text/thought fields on functionCall part"
+		}
+		fc, _ := p2["functionCall"].(map[string]any)
+		if fc == nil || fc["name"] != "recall_history" || fc["id"] != callID {
+			return http.StatusBadRequest, "part[2] functionCall name or id mismatch"
+		}
+		args, _ := fc["args"].(map[string]any)
+		if args == nil || args["start_floor"] != float64(1) || args["end_floor"] != float64(1) {
+			return http.StatusBadRequest, "part[2] functionCall args mismatch"
+		}
+		if msg := assertPartSignature(p2, true, sigCall); msg != "" {
+			return http.StatusBadRequest, "part[2]: " + msg
+		}
+
+		// Immediately following user turn must carry the matching recall_history functionResponse.
+		userTurn, _ := contents[modelIdx+1].(map[string]any)
+		if userTurn["role"] != "user" {
+			return http.StatusBadRequest, "expected user functionResponse turn after model turn"
+		}
+		userParts, _ := userTurn["parts"].([]any)
+		if len(userParts) != 1 {
+			return http.StatusBadRequest, fmt.Sprintf("expected 1 functionResponse part, got %d", len(userParts))
+		}
+		frWrap, _ := userParts[0].(map[string]any)
+		fr, _ := frWrap["functionResponse"].(map[string]any)
+		if fr == nil || fr["name"] != "recall_history" || fr["id"] != callID {
+			return http.StatusBadRequest, "functionResponse name or id mismatch"
+		}
+		respObj, _ := fr["response"].(map[string]any)
+		resText, _ := respObj["result"].(string)
+		if !strings.Contains(resText, floor1Record) {
+			return http.StatusBadRequest, "functionResponse missing recalled floor 1 record"
+		}
+		return http.StatusOK, ""
+	}
+
+	buildStep1Parts := func(signFirst bool) []any {
+		p0 := map[string]any{"text": "alpha"}
+		p1 := map[string]any{"text": "beta"}
+		if signFirst {
+			p0["thoughtSignature"] = sigText
+		} else {
+			p1["thoughtSignature"] = sigText
+		}
+		p2 := map[string]any{
+			"functionCall": map[string]any{
+				"id":   callID,
+				"name": "recall_history",
+				"args": map[string]any{"start_floor": 1, "end_floor": 1},
+			},
+			"thoughtSignature": sigCall,
+		}
+		return []any{p0, p1, p2}
+	}
+
+	for _, tc := range []orderCase{
+		{name: "unsigned_alpha_then_signed_beta_then_signed_recall_history", signFirstTextPart: false},
+		{name: "signed_alpha_then_unsigned_beta_then_signed_recall_history", signFirstTextPart: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reqCount atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					http.Error(w, `{"error":{"message":"bad json"}}`, http.StatusBadRequest)
+					return
+				}
+				switch reqCount.Add(1) {
+				case 1:
+					writeGeminiSSEChunks(w, []map[string]any{
+						{
+							"candidates": []any{map[string]any{
+								"content": map[string]any{
+									"role":  "model",
+									"parts": buildStep1Parts(tc.signFirstTextPart),
+								},
+								"finishReason": "STOP",
+							}},
+							"usageMetadata": map[string]any{"promptTokenCount": 90},
+						},
+					})
+				case 2:
+					if code, errMsg := validateContinuationBody(body, tc.signFirstTextPart); code != http.StatusOK {
+						http.Error(w, fmt.Sprintf(`{"error":{"message":%q}}`, errMsg), code)
+						return
+					}
+					writeGeminiSSEChunks(w, []map[string]any{
+						{
+							"candidates": []any{map[string]any{
+								"content": map[string]any{
+									"role":  "model",
+									"parts": []any{map[string]any{"text": "已核对第一楼记录。"}},
+								},
+								"finishReason": "STOP",
+							}},
+							"usageMetadata": map[string]any{"promptTokenCount": 140},
+						},
+					})
+				default:
+					http.Error(w, `{"error":{"message":"unexpected extra request"}}`, http.StatusInternalServerError)
+				}
+			}))
+			defer srv.Close()
+
+			fx := newP5Fixture(t, "gemini", srv.URL+"/v1beta", "gemini-2.5-pro")
+			sess, err := fx.st.CreateSession(context.Background(), "p5-gem-same-evt-"+tc.name, fx.cardID, "P5同包签名归属", floor1Record, "{}")
+			if err != nil {
+				t.Fatalf("CreateSession: %v", err)
+			}
+			if _, err := fx.st.AppendTurn(context.Background(), sess.ID, "user", "请回顾第一楼档案。", ""); err != nil {
+				t.Fatalf("AppendTurn: %v", err)
+			}
+			beforeTurns, err := fx.st.ListTurns(context.Background(), sess.ID)
+			if err != nil {
+				t.Fatalf("ListTurns before: %v", err)
+			}
+
+			var events []StreamEvent
+			if err := fx.eng.RunTurn(context.Background(), sess.ID, "", false, func(ev StreamEvent) {
+				events = append(events, ev)
+			}); err != nil {
+				t.Fatalf("RunTurn failed: %v", err)
+			}
+			if got := reqCount.Load(); got != 2 {
+				t.Fatalf("expected 2 Gemini requests, got %d", got)
+			}
+			afterTurns, err := fx.st.ListTurns(context.Background(), sess.ID)
+			if err != nil {
+				t.Fatalf("ListTurns after: %v", err)
+			}
+			if len(afterTurns) != len(beforeTurns)+1 {
+				t.Fatalf("expected exactly 1 committed assistant turn, before=%d after=%d", len(beforeTurns), len(afterTurns))
+			}
+			lastTurn := afterTurns[len(afterTurns)-1]
+			if lastTurn.Role != "assistant" || !strings.Contains(lastTurn.Content, "已核对第一楼记录。") {
+				t.Fatalf("unexpected committed assistant turn role=%q", lastTurn.Role)
+			}
+			for _, ev := range events {
+				raw, _ := json.Marshal(ev)
+				if strings.Contains(string(raw), sigText) || strings.Contains(string(raw), sigCall) {
+					t.Fatalf("StreamEvent leaked transient signature")
+				}
+			}
+			for _, turn := range afterTurns {
+				if strings.Contains(turn.Content, sigText) || strings.Contains(turn.Content, sigCall) ||
+					strings.Contains(turn.StateJSON, sigText) || strings.Contains(turn.StateJSON, sigCall) {
+					t.Fatalf("persisted turn leaked transient signature")
+				}
+			}
+		})
+	}
+
+	t.Run("upstream_http_400_does_not_commit", func(t *testing.T) {
+		var reqCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch reqCount.Add(1) {
+			case 1:
+				writeGeminiSSEChunks(w, []map[string]any{
+					{
+						"candidates": []any{map[string]any{
+							"content": map[string]any{
+								"role":  "model",
+								"parts": buildStep1Parts(false),
+							},
+							"finishReason": "STOP",
+						}},
+					},
+				})
+			default:
+				http.Error(w, `{"error":{"message":"simulated strict continuation rejection"}}`, http.StatusBadRequest)
+			}
+		}))
+		defer srv.Close()
+
+		fx := newP5Fixture(t, "gemini", srv.URL+"/v1beta", "gemini-2.5-pro")
+		sess, err := fx.st.CreateSession(context.Background(), "p5-gem-same-evt-err", fx.cardID, "P5错误不提交", floor1Record, "{}")
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		if _, err := fx.st.AppendTurn(context.Background(), sess.ID, "user", "请回顾第一楼档案。", ""); err != nil {
+			t.Fatalf("AppendTurn: %v", err)
+		}
+		beforeTurns, _ := fx.st.ListTurns(context.Background(), sess.ID)
+		if err := fx.eng.RunTurn(context.Background(), sess.ID, "", false, func(StreamEvent) {}); err == nil {
+			t.Fatalf("expected error on HTTP 400 continuation")
+		}
+		afterTurns, _ := fx.st.ListTurns(context.Background(), sess.ID)
+		if len(afterTurns) != len(beforeTurns) {
+			t.Fatalf("HTTP 400 continuation must not commit: before=%d after=%d", len(beforeTurns), len(afterTurns))
+		}
+	})
+
+	t.Run("canceled_continuation_does_not_commit", func(t *testing.T) {
+		var reqCount atomic.Int32
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stopHandler := make(chan struct{})
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch reqCount.Add(1) {
+			case 1:
+				writeGeminiSSEChunks(w, []map[string]any{
+					{
+						"candidates": []any{map[string]any{
+							"content": map[string]any{
+								"role":  "model",
+								"parts": buildStep1Parts(false),
+							},
+							"finishReason": "STOP",
+						}},
+					},
+				})
+			default:
+				cancel()
+				select {
+				case <-r.Context().Done():
+				case <-stopHandler:
+				}
+			}
+		}))
+		defer srv.Close()
+		defer close(stopHandler)
+
+		fx := newP5Fixture(t, "gemini", srv.URL+"/v1beta", "gemini-2.5-pro")
+		sess, err := fx.st.CreateSession(context.Background(), "p5-gem-same-evt-cancel", fx.cardID, "P5取消不提交", floor1Record, "{}")
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		if _, err := fx.st.AppendTurn(context.Background(), sess.ID, "user", "请回顾第一楼档案。", ""); err != nil {
+			t.Fatalf("AppendTurn: %v", err)
+		}
+		beforeTurns, _ := fx.st.ListTurns(context.Background(), sess.ID)
+		if err := fx.eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {}); err == nil {
+			t.Fatalf("expected error on canceled continuation")
+		}
+		afterTurns, _ := fx.st.ListTurns(context.Background(), sess.ID)
+		if len(afterTurns) != len(beforeTurns) {
+			t.Fatalf("canceled continuation must not commit: before=%d after=%d", len(beforeTurns), len(afterTurns))
+		}
+	})
+}
+
+// TestP5GeminiPartAccumulatorCrossEventVsSameEvent directly verifies that
+// geminiPartAccumulator preserves cross-event streaming fragment coalescing
+// while keeping same-event independent parts separate.
+func TestP5GeminiPartAccumulatorCrossEventVsSameEvent(t *testing.T) {
+	const (
+		sig1 = "acc-sig-1=="
+		sig2 = "acc-sig-2=="
+	)
+
+	t.Run("same_event_unsigned_then_signed_not_merged", func(t *testing.T) {
+		var acc geminiPartAccumulator
+		acc.Observe("alpha", false, "", nil, true)
+		acc.Observe("beta", false, sig1, nil, false)
+		acc.Observe("", false, sig2, &geminiFunctionCall{ID: "c1", Name: "recall_history", Args: json.RawMessage(`{"start_floor":1}`)}, false)
+
+		parts := acc.Snapshot()
+		if len(parts) != 3 {
+			t.Fatalf("expected 3 parts, got %d", len(parts))
+		}
+		if parts[0].Text != "alpha" || parts[0].ThoughtSignature != "" {
+			t.Fatalf("part[0] mismatch: text=%q hasSig=%v", parts[0].Text, parts[0].ThoughtSignature != "")
+		}
+		if parts[1].Text != "beta" || parts[1].ThoughtSignature != sig1 {
+			t.Fatalf("part[1] mismatch: text=%q sigMatch=%v", parts[1].Text, parts[1].ThoughtSignature == sig1)
+		}
+		if parts[2].FunctionCall == nil || parts[2].FunctionCall.Name != "recall_history" || parts[2].ThoughtSignature != sig2 {
+			t.Fatalf("part[2] mismatch: hasFC=%v sigMatch=%v", parts[2].FunctionCall != nil, parts[2].ThoughtSignature == sig2)
+		}
+	})
+
+	t.Run("cross_event_streaming_coalesces_while_same_event_splits", func(t *testing.T) {
+		var acc geminiPartAccumulator
+		// Event 1: independent unsigned "alpha", then start of second text part "be".
+		acc.Observe("alpha", false, "", nil, true)
+		acc.Observe("be", false, "", nil, false)
+		// Event 2: cross-event continuation "ta" with sig1 at partIdx=0, then functionCall at partIdx=1.
+		acc.Observe("ta", false, sig1, nil, true)
+		acc.Observe("", false, sig2, &geminiFunctionCall{ID: "c2", Name: "recall_history", Args: json.RawMessage(`{"start_floor":1}`)}, false)
+
+		parts := acc.Snapshot()
+		if len(parts) != 3 {
+			t.Fatalf("expected 3 parts, got %d", len(parts))
+		}
+		if parts[0].Text != "alpha" || parts[0].ThoughtSignature != "" {
+			t.Fatalf("part[0] mismatch: text=%q hasSig=%v", parts[0].Text, parts[0].ThoughtSignature != "")
+		}
+		if parts[1].Text != "beta" || parts[1].ThoughtSignature != sig1 {
+			t.Fatalf("part[1] mismatch: text=%q sigMatch=%v", parts[1].Text, parts[1].ThoughtSignature == sig1)
+		}
+		if parts[2].FunctionCall == nil || parts[2].FunctionCall.Name != "recall_history" || parts[2].ThoughtSignature != sig2 {
+			t.Fatalf("part[2] mismatch: hasFC=%v sigMatch=%v", parts[2].FunctionCall != nil, parts[2].ThoughtSignature == sig2)
+		}
+	})
+}

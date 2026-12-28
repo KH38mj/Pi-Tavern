@@ -279,7 +279,12 @@ type geminiPartAccumulator struct {
 	parts []geminiModelPart
 }
 
-func (a *geminiPartAccumulator) Observe(text string, thought bool, thoughtSignature string, fc *geminiFunctionCall) {
+// Observe records a single part from a Gemini SSE candidate. allowCoalesce must
+// only be true for the first part (index 0) of an SSE event so cross-event
+// streaming fragments can still coalesce into the previous event's trailing
+// unsigned text/thought part, while independent parts within the same SSE event
+// (index > 0) are never merged and never transfer thoughtSignature ownership.
+func (a *geminiPartAccumulator) Observe(text string, thought bool, thoughtSignature string, fc *geminiFunctionCall, allowCoalesce bool) {
 	if fc != nil {
 		var argsCopy json.RawMessage
 		if trimmed := bytes.TrimSpace(fc.Args); len(trimmed) > 0 && string(trimmed) != "null" {
@@ -300,14 +305,16 @@ func (a *geminiPartAccumulator) Observe(text string, thought bool, thoughtSignat
 	if text == "" && !thought && thoughtSignature == "" {
 		return
 	}
-	if n := len(a.parts); n > 0 {
-		prev := &a.parts[n-1]
-		if prev.FunctionCall == nil && prev.Thought == thought && prev.ThoughtSignature == "" {
-			prev.Text += text
-			if thoughtSignature != "" {
-				prev.ThoughtSignature = thoughtSignature
+	if allowCoalesce {
+		if n := len(a.parts); n > 0 {
+			prev := &a.parts[n-1]
+			if prev.FunctionCall == nil && prev.Thought == thought && prev.ThoughtSignature == "" {
+				prev.Text += text
+				if thoughtSignature != "" {
+					prev.ThoughtSignature = thoughtSignature
+				}
+				return
 			}
-			return
 		}
 	}
 	a.parts = append(a.parts, geminiModelPart{
@@ -3317,7 +3324,7 @@ func (e *Engine) streamGeminiOnceWithState(
 		if fr := strings.TrimSpace(pkt.Candidates[0].FinishReason); fr != "" {
 			finishReason = fr
 		}
-		for _, p := range pkt.Candidates[0].Content.Parts {
+		for partIdx, p := range pkt.Candidates[0].Content.Parts {
 			var fcCopy *geminiFunctionCall
 			if p.FunctionCall != nil && p.FunctionCall.Name != "" {
 				fcCopy = &geminiFunctionCall{
@@ -3326,7 +3333,7 @@ func (e *Engine) streamGeminiOnceWithState(
 					Args: p.FunctionCall.Args,
 				}
 			}
-			partAcc.Observe(p.Text, p.Thought, p.ThoughtSignature, fcCopy)
+			partAcc.Observe(p.Text, p.Thought, p.ThoughtSignature, fcCopy, partIdx == 0)
 			if p.Thought {
 				continue
 			}
