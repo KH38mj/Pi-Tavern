@@ -299,31 +299,19 @@ func (s *Store) syncLegacyRouteFromSettings(ctx context.Context, cfg AppSettings
 		}
 
 		overridesJSON, _ := json.Marshal(overrides)
-		if exists == 0 {
-			if _, err := conn.ExecContext(ctx, `
-				INSERT INTO provider_routes (
-					id, display_name, kind, native_provider, provider_brand,
-					api, base_url, auth_mode, credential_ref, default_model,
-					model_overrides_json, compat_json, version, created_at, updated_at
-				) VALUES (?, '默认线路', 'custom', '', '', ?, ?, ?, NULL, ?, ?, '{}', 1, ?, ?)
-			`, LegacyRouteID, api, baseURL, authMode, defaultModel, string(overridesJSON), now, now); err != nil {
-				return err
-			}
-		} else {
-			if _, err := conn.ExecContext(ctx, `UPDATE provider_routes SET credential_ref = NULL WHERE id = ?`, LegacyRouteID); err != nil {
-				return err
-			}
-			if _, err := conn.ExecContext(ctx, `DELETE FROM route_credentials WHERE route_id = ?`, LegacyRouteID); err != nil {
-				return err
-			}
-			if _, err := conn.ExecContext(ctx, `
-				UPDATE provider_routes
-				SET api = ?, base_url = ?, auth_mode = ?, default_model = ?,
-				    model_overrides_json = ?, version = version + 1, updated_at = ?
-				WHERE id = ?
-			`, api, baseURL, authMode, defaultModel, string(overridesJSON), now, LegacyRouteID); err != nil {
-				return err
-			}
+		if _, err := conn.ExecContext(ctx, `UPDATE provider_routes SET credential_ref = NULL WHERE id = ?`, LegacyRouteID); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, `DELETE FROM route_credentials WHERE route_id = ?`, LegacyRouteID); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, `
+			UPDATE provider_routes
+			SET api = ?, base_url = ?, auth_mode = ?, default_model = ?,
+			    model_overrides_json = ?, version = version + 1, updated_at = ?
+			WHERE id = ?
+		`, api, baseURL, authMode, defaultModel, string(overridesJSON), now, LegacyRouteID); err != nil {
+			return err
 		}
 
 		if strings.TrimSpace(cfg.APIKey) != "" {

@@ -288,6 +288,21 @@ func TestRoutesProbeStoredVsDraftIsolationAndZeroBorrowing(t *testing.T) {
 		})
 	}
 
+	// Legacy POST /api/settings/models must also reject invalid credential syntax with 400 invalid_credential_syntax.
+	for _, badKey := range []string{"!cat /etc/passwd", "$OPENAI_API_KEY"} {
+		rec := doJSONReq(t, h, http.MethodPost, "/api/settings/models", map[string]any{
+			"baseUrl":      upstream.URL + "/v1",
+			"providerType": "openai-completions",
+			"apiKey":       badKey,
+		}, hdrs, "127.0.0.1:51000")
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "invalid_credential_syntax") {
+			t.Fatalf("POST /api/settings/models badKey=%q -> %d %s, want 400 invalid_credential_syntax", badKey, rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), badKey) {
+			t.Fatalf("POST /api/settings/models leaked secret %q: %s", badKey, rec.Body.String())
+		}
+	}
+
 	if hits.Load() != 0 {
 		t.Fatalf("rejected probes triggered %d upstream requests, want 0", hits.Load())
 	}

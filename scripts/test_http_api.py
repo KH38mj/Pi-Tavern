@@ -397,14 +397,86 @@ class HttpApiCheckerTests(unittest.TestCase):
         # Read routes must never expose plaintext apiKey or secret fields
         get_routes = self._find_route("GET", "/api/routes")
         self.assertFalse(get_routes["mutating"])
+        self.assertEqual(
+            set(get_routes["success"]["fields"]),
+            {"configVersion", "schemaVersion", "activeSelection", "routes", "piModelsConfig", "piModelsNotice"},
+        )
         read_fields = {f.lower() for f in get_routes["success"]["fields"]}
         self.assertNotIn("apikey", read_fields)
         self.assertNotIn("secret", read_fields)
         self.assertNotIn("secretvalue", read_fields)
 
+        # POST /api/routes
+        post_routes = self._find_route("POST", "/api/routes")
+        self.assertTrue(post_routes["mutating"])
+        self.assertEqual(
+            {p["name"] for p in post_routes["params"] if p["in"] == "body"},
+            {
+                "configVersion", "displayName", "kind", "nativeProvider", "providerBrand",
+                "api", "baseUrl", "authMode", "defaultModel", "models", "compat", "apiKey",
+            },
+        )
+        self.assertEqual(
+            set(post_routes["success"]["fields"]),
+            {"configVersion", "route", "piModelsConfig", "piModelsUpdated", "piModelsNotice"},
+        )
+
+        # PUT /api/routes
+        put_routes = self._find_route("PUT", "/api/routes")
+        self.assertTrue(put_routes["mutating"])
+        self.assertEqual(
+            {p["name"] for p in put_routes["params"] if p["in"] == "body"},
+            {
+                "routeId", "version", "displayName", "providerBrand",
+                "api", "baseUrl", "authMode", "defaultModel", "models", "compat",
+            },
+        )
+        self.assertEqual(
+            set(put_routes["success"]["fields"]),
+            {
+                "configVersion", "route", "credentialDetached", "budgetCleared",
+                "piModelsConfig", "piModelsUpdated", "piModelsNotice",
+            },
+        )
+
+        # DELETE /api/routes
+        del_routes = self._find_route("DELETE", "/api/routes")
+        self.assertTrue(del_routes["mutating"])
+        self.assertEqual(
+            {p["name"] for p in del_routes["params"] if p["in"] in ("query", "body")},
+            {"routeId", "version"},
+        )
+        self.assertEqual(
+            set(del_routes["success"]["fields"]),
+            {"ok", "configVersion", "activeSelection", "piModelsConfig", "piModelsUpdated"},
+        )
+
+        # POST /api/routes/select
+        select_route = self._find_route("POST", "/api/routes/select")
+        self.assertTrue(select_route["mutating"])
+        self.assertEqual(
+            {p["name"] for p in select_route["params"] if p["in"] == "body"},
+            {"configVersion", "routeId", "modelId", "summaryMode", "summaryRouteId", "summaryModelId"},
+        )
+        self.assertEqual(
+            set(select_route["success"]["fields"]),
+            {"configVersion", "activeSelection", "budgetCleared", "catchupRevoked"},
+        )
+
         # Credential write route contract
         creds = self._find_route("POST", "/api/routes/credentials")
         self.assertTrue(creds["mutating"])
+        self.assertEqual(
+            {p["name"] for p in creds["params"] if p["in"] == "body"},
+            {"routeId", "version", "action", "apiKey"},
+        )
+        self.assertEqual(
+            set(creds["success"]["fields"]),
+            {
+                "ok", "configVersion", "routeId", "authMode", "credentialRef",
+                "credentialStatus", "credentialVersion", "piModelsUpdated",
+            },
+        )
         cred_errors = {(e["status"], e["error"]) for e in creds["errors"]}
         for required_err in (
             (403, "denied"),
@@ -416,6 +488,10 @@ class HttpApiCheckerTests(unittest.TestCase):
         # Probe route contract
         probe = self._find_route("POST", "/api/routes/probe")
         self.assertFalse(probe["mutating"])
+        self.assertEqual(
+            set(probe["success"]["fields"]),
+            {"models", "api", "routeId"},
+        )
         probe_errors = {(e["status"], e["error"]) for e in probe["errors"]}
         for required_err in (
             (403, "denied"),

@@ -1183,6 +1183,12 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 				return
 			}
 		}
+		if strings.TrimSpace(probe.APIKey) != "" {
+			if err := store.ValidateCredentialSecret(probe.APIKey); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_credential_syntax"})
+				return
+			}
+		}
 		stored, _ := st.GetSettings(r.Context(), true)
 		if strings.TrimSpace(probe.BaseURL) == "" {
 			probe.BaseURL = stored.BaseURL

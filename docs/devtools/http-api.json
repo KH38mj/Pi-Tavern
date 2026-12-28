@@ -1251,17 +1251,12 @@
         "status": 200,
         "contentType": "application/json; charset=utf-8",
         "fields": [
-          "revision",
-          "activeRouteId",
-          "activeModel",
-          "summaryMode",
-          "summaryRouteId",
-          "summaryModel",
-          "summaryStatus",
-          "summaryUnresolvedReason",
+          "configVersion",
+          "schemaVersion",
+          "activeSelection",
           "routes",
           "piModelsConfig",
-          "piProjectionState"
+          "piModelsNotice"
         ]
       },
       "errors": [
@@ -1272,13 +1267,13 @@
         }
       ],
       "sideEffects": [],
-      "notes": "只读脱敏视图，永不返回 apiKey 或明文 secret，每条 route 仅包含 credentialRef、credentialStatus、credentialVersion、hasCredential 等元数据。"
+      "notes": "只读脱敏视图，永不返回 apiKey 或明文 secret；activeSelection 包含 routeId、modelId、summaryStatus、summaryRouteId、summaryModelId、summaryUnresolvedRaw；每条 route 仅包含 credentialRef、credentialStatus、credentialVersion 等脱敏元数据。"
     },
     {
       "method": "POST",
       "path": "/api/routes",
       "group": "Pi 与设置",
-      "summary": "创建模型路由（不含密钥写入）",
+      "summary": "创建模型路由（支持可选初始 apiKey 写只进不出）",
       "mutating": true,
       "params": [
         {
@@ -1289,14 +1284,14 @@
           "description": "桌面顶层可信窗口必填的每进程操作者凭证；Web 仅限本机回环同源访问，LAN 与 iframe(Origin: null) 拒绝返回 403 denied"
         },
         {
-          "name": "revision",
+          "name": "configVersion",
           "in": "body",
           "type": "integer",
           "required": true,
-          "description": "当前路由配置版本号，用于乐观锁"
+          "description": "当前全局路由配置版本号（CAS 乐观锁）"
         },
         {
-          "name": "name",
+          "name": "displayName",
           "in": "body",
           "type": "string",
           "required": true,
@@ -1310,6 +1305,20 @@
           "description": "路由类别：native 或 custom"
         },
         {
+          "name": "nativeProvider",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "kind=native 时的原生提供商标识"
+        },
+        {
+          "name": "providerBrand",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "可选品牌展示标签"
+        },
+        {
           "name": "api",
           "in": "body",
           "type": "string",
@@ -1320,8 +1329,8 @@
           "name": "baseUrl",
           "in": "body",
           "type": "string",
-          "required": true,
-          "description": "上游基础地址（http/https）"
+          "required": false,
+          "description": "上游基础地址（http/https，kind=custom 必填）"
         },
         {
           "name": "authMode",
@@ -1340,16 +1349,9 @@
         {
           "name": "models",
           "in": "body",
-          "type": "string[]",
+          "type": "array",
           "required": false,
-          "description": "模型名列表"
-        },
-        {
-          "name": "modelsSource",
-          "in": "body",
-          "type": "string",
-          "required": false,
-          "description": "模型列表来源：''（manual）或 'upstream'"
+          "description": "自定义模型规格数组（id、name、contextWindow、maxOutput、vision、thinking、compat）"
         },
         {
           "name": "compat",
@@ -1359,19 +1361,22 @@
           "description": "协议兼容参数白名单对象"
         },
         {
-          "name": "customModels",
+          "name": "apiKey",
           "in": "body",
-          "type": "array",
+          "type": "string",
           "required": false,
-          "description": "自定义模型规格数组"
+          "description": "可选初始字面量密钥（authMode=required 时写入 route_credentials，拒绝 !cmd、$VAR 与控制字符；authMode=none 禁止传入；响应与错误永不回显）"
         }
       ],
       "success": {
         "status": 200,
         "contentType": "application/json; charset=utf-8",
         "fields": [
+          "configVersion",
           "route",
-          "state"
+          "piModelsConfig",
+          "piModelsUpdated",
+          "piModelsNotice"
         ]
       },
       "errors": [
@@ -1388,12 +1393,17 @@
         {
           "status": 400,
           "error": "invalid_auth_mode_scope",
-          "when": "对 native 或非 loopback 路由指定 authMode=none"
+          "when": "对 native、非 loopback 路由或带 apiKey 时指定 authMode=none"
         },
         {
           "status": 400,
-          "error": "invalid_base_url",
-          "when": "baseUrl 协议或格式非法"
+          "error": "invalid_credential_syntax",
+          "when": "apiKey 以 ! 开头、含 $VAR/${VAR} 或控制字符"
+        },
+        {
+          "status": 400,
+          "error": "invalid_outbound_url",
+          "when": "baseUrl 非法或被 SSRF 策略拦截"
         },
         {
           "status": 403,
@@ -1403,19 +1413,19 @@
         {
           "status": 409,
           "error": "revision_conflict",
-          "when": "revision 过时"
+          "when": "configVersion 过时"
         },
         {
           "status": 500,
-          "error": "projection_sync_failed",
-          "when": "隔离 Pi 投影同步失败"
+          "error": "routes_unavailable",
+          "when": "持久化写入失败"
         }
       ],
       "sideEffects": [
-        "在 SQLite BEGIN IMMEDIATE 事务中创建 provider_routes 行并递增 revision；authMode=required 初始为 credentialStatus=missing",
+        "在 SQLite BEGIN IMMEDIATE 事务中创建 provider_routes 行并递增 configVersion；提供 apiKey 时写入 route_credentials，否则 authMode=required 初始为 credentialStatus=missing",
         "原子同步 <data-dir>/pi/models.json、auth.json 与 pi-models-managed.json，并退休旧 Pi worker"
       ],
-      "notes": "不接受明文密钥；响应及错误永不回显密钥。"
+      "notes": "创建时支持可选初始 apiKey（写只进不出，校验合法性且永不回显）；响应仅返回脱敏 route 视图。"
     },
     {
       "method": "PUT",
@@ -1432,52 +1442,52 @@
           "description": "桌面顶层可信窗口必填的每进程操作者凭证；Web 仅限本机回环同源访问，LAN 与 iframe(Origin: null) 拒绝返回 403 denied"
         },
         {
-          "name": "revision",
+          "name": "routeId",
+          "in": "body",
+          "type": "string",
+          "required": true,
+          "description": "要更新的路由 routeId"
+        },
+        {
+          "name": "version",
           "in": "body",
           "type": "integer",
           "required": true,
-          "description": "当前路由配置版本号，用于乐观锁"
+          "description": "当前路由行版本号（CAS 乐观锁）"
         },
         {
-          "name": "id",
+          "name": "displayName",
           "in": "body",
           "type": "string",
-          "required": true,
-          "description": "要更新的路由 id"
-        },
-        {
-          "name": "name",
-          "in": "body",
-          "type": "string",
-          "required": true,
+          "required": false,
           "description": "路由显示名称"
         },
         {
-          "name": "kind",
+          "name": "providerBrand",
           "in": "body",
           "type": "string",
-          "required": true,
-          "description": "路由类别：native 或 custom"
+          "required": false,
+          "description": "品牌展示标签"
         },
         {
           "name": "api",
           "in": "body",
           "type": "string",
-          "required": true,
+          "required": false,
           "description": "显式协议白名单"
         },
         {
           "name": "baseUrl",
           "in": "body",
           "type": "string",
-          "required": true,
+          "required": false,
           "description": "上游基础地址"
         },
         {
           "name": "authMode",
           "in": "body",
           "type": "string",
-          "required": true,
+          "required": false,
           "description": "认证模式：required 或 none"
         },
         {
@@ -1490,16 +1500,9 @@
         {
           "name": "models",
           "in": "body",
-          "type": "string[]",
+          "type": "array",
           "required": false,
-          "description": "模型名列表"
-        },
-        {
-          "name": "modelsSource",
-          "in": "body",
-          "type": "string",
-          "required": false,
-          "description": "模型列表来源：'' 或 'upstream'"
+          "description": "自定义模型规格数组"
         },
         {
           "name": "compat",
@@ -1507,28 +1510,26 @@
           "type": "object",
           "required": false,
           "description": "协议兼容参数白名单对象"
-        },
-        {
-          "name": "customModels",
-          "in": "body",
-          "type": "array",
-          "required": false,
-          "description": "自定义模型规格数组"
         }
       ],
       "success": {
         "status": 200,
         "contentType": "application/json; charset=utf-8",
         "fields": [
+          "configVersion",
           "route",
-          "state"
+          "credentialDetached",
+          "budgetCleared",
+          "piModelsConfig",
+          "piModelsUpdated",
+          "piModelsNotice"
         ]
       },
       "errors": [
         {
           "status": 400,
           "error": "invalid_shape",
-          "when": "请求非严格 JSON 或字段非法"
+          "when": "请求非严格 JSON、含未知字段或缺少 routeId/version"
         },
         {
           "status": 400,
@@ -1542,8 +1543,8 @@
         },
         {
           "status": 400,
-          "error": "invalid_base_url",
-          "when": "baseUrl 协议或格式非法"
+          "error": "invalid_outbound_url",
+          "when": "baseUrl 非法或被 SSRF 策略拦截"
         },
         {
           "status": 403,
@@ -1558,19 +1559,19 @@
         {
           "status": 409,
           "error": "revision_conflict",
-          "when": "revision 过时"
+          "when": "version 过时"
         },
         {
           "status": 500,
-          "error": "projection_sync_failed",
-          "when": "隔离 Pi 投影同步失败"
+          "error": "routes_unavailable",
+          "when": "持久化更新失败"
         }
       ],
       "sideEffects": [
-        "在 SQLite BEGIN IMMEDIATE 事务中更新路由；端点/协议变更或切换为 authMode=none 时清除/失效原绑定凭证并撤销当前追赶授权",
+        "在 SQLite BEGIN IMMEDIATE 事务中更新路由；端点/协议变更或切换为 authMode=none 时清除/失效原绑定凭证（credentialDetached=true）并撤销当前追赶授权",
         "原子同步 <data-dir>/pi/models.json、auth.json 与 pi-models-managed.json，并退休旧 Pi worker"
       ],
-      "notes": "不接受明文密钥；返回脱敏路由视图。"
+      "notes": "不接受明文密钥；返回脱敏路由视图与 credentialDetached/budgetCleared 标记。"
     },
     {
       "method": "DELETE",
@@ -1587,18 +1588,32 @@
           "description": "桌面顶层可信窗口必填的每进程操作者凭证；Web 仅限本机回环同源访问，LAN 与 iframe(Origin: null) 拒绝返回 403 denied"
         },
         {
-          "name": "id",
+          "name": "routeId",
           "in": "query",
           "type": "string",
-          "required": true,
-          "description": "要删除的路由 id"
+          "required": false,
+          "description": "要删除的路由 routeId（支持 query 或 JSON body 传入，与 body.routeId 二选一）"
         },
         {
-          "name": "revision",
+          "name": "version",
           "in": "query",
           "type": "integer",
-          "required": true,
-          "description": "当前路由配置版本号，用于乐观锁"
+          "required": false,
+          "description": "当前路由行版本号（CAS 乐观锁，支持 query 或 JSON body 传入，与 body.version 二选一）"
+        },
+        {
+          "name": "routeId",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "未传 query 参数时在 JSON body 中传入的路由 routeId"
+        },
+        {
+          "name": "version",
+          "in": "body",
+          "type": "integer",
+          "required": false,
+          "description": "未传 query 参数时在 JSON body 中传入的路由行版本号"
         }
       ],
       "success": {
@@ -1606,14 +1621,17 @@
         "contentType": "application/json; charset=utf-8",
         "fields": [
           "ok",
-          "state"
+          "configVersion",
+          "activeSelection",
+          "piModelsConfig",
+          "piModelsUpdated"
         ]
       },
       "errors": [
         {
           "status": 400,
           "error": "invalid_shape",
-          "when": "缺少 id 或 revision 非法"
+          "when": "缺少 routeId 或 version 非法"
         },
         {
           "status": 403,
@@ -1628,21 +1646,16 @@
         {
           "status": 409,
           "error": "revision_conflict",
-          "when": "revision 过时"
-        },
-        {
-          "status": 409,
-          "error": "cannot_delete_last_active_route",
-          "when": "尝试删除最后一个活动路由"
+          "when": "version 过时"
         },
         {
           "status": 500,
-          "error": "projection_sync_failed",
-          "when": "隔离 Pi 投影同步失败"
+          "error": "routes_unavailable",
+          "when": "持久化删除失败"
         }
       ],
       "sideEffects": [
-        "在 SQLite BEGIN IMMEDIATE 事务中删除路由及其 route_credentials；若被删路由为显式摘要目标，原子切为 summary_status=unresolved（记录 deleted:<id>/<model>）且不影响主对话；撤销当前追赶授权",
+        "在 SQLite BEGIN IMMEDIATE 事务中删除路由及其 route_credentials；若被删路由为当前主路由则置空主选择并清零预算；若为显式摘要目标则原子切为 summary_status=unresolved（记录 deleted:<id>/<model>）且不影响主对话；撤销当前追赶授权",
         "原子同步 <data-dir>/pi/models.json、auth.json 与 pi-models-managed.json，并退休旧 Pi worker"
       ],
       "notes": "删除后旧路由凭证彻底清除，同 URL 重建会获得新 routeId 与 credentialStatus=missing。"
@@ -1662,25 +1675,25 @@
           "description": "桌面顶层可信窗口必填的每进程操作者凭证；Web 仅限本机回环同源访问，LAN 与 iframe(Origin: null) 拒绝返回 403 denied"
         },
         {
-          "name": "revision",
+          "name": "configVersion",
           "in": "body",
           "type": "integer",
           "required": true,
-          "description": "当前路由配置版本号，用于乐观锁"
+          "description": "当前全局路由配置版本号（CAS 乐观锁）"
         },
         {
-          "name": "activeRouteId",
+          "name": "routeId",
           "in": "body",
           "type": "string",
           "required": false,
-          "description": "主对话路由 id"
+          "description": "主对话路由 routeId（与 modelId 同时置空表示进入空选择）"
         },
         {
-          "name": "activeModel",
+          "name": "modelId",
           "in": "body",
           "type": "string",
           "required": false,
-          "description": "主对话默认模型名"
+          "description": "主对话模型 id"
         },
         {
           "name": "summaryMode",
@@ -1694,21 +1707,24 @@
           "in": "body",
           "type": "string",
           "required": false,
-          "description": "summaryMode=explicit 时必填的摘要路由 id"
+          "description": "summaryMode=explicit 时必填的摘要路由 routeId"
         },
         {
-          "name": "summaryModel",
+          "name": "summaryModelId",
           "in": "body",
           "type": "string",
           "required": false,
-          "description": "summaryMode=explicit 时必填的摘要模型名"
+          "description": "summaryMode=explicit 时必填的摘要模型 id"
         }
       ],
       "success": {
         "status": 200,
         "contentType": "application/json; charset=utf-8",
         "fields": [
-          "state"
+          "configVersion",
+          "activeSelection",
+          "budgetCleared",
+          "catchupRevoked"
         ]
       },
       "errors": [
@@ -1716,6 +1732,11 @@
           "status": 400,
           "error": "invalid_shape",
           "when": "请求非严格 JSON、summaryMode 非法或 explicit 缺少路由/模型"
+        },
+        {
+          "status": 400,
+          "error": "unsupported_protocol",
+          "when": "当前运行模式不支持所选路由协议"
         },
         {
           "status": 403,
@@ -1730,17 +1751,16 @@
         {
           "status": 409,
           "error": "revision_conflict",
-          "when": "revision 过时"
+          "when": "configVersion 过时"
         },
         {
           "status": 500,
-          "error": "projection_sync_failed",
-          "when": "隔离 Pi 投影同步失败"
+          "error": "routes_unavailable",
+          "when": "持久化更新失败"
         }
       ],
       "sideEffects": [
-        "在 SQLite BEGIN IMMEDIATE 事务中更新 route_selection 并递增 revision；仅切换主路由时保持 summary_status=unresolved 不自动解除；撤销当前追赶授权",
-        "原子同步 <data-dir>/pi/models.json、auth.json 与 pi-models-managed.json，并退休旧 Pi worker"
+        "在 SQLite BEGIN IMMEDIATE 事务中更新 route_selection 并递增 configVersion；仅切换主路由时保持 summary_status=unresolved 不自动解除；按需清零预算并撤销当前追赶授权"
       ],
       "notes": "摘要未解析状态必须由显式 summaryMode 变更解除。"
     },
@@ -1759,18 +1779,18 @@
           "description": "桌面顶层可信窗口必填的每进程操作者凭证；Web 仅限本机回环同源访问，LAN 与 iframe(Origin: null) 拒绝返回 403 denied"
         },
         {
-          "name": "revision",
-          "in": "body",
-          "type": "integer",
-          "required": true,
-          "description": "当前路由配置版本号，用于乐观锁"
-        },
-        {
           "name": "routeId",
           "in": "body",
           "type": "string",
           "required": true,
-          "description": "目标路由 id"
+          "description": "目标路由 routeId"
+        },
+        {
+          "name": "version",
+          "in": "body",
+          "type": "integer",
+          "required": true,
+          "description": "当前路由行版本号（CAS 乐观锁）"
         },
         {
           "name": "action",
@@ -1791,8 +1811,14 @@
         "status": 200,
         "contentType": "application/json; charset=utf-8",
         "fields": [
-          "route",
-          "state"
+          "ok",
+          "configVersion",
+          "routeId",
+          "authMode",
+          "credentialRef",
+          "credentialStatus",
+          "credentialVersion",
+          "piModelsUpdated"
         ]
       },
       "errors": [
@@ -1824,12 +1850,12 @@
         {
           "status": 409,
           "error": "revision_conflict",
-          "when": "revision 过时"
+          "when": "version 过时"
         },
         {
           "status": 500,
-          "error": "projection_sync_failed",
-          "when": "隔离 Pi 投影同步失败"
+          "error": "routes_unavailable",
+          "when": "持久化更新失败"
         }
       ],
       "sideEffects": [
@@ -1856,8 +1882,8 @@
           "name": "mode",
           "in": "body",
           "type": "string",
-          "required": true,
-          "description": "探测模式：stored（仅按 routeId 使用已存配置与凭证）或 draft（仅使用请求体显式字段，严禁借用已存凭证）"
+          "required": false,
+          "description": "探测模式：stored（仅按 routeId 使用已存配置与凭证）或 draft（仅使用请求体显式字段，严禁借用已存凭证）；省略时按是否提供 routeId 推断"
         },
         {
           "name": "routeId",
@@ -1901,8 +1927,7 @@
         "fields": [
           "models",
           "api",
-          "baseUrl",
-          "authMode"
+          "routeId"
         ]
       },
       "errors": [
@@ -1938,7 +1963,7 @@
         },
         {
           "status": 400,
-          "error": "invalid_base_url",
+          "error": "invalid_outbound_url",
           "when": "baseUrl 非法或被 SSRF 策略拦截"
         },
         {

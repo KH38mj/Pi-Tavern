@@ -88,11 +88,57 @@ func TestSQLiteRouteSchemaNegativeConstraints(t *testing.T) {
 		}
 	})
 
-	// SQL-R1b: Non-existent credential_ref must fail FK.
-	t.Run("SQL-R1b_missing_credential_ref_rejected", func(t *testing.T) {
+	// SQL-R1b (contract §2.2.2): Even after rt_b.credential_ref is cleared to NULL,
+	// binding rt_b's credential_ref to rt_a must still be rejected by composite FK (id, credential_ref).
+	t.Run("SQL-R1b_detached_cross_route_credential_ref_rejected", func(t *testing.T) {
+		if _, err := st.db.ExecContext(ctx, `UPDATE provider_routes SET credential_ref = NULL WHERE id = ?`, rB.RouteID); err != nil {
+			t.Fatalf("detach rB credential_ref: %v", err)
+		}
+		_, err := st.db.ExecContext(ctx, `UPDATE provider_routes SET credential_ref = ? WHERE id = ?`, rB.CredentialRef, rA.RouteID)
+		if err == nil || !strings.Contains(err.Error(), "FOREIGN KEY") {
+			t.Fatalf("expected composite FK violation when binding detached rt_b credential_ref to rt_a, got %v", err)
+		}
+		if _, err := st.db.ExecContext(ctx, `UPDATE provider_routes SET credential_ref = ? WHERE id = ?`, rB.CredentialRef, rB.RouteID); err != nil {
+			t.Fatalf("restore rB credential_ref: %v", err)
+		}
+	})
+
+	// SQL-R2 (missing ref): Non-existent credential_ref must fail composite FK.
+	t.Run("SQL-R2_missing_credential_ref_rejected", func(t *testing.T) {
 		_, err := st.db.ExecContext(ctx, `UPDATE provider_routes SET credential_ref = 'cred_nonexistent' WHERE id = ?`, rA.RouteID)
 		if err == nil {
 			t.Fatalf("expected composite FK violation for non-existent credential_ref")
+		}
+	})
+
+	// SQL-R3 (contract §2.2.2): Inserting a second route_credentials row for rt_b must fail UNIQUE(route_id).
+	t.Run("SQL-R3_duplicate_route_credential_rejected", func(t *testing.T) {
+		_, err := st.db.ExecContext(ctx, `
+			INSERT INTO route_credentials(credential_ref, route_id, canonical_endpoint, canonical_api, secret_value, credential_version, updated_at)
+			VALUES ('cred_dup_r3', ?, 'http://127.0.0.1:18081/v1', 'openai-completions', 'sk-dup', 2, 1000)
+		`, rB.RouteID)
+		if err == nil || !strings.Contains(err.Error(), "UNIQUE") {
+			t.Fatalf("expected UNIQUE(route_id) violation when inserting second credential for rt_b, got %v", err)
+		}
+	})
+
+	// SQL-R5 (contract §2.2.2): Empty string active_route_id or summary_route_id must fail CHECK.
+	t.Run("SQL-R5_empty_string_selection_route_id_rejected", func(t *testing.T) {
+		_, err := st.db.ExecContext(ctx, `UPDATE route_selection SET active_route_id = '', active_model_id = '' WHERE id = 1`)
+		if err == nil || !strings.Contains(err.Error(), "CHECK") {
+			t.Fatalf("expected CHECK violation for active_route_id='', got %v", err)
+		}
+		_, err = st.db.ExecContext(ctx, `UPDATE route_selection SET summary_route_id = '' WHERE id = 1`)
+		if err == nil || !strings.Contains(err.Error(), "CHECK") {
+			t.Fatalf("expected CHECK violation for summary_route_id='', got %v", err)
+		}
+	})
+
+	// SQL-R6 (contract §2.2.2): active_route_id=NULL with non-empty active_model_id must fail CHECK.
+	t.Run("SQL-R6_null_active_route_with_model_rejected", func(t *testing.T) {
+		_, err := st.db.ExecContext(ctx, `UPDATE route_selection SET active_route_id = NULL, active_model_id = 'm1' WHERE id = 1`)
+		if err == nil || !strings.Contains(err.Error(), "CHECK") {
+			t.Fatalf("expected CHECK violation for active_route_id=NULL with active_model_id='m1', got %v", err)
 		}
 	})
 
@@ -441,6 +487,59 @@ func TestLegacyMigrationMatrix(t *testing.T) {
 		}
 		if state.ActiveSelection.SummaryStatus != SummaryStatusFollowActive {
 			t.Fatalf("summaryStatus = %q, want follow_active", state.ActiveSelection.SummaryStatus)
+		}
+	})
+
+	t.Run("pi_rpc_models_source_empty_splits_provider_prefix_and_skips_foreign", func(t *testing.T) {
+		legacy := DefaultAppSettings()
+		legacy.RuntimeMode = "pi_rpc"
+		legacy.ProviderType = "openai"
+		legacy.BaseURL = "https://api.example.com/v1"
+		legacy.APIKey = "sk-legacy-split-key"
+		legacy.ModelsSource = ""
+		legacy.DefaultModel = "org/model"
+		legacy.Models = []string{"org/model", "org/model-2", "bare-3", "other/ext-4"}
+		legacy.SummaryModel = "other/sum"
+
+		st, _ := seedLegacyDB(t, legacy)
+		state, err := st.GetRoutesState(ctx)
+		if err != nil {
+			t.Fatalf("GetRoutesState: %v", err)
+		}
+		if len(state.Routes) != 1 {
+			t.Fatalf("routes len = %d, want 1", len(state.Routes))
+		}
+		r := state.Routes[0]
+		if r.DefaultModel != "model" {
+			t.Fatalf("default_model = %q, want %q", r.DefaultModel, "model")
+		}
+		if state.ActiveSelection.RouteID != LegacyRouteID || state.ActiveSelection.ModelID != "model" {
+			t.Fatalf("activeSelection = %+v, want routeId=%q modelId=%q", state.ActiveSelection, LegacyRouteID, "model")
+		}
+		if r.ModelOverrides.LegacyProvider != "org" {
+			t.Fatalf("LegacyProvider = %q, want %q", r.ModelOverrides.LegacyProvider, "org")
+		}
+		if len(r.ModelOverrides.LegacySkipped) != 1 || r.ModelOverrides.LegacySkipped[0] != "other/ext-4" {
+			t.Fatalf("LegacySkipped = %v, want [other/ext-4]", r.ModelOverrides.LegacySkipped)
+		}
+		gotModels := make([]string, 0, len(r.ModelOverrides.Models))
+		for _, m := range r.ModelOverrides.Models {
+			gotModels = append(gotModels, m.ID)
+		}
+		wantModels := []string{"model", "model-2", "bare-3"}
+		if len(gotModels) != len(wantModels) {
+			t.Fatalf("migrated models = %v, want %v", gotModels, wantModels)
+		}
+		for i, want := range wantModels {
+			if gotModels[i] != want {
+				t.Fatalf("migrated models[%d] = %q, want %q (all=%v)", i, gotModels[i], want, gotModels)
+			}
+		}
+		if state.ActiveSelection.SummaryStatus != SummaryStatusUnresolved {
+			t.Fatalf("summary_status = %q, want %q", state.ActiveSelection.SummaryStatus, SummaryStatusUnresolved)
+		}
+		if state.ActiveSelection.SummaryUnresolvedRaw != "other/sum" {
+			t.Fatalf("summary_unresolved_raw = %q, want %q", state.ActiveSelection.SummaryUnresolvedRaw, "other/sum")
 		}
 	})
 

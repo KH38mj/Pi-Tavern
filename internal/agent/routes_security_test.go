@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
 	"github.com/pi-tavern/pi-tavern/internal/store"
@@ -502,5 +504,163 @@ func TestSummaryTargetFailClosedMatrix(t *testing.T) {
 	}
 	if selRes.ActiveSelection.SummaryStatus != store.SummaryStatusFollowActive {
 		t.Fatalf("explicit follow_active did not unblock summary: %+v", selRes.ActiveSelection)
+	}
+}
+
+// TestSummaryTargetSUMN1LegacyUnresolved verifies SUM-N1:
+// A legacy DB migrated with SummaryModel="other/sum" lands in summary_status="unresolved"
+// with summary_unresolved_raw="other/sum". Both manual summary and auto-archive rollup
+// fail closed with ErrSummaryRouteUnresolved, 0 outbound requests, and 0 catchup consumed,
+// while main chat on active_route_id continues to work normally.
+func TestSummaryTargetSUMN1LegacyUnresolved(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "legacy_sum_n1.db")
+
+	var chatHits atomic.Int32
+	var summaryHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if tools, ok := body["tools"].([]any); ok && len(tools) > 0 {
+			chatHits.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"legacy main chat ok\"},\"finish_reason\":null}]}\n\n")
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			return
+		}
+		summaryHits.Add(1)
+		http.Error(w, "unresolved summary must never send outbound request", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	// Seed pre-P1 app_settings['main'] with an unresolvable legacy SummaryModel="other/sum".
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if _, err := rawDB.Exec(`CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("create app_settings: %v", err)
+	}
+	legacy := store.DefaultAppSettings()
+	legacy.RuntimeMode = "pi_rpc"
+	legacy.ProviderType = "openai"
+	legacy.BaseURL = srv.URL + "/v1"
+	legacy.APIKey = "sk-legacy-sum-n1"
+	legacy.ModelsSource = ""
+	legacy.DefaultModel = "org/model"
+	legacy.Models = []string{"org/model"}
+	legacy.SummaryModel = "other/sum"
+	legacy.MagicContextEnabled = true
+	legacy.IdleRollupEnabled = true
+	legacy.ContextWindow = 32768
+	legacy.HotWindowTurns = 4
+	legacy.RollupChunkTurns = 4
+	payload, err := json.Marshal(legacy)
+	if err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("marshal legacy settings: %v", err)
+	}
+	if _, err := rawDB.Exec(`INSERT INTO app_settings(key, value) VALUES ('main', ?)`, string(payload)); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("insert app_settings: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close rawDB: %v", err)
+	}
+
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	state, err := st.GetRoutesState(ctx)
+	if err != nil {
+		t.Fatalf("GetRoutesState: %v", err)
+	}
+	if state.ActiveSelection.SummaryStatus != store.SummaryStatusUnresolved ||
+		state.ActiveSelection.SummaryUnresolvedRaw != "other/sum" {
+		t.Fatalf("migrated selection = %+v, want summaryStatus=unresolved raw=other/sum", state.ActiveSelection)
+	}
+
+	cardPath := filepath.Join(dir, "sum_n1_card.json")
+	cardJSON := `{"spec":"chara_card_v2","spec_version":"2.0","data":{"name":"SUM-N1 Tester","description":"Synthetic test card","first_mes":"Hello"}}`
+	if err := os.WriteFile(cardPath, []byte(cardJSON), 0o600); err != nil {
+		t.Fatalf("write card: %v", err)
+	}
+	if err := st.UpsertCardSummaries(ctx, []card.CardSummary{{
+		ID:       "sum-n1-card",
+		Name:     "SUM-N1 Tester",
+		FilePath: cardPath,
+	}}); err != nil {
+		t.Fatalf("UpsertCardSummaries: %v", err)
+	}
+	sess, err := st.CreateSession(ctx, "sess-sum-n1", "sum-n1-card", "SUM-N1 Session", "Hello", `{"hp":10}`)
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	for i := 0; i < 6; i++ {
+		_, _ = st.AppendTurn(ctx, sess.ID, "user", fmt.Sprintf("user turn %d", i), "")
+		_, _ = st.AppendTurn(ctx, sess.ID, "assistant", fmt.Sprintf("assistant turn %d", i), "")
+	}
+
+	// Engine without piClient uses Direct HTTP against loopback httptest.NewServer
+	// without mutating the migrated route_selection.
+	eng := NewEngine(st)
+	eng.SetAllowLoopbackUpstream(true)
+
+	// CatchupScope must also fail closed (empty scope) while summary_status == "unresolved".
+	if _, _, scope := eng.CatchupScope(ctx, sess.ID); scope != "" {
+		t.Fatalf("SUM-N1 expected empty CatchupScope while summary_status=unresolved, got %q", scope)
+	}
+	grant := store.CatchupGrant{
+		ID:          "grant-sum-n1",
+		SessionID:   sess.ID,
+		Scope:       "preexisting-scope-sum-n1",
+		Epoch:       1,
+		ExpiresAt:   time.Now().Add(10 * time.Minute).UnixMilli(),
+		Calls:       4,
+		TotalInput:  100000,
+		BatchInput:  50000,
+		BatchOutput: 1024,
+	}
+	if err := st.PutCatchupGrant(ctx, grant); err != nil {
+		t.Fatalf("PutCatchupGrant: %v", err)
+	}
+
+	// 1. Manual summary must fail closed with ErrSummaryRouteUnresolved and 0 outbound.
+	if _, err := eng.RollupSessionChapter(ctx, sess.ID, true); !errors.Is(err, store.ErrSummaryRouteUnresolved) {
+		t.Fatalf("SUM-N1 manual RollupSessionChapter = %v, want ErrSummaryRouteUnresolved", err)
+	}
+	// 2. Auto-archive rollup (requireGrant=true) must fail closed before consuming any catchup quota.
+	if _, err := eng.rollupSessionChapterLimited(ctx, sess.ID, false, 0, true); !errors.Is(err, store.ErrSummaryRouteUnresolved) {
+		t.Fatalf("SUM-N1 auto-archive rollup = %v, want ErrSummaryRouteUnresolved", err)
+	}
+	if summaryHits.Load() != 0 {
+		t.Fatalf("SUM-N1 sent %d summary outbound requests, want 0", summaryHits.Load())
+	}
+	remCalls, remInput, err := st.CatchupBalance(ctx, grant)
+	if err != nil {
+		t.Fatalf("CatchupBalance: %v", err)
+	}
+	if remCalls != grant.Calls || remInput != grant.TotalInput {
+		t.Fatalf("SUM-N1 consumed catchup quota: remaining=(%d calls, %d input), want (%d, %d)",
+			remCalls, remInput, grant.Calls, grant.TotalInput)
+	}
+
+	// 3. Main chat on active_route_id must still succeed.
+	var reply strings.Builder
+	if err := eng.RunTurn(ctx, sess.ID, "", false, func(ev StreamEvent) {
+		if ev.Type == "delta" {
+			reply.WriteString(ev.Delta)
+		}
+	}); err != nil {
+		t.Fatalf("SUM-N1 main chat failed: %v", err)
+	}
+	if chatHits.Load() != 1 || !strings.Contains(reply.String(), "legacy main chat ok") {
+		t.Fatalf("SUM-N1 main chat hits=%d reply=%q, want 1 / legacy main chat ok", chatHits.Load(), reply.String())
 	}
 }
