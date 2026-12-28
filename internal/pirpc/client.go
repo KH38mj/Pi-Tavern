@@ -195,9 +195,12 @@ type TurnContext struct {
 	SingleBatchInput   int      `json:"singleBatchInput,omitempty"`
 	StrictView         bool     `json:"strictView,omitempty"`
 	ViewID             string   `json:"viewId,omitempty"`
-	StrictAllowedTools []string `json:"strictAllowedTools,omitempty"`
-	DisabledTools      []string `json:"disabledTools,omitempty"`
-	PromptCacheKey     string   `json:"promptCacheKey,omitempty"`
+	StrictAllowedTools []string       `json:"strictAllowedTools,omitempty"`
+	DisabledTools      []string       `json:"disabledTools,omitempty"`
+	PromptCacheKey     string         `json:"promptCacheKey,omitempty"`
+	TurnAPI            string         `json:"turnAPI,omitempty"`
+	ModelMaxTokens     int            `json:"modelMaxTokens,omitempty"`
+	ModelCompat        map[string]any `json:"modelCompat,omitempty"`
 }
 
 type ToolHandlers struct {
@@ -315,6 +318,9 @@ type StreamCallbacks struct {
 	// OnCommitted tells the host that a successful assistant message was
 	// accepted, so the current preview becomes the new committed checkpoint.
 	OnCommitted func()
+	// OnCompatNotes reports sanitized protocol parameter compatibility notes
+	// (omitted, remapped, or clamped preset parameters for the actual turn API).
+	OnCompatNotes func(notes []ParamCompatNote)
 }
 
 const (
@@ -393,6 +399,8 @@ type TurnResult struct {
 	CachedTokens     int
 	CompletionTokens int
 	ActiveModel      string
+	TurnAPI          string
+	CompatNotes      []ParamCompatNote
 	// Handled is true when Pi accepted the prompt as a synchronous command
 	// (response disposition "handled"). No agent run will settle afterwards.
 	Handled bool
@@ -662,6 +670,7 @@ type runStreamState struct {
 	budgetAttempts      int
 	pendingRetry        bool
 	preSendErr          error
+	compatNotes         []ParamCompatNote
 }
 
 func NewClient(dataDir string) (*Client, error) {
@@ -777,6 +786,10 @@ func (c *Client) startBridgeHTTP() error {
 	// Strict-view anchor re-verification before every provider request.
 	mux.HandleFunc("/strict-verify", authWrap(func(t rpcBridgeRef, w http.ResponseWriter, r *http.Request) {
 		t.handleStrictVerify(w, r)
+	}))
+	// Sanitized protocol parameter compatibility notes reported by the bridge.
+	mux.HandleFunc("/compat-notes", authWrap(func(t rpcBridgeRef, w http.ResponseWriter, r *http.Request) {
+		t.handleCompatNotes(w, r)
 	}))
 
 	// Pre-execution approval gate for every Pi tool call (native MCP, skills,
@@ -1722,17 +1735,27 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 	}
 	// 3. Bind controls to this turn only. Never inject parameters into external Pi.
 	providerParams := req.ProviderParams
+	var modelMeta TurnModelMeta
+	var compatNotes []ParamCompatNote
 	if providerParams != nil || req.ThinkingLevel != "" {
 		if !src.Isolated {
 			providerParams = nil
 		}
-		providerParams, err = w.configureThinking(ctx, req.ThinkingLevel, src.Isolated, providerParams)
+		providerParams, modelMeta, err = w.configureThinking(ctx, req.ThinkingLevel, src.Isolated, providerParams)
 		if err != nil {
 			return TurnResult{}, err
 		}
 	}
+	if src.Isolated && modelMeta.API == "" {
+		if inspected, _, iErr := w.inspectActiveModel(ctx); iErr == nil {
+			modelMeta = inspected
+		}
+	}
+	if src.Isolated && providerParams != nil && modelMeta.API != "" {
+		providerParams, compatNotes = ResolveProviderParamsForAPI(modelMeta.API, modelMeta, providerParams)
+	}
 	settledCh := make(chan struct{})
-	st := &runStreamState{}
+	st := &runStreamState{compatNotes: compatNotes}
 
 	w.turnMu.Lock()
 	w.turnGen++
@@ -1745,6 +1768,13 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 		}
 	}
 	activeTurn, activeApproval, activeTools := buildActiveTurn(req, src.Isolated, providerParams, turnGen)
+	activeTurn.TurnAPI = modelMeta.API
+	if modelMeta.MaxTokens > 0 {
+		activeTurn.ModelMaxTokens = modelMeta.MaxTokens
+	}
+	if len(modelMeta.Compat) > 0 {
+		activeTurn.ModelCompat = cloneCompatMap(modelMeta.Compat)
+	}
 	w.activeTurn = activeTurn
 	w.activeApproval = activeApproval
 	w.activeTools = activeTools
@@ -1834,12 +1864,18 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 	}
 
 	result, failure := finalizeRunResult(st, activeModel)
+	result.TurnAPI = modelMeta.API
 	st.mu.Lock()
 	estimates := append([]contextbudget.Estimate(nil), st.estimates...)
 	blocked := st.overBudget
 	preSendErr := st.preSendErr
+	allCompatNotes := append([]ParamCompatNote(nil), st.compatNotes...)
 	safe := !st.started && st.currentMsgText.Len() == 0 && st.finalAssistant == "" && st.thinkingBuf.Len() == 0 && len(estimates) == 1 && src.Isolated
 	st.mu.Unlock()
+	result.CompatNotes = allCompatNotes
+	if len(allCompatNotes) > 0 && req.Callbacks.OnCompatNotes != nil {
+		req.Callbacks.OnCompatNotes(allCompatNotes)
+	}
 	if req.OnEstimate != nil {
 		for _, est := range estimates {
 			req.OnEstimate(est)

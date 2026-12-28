@@ -652,6 +652,47 @@ func (r rpcBridgeRef) handleTurnContext(w http.ResponseWriter, _ *http.Request) 
 	_ = json.NewEncoder(w).Encode(tc)
 }
 
+func (r rpcBridgeRef) handleCompatNotes(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		Notes []ParamCompatNote `json:"notes"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, 16*1024)).Decode(&body); err != nil {
+		http.Error(w, "invalid", http.StatusBadRequest)
+		return
+	}
+	if len(body.Notes) > 32 {
+		body.Notes = body.Notes[:32]
+	}
+	clean := make([]ParamCompatNote, 0, len(body.Notes))
+	for _, n := range body.Notes {
+		param := strings.TrimSpace(n.Param)
+		action := strings.TrimSpace(n.Action)
+		if param == "" || (action != "mapped" && action != "omitted" && action != "clamped") {
+			continue
+		}
+		clean = append(clean, ParamCompatNote{
+			API:    NormalizeAPI(n.API),
+			Param:  param,
+			Action: action,
+			Target: strings.TrimSpace(n.Target),
+			Reason: strings.TrimSpace(n.Reason),
+		})
+	}
+	r.turnMu.RLock()
+	st := *r.streamState
+	r.turnMu.RUnlock()
+	if st != nil && len(clean) > 0 {
+		st.mu.Lock()
+		st.compatNotes = mergeCompatNotes(st.compatNotes, clean)
+		st.mu.Unlock()
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+}
+
 func (r rpcBridgeRef) handleBudget(w http.ResponseWriter, req *http.Request) {
 	var v struct {
 		Turn  uint64

@@ -8,6 +8,14 @@ import (
 
 const bridgeExtensionTemplate = `import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
+interface ParamCompatNote {
+	api: string;
+	param: string;
+	action: "mapped" | "omitted" | "clamped";
+	target?: string;
+	reason: string;
+}
+
 interface BridgeTurnContext {
 	budgetTurn?: number;
 	defaultReplyLimit?: number;
@@ -25,6 +33,9 @@ interface BridgeTurnContext {
 	strictAllowedTools?: string[];
 	disabledTools?: string[];
 	promptCacheKey?: string;
+	turnAPI?: string;
+	modelMaxTokens?: number;
+	modelCompat?: Record<string, unknown>;
 	providerParams?: {
 		reasoningEffort?: string;
 		thinkingConfig?: Record<string, unknown>;
@@ -115,27 +126,118 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 		return out;
 	}
 
+	type ClassifiedTool =
+		| { kind: "openai_chat"; name: string }
+		| { kind: "openai_responses"; name: string }
+		| { kind: "anthropic"; name: string }
+		| { kind: "gemini_decls" }
+		| { kind: "unknown" };
+
+	function classifyToolItem(item: any): ClassifiedTool {
+		if (!item || typeof item !== "object" || Array.isArray(item)) return { kind: "unknown" };
+		if (item.type === "function" && item.function && typeof item.function === "object" && typeof item.function.name === "string" && item.function.name.length > 0) {
+			return { kind: "openai_chat", name: item.function.name };
+		}
+		if (item.type === "function" && typeof item.name === "string" && item.name.length > 0) {
+			return { kind: "openai_responses", name: item.name };
+		}
+		if (typeof item.name === "string" && item.name.length > 0 && item.input_schema && typeof item.input_schema === "object" && !Array.isArray(item.input_schema) && (!item.type || item.type === "custom")) {
+			return { kind: "anthropic", name: item.name };
+		}
+		if (Array.isArray(item.functionDeclarations)) {
+			for (const d of item.functionDeclarations) {
+				if (!d || typeof d !== "object" || typeof d.name !== "string" || d.name.length === 0) {
+					return { kind: "unknown" };
+				}
+			}
+			return { kind: "gemini_decls" };
+		}
+		return { kind: "unknown" };
+	}
+
+	function hasRecognizedRequestShape(payload: any): boolean {
+		if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
+		return (
+			Array.isArray(payload.messages) ||
+			Array.isArray(payload.input) ||
+			typeof payload.input === "string" ||
+			Array.isArray(payload.contents)
+		);
+	}
+
+	function hasUnrecognizedToolContainers(payload: any): boolean {
+		if (!payload || typeof payload !== "object") return true;
+		for (const target of [payload, payload.config, payload.generationConfig]) {
+			if (!target || typeof target !== "object") continue;
+			if (target.functions !== undefined || target.tool_definitions !== undefined || target.toolDefinitions !== undefined) {
+				return true;
+			}
+			if (target.tools !== undefined && !Array.isArray(target.tools)) {
+				return true;
+			}
+			if (target.functionDeclarations !== undefined && !Array.isArray(target.functionDeclarations)) {
+				return true;
+			}
+		}
+		for (const nestedKey of ["request", "body", "params"]) {
+			const nested = payload[nestedKey];
+			if (nested && typeof nested === "object") {
+				if (
+					nested.tools !== undefined ||
+					nested.functions !== undefined ||
+					nested.functionDeclarations !== undefined ||
+					nested.toolConfig !== undefined ||
+					nested.tool_definitions !== undefined
+				) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	function validateKnownToolShapesOnTarget(target: any): boolean {
+		if (!target || typeof target !== "object") return true;
+		if (target.tools !== undefined) {
+			if (!Array.isArray(target.tools)) return false;
+			for (const item of target.tools) {
+				if (classifyToolItem(item).kind === "unknown") return false;
+			}
+		}
+		if (target.functionDeclarations !== undefined) {
+			if (!Array.isArray(target.functionDeclarations)) return false;
+			for (const decl of target.functionDeclarations) {
+				if (!decl || typeof decl !== "object" || typeof decl.name !== "string" || decl.name.length === 0) {
+					return false;
+				}
+			}
+		}
+		return true;
+	}
+
 	function stripDisabledToolsOnTarget(target: any, disabledSet: Set<string>): boolean {
 		if (!target || typeof target !== "object" || disabledSet.size === 0) return true;
-		if (Array.isArray(target.tools)) {
+		if (target.tools !== undefined) {
+			if (!Array.isArray(target.tools)) return false;
 			const kept: any[] = [];
+			const seenNames = new Set<string>();
 			for (const item of target.tools) {
-				if (!item || typeof item !== "object") continue;
-				if (item.type === "function" && item.function && typeof item.function.name === "string") {
-					if (disabledSet.has(item.function.name)) continue;
+				const cls = classifyToolItem(item);
+				if (cls.kind === "unknown") return false;
+				if (cls.kind === "openai_chat" || cls.kind === "openai_responses" || cls.kind === "anthropic") {
+					if (disabledSet.has(cls.name) || seenNames.has(cls.name)) continue;
+					seenNames.add(cls.name);
 					kept.push(item);
-				} else if (item.type === "function" && typeof item.name === "string") {
-					if (disabledSet.has(item.name)) continue;
-					kept.push(item);
-				} else if (Array.isArray(item.functionDeclarations)) {
-					const decls = item.functionDeclarations.filter(
-						(d: any) => d && typeof d === "object" && typeof d.name === "string" && !disabledSet.has(d.name),
-					);
+				} else if (cls.kind === "gemini_decls") {
+					const decls: any[] = [];
+					for (const d of item.functionDeclarations) {
+						if (disabledSet.has(d.name) || seenNames.has(d.name)) continue;
+						seenNames.add(d.name);
+						decls.push(d);
+					}
 					if (decls.length > 0) {
 						kept.push({ ...item, functionDeclarations: decls });
 					}
-				} else {
-					kept.push(item);
 				}
 			}
 			if (kept.length > 0) {
@@ -144,10 +246,16 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 				delete target.tools;
 			}
 		}
-		if (Array.isArray(target.functionDeclarations)) {
-			const decls = target.functionDeclarations.filter(
-				(d: any) => d && typeof d === "object" && typeof d.name === "string" && !disabledSet.has(d.name),
-			);
+		if (target.functionDeclarations !== undefined) {
+			if (!Array.isArray(target.functionDeclarations)) return false;
+			const seenNames = new Set<string>();
+			const decls: any[] = [];
+			for (const d of target.functionDeclarations) {
+				if (!d || typeof d !== "object" || typeof d.name !== "string" || d.name.length === 0) return false;
+				if (disabledSet.has(d.name) || seenNames.has(d.name)) continue;
+				seenNames.add(d.name);
+				decls.push(d);
+			}
 			if (decls.length > 0) {
 				target.functionDeclarations = decls;
 			} else {
@@ -180,14 +288,17 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 
 	function filterStrictToolsOnTarget(target: any, allowedSet: Set<string>): boolean {
 		if (!target || typeof target !== "object") return true;
-		if (Array.isArray(target.tools)) {
+		if (target.tools !== undefined) {
+			if (!Array.isArray(target.tools)) return false;
 			const kept: any[] = [];
+			const seenNames = new Set<string>();
 			for (const item of target.tools) {
-				if (!item || typeof item !== "object") continue;
-				if (item.type === "function" && item.function && typeof item.function.name === "string") {
-					const name = item.function.name;
-					if (!allowedSet.has(name)) continue;
-					const spec = TAVERN_STRICT_SPEC_MAP.get(name);
+				const cls = classifyToolItem(item);
+				if (cls.kind === "unknown") return false;
+				if (cls.kind === "openai_chat") {
+					if (!allowedSet.has(cls.name) || seenNames.has(cls.name)) continue;
+					seenNames.add(cls.name);
+					const spec = TAVERN_STRICT_SPEC_MAP.get(cls.name);
 					if (spec) {
 						item.function = {
 							...item.function,
@@ -196,20 +307,29 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 						};
 					}
 					kept.push(item);
-				} else if (item.type === "function" && typeof item.name === "string") {
-					const name = item.name;
-					if (!allowedSet.has(name)) continue;
-					const spec = TAVERN_STRICT_SPEC_MAP.get(name);
+				} else if (cls.kind === "openai_responses") {
+					if (!allowedSet.has(cls.name) || seenNames.has(cls.name)) continue;
+					seenNames.add(cls.name);
+					const spec = TAVERN_STRICT_SPEC_MAP.get(cls.name);
 					if (spec) {
 						item.description = spec.description;
 						item.parameters = spec.parameters;
 					}
 					kept.push(item);
-				} else if (Array.isArray(item.functionDeclarations)) {
+				} else if (cls.kind === "anthropic") {
+					if (!allowedSet.has(cls.name) || seenNames.has(cls.name)) continue;
+					seenNames.add(cls.name);
+					const spec = TAVERN_STRICT_SPEC_MAP.get(cls.name);
+					if (spec) {
+						item.description = spec.description;
+						item.input_schema = spec.parameters;
+					}
+					kept.push(item);
+				} else if (cls.kind === "gemini_decls") {
 					const decls: any[] = [];
 					for (const decl of item.functionDeclarations) {
-						if (!decl || typeof decl !== "object" || typeof decl.name !== "string") continue;
-						if (!allowedSet.has(decl.name)) continue;
+						if (!allowedSet.has(decl.name) || seenNames.has(decl.name)) continue;
+						seenNames.add(decl.name);
 						const spec = TAVERN_STRICT_SPEC_MAP.get(decl.name);
 						decls.push(spec ? { ...decl, description: spec.description, parameters: spec.parameters } : decl);
 					}
@@ -224,11 +344,14 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 				delete target.tools;
 			}
 		}
-		if (Array.isArray(target.functionDeclarations)) {
+		if (target.functionDeclarations !== undefined) {
+			if (!Array.isArray(target.functionDeclarations)) return false;
 			const decls: any[] = [];
+			const seenNames = new Set<string>();
 			for (const decl of target.functionDeclarations) {
-				if (!decl || typeof decl !== "object" || typeof decl.name !== "string") continue;
-				if (!allowedSet.has(decl.name)) continue;
+				if (!decl || typeof decl !== "object" || typeof decl.name !== "string" || decl.name.length === 0) return false;
+				if (!allowedSet.has(decl.name) || seenNames.has(decl.name)) continue;
+				seenNames.add(decl.name);
 				const spec = TAVERN_STRICT_SPEC_MAP.get(decl.name);
 				decls.push(spec ? { ...decl, description: spec.description, parameters: spec.parameters } : decl);
 			}
@@ -247,14 +370,13 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 				delete target.toolConfig;
 			}
 		}
-		// Verify no disallowed tools remain on target.
+		// Verify no disallowed or unknown tools remain on target.
 		if (Array.isArray(target.tools)) {
 			for (const item of target.tools) {
-				if (item?.type === "function" && item?.function?.name) {
-					if (!allowedSet.has(item.function.name)) return false;
-				} else if (item?.type === "function" && item?.name) {
-					if (!allowedSet.has(item.name)) return false;
-				} else if (Array.isArray(item?.functionDeclarations)) {
+				const cls = classifyToolItem(item);
+				if (cls.kind === "openai_chat" || cls.kind === "openai_responses" || cls.kind === "anthropic") {
+					if (!allowedSet.has(cls.name)) return false;
+				} else if (cls.kind === "gemini_decls") {
 					for (const decl of item.functionDeclarations) {
 						if (!allowedSet.has(decl?.name)) return false;
 					}
@@ -436,6 +558,12 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 			return payload;
 		}
 		const singleBatch = (ctx.singleBatchInput ?? 0) > 0;
+		// Fail closed whenever the outbound request structure or tool container
+		// shape is unrecognized and permission filtering cannot be confirmed.
+		if (!hasRecognizedRequestShape(payload) || hasUnrecognizedToolContainers(payload)) {
+			extensionCtx.abort();
+			return payload;
+		}
 		if (ctx.strictView === true) {
 			const viewId = typeof ctx.viewId === "string" ? ctx.viewId.trim() : "";
 			if (!viewId) {
@@ -460,11 +588,13 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 							delete target.tools;
 							delete target.toolConfig;
 							delete target.functionDeclarations;
+							delete target.tool_choice;
+							delete target.toolChoice;
 						}
 					}
-					const hasTools = payload.tools !== undefined || payload.toolConfig !== undefined ||
-						payload.config?.tools !== undefined || payload.config?.toolConfig !== undefined ||
-						payload.generationConfig?.tools !== undefined || payload.generationConfig?.toolConfig !== undefined;
+					const hasTools = payload.tools !== undefined || payload.toolConfig !== undefined || payload.functionDeclarations !== undefined ||
+						payload.config?.tools !== undefined || payload.config?.toolConfig !== undefined || payload.config?.functionDeclarations !== undefined ||
+						payload.generationConfig?.tools !== undefined || payload.generationConfig?.toolConfig !== undefined || payload.generationConfig?.functionDeclarations !== undefined;
 					if (hasTools) {
 						extensionCtx.abort();
 						return payload;
@@ -481,68 +611,289 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 				extensionCtx.abort();
 				return payload;
 			}
-		} else {
-			const disabledSet = disabledToolSet(ctx);
-			if (disabledSet.size > 0) {
-				try {
-					for (const target of [payload, payload.config, payload.generationConfig]) {
-						stripDisabledToolsOnTarget(target, disabledSet);
+		} else if (singleBatch) {
+			try {
+				for (const target of [payload, payload.config, payload.generationConfig]) {
+					if (target && typeof target === "object") {
+						delete target.tools;
+						delete target.toolConfig;
+						delete target.functionDeclarations;
+						delete target.tool_choice;
+						delete target.toolChoice;
 					}
-				} catch (_err) {
+				}
+				const hasTools = payload.tools !== undefined || payload.toolConfig !== undefined || payload.functionDeclarations !== undefined ||
+					payload.config?.tools !== undefined || payload.config?.toolConfig !== undefined || payload.config?.functionDeclarations !== undefined ||
+					payload.generationConfig?.tools !== undefined || payload.generationConfig?.toolConfig !== undefined || payload.generationConfig?.functionDeclarations !== undefined;
+				if (hasTools) {
 					extensionCtx.abort();
 					return payload;
 				}
+			} catch (_err) {
+				extensionCtx.abort();
+				return payload;
+			}
+		} else {
+			const disabledSet = disabledToolSet(ctx);
+			try {
+				for (const target of [payload, payload.config, payload.generationConfig]) {
+					if (!validateKnownToolShapesOnTarget(target)) {
+						extensionCtx.abort();
+						return payload;
+					}
+					if (disabledSet.size > 0 && !stripDisabledToolsOnTarget(target, disabledSet)) {
+						extensionCtx.abort();
+						return payload;
+					}
+				}
+			} catch (_err) {
+				extensionCtx.abort();
+				return payload;
 			}
 		}
 		const params = ctx.providerParams;
+		const runtimeNotes: ParamCompatNote[] = [];
 		try {
 			if (typeof ctx.promptCacheKey === "string" && ctx.promptCacheKey.length > 0 && "prompt_cache_key" in payload) {
 				payload.prompt_cache_key = ctx.promptCacheKey;
 			}
 			if (!params) return payload;
 			const isNum = (v: any) => typeof v === "number" && Number.isFinite(v);
-			// Google Generative AI (Pi's google-generative-ai payload shape): sampling
-			// belongs in config with the SDK's camelCase fields; top-level Chat
-			// Completions keys are ignored during HTTP serialization.
-			if (Array.isArray(payload.contents)) {
-				let cfg = payload.config && typeof payload.config === "object" ? payload.config : null;
-				if (!cfg && payload.generationConfig && typeof payload.generationConfig === "object") cfg = payload.generationConfig;
-				if (!cfg) return payload;
-				if (params.thinkingConfig) cfg.thinkingConfig = params.thinkingConfig;
-				if (isNum(params.temperature)) cfg.temperature = params.temperature;
-				if (isNum(params.top_p)) cfg.topP = params.top_p;
-				if (isNum(params.top_k) && params.top_k > 0) cfg.topK = params.top_k;
-				if (isNum(params.frequency_penalty)) cfg.frequencyPenalty = params.frequency_penalty;
-				if (isNum(params.presence_penalty)) cfg.presencePenalty = params.presence_penalty;
-				if (isNum(params.max_tokens) && params.max_tokens > 0) cfg.maxOutputTokens = params.max_tokens;
-				if (Array.isArray(params.stop) && params.stop.length > 0) cfg.stopSequences = params.stop.slice();
-				if (isNum(params.seed) && params.seed >= 0) cfg.seed = params.seed;
-				return payload;
-			}
-			if (params.reasoningEffort) {
-				if (Array.isArray(payload.input) || typeof payload.input === "string") {
-					payload.reasoning = { ...payload.reasoning, effort: params.reasoningEffort };
-				} else if (Array.isArray(payload.messages)) {
-					payload.reasoning_effort = params.reasoningEffort;
+			const rawAPI = typeof ctx.turnAPI === "string" && ctx.turnAPI.trim().length > 0
+				? ctx.turnAPI
+				: (typeof extensionCtx?.model?.api === "string" ? extensionCtx.model.api : "");
+			const effectiveAPI = rawAPI.trim().toLowerCase();
+			const addNote = (param: string, action: "mapped" | "omitted" | "clamped", target: string, reason: string) => {
+				runtimeNotes.push({ api: effectiveAPI || "unknown", param, action, ...(target ? { target } : {}), reason });
+			};
+			const clampMaxTokens = (val: number, targetField: string): number => {
+				const cap = typeof ctx.modelMaxTokens === "number" && Number.isFinite(ctx.modelMaxTokens) && ctx.modelMaxTokens > 0
+					? ctx.modelMaxTokens
+					: 0;
+				if (cap > 0 && val > cap) {
+					addNote("max_tokens", "clamped", targetField, "max_tokens=" + val + " 超过模型硬上限 " + cap + "，已截断为 " + cap);
+					return cap;
+				}
+				return val;
+			};
+
+			// Dispatch strictly by the actual turn API and model capabilities —
+			// never by provider brand, URL, or "non-Gemini => Chat".
+			switch (effectiveAPI) {
+				case "google-generative-ai": {
+					let cfg = payload.config && typeof payload.config === "object" ? payload.config : null;
+					if (!cfg && payload.generationConfig && typeof payload.generationConfig === "object") cfg = payload.generationConfig;
+					if (!cfg) {
+						addNote("providerParams", "omitted", "", "google-generative-ai 载荷缺少 config/generationConfig，未写入顶层采样字段");
+						break;
+					}
+					if (params.thinkingConfig) cfg.thinkingConfig = params.thinkingConfig;
+					if (params.reasoningEffort) {
+						addNote("reasoningEffort", "omitted", "", "google-generative-ai 使用 thinkingConfig，不发送 reasoning_effort");
+					}
+					if (isNum(params.temperature)) cfg.temperature = params.temperature;
+					if (isNum(params.top_p)) cfg.topP = params.top_p;
+					if (isNum(params.top_k) && params.top_k > 0) cfg.topK = params.top_k;
+					if (isNum(params.frequency_penalty)) cfg.frequencyPenalty = params.frequency_penalty;
+					if (isNum(params.presence_penalty)) cfg.presencePenalty = params.presence_penalty;
+					if (isNum(params.max_tokens) && params.max_tokens > 0) {
+						cfg.maxOutputTokens = clampMaxTokens(params.max_tokens, "maxOutputTokens");
+					}
+					if (Array.isArray(params.stop) && params.stop.length > 0) {
+						cfg.stopSequences = params.stop.slice();
+						addNote("stop", "mapped", "stopSequences", "google-generative-ai 已将 stop 映射为 stopSequences");
+					}
+					if (isNum(params.seed) && params.seed >= 0) cfg.seed = params.seed;
+					break;
+				}
+				case "anthropic-messages": {
+					// Never allow raw OpenAI Chat fields to pass through to Anthropic Messages.
+					delete payload.frequency_penalty;
+					delete payload.presence_penalty;
+					delete payload.seed;
+					delete payload.stop;
+					delete payload.reasoning_effort;
+					if (params.reasoningEffort) {
+						addNote("reasoningEffort", "omitted", "", "anthropic-messages 复用 Pi 原生 thinking 格式，不发送 reasoning_effort");
+					}
+					if (isNum(params.frequency_penalty)) {
+						addNote("frequency_penalty", "omitted", "", "anthropic-messages 不支持 frequency_penalty，已省略以避免严格上游报 400");
+					}
+					if (isNum(params.presence_penalty)) {
+						addNote("presence_penalty", "omitted", "", "anthropic-messages 不支持 presence_penalty，已省略以避免严格上游报 400");
+					}
+					if (isNum(params.seed) && params.seed >= 0) {
+						addNote("seed", "omitted", "", "anthropic-messages 不支持 seed，已省略以避免严格上游报 400");
+					}
+					const thinkingActive = Boolean(
+						payload.thinking && typeof payload.thinking === "object" && payload.thinking.type !== "disabled",
+					);
+					if (thinkingActive) {
+						if (isNum(params.temperature)) {
+							addNote("temperature", "omitted", "", "anthropic-messages 启用 thinking 时不覆写 temperature，复用 Pi 原生思考配置");
+						}
+						if (isNum(params.top_p)) {
+							addNote("top_p", "omitted", "", "anthropic-messages 启用 thinking 时不覆写 top_p，复用 Pi 原生思考配置");
+						}
+						if (isNum(params.top_k) && params.top_k > 0) {
+							addNote("top_k", "omitted", "", "anthropic-messages 启用 thinking 时不覆写 top_k，复用 Pi 原生思考配置");
+						}
+					} else {
+						if (isNum(params.temperature)) payload.temperature = params.temperature;
+						if (isNum(params.top_p)) payload.top_p = params.top_p;
+						if (isNum(params.top_k) && params.top_k > 0) payload.top_k = params.top_k;
+					}
+					if (isNum(params.max_tokens) && params.max_tokens > 0) {
+						const nextMax = clampMaxTokens(params.max_tokens, "max_tokens");
+						const budget = isNum(payload.thinking?.budget_tokens) ? payload.thinking.budget_tokens : 0;
+						if (thinkingActive && budget > 0 && nextMax <= budget) {
+							addNote("max_tokens", "omitted", "max_tokens", "anthropic-messages 要求 max_tokens 大于 thinking.budget_tokens，已保留 Pi 原值");
+						} else {
+							delete payload.max_completion_tokens;
+							delete payload.max_output_tokens;
+							payload.max_tokens = nextMax;
+						}
+					}
+					if (Array.isArray(params.stop) && params.stop.length > 0) {
+						payload.stop_sequences = params.stop.slice();
+						addNote("stop", "mapped", "stop_sequences", "anthropic-messages 已将 stop 映射为 stop_sequences");
+					}
+					break;
+				}
+				case "openai-responses":
+				case "openai-codex-responses": {
+					if (params.reasoningEffort) {
+						payload.reasoning = { ...payload.reasoning, effort: params.reasoningEffort };
+					}
+					if (isNum(params.temperature)) payload.temperature = params.temperature;
+					if (isNum(params.top_p)) payload.top_p = params.top_p;
+					if (isNum(params.top_k) && params.top_k > 0) {
+						addNote("top_k", "omitted", "", effectiveAPI + " 不支持 top_k，已省略");
+					}
+					if (isNum(params.frequency_penalty)) {
+						addNote("frequency_penalty", "omitted", "", effectiveAPI + " 不支持 frequency_penalty，已省略");
+					}
+					if (isNum(params.presence_penalty)) {
+						addNote("presence_penalty", "omitted", "", effectiveAPI + " 不支持 presence_penalty，已省略");
+					}
+					if (isNum(params.max_tokens) && params.max_tokens > 0) {
+						delete payload.max_tokens;
+						delete payload.max_completion_tokens;
+						payload.max_output_tokens = clampMaxTokens(params.max_tokens, "max_output_tokens");
+					}
+					if (Array.isArray(params.stop) && params.stop.length > 0) {
+						addNote("stop", "omitted", "", effectiveAPI + " 不支持 stop 停止序列，已省略");
+					}
+					if (isNum(params.seed) && params.seed >= 0) {
+						addNote("seed", "omitted", "", effectiveAPI + " 不支持 seed，已省略");
+					}
+					break;
+				}
+				case "openai-completions": {
+					if (params.reasoningEffort) {
+						if (ctx.modelCompat && ctx.modelCompat.supportsReasoningEffort === false) {
+							addNote("reasoningEffort", "omitted", "", "当前模型声明不支持 reasoning_effort，已跳过");
+						} else {
+							payload.reasoning_effort = params.reasoningEffort;
+						}
+					}
+					if (isNum(params.temperature)) payload.temperature = params.temperature;
+					if (isNum(params.top_p)) payload.top_p = params.top_p;
+					if (isNum(params.top_k) && params.top_k > 0) {
+						addNote("top_k", "omitted", "", "openai-completions 不支持 top_k，已省略以避免严格上游报 400");
+					}
+					if (isNum(params.frequency_penalty)) payload.frequency_penalty = params.frequency_penalty;
+					if (isNum(params.presence_penalty)) payload.presence_penalty = params.presence_penalty;
+					if (isNum(params.max_tokens) && params.max_tokens > 0) {
+						const useCompletionTokens =
+							ctx.modelCompat?.maxTokensField === "max_completion_tokens" || "max_completion_tokens" in payload;
+						if (useCompletionTokens) {
+							delete payload.max_tokens;
+							delete payload.max_output_tokens;
+							payload.max_completion_tokens = clampMaxTokens(params.max_tokens, "max_completion_tokens");
+						} else {
+							delete payload.max_completion_tokens;
+							delete payload.max_output_tokens;
+							payload.max_tokens = clampMaxTokens(params.max_tokens, "max_tokens");
+						}
+					}
+					if (Array.isArray(params.stop) && params.stop.length > 0) payload.stop = params.stop.slice();
+					if (isNum(params.seed) && params.seed >= 0) payload.seed = params.seed;
+					break;
+				}
+				case "mistral-conversations": {
+					const camel =
+						"maxTokens" in payload ||
+						"safePrompt" in payload ||
+						"toolChoice" in payload ||
+						"randomSeed" in payload ||
+						"topP" in payload;
+					if (params.reasoningEffort) {
+						addNote("reasoningEffort", "omitted", "", "mistral-conversations 复用 Pi 原生格式，不发送 reasoning_effort");
+					}
+					if (isNum(params.temperature)) payload.temperature = params.temperature;
+					if (isNum(params.top_p)) {
+						if (camel) payload.topP = params.top_p;
+						else payload.top_p = params.top_p;
+					}
+					if (isNum(params.top_k) && params.top_k > 0) {
+						addNote("top_k", "omitted", "", "mistral-conversations 不支持 top_k，已省略");
+					}
+					if (isNum(params.frequency_penalty)) {
+						if (camel) payload.frequencyPenalty = params.frequency_penalty;
+						else payload.frequency_penalty = params.frequency_penalty;
+					}
+					if (isNum(params.presence_penalty)) {
+						if (camel) payload.presencePenalty = params.presence_penalty;
+						else payload.presence_penalty = params.presence_penalty;
+					}
+					if (isNum(params.max_tokens) && params.max_tokens > 0) {
+						const targetField = camel ? "maxTokens" : "max_tokens";
+						const nextMax = clampMaxTokens(params.max_tokens, targetField);
+						if (camel) {
+							delete payload.max_tokens;
+							delete payload.max_completion_tokens;
+							delete payload.max_output_tokens;
+							payload.maxTokens = nextMax;
+						} else {
+							delete payload.maxTokens;
+							delete payload.max_completion_tokens;
+							delete payload.max_output_tokens;
+							payload.max_tokens = nextMax;
+						}
+					}
+					if (Array.isArray(params.stop) && params.stop.length > 0) payload.stop = params.stop.slice();
+					if (isNum(params.seed) && params.seed >= 0) {
+						delete payload.seed;
+						if (camel) {
+							payload.randomSeed = params.seed;
+							addNote("seed", "mapped", "randomSeed", "mistral-conversations 已将 seed 映射为 randomSeed");
+						} else {
+							payload.random_seed = params.seed;
+							addNote("seed", "mapped", "random_seed", "mistral-conversations 已将 seed 映射为 random_seed");
+						}
+					}
+					break;
+				}
+				default: {
+					// Unknown or unset API: never guess "non-Gemini => Chat".
+					const label = effectiveAPI || "unknown";
+					if (params.reasoningEffort) addNote("reasoningEffort", "omitted", "", "未知或未确认协议 " + label + "，未透传 reasoningEffort");
+					if (params.thinkingConfig) addNote("thinkingConfig", "omitted", "", "未知或未确认协议 " + label + "，未透传 thinkingConfig");
+					if (isNum(params.temperature)) addNote("temperature", "omitted", "", "未知或未确认协议 " + label + "，未透传 temperature");
+					if (isNum(params.top_p)) addNote("top_p", "omitted", "", "未知或未确认协议 " + label + "，未透传 top_p");
+					if (isNum(params.top_k) && params.top_k > 0) addNote("top_k", "omitted", "", "未知或未确认协议 " + label + "，未透传 top_k");
+					if (isNum(params.frequency_penalty)) addNote("frequency_penalty", "omitted", "", "未知或未确认协议 " + label + "，未透传 frequency_penalty");
+					if (isNum(params.presence_penalty)) addNote("presence_penalty", "omitted", "", "未知或未确认协议 " + label + "，未透传 presence_penalty");
+					if (isNum(params.max_tokens) && params.max_tokens > 0) addNote("max_tokens", "omitted", "", "未知或未确认协议 " + label + "，未透传 max_tokens");
+					if (Array.isArray(params.stop) && params.stop.length > 0) addNote("stop", "omitted", "", "未知或未确认协议 " + label + "，未透传 stop");
+					if (isNum(params.seed) && params.seed >= 0) addNote("seed", "omitted", "", "未知或未确认协议 " + label + "，未透传 seed");
+					break;
 				}
 			}
-			if (isNum(params.temperature)) payload.temperature = params.temperature;
-			if (isNum(params.top_p)) payload.top_p = params.top_p;
-			if (isNum(params.frequency_penalty)) payload.frequency_penalty = params.frequency_penalty;
-			if (isNum(params.presence_penalty)) payload.presence_penalty = params.presence_penalty;
-			if (isNum(params.max_tokens) && params.max_tokens > 0) {
-				if (Array.isArray(payload.input) || "max_output_tokens" in payload) {
-					delete payload.max_tokens;
-					delete payload.max_completion_tokens;
-					payload.max_output_tokens = params.max_tokens;
-				} else {
-					delete payload.max_completion_tokens;
-					delete payload.max_output_tokens;
-					payload.max_tokens = params.max_tokens;
-				}
+			if (runtimeNotes.length > 0) {
+				await callBridge("/compat-notes", { notes: runtimeNotes }).catch(() => {});
 			}
-			if (Array.isArray(params.stop) && params.stop.length > 0) payload.stop = params.stop.slice();
-			if (isNum(params.seed) && params.seed >= 0) payload.seed = params.seed;
 			return payload;
 		} finally {
 			// Pi catches extension errors. Abort explicitly if the host refuses
@@ -552,14 +903,14 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 				try {
 					const limit = ctx.defaultReplyLimit;
 					if (!singleBatch && limit && limit > 0) {
-						for (const [obj, key] of [[payload, "max_completion_tokens"], [payload, "max_output_tokens"], [payload, "max_tokens"], [payload.config, "maxOutputTokens"], [payload.generationConfig, "maxOutputTokens"]]) {
+						for (const [obj, key] of [[payload, "max_completion_tokens"], [payload, "max_output_tokens"], [payload, "max_tokens"], [payload, "maxTokens"], [payload.config, "maxOutputTokens"], [payload.generationConfig, "maxOutputTokens"]]) {
 							if (obj && Number.isSafeInteger(obj[key]) && obj[key] >= limit) obj[key] = Math.floor(limit / 4);
 						}
 					}
-					const reply = payload.max_completion_tokens ?? payload.max_output_tokens ?? payload.max_tokens ?? payload.config?.maxOutputTokens ?? payload.generationConfig?.maxOutputTokens;
+					const reply = payload.max_completion_tokens ?? payload.max_output_tokens ?? payload.max_tokens ?? payload.maxTokens ?? payload.config?.maxOutputTokens ?? payload.generationConfig?.maxOutputTokens;
 					const result = await callBridge<{allow: boolean}>("/budget", {
 						turn: ctx.budgetTurn, bytes: Buffer.byteLength(JSON.stringify(payload), "utf8"),
-						reply: Number.isSafeInteger(reply) && reply > 0 ? reply : 0, tools: !!payload.tools?.length,
+						reply: Number.isSafeInteger(reply) && reply > 0 ? reply : 0, tools: !!(payload.tools?.length || payload.config?.tools?.length || payload.generationConfig?.tools?.length),
 					});
 					allowed = result?.allow === true;
 				} finally {
