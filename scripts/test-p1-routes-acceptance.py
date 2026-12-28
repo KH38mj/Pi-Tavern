@@ -1,0 +1,1737 @@
+#!/usr/bin/env python3
+"""Formal HTTP end-to-end acceptance harness for P1 (Provider Config & Credentials).
+
+Runs a freshly built `pi-tavern` binary against isolated temporary data dirs,
+synthetic legacy SQLite copies, fake credentials, and two strictly local
+loopback upstream receivers (127.0.0.1). External model requests = 0, cost = $0.
+
+Covers all 4 acceptance groups in docs/LOOP_TASKS.md:
+  Group 1: Same-model A/B (different endpoints & same-endpoint dual accounts),
+           recall_history + tool continuation, mid-turn revocation/rotation
+           between tool return and continuation, delete+recreate isolation.
+  Group 2: Stored vs draft probe isolation, legacy POST /api/settings &
+           /api/settings/models isolation, unauthorized / Origin: null iframe /
+           cross-origin rejections.
+  Group 3: Empty DB, legacy direct loopback auth_mode='none' (and no anonymous
+           downgrade on missing/revoked), legacy managed org/model with
+           modelsSource="" vs "upstream", manual Pi models.json preservation,
+           unresolved summary isolation across main model switch & auto-archive.
+  Group 4: Double upgrade idempotency, BP-2/BP-3/BP-5 crash recovery &
+           pre-recovery Fail-Closed gate, downgrade + re-upgrade without
+           leaking new account keys, concurrent stale-version writes (409).
+
+Usage:
+  CGO_ENABLED=0 go build -trimpath -o /tmp/pi-tavern-p1-verify ./cmd/pi-tavern
+  python3 scripts/test-p1-routes-acceptance.py --binary /tmp/pi-tavern-p1-verify
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import hashlib
+import http.server
+import json
+import os
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+HOST = "127.0.0.1"
+RECALL_MARKER = "P1-SYNTH-RECALL-MARKER-7749"
+
+
+def pick_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((HOST, 0))
+        return int(s.getsockname()[1])
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+@dataclass
+class RecordedPacket:
+    method: str
+    path: str
+    auth_header: str
+    goog_key_header: str
+    model: str
+    has_tool_result: bool
+    body_has_marker: bool
+
+
+class LoopbackUpstream:
+    """Thread-safe local HTTP upstream receiver supporting /v1/models and /v1/chat/completions."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.port = pick_free_port()
+        self.base_url = f"http://{HOST}:{self.port}/v1"
+        self.lock = threading.Lock()
+        self.packets: list[RecordedPacket] = []
+        self.mode: str = "simple"  # "simple" | "recall_then_reply"
+        self.expected_auth: str | None = None
+        self.before_tool_done_hook: Callable[[], None] | None = None
+        self.models_to_list: list[str] = ["shared-model-x", "model-2"]
+        self._server: http.server.ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        upstream = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                auth = self.headers.get("Authorization", "")
+                goog = self.headers.get("x-goog-api-key", "")
+                rec = RecordedPacket(
+                    method="GET",
+                    path=self.path,
+                    auth_header=auth,
+                    goog_key_header=goog,
+                    model="",
+                    has_tool_result=False,
+                    body_has_marker=False,
+                )
+                with upstream.lock:
+                    upstream.packets.append(rec)
+                    models = list(upstream.models_to_list)
+                payload = json.dumps(
+                    {"object": "list", "data": [{"id": m, "object": "model"} for m in models]}
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(length) if length > 0 else b""
+                auth = self.headers.get("Authorization", "")
+                goog = self.headers.get("x-goog-api-key", "")
+                try:
+                    body = json.loads(raw.decode("utf-8")) if raw else {}
+                except Exception:
+                    body = {}
+                model = str(body.get("model", ""))
+                messages = body.get("messages") or []
+                has_tool = any(
+                    isinstance(m, dict) and m.get("role") == "tool" for m in messages
+                )
+                body_has_marker = RECALL_MARKER in raw.decode("utf-8", errors="ignore")
+                rec = RecordedPacket(
+                    method="POST",
+                    path=self.path,
+                    auth_header=auth,
+                    goog_key_header=goog,
+                    model=model,
+                    has_tool_result=has_tool,
+                    body_has_marker=body_has_marker,
+                )
+                with upstream.lock:
+                    upstream.packets.append(rec)
+                    mode = upstream.mode
+                    hook = upstream.before_tool_done_hook
+
+                if mode == "recall_then_reply" and not has_tool:
+                    if hook is not None:
+                        # Execute mid-turn mutation (e.g. revoke/rotate) BEFORE releasing
+                        # the tool_calls turn so it is guaranteed to commit before the
+                        # continuation packet is prepared.
+                        hook()
+                    chunks = [
+                        'data: {"id":"cmpl-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_p1_recall","type":"function","function":{"name":"recall_history","arguments":"{\\"query\\":\\"P1-SYNTH-RECALL-MARKER-7749\\"}"}}]},"finish_reason":null}]}\n\n',
+                        'data: {"id":"cmpl-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n',
+                        "data: [DONE]\n\n",
+                    ]
+                else:
+                    reply_text = f"[{upstream.name}:{model}] confirmed"
+                    if has_tool and body_has_marker:
+                        reply_text = f"[{upstream.name}:{model}] recalled {RECALL_MARKER}"
+                    chunks = [
+                        f'data: {json.dumps({"id":"cmpl-2","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":reply_text},"finish_reason":None}]})}\n\n',
+                        'data: {"id":"cmpl-2","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
+                        "data: [DONE]\n\n",
+                    ]
+                out = "".join(chunks).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        self._server = http.server.ThreadingHTTPServer((HOST, self.port), Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def reset(self, mode: str = "simple", hook: Callable[[], None] | None = None) -> None:
+        with self.lock:
+            self.packets.clear()
+            self.mode = mode
+            self.before_tool_done_hook = hook
+
+    def snapshot(self) -> list[RecordedPacket]:
+        with self.lock:
+            return list(self.packets)
+
+    def close(self) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+
+
+class TavernInstance:
+    """Manages a single isolated pi-tavern server process."""
+
+    def __init__(
+        self,
+        binary: str,
+        data_dir: Path,
+        web_token_file: Path | None = None,
+        runtime_dir: str = "",
+    ) -> None:
+        self.binary = binary
+        self.data_dir = data_dir
+        self.port = pick_free_port()
+        self.base_url = f"http://{HOST}:{self.port}"
+        self.web_token_file = web_token_file
+        self.runtime_dir = runtime_dir
+        self.proc: subprocess.Popen[bytes] | None = None
+
+    def start(self) -> None:
+        cmd = [
+            self.binary,
+            "-web",
+            f"{HOST}:{self.port}",
+            "-data-dir",
+            str(self.data_dir),
+            "-allow-loopback-upstream",
+        ]
+        if self.web_token_file is not None:
+            cmd.extend(["-web-token-file", str(self.web_token_file)])
+        env = os.environ.copy()
+        if self.runtime_dir:
+            env["PI_TAVERN_PI_RUNTIME"] = self.runtime_dir
+        else:
+            env.pop("PI_TAVERN_PI_RUNTIME", None)
+        self.proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        deadline = time.time() + 15.0
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                err = self.proc.stderr.read().decode("utf-8", errors="ignore") if self.proc.stderr else ""
+                raise RuntimeError(f"pi-tavern exited early ({self.proc.returncode}): {err}")
+            try:
+                status, _ = self.request("GET", "/api/routes")
+                if status in (200, 401):
+                    return
+            except Exception:
+                time.sleep(0.1)
+        raise RuntimeError("timed out waiting for pi-tavern server")
+
+    def stop(self) -> None:
+        if self.proc is not None:
+            if self.proc.poll() is None:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    self.proc.wait(timeout=5)
+            if self.proc.stderr is not None:
+                self.proc.stderr.close()
+            self.proc = None
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        body: Any = None,
+        headers: dict[str, str] | None = None,
+        timeout: float = 20.0,
+    ) -> tuple[int, Any]:
+        url = self.base_url + path
+        data = None
+        hdrs = {"Accept": "application/json"}
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            hdrs["Content-Type"] = "application/json"
+        if headers:
+            hdrs.update(headers)
+        req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                try:
+                    return resp.status, json.loads(raw) if raw else {}
+                except Exception:
+                    return resp.status, raw
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode("utf-8", errors="replace")
+            try:
+                return e.code, json.loads(raw) if raw else {}
+            except Exception:
+                return e.code, raw
+
+    def chat_stream(
+        self,
+        session_id: str,
+        content: str,
+        headers: dict[str, str] | None = None,
+        timeout: float = 30.0,
+    ) -> tuple[int, list[dict[str, Any]], str]:
+        url = self.base_url + "/api/chat/stream"
+        data = json.dumps({"sessionId": session_id, "content": content}).encode("utf-8")
+        hdrs = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+        if headers:
+            hdrs.update(headers)
+        req = urllib.request.Request(url, data=data, headers=hdrs, method="POST")
+        events: list[dict[str, Any]] = []
+        raw_text = ""
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw_text = resp.read().decode("utf-8", errors="replace")
+                status = resp.status
+        except urllib.error.HTTPError as e:
+            raw_text = e.read().decode("utf-8", errors="replace")
+            status = e.code
+        for line in raw_text.splitlines():
+            if line.startswith("data: "):
+                payload = line[6:].strip()
+                if payload and payload != "[DONE]":
+                    try:
+                        events.append(json.loads(payload))
+                    except Exception:
+                        pass
+        return status, events, raw_text
+
+
+def seed_card_and_session(
+    data_dir: Path,
+    session_id: str = "sess-p1-accept",
+    extra_turns: int = 0,
+    old_assistant_ms: int | None = None,
+) -> str:
+    """Seed a synthetic V2 card and session with a recallable history marker."""
+    db_path = data_dir / "pi-tavern.db"
+    card_path = data_dir / "p1_synth_card.json"
+    card_obj = {
+        "spec": "chara_card_v2",
+        "spec_version": "2.0",
+        "data": {
+            "name": "P1 Synth Host",
+            "description": "Isolated synthetic card for P1 acceptance.",
+            "first_mes": f"Welcome. Archive note: {RECALL_MARKER}.",
+        },
+    }
+    card_bytes = json.dumps(card_obj).encode("utf-8")
+    card_path.write_bytes(card_bytes)
+    st_stat = card_path.stat()
+    summary_json = json.dumps({
+        "id": "p1-synth-card",
+        "filePath": str(card_path),
+        "fileSize": st_stat.st_size,
+        "mtimeNs": st_stat.st_mtime_ns,
+        "name": "P1 Synth Host",
+        "spec": "chara_card_v2",
+    })
+    conn = sqlite3.connect(str(db_path))
+    try:
+        now = int(time.time() * 1000)
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO card_index (id, file_path, file_size, mtime_ns, name, spec, summary_json, indexed_at)
+            VALUES ('p1-synth-card', ?, ?, ?, 'P1 Synth Host', 'chara_card_v2', ?, ?)
+            """,
+            (str(card_path), st_stat.st_size, st_stat.st_mtime_ns, summary_json, now),
+        )
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO sessions (id, card_id, title, vars_json, state_revision, created_at, updated_at)
+            VALUES (?, 'p1-synth-card', 'P1 Acceptance Session', '{"hp":10}', 0, ?, ?)
+            """,
+            (session_id, now, now),
+        )
+        base_ts = old_assistant_ms if old_assistant_ms is not None else now - 60_000
+        conn.execute(
+            """
+            INSERT INTO turns (session_id, role, content, created_at)
+            VALUES (?, 'assistant', ?, ?)
+            """,
+            (session_id, f"Opening floor containing secret marker {RECALL_MARKER}.", base_ts),
+        )
+        for i in range(extra_turns):
+            role = "user" if i % 2 == 0 else "assistant"
+            ts = (base_ts + (i + 1) * 1000)
+            conn.execute(
+                """
+                INSERT INTO turns (session_id, role, content, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (session_id, role, f"Synthetic history floor #{i+1} for archive test.", ts),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    return session_id
+
+
+def count_assistant_turns(data_dir: Path, session_id: str) -> int:
+    conn = sqlite3.connect(str(data_dir / "pi-tavern.db"))
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM turns WHERE session_id = ? AND role = 'assistant'",
+            (session_id,),
+        ).fetchone()
+        return int(row[0]) if row else 0
+    finally:
+        conn.close()
+
+
+def count_chapters(data_dir: Path, session_id: str) -> int:
+    conn = sqlite3.connect(str(data_dir / "pi-tavern.db"))
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM session_chapters WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        return int(row[0]) if row else 0
+    finally:
+        conn.close()
+
+
+def create_legacy_db(data_dir: Path, settings_obj: dict[str, Any]) -> None:
+    """Create a synthetic pre-P1 legacy SQLite DB containing ONLY app_settings['main']."""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    db_path = data_dir / "pi-tavern.db"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('main', ?)",
+            (json.dumps(settings_obj),),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def extract_sse_error(events: list[dict[str, Any]], raw: str) -> str:
+    for ev in events:
+        if ev.get("type") == "error":
+            return str(ev.get("error") or ev.get("message") or ev)
+    if "error" in raw.lower():
+        return raw[:200]
+    return ""
+
+
+@dataclass
+class CaseReport:
+    case_id: str
+    group: str
+    run_path: str
+    expected_a: int
+    actual_a: int
+    expected_b: int
+    actual_b: int
+    auth_matched: bool
+    target_error: str
+    assistant_commit_delta: int
+    passed: bool
+    detail: str = ""
+
+
+def switch_to_direct_preserving_routes(srv: TavernInstance, aux_url: str) -> None:
+    """When bundled Pi is absent (Linux), ensure multi-route isolation then set runtimeMode='direct'
+    so POST /api/chat/stream verifies live outbound packets without altering migrated routes/summary."""
+    _, rstate = srv.request("GET", "/api/routes")
+    routes = rstate.get("routes", [])
+    has_non_legacy = any(r.get("routeId") != "rt_legacy_v1" for r in routes)
+    if len(routes) <= 1 and not has_non_legacy:
+        c, _ = srv.request("POST", "/api/routes", {
+            "configVersion": rstate["configVersion"],
+            "displayName": "Aux Isolation Route",
+            "kind": "custom",
+            "api": "openai-completions",
+            "baseUrl": aux_url,
+            "authMode": "required",
+            "defaultModel": "aux-unused",
+        })
+        assert c == 200
+    _, st_body = srv.request("GET", "/api/settings")
+    cfg = st_body["settings"]
+    cfg["runtimeMode"] = "direct"
+    c, _ = srv.request("POST", "/api/settings", cfg)
+    assert c == 200
+
+
+def run_all(binary: str, runtime_dir: str = "") -> list[CaseReport]:
+    reports: list[CaseReport] = []
+    up_a = LoopbackUpstream("A")
+    up_b = LoopbackUpstream("B")
+    up_a.start()
+    up_b.start()
+
+    try:
+        # =====================================================================
+        # GROUP 1: Same-model A/B (diff endpoints & same-endpoint dual accounts),
+        #          recall_history + continuation, mid-turn revoke/rotate, delete+recreate
+        # =====================================================================
+        with tempfile.TemporaryDirectory(prefix="p1-g1-") as tmp:
+            d1 = Path(tmp)
+            srv = TavernInstance(binary, d1)
+            srv.start()
+            try:
+                # Set direct mode via POST /api/settings (since bundled Pi is absent on Linux)
+                st_code, st_body = srv.request("GET", "/api/settings")
+                assert st_code == 200
+                cfg = st_body["settings"]
+                cfg["runtimeMode"] = "direct"
+                st_code, _ = srv.request("POST", "/api/settings", cfg)
+                assert st_code == 200
+
+                sess_id = seed_card_and_session(d1)
+
+                # Create Route A (endpoint A) and Route B (endpoint B) with SAME model name
+                _, rstate = srv.request("GET", "/api/routes")
+                cv = rstate["configVersion"]
+                code, res_a = srv.request("POST", "/api/routes", {
+                    "configVersion": cv,
+                    "displayName": "Route A",
+                    "kind": "custom",
+                    "api": "openai-completions",
+                    "baseUrl": up_a.base_url,
+                    "authMode": "required",
+                    "defaultModel": "shared-model-x",
+                    "apiKey": "sk-p1-fake-route-a",
+                })
+                assert code == 200, f"create A failed: {code} {res_a}"
+                route_a = res_a["route"]["routeId"]
+                ver_a = res_a["route"]["version"]
+                cv = res_a["configVersion"]
+
+                code, res_b = srv.request("POST", "/api/routes", {
+                    "configVersion": cv,
+                    "displayName": "Route B",
+                    "kind": "custom",
+                    "api": "openai-completions",
+                    "baseUrl": up_b.base_url,
+                    "authMode": "required",
+                    "defaultModel": "shared-model-x",
+                    "apiKey": "sk-p1-fake-route-b",
+                })
+                assert code == 200, f"create B failed: {code} {res_b}"
+                route_b = res_b["route"]["routeId"]
+                ver_b = res_b["route"]["version"]
+                cv = res_b["configVersion"]
+
+                # --- Case 1a-A: Select Route A, recall_history + continuation ---
+                code, sel_a = srv.request("POST", "/api/routes/select", {
+                    "configVersion": cv,
+                    "routeId": route_a,
+                    "modelId": "shared-model-x",
+                })
+                assert code == 200, f"select A failed: {code} {sel_a}"
+                cv = sel_a["configVersion"]
+
+                up_a.reset("recall_then_reply")
+                up_b.reset("recall_then_reply")
+                before = count_assistant_turns(d1, sess_id)
+                sc, evs, raw = srv.chat_stream(sess_id, "Check archive on Route A")
+                after = count_assistant_turns(d1, sess_id)
+                pa, pb = up_a.snapshot(), up_b.snapshot()
+                auth_ok = (
+                    len(pa) == 2
+                    and all(p.auth_header == "Bearer sk-p1-fake-route-a" for p in pa)
+                    and all(p.model == "shared-model-x" for p in pa)
+                    and all(p.path == "/v1/chat/completions" for p in pa)
+                    and pa[1].has_tool_result
+                    and pa[1].body_has_marker
+                )
+                ok = sc == 200 and len(pa) == 2 and len(pb) == 0 and auth_ok and (after - before) == 1
+                reports.append(CaseReport(
+                    case_id="G1-1a-RouteA-DiffEndpoint",
+                    group="G1",
+                    run_path="direct/http POST /api/chat/stream",
+                    expected_a=2, actual_a=len(pa),
+                    expected_b=0, actual_b=len(pb),
+                    auth_matched=auth_ok,
+                    target_error=extract_sse_error(evs, raw),
+                    assistant_commit_delta=after - before,
+                    passed=ok,
+                    detail="Route A recall_history + continuation",
+                ))
+
+                # --- Case 1a-B: Switch to Route B (same model, diff endpoint) ---
+                code, sel_b = srv.request("POST", "/api/routes/select", {
+                    "configVersion": cv,
+                    "routeId": route_b,
+                    "modelId": "shared-model-x",
+                })
+                assert code == 200, f"select B failed: {code} {sel_b}"
+                cv = sel_b["configVersion"]
+
+                up_a.reset("recall_then_reply")
+                up_b.reset("recall_then_reply")
+                before = count_assistant_turns(d1, sess_id)
+                sc, evs, raw = srv.chat_stream(sess_id, "Check archive on Route B")
+                after = count_assistant_turns(d1, sess_id)
+                pa, pb = up_a.snapshot(), up_b.snapshot()
+                auth_ok = (
+                    len(pb) == 2
+                    and all(p.auth_header == "Bearer sk-p1-fake-route-b" for p in pb)
+                    and all(p.model == "shared-model-x" for p in pb)
+                    and pb[1].has_tool_result
+                    and pb[1].body_has_marker
+                )
+                ok = sc == 200 and len(pa) == 0 and len(pb) == 2 and auth_ok and (after - before) == 1
+                reports.append(CaseReport(
+                    case_id="G1-1a-RouteB-DiffEndpoint",
+                    group="G1",
+                    run_path="direct/http POST /api/chat/stream",
+                    expected_a=0, actual_a=len(pa),
+                    expected_b=2, actual_b=len(pb),
+                    auth_matched=auth_ok,
+                    target_error=extract_sse_error(evs, raw),
+                    assistant_commit_delta=after - before,
+                    passed=ok,
+                    detail="Route B recall_history + continuation",
+                ))
+
+                # --- Case 1b: Same-endpoint dual accounts (A2 & B2 both on up_a.base_url) ---
+                code, res_a2 = srv.request("POST", "/api/routes", {
+                    "configVersion": cv,
+                    "displayName": "SameEP Account A2",
+                    "kind": "custom",
+                    "api": "openai-completions",
+                    "baseUrl": up_a.base_url,
+                    "authMode": "required",
+                    "defaultModel": "shared-model-x",
+                    "apiKey": "sk-p1-fake-sameep-a2",
+                })
+                assert code == 200
+                route_a2 = res_a2["route"]["routeId"]
+                cv = res_a2["configVersion"]
+
+                code, res_b2 = srv.request("POST", "/api/routes", {
+                    "configVersion": cv,
+                    "displayName": "SameEP Account B2",
+                    "kind": "custom",
+                    "api": "openai-completions",
+                    "baseUrl": up_a.base_url,
+                    "authMode": "required",
+                    "defaultModel": "shared-model-x",
+                    "apiKey": "sk-p1-fake-sameep-b2",
+                })
+                assert code == 200
+                route_b2 = res_b2["route"]["routeId"]
+                cv = res_b2["configVersion"]
+
+                code, sel = srv.request("POST", "/api/routes/select", {
+                    "configVersion": cv, "routeId": route_a2, "modelId": "shared-model-x",
+                })
+                assert code == 200
+                cv = sel["configVersion"]
+                up_a.reset("recall_then_reply")
+                up_b.reset("recall_then_reply")
+                before = count_assistant_turns(d1, sess_id)
+                sc, evs, raw = srv.chat_stream(sess_id, "SameEP A2 turn")
+                after_a2 = count_assistant_turns(d1, sess_id)
+                pa_a2 = up_a.snapshot()
+                auth_a2 = len(pa_a2) == 2 and all(p.auth_header == "Bearer sk-p1-fake-sameep-a2" for p in pa_a2)
+
+                code, sel = srv.request("POST", "/api/routes/select", {
+                    "configVersion": cv, "routeId": route_b2, "modelId": "shared-model-x",
+                })
+                assert code == 200
+                cv = sel["configVersion"]
+                up_a.reset("recall_then_reply")
+                sc2, evs2, raw2 = srv.chat_stream(sess_id, "SameEP B2 turn")
+                after_b2 = count_assistant_turns(d1, sess_id)
+                pa_b2 = up_a.snapshot()
+                auth_b2 = len(pa_b2) == 2 and all(p.auth_header == "Bearer sk-p1-fake-sameep-b2" for p in pa_b2)
+                ok = (
+                    sc == 200 and sc2 == 200
+                    and auth_a2 and auth_b2
+                    and (after_a2 - before) == 1 and (after_b2 - after_a2) == 1
+                )
+                reports.append(CaseReport(
+                    case_id="G1-1b-SameEndpoint-DualAccounts",
+                    group="G1",
+                    run_path="direct/http POST /api/chat/stream",
+                    expected_a=4, actual_a=len(pa_a2) + len(pa_b2),
+                    expected_b=0, actual_b=len(up_b.snapshot()),
+                    auth_matched=auth_a2 and auth_b2,
+                    target_error="",
+                    assistant_commit_delta=(after_b2 - before),
+                    passed=ok,
+                    detail="Same endpoint A2(2 pkts) + B2(2 pkts) with distinct Bearer keys",
+                ))
+
+                # --- Case 1c: Mid-turn revocation between tool return and continuation ---
+                code, sel = srv.request("POST", "/api/routes/select", {
+                    "configVersion": cv, "routeId": route_a, "modelId": "shared-model-x",
+                })
+                assert code == 200
+                cv = sel["configVersion"]
+                revoke_result: dict[str, Any] = {}
+
+                def revoke_hook() -> None:
+                    rc, rb = srv.request("POST", "/api/routes/credentials", {
+                        "routeId": route_a,
+                        "version": ver_a,
+                        "action": "revoke",
+                    })
+                    revoke_result["code"] = rc
+                    revoke_result["body"] = rb
+
+                up_a.reset("recall_then_reply", hook=revoke_hook)
+                up_b.reset("simple")
+                before = count_assistant_turns(d1, sess_id)
+                sc, evs, raw = srv.chat_stream(sess_id, "Mid-turn revoke test")
+                after = count_assistant_turns(d1, sess_id)
+                pa, pb = up_a.snapshot(), up_b.snapshot()
+                err_msg = extract_sse_error(evs, raw)
+                auth_ok = len(pa) == 1 and pa[0].auth_header == "Bearer sk-p1-fake-route-a"
+                ok = (
+                    revoke_result.get("code") == 200
+                    and len(pa) == 1
+                    and len(pb) == 0
+                    and auth_ok
+                    and (after - before) == 0
+                    and ("revoked" in err_msg.lower() or "撤" in err_msg or err_msg != "")
+                )
+                reports.append(CaseReport(
+                    case_id="G1-1c-MidTurn-Revoke-Before-Continuation",
+                    group="G1",
+                    run_path="direct/http POST /api/chat/stream + POST /api/routes/credentials(revoke)",
+                    expected_a=1, actual_a=len(pa),
+                    expected_b=0, actual_b=len(pb),
+                    auth_matched=auth_ok,
+                    target_error=err_msg,
+                    assistant_commit_delta=after - before,
+                    passed=ok,
+                    detail="Packet 1 succeeded, revoked before packet 2 -> 0 continuation packets, 0 commit",
+                ))
+                # Re-authorize Route A and confirm monotonic credentialVersion & no resurrected commit
+                _, rstate = srv.request("GET", "/api/routes")
+                cv = rstate["configVersion"]
+                ra_view = [r for r in rstate["routes"] if r["routeId"] == route_a][0]
+                ver_a = ra_view["version"]
+                old_cred_ver = ra_view["credentialVersion"]
+                old_cred_ref = ra_view["credentialRef"]
+                rc, rb = srv.request("POST", "/api/routes/credentials", {
+                    "routeId": route_a,
+                    "version": ver_a,
+                    "action": "set",
+                    "apiKey": "sk-p1-fake-route-a-reauth",
+                })
+                assert rc == 200 and rb["credentialVersion"] == old_cred_ver + 1 and rb["credentialRef"] != old_cred_ref
+                cv = rb["configVersion"]
+                assert count_assistant_turns(d1, sess_id) == before
+
+                # --- Case 1d: Mid-turn rotation between tool return and continuation ---
+                code, sel = srv.request("POST", "/api/routes/select", {
+                    "configVersion": cv, "routeId": route_b, "modelId": "shared-model-x",
+                })
+                assert code == 200
+                cv = sel["configVersion"]
+                rotate_result: dict[str, Any] = {}
+
+                def rotate_hook() -> None:
+                    rc2, rb2 = srv.request("POST", "/api/routes/credentials", {
+                        "routeId": route_b,
+                        "version": ver_b,
+                        "action": "set",
+                        "apiKey": "sk-p1-fake-route-b-rotated",
+                    })
+                    rotate_result["code"] = rc2
+                    rotate_result["body"] = rb2
+
+                up_a.reset("simple")
+                up_b.reset("recall_then_reply", hook=rotate_hook)
+                before = count_assistant_turns(d1, sess_id)
+                sc, evs, raw = srv.chat_stream(sess_id, "Mid-turn rotate test")
+                after = count_assistant_turns(d1, sess_id)
+                pa, pb = up_a.snapshot(), up_b.snapshot()
+                err_msg = extract_sse_error(evs, raw)
+                auth_ok = len(pb) == 1 and pb[0].auth_header == "Bearer sk-p1-fake-route-b"
+                ok = (
+                    rotate_result.get("code") == 200
+                    and len(pa) == 0
+                    and len(pb) == 1
+                    and auth_ok
+                    and (after - before) == 0
+                    and err_msg != ""
+                )
+                reports.append(CaseReport(
+                    case_id="G1-1d-MidTurn-Rotate-Before-Continuation",
+                    group="G1",
+                    run_path="direct/http POST /api/chat/stream + POST /api/routes/credentials(set)",
+                    expected_a=0, actual_a=len(pa),
+                    expected_b=1, actual_b=len(pb),
+                    auth_matched=auth_ok,
+                    target_error=err_msg,
+                    assistant_commit_delta=after - before,
+                    passed=ok,
+                    detail="Packet 1 succeeded, rotated before packet 2 -> 0 continuation packets, 0 commit",
+                ))
+
+                # --- Case 1e: Delete & recreate same-name/same-URL route ---
+                _, rstate = srv.request("GET", "/api/routes")
+                cv = rstate["configVersion"]
+                ra_view = [r for r in rstate["routes"] if r["routeId"] == route_a][0]
+                code, del_res = srv.request("DELETE", f"/api/routes?routeId={route_a}&version={ra_view['version']}")
+                assert code == 200, f"delete A failed: {code} {del_res}"
+                cv = del_res["configVersion"]
+
+                code, rec_res = srv.request("POST", "/api/routes", {
+                    "configVersion": cv,
+                    "displayName": "Route A",
+                    "kind": "custom",
+                    "api": "openai-completions",
+                    "baseUrl": up_a.base_url,
+                    "authMode": "required",
+                    "defaultModel": "shared-model-x",
+                })
+                assert code == 200
+                new_route_a = rec_res["route"]["routeId"]
+                assert new_route_a != route_a
+                assert rec_res["route"]["credentialStatus"] == "missing"
+                cv = rec_res["configVersion"]
+
+                code, sel = srv.request("POST", "/api/routes/select", {
+                    "configVersion": cv, "routeId": new_route_a, "modelId": "shared-model-x",
+                })
+                assert code == 200
+                up_a.reset("simple")
+                up_b.reset("simple")
+                before = count_assistant_turns(d1, sess_id)
+                sc, evs, raw = srv.chat_stream(sess_id, "Recreated route without key")
+                after = count_assistant_turns(d1, sess_id)
+                pa, pb = up_a.snapshot(), up_b.snapshot()
+                err_msg = extract_sse_error(evs, raw)
+                ok = len(pa) == 0 and len(pb) == 0 and (after - before) == 0 and err_msg != ""
+                reports.append(CaseReport(
+                    case_id="G1-1e-DeleteRecreate-NoAuthResurrection",
+                    group="G1",
+                    run_path="direct/http DELETE+POST /api/routes + POST /api/chat/stream",
+                    expected_a=0, actual_a=len(pa),
+                    expected_b=0, actual_b=len(pb),
+                    auth_matched=True,
+                    target_error=err_msg,
+                    assistant_commit_delta=after - before,
+                    passed=ok,
+                    detail=f"old={route_a} new={new_route_a} status=missing -> 0 packets, 0 commit",
+                ))
+            finally:
+                srv.stop()
+
+        # =====================================================================
+        # GROUP 2: Probe isolation (stored vs draft), legacy /api/settings &
+        #          /api/settings/models isolation, unauthorized & Origin: null
+        # =====================================================================
+        with tempfile.TemporaryDirectory(prefix="p1-g2-") as tmp:
+            d2 = Path(tmp)
+            srv = TavernInstance(binary, d2)
+            srv.start()
+            try:
+                _, st_body = srv.request("GET", "/api/settings")
+                cfg = st_body["settings"]
+                cfg["runtimeMode"] = "direct"
+                srv.request("POST", "/api/settings", cfg)
+                sess_id = seed_card_and_session(d2)
+
+                _, rstate = srv.request("GET", "/api/routes")
+                cv = rstate["configVersion"]
+                _, ra = srv.request("POST", "/api/routes", {
+                    "configVersion": cv, "displayName": "Probe A", "kind": "custom",
+                    "api": "openai-completions", "baseUrl": up_a.base_url,
+                    "authMode": "required", "defaultModel": "shared-model-x",
+                    "apiKey": "sk-p1-fake-probe-a",
+                })
+                route_a = ra["route"]["routeId"]
+                cv = ra["configVersion"]
+                _, rb = srv.request("POST", "/api/routes", {
+                    "configVersion": cv, "displayName": "Probe B", "kind": "custom",
+                    "api": "openai-completions", "baseUrl": up_a.base_url,
+                    "authMode": "required", "defaultModel": "shared-model-x",
+                    "apiKey": "sk-p1-fake-probe-b",
+                })
+                route_b = rb["route"]["routeId"]
+                cv = rb["configVersion"]
+                _, sel = srv.request("POST", "/api/routes/select", {
+                    "configVersion": cv, "routeId": route_a, "modelId": "shared-model-x",
+                })
+                cv = sel["configVersion"]
+
+                # --- Case 2a: Stored probes use ONLY specified route's key ---
+                up_a.reset("simple")
+                up_b.reset("simple")
+                c1, b1 = srv.request("POST", "/api/routes/probe", {"mode": "stored", "routeId": route_a})
+                c2, b2 = srv.request("POST", "/api/routes/probe", {"mode": "stored", "routeId": route_b})
+                pa = up_a.snapshot()
+                auth_ok = (
+                    len(pa) == 2
+                    and pa[0].auth_header == "Bearer sk-p1-fake-probe-a"
+                    and pa[1].auth_header == "Bearer sk-p1-fake-probe-b"
+                )
+                reports.append(CaseReport(
+                    case_id="G2-2a-StoredProbe-AccountIsolation",
+                    group="G2",
+                    run_path="http POST /api/routes/probe(stored)",
+                    expected_a=2, actual_a=len(pa),
+                    expected_b=0, actual_b=len(up_b.snapshot()),
+                    auth_matched=auth_ok,
+                    target_error="",
+                    assistant_commit_delta=0,
+                    passed=(c1 == 200 and c2 == 200 and auth_ok),
+                    detail="Stored probe A used key A, stored probe B used key B",
+                ))
+
+                # --- Case 2b: Draft probe missing key does NOT borrow stored key ---
+                up_a.reset("simple")
+                c_draft, b_draft = srv.request("POST", "/api/routes/probe", {
+                    "mode": "draft",
+                    "api": "openai-completions",
+                    "baseUrl": up_a.base_url,
+                    "authMode": "required",
+                    "apiKey": "",
+                })
+                pa = up_a.snapshot()
+                err_code = str(b_draft.get("error", "")) if isinstance(b_draft, dict) else str(b_draft)
+                ok = c_draft == 400 and err_code == "credential_required" and len(pa) == 0
+                reports.append(CaseReport(
+                    case_id="G2-2b-DraftProbe-MissingKey-NoBorrow",
+                    group="G2",
+                    run_path="http POST /api/routes/probe(draft)",
+                    expected_a=0, actual_a=len(pa),
+                    expected_b=0, actual_b=0,
+                    auth_matched=True,
+                    target_error=f"{c_draft}:{err_code}",
+                    assistant_commit_delta=0,
+                    passed=ok,
+                    detail="Draft probe on same URL with empty key -> 400 credential_required, 0 pkts",
+                ))
+
+                # --- Case 2c: Stored probe with overridden baseUrl -> 400 credential_scope_mismatch ---
+                up_a.reset("simple")
+                up_b.reset("simple")
+                c_mix, b_mix = srv.request("POST", "/api/routes/probe", {
+                    "mode": "stored",
+                    "routeId": route_a,
+                    "baseUrl": up_b.base_url,
+                })
+                err_code = str(b_mix.get("error", "")) if isinstance(b_mix, dict) else str(b_mix)
+                ok = c_mix == 400 and err_code == "credential_scope_mismatch" and len(up_a.snapshot()) == 0 and len(up_b.snapshot()) == 0
+                reports.append(CaseReport(
+                    case_id="G2-2c-StoredProbe-OverrideRejected",
+                    group="G2",
+                    run_path="http POST /api/routes/probe(stored+baseUrl)",
+                    expected_a=0, actual_a=len(up_a.snapshot()),
+                    expected_b=0, actual_b=len(up_b.snapshot()),
+                    auth_matched=True,
+                    target_error=f"{c_mix}:{err_code}",
+                    assistant_commit_delta=0,
+                    passed=ok,
+                    detail="Stored probe mixing baseUrl rejected with 400 credential_scope_mismatch",
+                ))
+
+                # --- Case 2d: Legacy POST /api/settings cannot overwrite multi-route config ---
+                _, before_routes = srv.request("GET", "/api/routes")
+                cfg_hijack = dict(cfg)
+                cfg_hijack["baseUrl"] = up_b.base_url
+                cfg_hijack["apiKey"] = "sk-legacy-hijack"
+                cfg_hijack["defaultModel"] = "hijack-model"
+                c_set, _ = srv.request("POST", "/api/settings", cfg_hijack)
+                _, after_routes = srv.request("GET", "/api/routes")
+                up_a.reset("simple")
+                up_b.reset("simple")
+                sc, _, _ = srv.chat_stream(sess_id, "Verify route A still active")
+                pa, pb = up_a.snapshot(), up_b.snapshot()
+                auth_ok = len(pa) == 1 and pa[0].auth_header == "Bearer sk-p1-fake-probe-a" and pa[0].model == "shared-model-x"
+                unchanged = (
+                    before_routes["configVersion"] == after_routes["configVersion"]
+                    and before_routes["activeSelection"] == after_routes["activeSelection"]
+                )
+                ok = c_set == 200 and sc == 200 and unchanged and auth_ok and len(pb) == 0
+                reports.append(CaseReport(
+                    case_id="G2-2d-LegacySettings-IsolatedFromMultiRoute",
+                    group="G2",
+                    run_path="http POST /api/settings + POST /api/chat/stream",
+                    expected_a=1, actual_a=len(pa),
+                    expected_b=0, actual_b=len(pb),
+                    auth_matched=auth_ok,
+                    target_error="",
+                    assistant_commit_delta=1,
+                    passed=ok,
+                    detail="Legacy form did not overwrite Route A/B or credentials",
+                ))
+
+                # --- Case 2e: Origin: null (card iframe) & Cross-origin rejected 403, 0 pkts ---
+                up_a.reset("simple")
+                _, routes_pre = srv.request("GET", "/api/routes")
+                bad_headers_list = [
+                    {"Origin": "null"},
+                    {"Origin": "http://evil.example", "Sec-Fetch-Site": "cross-site"},
+                ]
+                all_403 = True
+                err_codes: list[str] = []
+                for bh in bad_headers_list:
+                    for m, p, body in [
+                        ("POST", "/api/routes", {"configVersion": routes_pre["configVersion"], "displayName": "Evil", "kind": "custom", "api": "openai-completions", "baseUrl": up_a.base_url}),
+                        ("POST", "/api/routes/credentials", {"routeId": route_a, "version": 1, "action": "revoke"}),
+                        ("POST", "/api/routes/probe", {"mode": "stored", "routeId": route_a}),
+                        ("POST", "/api/settings/models", {"baseUrl": up_a.base_url, "providerType": "openai-completions", "apiKey": "sk-evil"}),
+                    ]:
+                        rc, rb = srv.request(m, p, body, headers=bh)
+                        if rc != 403:
+                            all_403 = False
+                        err_codes.append(f"{rc}:{rb.get('error', '') if isinstance(rb, dict) else ''}")
+                _, routes_post = srv.request("GET", "/api/routes")
+                pa = up_a.snapshot()
+                ok = all_403 and len(pa) == 0 and routes_pre["configVersion"] == routes_post["configVersion"]
+                reports.append(CaseReport(
+                    case_id="G2-2e-CardIframe-CrossOrigin-403",
+                    group="G2",
+                    run_path="http Origin:null & cross-site -> /api/routes*, /api/settings/models",
+                    expected_a=0, actual_a=len(pa),
+                    expected_b=0, actual_b=0,
+                    auth_matched=True,
+                    target_error=err_codes[0] if err_codes else "",
+                    assistant_commit_delta=0,
+                    passed=ok,
+                    detail="All 8 untrusted iframe/cross-origin calls returned 403, 0 pkts, config unchanged",
+                ))
+            finally:
+                srv.stop()
+
+        # --- Case 2f: Unauthorized visitor when web-token-file is enabled -> 401, 0 pkts ---
+        with tempfile.TemporaryDirectory(prefix="p1-g2-auth-") as tmp:
+            d2a = Path(tmp)
+            tok_file = d2a / "web.token"
+            tok_file.write_text("p1-secret-web-token-1234567890", encoding="utf-8")
+            srv = TavernInstance(binary, d2a, web_token_file=tok_file)
+            srv.start()
+            try:
+                up_a.reset("simple")
+                c_unauth, b_unauth = srv.request("POST", "/api/routes/probe", {
+                    "mode": "draft",
+                    "api": "openai-completions",
+                    "baseUrl": up_a.base_url,
+                    "authMode": "required",
+                    "apiKey": "sk-p1-fake-unauth",
+                })
+                err_code = str(b_unauth.get("error", "")) if isinstance(b_unauth, dict) else str(b_unauth)
+                ok = c_unauth == 401 and len(up_a.snapshot()) == 0
+                reports.append(CaseReport(
+                    case_id="G2-2f-UnauthVisitor-401",
+                    group="G2",
+                    run_path="http POST /api/routes/probe (no web token)",
+                    expected_a=0, actual_a=len(up_a.snapshot()),
+                    expected_b=0, actual_b=0,
+                    auth_matched=True,
+                    target_error=f"{c_unauth}:{err_code}",
+                    assistant_commit_delta=0,
+                    passed=ok,
+                    detail="Unauthorized visitor blocked with 401, 0 outbound packets",
+                ))
+            finally:
+                srv.stop()
+
+        # =====================================================================
+        # GROUP 3: Empty DB, legacy direct loopback auth_mode='none',
+        #          legacy managed org/model (modelsSource="" vs "upstream"),
+        #          manual Pi models.json, unresolved summary + main model switch
+        # =====================================================================
+        # --- Case 3a: Empty DB ---
+        with tempfile.TemporaryDirectory(prefix="p1-g3-empty-") as tmp:
+            d3e = Path(tmp)
+            srv = TavernInstance(binary, d3e)
+            srv.start()
+            try:
+                up_a.reset("simple")
+                c, body = srv.request("GET", "/api/routes")
+                ok = (
+                    c == 200
+                    and len(body.get("routes", [])) == 0
+                    and body["activeSelection"]["routeId"] == ""
+                    and body["activeSelection"]["summaryStatus"] == "follow_active"
+                    and len(up_a.snapshot()) == 0
+                )
+                reports.append(CaseReport(
+                    case_id="G3-3a-EmptyDB-NoFakeRoute",
+                    group="G3",
+                    run_path="http GET /api/routes (empty data-dir)",
+                    expected_a=0, actual_a=len(up_a.snapshot()),
+                    expected_b=0, actual_b=0,
+                    auth_matched=True,
+                    target_error="",
+                    assistant_commit_delta=0,
+                    passed=ok,
+                    detail="Empty DB yields 0 routes, follow_active, 0 outbound",
+                ))
+            finally:
+                srv.stop()
+
+        # --- Case 3b: Legacy direct loopback auth_mode='none' + revoke does not downgrade ---
+        with tempfile.TemporaryDirectory(prefix="p1-g3-anon-") as tmp:
+            d3a = Path(tmp)
+            create_legacy_db(d3a, {
+                "runtimeMode": "direct",
+                "providerType": "openai",
+                "baseUrl": up_a.base_url,
+                "apiKey": "",
+                "defaultModel": "org/local-model",
+                "modelsSource": "",
+            })
+            srv = TavernInstance(binary, d3a)
+            srv.start()
+            try:
+                sess_id = seed_card_and_session(d3a)
+                c, body = srv.request("GET", "/api/routes")
+                assert c == 200
+                r0 = body["routes"][0]
+                migrated_ok = (
+                    r0["routeId"] == "rt_legacy_v1"
+                    and r0["authMode"] == "none"
+                    and r0["credentialStatus"] == "not_required"
+                    and r0["defaultModel"] == "org/local-model"
+                )
+                up_a.reset("recall_then_reply")
+                before = count_assistant_turns(d3a, sess_id)
+                sc, evs, raw = srv.chat_stream(sess_id, "Anonymous loopback turn")
+                after = count_assistant_turns(d3a, sess_id)
+                c_pr, _ = srv.request("POST", "/api/routes/probe", {"mode": "stored", "routeId": "rt_legacy_v1"})
+                pa = up_a.snapshot()
+                no_auth_headers = (
+                    len(pa) == 3
+                    and all(p.auth_header == "" and p.goog_key_header == "" for p in pa)
+                    and pa[0].model == "org/local-model"
+                    and pa[1].model == "org/local-model"
+                )
+                reports.append(CaseReport(
+                    case_id="G3-3b-LegacyDirectLoopback-AuthNone",
+                    group="G3",
+                    run_path="direct/http POST /api/chat/stream + /api/routes/probe",
+                    expected_a=3, actual_a=len(pa),
+                    expected_b=0, actual_b=0,
+                    auth_matched=no_auth_headers,
+                    target_error=extract_sse_error(evs, raw),
+                    assistant_commit_delta=after - before,
+                    passed=(migrated_ok and sc == 200 and c_pr == 200 and no_auth_headers and (after - before) == 1),
+                    detail="2 chat pkts + 1 probe pkt with 0 auth headers, model='org/local-model' unsplit",
+                ))
+
+                # Set key -> revoke -> must stay auth_mode='required' (no anonymous downgrade)
+                rc1, rb1 = srv.request("POST", "/api/routes/credentials", {
+                    "routeId": "rt_legacy_v1", "version": r0["version"], "action": "set", "apiKey": "sk-p1-fake-temp",
+                })
+                assert rc1 == 200 and rb1["authMode"] == "required"
+                _, rstate2 = srv.request("GET", "/api/routes")
+                ver2 = rstate2["routes"][0]["version"]
+                rc2, rb2 = srv.request("POST", "/api/routes/credentials", {
+                    "routeId": "rt_legacy_v1", "version": ver2, "action": "revoke",
+                })
+                assert rc2 == 200 and rb2["authMode"] == "required" and rb2["credentialStatus"] == "revoked"
+                up_a.reset("simple")
+                before2 = count_assistant_turns(d3a, sess_id)
+                sc2, evs2, raw2 = srv.chat_stream(sess_id, "After revoke must fail closed")
+                after2 = count_assistant_turns(d3a, sess_id)
+                pa2 = up_a.snapshot()
+                err2 = extract_sse_error(evs2, raw2)
+                reports.append(CaseReport(
+                    case_id="G3-3b-Revoked-NoAnonymousDowngrade",
+                    group="G3",
+                    run_path="direct/http POST /api/chat/stream (after revoke)",
+                    expected_a=0, actual_a=len(pa2),
+                    expected_b=0, actual_b=0,
+                    auth_matched=True,
+                    target_error=err2,
+                    assistant_commit_delta=after2 - before2,
+                    passed=(len(pa2) == 0 and (after2 - before2) == 0 and err2 != ""),
+                    detail="Revoked route stays auth_mode=required, 0 packets, 0 commit",
+                ))
+            finally:
+                srv.stop()
+
+        # --- Case 3c-1: Legacy managed Pi modelsSource="" + unresolved summary + switch main model ---
+        with tempfile.TemporaryDirectory(prefix="p1-g3-ms-empty-") as tmp:
+            d3m = Path(tmp)
+            create_legacy_db(d3m, {
+                "runtimeMode": "pi_rpc",
+                "providerType": "openai",
+                "baseUrl": up_a.base_url,
+                "apiKey": "sk-p1-fake-legacy-ms0",
+                "defaultModel": "org/model",
+                "models": ["org/model", "org/model-2", "other/ext-4"],
+                "modelsSource": "",
+                "summaryModel": "other/sum",
+                "magicContextEnabled": True,
+                "hotWindowTurns": 2,
+                "rollupChunkTurns": 2,
+                "cacheTtlSeconds": 1,
+            })
+            srv = TavernInstance(binary, d3m, runtime_dir=runtime_dir)
+            srv.start()
+            try:
+                # Seed session with old assistant turn timestamp to trigger deferred auto-archive rollup
+                old_ms = int(time.time() * 1000) - 3600_000
+                sess_id = seed_card_and_session(d3m, extra_turns=6, old_assistant_ms=old_ms)
+                c, body = srv.request("GET", "/api/routes")
+                assert c == 200
+                r0 = body["routes"][0]
+                sel = body["activeSelection"]
+                model_ids = [m["id"] for m in r0.get("modelOverrides", {}).get("models", [])]
+                mig_ok = (
+                    r0["defaultModel"] == "model"
+                    and sel["modelId"] == "model"
+                    and "model-2" in model_ids
+                    and "ext-4" not in model_ids
+                    and "other/ext-4" not in model_ids
+                    and sel["summaryStatus"] == "unresolved"
+                    and sel["summaryUnresolvedRaw"] == "other/sum"
+                )
+                # Switch main model WITHOUT summaryMode -> unresolved must persist
+                c_sel, b_sel = srv.request("POST", "/api/routes/select", {
+                    "configVersion": body["configVersion"],
+                    "routeId": "rt_legacy_v1",
+                    "modelId": "model-2",
+                })
+                assert c_sel == 200
+                sel_kept_unresolved = (
+                    b_sel["activeSelection"]["modelId"] == "model-2"
+                    and b_sel["activeSelection"]["summaryStatus"] == "unresolved"
+                    and b_sel["activeSelection"]["summaryUnresolvedRaw"] == "other/sum"
+                )
+
+                # Manual summary rollup (in pi_rpc mode) -> MUST fail closed with 0 outbound packets
+                up_a.reset("simple")
+                c_roll, b_roll = srv.request("POST", "/api/sessions/chapters/rollup", {"sessionId": sess_id})
+                roll_err = str(b_roll.get("error", "")) if isinstance(b_roll, dict) else str(b_roll)
+                roll_pkts = len(up_a.snapshot())
+                ch_after_manual = count_chapters(d3m, sess_id)
+            finally:
+                srv.stop()
+
+            # --- Case 4a: Double upgrade idempotency on same migrated DB (before adding aux route) ---
+            srv2 = TavernInstance(binary, d3m, runtime_dir=runtime_dir)
+            srv2.start()
+            try:
+                c2, body2 = srv2.request("GET", "/api/routes")
+                ok2 = (
+                    c2 == 200
+                    and len(body2["routes"]) == 1
+                    and body2["routes"][0]["defaultModel"] == "model"
+                    and body2["activeSelection"]["modelId"] == "model-2"
+                    and body2["activeSelection"]["summaryStatus"] == "unresolved"
+                    and body2["activeSelection"]["summaryUnresolvedRaw"] == "other/sum"
+                )
+                reports.append(CaseReport(
+                    case_id="G4-4a-DoubleUpgrade-Idempotent",
+                    group="G4",
+                    run_path="http restart + GET /api/routes",
+                    expected_a=0, actual_a=0,
+                    expected_b=0, actual_b=0,
+                    auth_matched=True,
+                    target_error="",
+                    assistant_commit_delta=0,
+                    passed=ok2,
+                    detail="Second boot is strict no-op: 1 route, model unsplit, summary unresolved",
+                ))
+
+                # Now verify live main chat + deferred auto-archive rollup (0 summary pkts, 0 chapters)
+                if not runtime_dir:
+                    switch_to_direct_preserving_routes(srv2, up_b.base_url)
+                up_a.reset("simple")
+                before = count_assistant_turns(d3m, sess_id)
+                sc, evs, raw = srv2.chat_stream(sess_id, "Main chat while summary unresolved")
+                after = count_assistant_turns(d3m, sess_id)
+                pa = up_a.snapshot()
+                ch_after_auto = count_chapters(d3m, sess_id)
+                auth_ok = len(pa) == 1 and pa[0].auth_header == "Bearer sk-p1-fake-legacy-ms0" and pa[0].model == "model-2"
+                ok = (
+                    mig_ok and sel_kept_unresolved
+                    and c_roll == 400 and "other/sum" in roll_err and roll_pkts == 0
+                    and ch_after_manual == 0 and ch_after_auto == 0
+                    and sc == 200 and auth_ok and (after - before) == 1
+                )
+                reports.append(CaseReport(
+                    case_id="G3-3c1-LegacyManaged-EmptySource-UnresolvedSummary",
+                    group="G3",
+                    run_path=("pi_rpc/http" if runtime_dir else "direct-after-pi-mig/http") + " rollup + select + chat/stream",
+                    expected_a=1, actual_a=roll_pkts + len(pa),
+                    expected_b=0, actual_b=0,
+                    auth_matched=auth_ok,
+                    target_error=f"{c_roll}:{roll_err}",
+                    assistant_commit_delta=after - before,
+                    passed=ok,
+                    detail="Manual & auto rollup=0 pkts/0 chapters; main chat on model-2=1 pkt/1 commit",
+                ))
+            finally:
+                srv2.stop()
+
+        # --- Case 3c-2: Legacy managed Pi modelsSource="upstream" preserves opaque org/model ---
+        with tempfile.TemporaryDirectory(prefix="p1-g3-ms-up-") as tmp:
+            d3u = Path(tmp)
+            create_legacy_db(d3u, {
+                "runtimeMode": "pi_rpc",
+                "providerType": "openai",
+                "baseUrl": up_a.base_url,
+                "apiKey": "sk-p1-fake-legacy-up",
+                "defaultModel": "org/model",
+                "models": ["org/model", "other/ext-4"],
+                "modelsSource": "upstream",
+                "summaryModel": "other/sum",
+            })
+            srv = TavernInstance(binary, d3u, runtime_dir=runtime_dir)
+            srv.start()
+            try:
+                sess_id = seed_card_and_session(d3u)
+                c, body = srv.request("GET", "/api/routes")
+                r0 = body["routes"][0]
+                sel = body["activeSelection"]
+                model_ids = [m["id"] for m in r0.get("modelOverrides", {}).get("models", [])]
+                mig_ok = (
+                    r0["defaultModel"] == "org/model"
+                    and sel["modelId"] == "org/model"
+                    and "other/ext-4" in model_ids
+                    and sel["summaryStatus"] == "unresolved"
+                    and sel["summaryUnresolvedRaw"] == "other/sum"
+                )
+                if not runtime_dir:
+                    switch_to_direct_preserving_routes(srv, up_b.base_url)
+                up_a.reset("simple")
+                before = count_assistant_turns(d3u, sess_id)
+                sc, _, _ = srv.chat_stream(sess_id, "Upstream opaque model test")
+                after = count_assistant_turns(d3u, sess_id)
+                pa = up_a.snapshot()
+                auth_ok = len(pa) == 1 and pa[0].auth_header == "Bearer sk-p1-fake-legacy-up" and pa[0].model == "org/model"
+                reports.append(CaseReport(
+                    case_id="G3-3c2-LegacyManaged-UpstreamSource-OpaqueModel",
+                    group="G3",
+                    run_path=("pi_rpc/http" if runtime_dir else "direct-after-pi-mig/http") + " GET /api/routes + chat/stream",
+                    expected_a=1, actual_a=len(pa),
+                    expected_b=0, actual_b=0,
+                    auth_matched=auth_ok,
+                    target_error="",
+                    assistant_commit_delta=after - before,
+                    passed=(mig_ok and sc == 200 and auth_ok and (after - before) == 1),
+                    detail="Opaque org/model & other/ext-4 preserved, summary unresolved",
+                ))
+            finally:
+                srv.stop()
+
+        # --- Case 3d: Manual Pi models.json preserved byte-for-byte ---
+        with tempfile.TemporaryDirectory(prefix="p1-g3-manual-") as tmp:
+            d3man = Path(tmp)
+            create_legacy_db(d3man, {
+                "runtimeMode": "pi_rpc",
+                "providerType": "openai",
+                "baseUrl": up_a.base_url,
+                "apiKey": "sk-p1-fake-legacy-man",
+                "defaultModel": "org/model",
+                "modelsSource": "",
+            })
+            pi_dir = d3man / "pi"
+            pi_dir.mkdir(parents=True, exist_ok=True)
+            manual_bytes = b'{"providers":{"custom-hand":{"api":"openai-completions","models":[{"id":"hand-1"}]}}}\n'
+            manual_file = pi_dir / "models.json"
+            manual_file.write_bytes(manual_bytes)
+            before_sha = sha256_bytes(manual_bytes)
+
+            srv = TavernInstance(binary, d3man)
+            srv.start()
+            try:
+                c, body = srv.request("GET", "/api/routes")
+                after_sha = sha256_bytes(manual_file.read_bytes())
+                marker_exists = (d3man / "pi-models-managed.json").exists()
+                ok = c == 200 and body.get("piModelsConfig") == "manual" and before_sha == after_sha and not marker_exists
+                reports.append(CaseReport(
+                    case_id="G3-3d-ManualPiModels-Preserved",
+                    group="G3",
+                    run_path="http GET /api/routes (manual pi/models.json)",
+                    expected_a=0, actual_a=0,
+                    expected_b=0, actual_b=0,
+                    auth_matched=True,
+                    target_error="",
+                    assistant_commit_delta=0,
+                    passed=ok,
+                    detail="manual pi/models.json SHA-256 unchanged, no managed marker written",
+                ))
+            finally:
+                srv.stop()
+
+        # =====================================================================
+        # GROUP 4: BP-2/BP-3/BP-5 crash recovery & Pre-Recovery Fail-Closed,
+        #          downgrade + re-upgrade, concurrent stale-version writes
+        # =====================================================================
+        with tempfile.TemporaryDirectory(prefix="p1-g4-") as tmp:
+            d4 = Path(tmp)
+            create_legacy_db(d4, {
+                "runtimeMode": "pi_rpc",
+                "providerType": "openai",
+                "baseUrl": up_a.base_url,
+                "apiKey": "sk-p1-fake-legacy-g4",
+                "defaultModel": "legacy-model",
+                "modelsSource": "",
+            })
+            srv = TavernInstance(binary, d4)
+            srv.start()
+            try:
+                sess_id = seed_card_and_session(d4)
+                _, rstate = srv.request("GET", "/api/routes")
+                cv = rstate["configVersion"]
+                # Create Route B (triggers managed projection creation!)
+                c, rb = srv.request("POST", "/api/routes", {
+                    "configVersion": cv,
+                    "displayName": "G4 Route B",
+                    "kind": "custom",
+                    "api": "openai-completions",
+                    "baseUrl": up_b.base_url,
+                    "authMode": "required",
+                    "defaultModel": "g4-model-b",
+                    "apiKey": "sk-p1-fake-g4-b",
+                })
+                assert c == 200
+                route_b = rb["route"]["routeId"]
+                cv = rb["configVersion"]
+                # Snapshot V_old projection files (before selecting/updating)
+                models_path = d4 / "pi" / "models.json"
+                auth_path = d4 / "pi" / "auth.json"
+                marker_path = d4 / "pi-models-managed.json"
+                old_models_bytes = models_path.read_bytes()
+                old_auth_bytes = auth_path.read_bytes()
+                old_marker_bytes = marker_path.read_bytes()
+
+                # Now rotate Route B key and select Route B -> SQLite at V_new
+                _, rstate = srv.request("GET", "/api/routes")
+                rb_view = [r for r in rstate["routes"] if r["routeId"] == route_b][0]
+                c, rot = srv.request("POST", "/api/routes/credentials", {
+                    "routeId": route_b,
+                    "version": rb_view["version"],
+                    "action": "set",
+                    "apiKey": "sk-p1-fake-g4-b-v2",
+                })
+                assert c == 200
+                cv = rot["configVersion"]
+                c, sel = srv.request("POST", "/api/routes/select", {
+                    "configVersion": cv,
+                    "routeId": route_b,
+                    "modelId": "g4-model-b",
+                })
+                assert c == 200
+                new_models_bytes = models_path.read_bytes()
+                new_auth_bytes = auth_path.read_bytes()
+                new_marker_bytes = marker_path.read_bytes()
+
+                # --- Case 4d: Concurrent stale-version writes (2 windows) ---
+                _, rstate_c = srv.request("GET", "/api/routes")
+                stale_cv = rstate_c["configVersion"]
+                rb_view = [r for r in rstate_c["routes"] if r["routeId"] == route_b][0]
+                stale_ver = rb_view["version"]
+
+                def create_worker(idx: int) -> tuple[int, Any]:
+                    return srv.request("POST", "/api/routes", {
+                        "configVersion": stale_cv,
+                        "displayName": f"Concurrent {idx}",
+                        "kind": "custom",
+                        "api": "openai-completions",
+                        "baseUrl": up_a.base_url,
+                        "authMode": "required",
+                        "defaultModel": "m-conc",
+                    })
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                    futs = [ex.submit(create_worker, 1), ex.submit(create_worker, 2)]
+                    res_list = [f.result() for f in futs]
+                codes_c = sorted(r[0] for r in res_list)
+                errs_c = [r[1].get("error", "") for r in res_list if r[0] != 200 and isinstance(r[1], dict)]
+
+                def put_worker(idx: int) -> tuple[int, Any]:
+                    return srv.request("PUT", "/api/routes", {
+                        "routeId": route_b,
+                        "version": stale_ver,
+                        "displayName": f"G4 Route B {idx}",
+                    })
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                    futs2 = [ex.submit(put_worker, 1), ex.submit(put_worker, 2)]
+                    res_list2 = [f.result() for f in futs2]
+                codes_p = sorted(r[0] for r in res_list2)
+                errs_p = [r[1].get("error", "") for r in res_list2 if r[0] != 200 and isinstance(r[1], dict)]
+
+                ok_conc = (
+                    codes_c == [200, 409] and errs_c == ["revision_conflict"]
+                    and codes_p == [200, 409] and errs_p == ["revision_conflict"]
+                )
+                reports.append(CaseReport(
+                    case_id="G4-4d-ConcurrentStaleWrites-409",
+                    group="G4",
+                    run_path="http 2x concurrent POST /api/routes & PUT /api/routes",
+                    expected_a=0, actual_a=0,
+                    expected_b=0, actual_b=0,
+                    auth_matched=True,
+                    target_error="409:revision_conflict",
+                    assistant_commit_delta=0,
+                    passed=ok_conc,
+                    detail=f"POST={codes_c} PUT={codes_p}",
+                ))
+
+                # Re-capture current valid projection after concurrent writes
+                new_models_bytes = models_path.read_bytes()
+                new_auth_bytes = auth_path.read_bytes()
+                new_marker_bytes = marker_path.read_bytes()
+            finally:
+                srv.stop()
+
+            # --- Case 4b-1: BP-2 crash + read-only dir -> Pre-Recovery Fail-Closed (0 outbound) ---
+            models_path.write_bytes(old_models_bytes)
+            auth_path.write_bytes(old_auth_bytes)
+            marker_path.write_bytes(old_marker_bytes)
+            tmp_leftover = d4 / "pi" / "models.json.deadbeef.tmp"
+            tmp_leftover.write_bytes(b"partial")
+
+            os.chmod(d4 / "pi", 0o555)
+            srv_ro = TavernInstance(binary, d4)
+            try:
+                srv_ro.start()
+                up_a.reset("simple")
+                up_b.reset("simple")
+                before = count_assistant_turns(d4, sess_id)
+                sc, evs, raw = srv_ro.chat_stream(sess_id, "Must block before BP-2 recovery")
+                after = count_assistant_turns(d4, sess_id)
+                pa, pb = up_a.snapshot(), up_b.snapshot()
+                err_msg = extract_sse_error(evs, raw)
+                ok_ro = (
+                    len(pa) == 0 and len(pb) == 0
+                    and (after - before) == 0
+                    and err_msg == "projection_sync_pending"
+                    and str(d4) not in err_msg
+                )
+                reports.append(CaseReport(
+                    case_id="G4-4b1-BP2-PreRecovery-FailClosed",
+                    group="G4",
+                    run_path="pi_rpc/http POST /api/chat/stream (BP-2 read-only pi dir)",
+                    expected_a=0, actual_a=len(pa),
+                    expected_b=0, actual_b=len(pb),
+                    auth_matched=True,
+                    target_error=err_msg,
+                    assistant_commit_delta=after - before,
+                    passed=ok_ro,
+                    detail="Stale BP-2 projection with read-only dir blocked outbound (0 pkts, 0 commit, 0 path leak)",
+                ))
+            finally:
+                srv_ro.stop()
+                os.chmod(d4 / "pi", 0o755)
+
+            # --- Case 4b-2: BP-2 recovery on restart -> .tmp cleaned, projection & outbound consistent ---
+            srv_bp2 = TavernInstance(binary, d4, runtime_dir=runtime_dir)
+            srv_bp2.start()
+            try:
+                c, body = srv_bp2.request("GET", "/api/routes")
+                tmp_cleaned = not tmp_leftover.exists()
+                marker_v2 = json.loads(marker_path.read_text(encoding="utf-8"))
+                reconciled_ok = (
+                    c == 200
+                    and body["piModelsConfig"] == "managed"
+                    and tmp_cleaned
+                    and marker_v2["version"] == 2
+                    and marker_v2["configVersion"] == body["configVersion"]
+                    and sha256_bytes(models_path.read_bytes()) == marker_v2["modelsSha256"]
+                )
+                # Verify projected models.json/auth.json contain Route B's v2 key
+                auth_proj = json.loads(auth_path.read_text(encoding="utf-8"))
+                proj_key_ok = auth_proj.get(f"pt-rt-{route_b}", {}).get("apiKey") == "sk-p1-fake-g4-b-v2"
+                if not runtime_dir:
+                    switch_to_direct_preserving_routes(srv_bp2, up_a.base_url)
+                up_a.reset("simple")
+                up_b.reset("simple")
+                before = count_assistant_turns(d4, sess_id)
+                sc, evs, raw = srv_bp2.chat_stream(sess_id, "Post BP-2 recovery turn")
+                after = count_assistant_turns(d4, sess_id)
+                pa, pb = up_a.snapshot(), up_b.snapshot()
+                auth_ok = len(pb) == 1 and pb[0].auth_header == "Bearer sk-p1-fake-g4-b-v2" and pb[0].model == "g4-model-b"
+                reports.append(CaseReport(
+                    case_id="G4-4b2-BP2-Recovered-ConsistentOutbound",
+                    group="G4",
+                    run_path=("pi_rpc/http" if runtime_dir else "direct-after-bp2-rec/http") + " restart + GET /api/routes + chat/stream",
+                    expected_a=0, actual_a=len(pa),
+                    expected_b=1, actual_b=len(pb),
+                    auth_matched=auth_ok and proj_key_ok,
+                    target_error=extract_sse_error(evs, raw),
+                    assistant_commit_delta=after - before,
+                    passed=(reconciled_ok and proj_key_ok and sc == 200 and auth_ok and (after - before) == 1),
+                    detail="BP-2 recovered: .tmp cleaned, marker v2 & auth.json synced, outbound hit Route B with v2 key",
+                ))
+                # Restore runtimeMode='pi_rpc' for BP-3 & re-upgrade checks
+                if not runtime_dir:
+                    _, st_body = srv_bp2.request("GET", "/api/settings")
+                    cfg_r = st_body["settings"]
+                    cfg_r["runtimeMode"] = "pi_rpc"
+                    srv_bp2.request("POST", "/api/settings", cfg_r)
+            finally:
+                srv_bp2.stop()
+
+            # --- Case 4b-3: BP-3 (projection already V_new, marker still V_old) -> NOT misclassified as manual ---
+            marker_path.write_bytes(old_marker_bytes)
+            srv_bp3 = TavernInstance(binary, d4)
+            srv_bp3.start()
+            try:
+                c, body = srv_bp3.request("GET", "/api/routes")
+                marker_v2 = json.loads(marker_path.read_text(encoding="utf-8"))
+                bp3_ok = (
+                    c == 200
+                    and body["piModelsConfig"] == "managed"
+                    and marker_v2["configVersion"] == body["configVersion"]
+                )
+                reports.append(CaseReport(
+                    case_id="G4-4b3-BP3-PendingMarker-NotManual",
+                    group="G4",
+                    run_path="http restart + GET /api/routes (BP-3)",
+                    expected_a=0, actual_a=0,
+                    expected_b=0, actual_b=0,
+                    auth_matched=True,
+                    target_error="",
+                    assistant_commit_delta=0,
+                    passed=bp3_ok,
+                    detail="BP-3 recognized as managed_pending_marker -> recovered to managed",
+                ))
+            finally:
+                srv_bp3.stop()
+
+            # --- Case 4c: Downgrade check (app_settings['main'] has NO new account key) + v1 marker re-upgrade ---
+            conn = sqlite3.connect(str(d4 / "pi-tavern.db"))
+            try:
+                raw_main = conn.execute("SELECT value FROM app_settings WHERE key = 'main'").fetchone()[0]
+            finally:
+                conn.close()
+            no_new_key_leak = (
+                "sk-p1-fake-g4-b" not in raw_main
+                and "sk-p1-fake-g4-b-v2" not in raw_main
+                and "sk-p1-fake-legacy-g4" in raw_main
+            )
+            # Simulate old binary writing v1 managed projection & v1 marker
+            v1_models = b'{"providers":{"tavern":{"api":"openai-completions","models":[{"id":"legacy-model"}]}}}'
+            models_path.write_bytes(v1_models)
+            marker_path.write_text(json.dumps({"version": 1, "managed": True, "sha256": sha256_bytes(v1_models)}), encoding="utf-8")
+
+            srv_reup = TavernInstance(binary, d4, runtime_dir=runtime_dir)
+            srv_reup.start()
+            try:
+                c, body = srv_reup.request("GET", "/api/routes")
+                marker_v2 = json.loads(marker_path.read_text(encoding="utf-8"))
+                if not runtime_dir:
+                    switch_to_direct_preserving_routes(srv_reup, up_a.base_url)
+                up_a.reset("simple")
+                up_b.reset("simple")
+                before = count_assistant_turns(d4, sess_id)
+                sc, evs, raw = srv_reup.chat_stream(sess_id, "Post downgrade+reupgrade turn")
+                after = count_assistant_turns(d4, sess_id)
+                pa, pb = up_a.snapshot(), up_b.snapshot()
+                auth_ok = len(pb) == 1 and pb[0].auth_header == "Bearer sk-p1-fake-g4-b-v2"
+                ok_reup = (
+                    no_new_key_leak
+                    and c == 200
+                    and body["piModelsConfig"] == "managed"
+                    and marker_v2["version"] == 2
+                    and sc == 200 and len(pa) == 0 and auth_ok and (after - before) == 1
+                )
+                reports.append(CaseReport(
+                    case_id="G4-4c-Downgrade-NoKeyLeak-ReUpgrade",
+                    group="G4",
+                    run_path=("pi_rpc/http" if runtime_dir else "direct-after-reup/http") + " v1->v2 restart + chat/stream",
+                    expected_a=0, actual_a=len(pa),
+                    expected_b=1, actual_b=len(pb),
+                    auth_matched=auth_ok,
+                    target_error=extract_sse_error(evs, raw),
+                    assistant_commit_delta=after - before,
+                    passed=ok_reup,
+                    detail="app_settings['main'] free of new account key; v1->v2 recovered; Route B active",
+                ))
+            finally:
+                srv_reup.stop()
+
+    finally:
+        up_a.close()
+        up_b.close()
+
+    return reports
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="P1 formal HTTP acceptance harness (0 external requests)")
+    parser.add_argument("--binary", required=True, help="Path to freshly built pi-tavern binary")
+    parser.add_argument("--runtime", default="", help="Optional path to isolated bundled Pi runtime directory")
+    parser.add_argument("--json-out", default="", help="Optional path to write sanitized JSON summary")
+    args = parser.parse_args()
+
+    if not os.path.isfile(args.binary):
+        print(f"ERROR: binary not found: {args.binary}", file=sys.stderr)
+        return 2
+
+    reports = run_all(args.binary, runtime_dir=args.runtime)
+    failed = [r for r in reports if not r.passed]
+
+    print("| Case | Group | Run Path | Exp A/B | Act A/B | Auth Match | Target Error | Asst Δ | Status |")
+    print("|---|---|---|---|---|---|---|---|---|")
+    for r in reports:
+        status = "PASS" if r.passed else "FAIL"
+        err_disp = (r.target_error or "-").replace("|", "/").replace("\n", " ")[:60]
+        print(
+            f"| {r.case_id} | {r.group} | {r.run_path} | {r.expected_a}/{r.expected_b} | "
+            f"{r.actual_a}/{r.actual_b} | {r.auth_matched} | {err_disp} | {r.assistant_commit_delta} | {status} |"
+        )
+        if not r.passed:
+            print(f"  FAIL DETAIL [{r.case_id}]: {r.detail} (err={r.target_error})", file=sys.stderr)
+
+    print(f"\nSummary: {len(reports) - len(failed)}/{len(reports)} passed (external_requests=0, cost=$0)")
+
+    if args.json_out:
+        Path(args.json_out).write_text(
+            json.dumps(
+                {
+                    "external_requests": 0,
+                    "cost_usd": 0,
+                    "passed": len(reports) - len(failed),
+                    "total": len(reports),
+                    "cases": [r.__dict__ for r in reports],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

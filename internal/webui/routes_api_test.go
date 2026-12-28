@@ -513,9 +513,11 @@ func TestManagedPiProjectionBP1ToBP5AndAuthIsolation(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(piDir, 0o700) })
 
-	if _, _, _, err := ReconcileManagedPiProjection(ctx, st, roDir, nil, true); err == nil {
+	if _, _, _, err := ReconcileManagedPiProjection(ctx, st, roDir, nil, true); !errors.Is(err, store.ErrProjectionSyncPending) {
 		// On rootless Linux (jules UID 1001), 0o500 reliably fails write.
-		t.Fatalf("expected ReconcileManagedPiProjection to fail on read-only pi dir")
+		t.Fatalf("expected ReconcileManagedPiProjection to fail with ErrProjectionSyncPending, got %v", err)
+	} else if strings.Contains(err.Error(), roDir) || strings.Contains(err.Error(), "models.json") {
+		t.Fatalf("ErrProjectionSyncPending must not leak local filesystem paths: %q", err.Error())
 	}
 	gate := func(c context.Context) error {
 		stKind, _, _ := InspectManagedProjection(c, st, roDir)

@@ -346,7 +346,7 @@ func ReconcileManagedPiProjection(
 
 	state, expected, err := InspectManagedProjection(ctx, st, dataDir)
 	if err != nil {
-		return "missing", false, "", fmt.Errorf("%w: %v", store.ErrProjectionSyncPending, err)
+		return "missing", false, "", store.ErrProjectionSyncPending
 	}
 
 	writeMarker := func() error {
@@ -377,11 +377,11 @@ func ReconcileManagedPiProjection(
 		// BP-3 recovery: ensure auth.json is also up to date, then atomically write v2 marker.
 		if rawAuth, aErr := os.ReadFile(piAuthFilePath(dataDir)); aErr != nil || modelsSHA256(rawAuth) != expected.AuthSHA256 {
 			if err := writeFileAtomic(piAuthFilePath(dataDir), expected.AuthBytes, 0o600); err != nil {
-				return state, false, "", fmt.Errorf("%w: %v", store.ErrProjectionSyncPending, err)
+				return state, false, "", store.ErrProjectionSyncPending
 			}
 		}
 		if err := writeMarker(); err != nil {
-			return state, false, "", fmt.Errorf("%w: %v", store.ErrProjectionSyncPending, err)
+			return state, false, "", store.ErrProjectionSyncPending
 		}
 		if piCli != nil {
 			piCli.RetireAllWorkers()
@@ -391,13 +391,13 @@ func ReconcileManagedPiProjection(
 	case "managed_stale":
 		// BP-2 recovery: atomically replace projection files, then marker v2, then retire workers.
 		if err := writeFileAtomic(piModelsFilePath(dataDir), expected.ModelsBytes, 0o600); err != nil {
-			return state, false, "", fmt.Errorf("%w: %v", store.ErrProjectionSyncPending, err)
+			return state, false, "", store.ErrProjectionSyncPending
 		}
 		if err := writeFileAtomic(piAuthFilePath(dataDir), expected.AuthBytes, 0o600); err != nil {
-			return state, false, "", fmt.Errorf("%w: %v", store.ErrProjectionSyncPending, err)
+			return state, false, "", store.ErrProjectionSyncPending
 		}
 		if err := writeMarker(); err != nil {
-			return state, false, "", fmt.Errorf("%w: %v", store.ErrProjectionSyncPending, err)
+			return state, false, "", store.ErrProjectionSyncPending
 		}
 		if piCli != nil {
 			piCli.RetireAllWorkers()
@@ -409,13 +409,13 @@ func ReconcileManagedPiProjection(
 			return "missing", false, "", nil
 		}
 		if err := writeFileAtomic(piModelsFilePath(dataDir), expected.ModelsBytes, 0o600); err != nil {
-			return "missing", false, "", fmt.Errorf("%w: %v", store.ErrProjectionSyncPending, err)
+			return "missing", false, "", store.ErrProjectionSyncPending
 		}
 		if err := writeFileAtomic(piAuthFilePath(dataDir), expected.AuthBytes, 0o600); err != nil {
-			return "missing", false, "", fmt.Errorf("%w: %v", store.ErrProjectionSyncPending, err)
+			return "missing", false, "", store.ErrProjectionSyncPending
 		}
 		if err := writeMarker(); err != nil {
-			return "missing", false, "", fmt.Errorf("%w: %v", store.ErrProjectionSyncPending, err)
+			return "missing", false, "", store.ErrProjectionSyncPending
 		}
 		if piCli != nil {
 			piCli.RetireAllWorkers()
