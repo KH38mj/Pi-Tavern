@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	manualPiModelsNotice = "检测到手工维护的 Pi models.json，已保留原文件未自动覆盖；如需让设置生效请手动更新其中的模型地址或密钥。"
+	manualPiModelsNotice = "检测到手工维护的 Pi models.json 或 auth.json，已保留原文件未自动覆盖；如需让设置生效请手动更新其中的模型地址或密钥。"
 )
 
 // piManagedMarkerV2 is the v2 structure of <data-dir>/pi-models-managed.json.
@@ -347,12 +347,13 @@ func cleanOwnedOrphanTmpFiles(dir string, allowedBases map[string]bool) {
 	}
 }
 
-// InspectManagedProjection classifies the on-disk projection state against SQLite V_db:
-// - "missing": models.json does not exist
-// - "managed": BP-1 clean (V_marker == V_db and hashes match)
-// - "managed_stale": BP-2 (marker.managed==true, V_marker != V_db or v1 marker, disk matches marker)
-// - "managed_pending_marker": BP-3 (marker.managed==true, V_marker < V_db, disk matches expected(V_db))
-// - "manual": BP-5 (models.json exists and matches neither marker nor expected(V_db))
+// InspectManagedProjection classifies the on-disk projection state against SQLite V_db,
+// independently verifying ownership of BOTH pi/models.json and pi/auth.json:
+// - "missing": neither models.json nor auth.json exists
+// - "managed": BP-1 clean (V_marker == V_db and BOTH models.json and auth.json hashes match)
+// - "managed_stale": BP-2 (marker.managed==true, BOTH files are provably owned or absent)
+// - "managed_pending_marker": BP-3 (marker.managed==true, V_marker < V_db, models.json matches expected(V_db) and auth.json is provably owned or absent)
+// - "manual": BP-5 (either models.json or auth.json has unknown/manual ownership; preserve both byte-for-byte)
 func InspectManagedProjection(ctx context.Context, st *store.Store, dataDir string) (string, managedProjectionBundle, error) {
 	if strings.TrimSpace(dataDir) == "" {
 		return "missing", managedProjectionBundle{}, nil
@@ -366,52 +367,79 @@ func InspectManagedProjection(ctx context.Context, st *store.Store, dataDir stri
 		return "missing", managedProjectionBundle{}, err
 	}
 
-	rawModels, err := os.ReadFile(piModelsFilePath(dataDir))
-	if err != nil {
-		if os.IsNotExist(err) {
-			return "missing", expected, nil
-		}
-		return "missing", expected, err
+	rawModels, mErr := os.ReadFile(piModelsFilePath(dataDir))
+	modelsExists := mErr == nil
+	if mErr != nil && !os.IsNotExist(mErr) {
+		return "missing", expected, mErr
 	}
-	diskModelsSHA := modelsSHA256(rawModels)
+	diskModelsSHA := ""
+	if modelsExists {
+		diskModelsSHA = modelsSHA256(rawModels)
+	}
+
+	rawAuth, aErr := os.ReadFile(piAuthFilePath(dataDir))
+	authExists := aErr == nil
+	if aErr != nil && !os.IsNotExist(aErr) {
+		return "missing", expected, aErr
+	}
 	diskAuthSHA := ""
-	if rawAuth, aErr := os.ReadFile(piAuthFilePath(dataDir)); aErr == nil {
+	if authExists {
 		diskAuthSHA = modelsSHA256(rawAuth)
 	}
 
 	marker, hasMarker := readManagedMarker(dataDir)
+	markerModelsSHA := marker.effectiveModelsSHA256()
+	markerHasAuthSHA := hasMarker && marker.Version >= 2 && marker.CredentialProjectionSHA256 != ""
+	authMatchesMarker := authExists && markerHasAuthSHA && diskAuthSHA == marker.CredentialProjectionSHA256
+	authMatchesExpected := authExists && hasMarker && marker.Managed && diskAuthSHA == expected.AuthSHA256
+	// auth.json may only be overwritten if it does not exist on disk OR its current bytes
+	// are provably owned by Pi-Tavern (match v2 marker hash or expected V_db hash under a managed marker).
+	// Never infer auth.json ownership from models.json being absent or matching the marker!
+	authOwnedOrAbsent := !authExists || authMatchesMarker || authMatchesExpected
+
+	if !modelsExists {
+		if !authExists {
+			return "missing", expected, nil
+		}
+		if authMatchesMarker {
+			return "managed_stale", expected, nil
+		}
+		return "manual", expected, nil
+	}
+
 	if !hasMarker {
 		return "manual", expected, nil
 	}
 
-	markerModelsSHA := marker.effectiveModelsSHA256()
-
-	// BP-1: Clean managed state (marker v2 matches V_db and disk hashes match).
+	// BP-1: Clean managed state (marker v2 matches V_db and BOTH disk hashes match).
 	if marker.Version >= 2 &&
 		marker.ConfigVersion == configVer &&
 		diskModelsSHA == markerModelsSHA &&
 		diskModelsSHA == expected.ModelsSHA256 &&
-		diskAuthSHA == marker.CredentialProjectionSHA256 &&
-		diskAuthSHA == expected.AuthSHA256 {
+		authExists &&
+		authMatchesMarker &&
+		authMatchesExpected {
 		return "managed", expected, nil
 	}
 
 	// BP-3: Projection already replaced with V_db, marker update crashed before rename.
-	// Must be recognized as managed_pending_marker, NEVER misclassified as "manual"!
+	// Must be recognized as managed_pending_marker only when auth.json is also provably owned or absent.
 	if marker.Managed &&
 		(marker.ConfigVersion < configVer || marker.Version < 2) &&
 		diskModelsSHA == expected.ModelsSHA256 &&
-		(diskAuthSHA == expected.AuthSHA256 || diskAuthSHA == "") {
+		authOwnedOrAbsent {
 		return "managed_pending_marker", expected, nil
 	}
 
 	// BP-2: SQLite committed V_new, crash happened before projection files were replaced.
-	// Disk still matches old marker hash, or v1 downgrade rewrote managed file.
-	if marker.Managed && diskModelsSHA == markerModelsSHA {
+	// Both models.json AND auth.json must be provably owned or absent.
+	if marker.Managed &&
+		diskModelsSHA == markerModelsSHA &&
+		authOwnedOrAbsent {
 		return "managed_stale", expected, nil
 	}
 
-	// BP-5: Genuine hand-authored/externally edited manual file.
+	// BP-5: Genuine hand-authored/externally edited manual models.json or auth.json.
 	return "manual", expected, nil
 }
 

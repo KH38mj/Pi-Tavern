@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,10 +45,36 @@ func (e *Engine) isManagedPiV2Active() bool {
 		return false
 	}
 	var marker struct {
-		Version int  `json:"version"`
-		Managed bool `json:"managed"`
+		Version                    int    `json:"version"`
+		Managed                    bool   `json:"managed"`
+		SHA256                     string `json:"sha256"`
+		ModelsSHA256               string `json:"modelsSha256"`
+		CredentialProjectionSHA256 string `json:"credentialProjectionSha256"`
 	}
-	return json.Unmarshal(raw, &marker) == nil && marker.Managed && marker.Version >= 2
+	if json.Unmarshal(raw, &marker) != nil || !marker.Managed || marker.Version < 2 {
+		return false
+	}
+	expectedModelsSHA := marker.ModelsSHA256
+	if expectedModelsSHA == "" {
+		expectedModelsSHA = marker.SHA256
+	}
+	if expectedModelsSHA == "" || marker.CredentialProjectionSHA256 == "" {
+		return false
+	}
+	modelsRaw, err := os.ReadFile(filepath.Join(e.dataDir, "pi", "models.json"))
+	if err != nil {
+		return false
+	}
+	modelsSum := sha256.Sum256(modelsRaw)
+	if hex.EncodeToString(modelsSum[:]) != expectedModelsSHA {
+		return false
+	}
+	authRaw, err := os.ReadFile(filepath.Join(e.dataDir, "pi", "auth.json"))
+	if err != nil {
+		return false
+	}
+	authSum := sha256.Sum256(authRaw)
+	return hex.EncodeToString(authSum[:]) == marker.CredentialProjectionSHA256
 }
 
 // resolveDirectAPI resolves the canonical direct HTTP protocol from a verified route

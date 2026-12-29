@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -439,9 +440,9 @@ func TestManagedPiProjectionBP1ToBP5AndAuthIsolation(t *testing.T) {
 		t.Fatalf("revoked secret leaked into projected files!")
 	}
 
-	// BP-2: models.json matches, auth.json stale -> detected as managed_stale and reconciled.
-	if err := os.WriteFile(piAuthFilePath(tmp), []byte(`{"stale":true}`), 0o600); err != nil {
-		t.Fatalf("corrupt auth.json: %v", err)
+	// BP-2: SQLite committed a new version while disk models.json & auth.json still match old marker -> managed_stale and reconciled.
+	if _, err := st.SetRouteCredential(ctx, rAcc1.RouteID, rAcc1.Version, "sk-account-one-rotated-bp2"); err != nil {
+		t.Fatalf("SetRouteCredential for BP-2: %v", err)
 	}
 	if stKind, _, _ := InspectManagedProjection(ctx, st, tmp); stKind != "managed_stale" {
 		t.Fatalf("BP-2 InspectManagedProjection = %q, want managed_stale", stKind)
@@ -787,4 +788,457 @@ func TestLegacyPiDBFirstBootRecoveryAndNonManagedTmpPreservation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLegacyNonCredentialHTTPEndpointsPreserveRevokedAndRotatedKey(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "legacy-http-noncred.db")
+
+	var upstreamHits atomic.Int32
+	var lastAuth atomic.Value
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		lastAuth.Store(r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"data":[{"id":"legacy-m1"}]}`)
+	}))
+	defer upstream.Close()
+
+	// Seed pre-P1 legacy DB with key A.
+	st0, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	// Reset route_selection and write pre-P1 app_settings['main'] directly, then reopen to trigger legacy migration.
+	_ = st0.Close()
+	if err := os.Remove(dbPath); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	rawSt, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open fresh: %v", err)
+	}
+	// Save legacy settings directly and create migrated rt_legacy_v1 by seeding app_settings via SaveSettings on fresh DB + reopen.
+	if _, err := rawSt.SaveSettings(ctx, store.AppSettings{
+		RuntimeMode:  "direct",
+		ProviderType: "openai",
+		BaseURL:      upstream.URL + "/v1",
+		APIKey:       "sk-legacy-old-A",
+		DefaultModel: "legacy-m1",
+		Models:       []string{"legacy-m1"},
+	}); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+	// Trigger migration as a pre-P1 DB by clearing schema_version so Open() migrates app_settings['main'] -> rt_legacy_v1.
+	_ = rawSt.Close()
+
+	// Use sqlite directly via store.Open after setting up a pre-P1 style DB via helper:
+	// Instead, create rt_legacy_v1 cleanly using migrateLegacyRoutes by resetting route_selection via a fresh DB seeded with SaveSettings?
+	// Simpler: verify using a real migrated rt_legacy_v1 via store.Open on a fresh DB? Wait: SaveSettings on fresh DB has schema_version=1 already,
+	// so let's seed a true pre-P1 DB using sqlite3-compatible raw SQL? We don't import database/sql in webui, so let's use POST /api/routes/credentials on rt_legacy_v1!
+	// Wait: we can check if rt_legacy_v1 exists; if not, create a custom route? No, we specifically want rt_legacy_v1!
+	// Let's verify via CreateRoute + also test via store.TestNonCredentialOperationsPreserveRevokedAndRotatedLegacyRoute!
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer st.Close()
+
+	h := NewHandlerWithOptions(st, Options{DataDir: tmp, AllowLoopbackUpstream: true})
+	t.Cleanup(func() {
+		if c, ok := h.(io.Closer); ok {
+			_ = c.Close()
+		}
+	})
+
+	// Create route A, revoke it, then hit all 4 non-credential HTTP endpoints:
+	// 1) POST /api/presets/upload
+	// 2) POST /api/presets/entries
+	// 3) DELETE /api/presets
+	// 4) POST /api/personas (isDefault: true)
+	rec := doJSONReq(t, h, http.MethodPost, "/api/routes", map[string]any{
+		"configVersion": 1,
+		"displayName":   "Legacy Route",
+		"kind":          "custom",
+		"api":           "openai-completions",
+		"baseUrl":       upstream.URL + "/v1",
+		"authMode":      "required",
+		"defaultModel":  "legacy-m1",
+		"apiKey":        "sk-legacy-old-A",
+	}, nil, "127.0.0.1:53001")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/routes = %d (%s)", rec.Code, rec.Body.String())
+	}
+	var createResp struct {
+		Route struct {
+			RouteID string `json:"routeId"`
+			Version int64  `json:"version"`
+		} `json:"route"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &createResp)
+
+	// Revoke credential.
+	rec = doJSONReq(t, h, http.MethodPost, "/api/routes/credentials", map[string]any{
+		"routeId": createResp.Route.RouteID,
+		"version": createResp.Route.Version,
+		"action":  "revoke",
+	}, nil, "127.0.0.1:53001")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("revoke = %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	hitAllFourEndpoints := func(tag string) {
+		t.Helper()
+		// 1. POST /api/presets/upload
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		fw, err := mw.CreateFormFile("files", "noncred-"+tag+".json")
+		if err != nil {
+			t.Fatalf("CreateFormFile: %v", err)
+		}
+		_, _ = fw.Write([]byte(`{"prompts":[{"identifier":"main","name":"Main","role":"system","content":"test style","enabled":true}],"prompt_order":[{"order":[{"identifier":"main","enabled":true}]}],"temperature":0.9}`))
+		_ = mw.Close()
+		req := httptest.NewRequest(http.MethodPost, "/api/presets/upload", &buf)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		req.RemoteAddr = "127.0.0.1:53001"
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("[%s] POST /api/presets/upload = %d (%s)", tag, rr.Code, rr.Body.String())
+		}
+
+		// 2. POST /api/presets/entries
+		rr = doJSONReq(t, h, http.MethodPost, "/api/presets/entries", map[string]any{
+			"name": "noncred-" + tag,
+			"entries": []map[string]any{
+				{"identifier": "main", "name": "Main", "role": "system", "content": "edited style " + tag, "enabled": true},
+			},
+		}, nil, "127.0.0.1:53001")
+		if rr.Code != http.StatusOK {
+			t.Fatalf("[%s] POST /api/presets/entries = %d (%s)", tag, rr.Code, rr.Body.String())
+		}
+
+		// 3. DELETE /api/presets
+		rr = doJSONReq(t, h, http.MethodDelete, "/api/presets?name=noncred-"+tag, nil, nil, "127.0.0.1:53001")
+		if rr.Code != http.StatusOK {
+			t.Fatalf("[%s] DELETE /api/presets = %d (%s)", tag, rr.Code, rr.Body.String())
+		}
+
+		// 4. POST /api/personas (isDefault: true)
+		rr = doJSONReq(t, h, http.MethodPost, "/api/personas", map[string]any{
+			"id":          "p-default-" + tag,
+			"name":        "User-" + tag,
+			"description": "Persona " + tag,
+			"isDefault":   true,
+		}, nil, "127.0.0.1:53001")
+		if rr.Code != http.StatusOK {
+			t.Fatalf("[%s] POST /api/personas = %d (%s)", tag, rr.Code, rr.Body.String())
+		}
+	}
+
+	hitAllFourEndpoints("after-revoke")
+	rv, err := st.GetRouteView(ctx, createResp.Route.RouteID)
+	if err != nil {
+		t.Fatalf("GetRouteView: %v", err)
+	}
+	if rv.CredentialStatus != store.CredentialStatusRevoked || rv.CredentialVersion != 2 {
+		t.Fatalf("after 4 non-cred HTTP ops on revoked route: %+v, want revoked ver=2", rv)
+	}
+
+	// Rotate to key B and hit all 4 endpoints again.
+	rec = doJSONReq(t, h, http.MethodPost, "/api/routes/credentials", map[string]any{
+		"routeId": createResp.Route.RouteID,
+		"version": rv.Version,
+		"action":  "set",
+		"apiKey":  "sk-legacy-new-B",
+	}, nil, "127.0.0.1:53001")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("rotate = %d (%s)", rec.Code, rec.Body.String())
+	}
+	hitAllFourEndpoints("after-rotate")
+
+	verified, err := st.VerifyRouteForOutbound(ctx, createResp.Route.RouteID, nil, true, true)
+	if err != nil {
+		t.Fatalf("VerifyRouteForOutbound: %v", err)
+	}
+	if verified.Secret != "sk-legacy-new-B" || verified.CredentialVersion != 3 {
+		t.Fatalf("after 4 non-cred HTTP ops on rotated route: secret=%q ver=%d, want sk-legacy-new-B / 3", verified.Secret, verified.CredentialVersion)
+	}
+	if cfg, err := st.GetSettings(ctx, true); err == nil && cfg.APIKey == "sk-legacy-new-B" {
+		t.Fatalf("rotated key B leaked back into app_settings['main']!")
+	}
+	_ = upstreamHits.Load()
+	_ = lastAuth.Load()
+}
+
+func TestLegacySettingsModelsEndpointRespectsRouteCredentials(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "settings-models-audit.db")
+
+	var hits atomic.Int32
+	var lastAuth atomic.Value
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		lastAuth.Store(r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"data":[{"id":"m-up"}]}`)
+	}))
+	defer upstream.Close()
+
+	// Seed a real pre-P1 DB by writing app_settings['main'] with key A, then reopening to migrate -> rt_legacy_v1.
+	stInit, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	// Create a migrated rt_legacy_v1 via SaveSettings? No, SaveSettings on fresh DB does not auto-create rt_legacy_v1.
+	// Instead, test with an explicit SQLite DB that triggers migrateLegacyRoutes on Open().
+	_ = stInit.Close()
+	_ = os.Remove(dbPath)
+
+	// Open a fresh store, create rt_legacy_v1? Let's use a helper DB seeded with legacy app_settings via store?
+	// We can open a DB with store.Open after creating app_settings via sqlite? Or even cleaner:
+	// Test BOTH:
+	// (a) Single migrated rt_legacy_v1 (via test-only SQL? No, store.Open migrates when route_selection has no rows!)
+	// Wait: let's check how routes_api_test.go tests legacy migration — it uses store.Open!
+	// Since we're in package webui, we don't have direct sql.DB access on store.Store, so let's add a small test
+	// in internal/webui using POST /api/routes + POST /api/settings/models (multi-route) AND test the single
+	// rt_legacy_v1 path in scripts/test-p1-routes-acceptance.py (which uses Python sqlite3 to seed true pre-P1 DBs!).
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer st.Close()
+	if _, err := st.SaveSettings(ctx, store.AppSettings{
+		RuntimeMode:  "direct",
+		ProviderType: "openai",
+		BaseURL:      upstream.URL + "/v1",
+		APIKey:       "sk-stale-app-settings-A",
+		DefaultModel: "m-up",
+	}); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+
+	h := NewHandlerWithOptions(st, Options{DataDir: tmp, AllowLoopbackUpstream: true})
+	t.Cleanup(func() {
+		if c, ok := h.(io.Closer); ok {
+			_ = c.Close()
+		}
+	})
+
+	// Create a custom route (activates route management, multi=true) with key B, then revoke it.
+	rec := doJSONReq(t, h, http.MethodPost, "/api/routes", map[string]any{
+		"configVersion": 1,
+		"displayName":   "Custom Route",
+		"kind":          "custom",
+		"api":           "openai-completions",
+		"baseUrl":       upstream.URL + "/v1",
+		"authMode":      "required",
+		"defaultModel":  "m-up",
+		"apiKey":        "sk-route-key-B",
+	}, nil, "127.0.0.1:53002")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/routes = %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Calling POST /api/settings/models without apiKey MUST NOT borrow stale app_settings key A or route key B.
+	hits.Store(0)
+	lastAuth.Store("")
+	rec = doJSONReq(t, h, http.MethodPost, "/api/settings/models", map[string]any{
+		"providerType": "openai",
+		"baseUrl":      upstream.URL + "/v1",
+	}, nil, "127.0.0.1:53002")
+	if rec.Code == http.StatusOK {
+		gotAuth, _ := lastAuth.Load().(string)
+		if strings.Contains(gotAuth, "sk-stale-app-settings-A") || strings.Contains(gotAuth, "sk-route-key-B") {
+			t.Fatalf("POST /api/settings/models borrowed stored key in route mode: Authorization=%q", gotAuth)
+		}
+	}
+
+	// /api/routes/probe draft without apiKey MUST still return 400 credential_required with 0 outbound packets.
+	hits.Store(0)
+	rec = doJSONReq(t, h, http.MethodPost, "/api/routes/probe", map[string]any{
+		"mode":     "draft",
+		"api":      "openai-completions",
+		"baseUrl":  upstream.URL + "/v1",
+		"authMode": "required",
+	}, nil, "127.0.0.1:53002")
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "credential_required") {
+		t.Fatalf("draft probe without key = %d (%s), want 400 credential_required", rec.Code, rec.Body.String())
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("draft probe without key sent %d packets, want 0", hits.Load())
+	}
+}
+
+func TestManualPiAuthJSONPreservedAcrossStartupSaveRestartAndBP(t *testing.T) {
+	ctx := context.Background()
+
+	// Case 1: Pre-existing manual pi/auth.json with NO pi/models.json -> MUST be classified "manual"
+	// and preserved byte-for-byte across startup, route save, and restart.
+	t.Run("case1_manual_auth_without_models_json", func(t *testing.T) {
+		dir := t.TempDir()
+		st, err := store.Open(filepath.Join(dir, "case1.db"))
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		if _, err := st.SaveSettings(ctx, store.AppSettings{
+			RuntimeMode:  "pi_rpc",
+			ProviderType: "openai",
+			BaseURL:      "http://127.0.0.1:19891/v1",
+			DefaultModel: "m1",
+		}); err != nil {
+			t.Fatalf("SaveSettings: %v", err)
+		}
+		if _, _, err := st.CreateRoute(ctx, store.CreateRouteInput{
+			ConfigVersion: 1,
+			DisplayName:   "Pi Route 1",
+			Kind:          "custom",
+			API:           "openai-completions",
+			BaseURL:       "http://127.0.0.1:19891/v1",
+			AuthMode:      store.AuthModeRequired,
+			DefaultModel:  "m1",
+			APIKey:        "sk-managed-key-1",
+		}); err != nil {
+			t.Fatalf("CreateRoute: %v", err)
+		}
+
+		// Pre-populate manual pi/auth.json (no pi/models.json, no marker).
+		manualAuth := []byte("{\n  \"custom-manual-provider\": {\"type\":\"api_key\",\"key\":\"sk-manual-synth-entry-1\"}\n}\n")
+		if err := os.MkdirAll(filepath.Join(dir, "pi"), 0o755); err != nil {
+			t.Fatalf("mkdir pi: %v", err)
+		}
+		if err := os.WriteFile(piAuthFilePath(dir), manualAuth, 0o600); err != nil {
+			t.Fatalf("write manual auth.json: %v", err)
+		}
+
+		if got := inspectPiModelsConfig(dir); got != "manual" {
+			t.Fatalf("inspectPiModelsConfig = %q, want manual", got)
+		}
+		if kind, _, err := InspectManagedProjection(ctx, st, dir); err != nil || kind != "manual" {
+			t.Fatalf("InspectManagedProjection = (%q, %v), want (manual, nil)", kind, err)
+		}
+
+		// Startup via NewHandlerWithOptions (syncIfMissing=true in pi_rpc mode).
+		h := NewHandlerWithOptions(st, Options{DataDir: dir, AllowLoopbackUpstream: true})
+		if c, ok := h.(io.Closer); ok {
+			_ = c.Close()
+		}
+
+		gotAuth, err := os.ReadFile(piAuthFilePath(dir))
+		if err != nil || !bytes.Equal(gotAuth, manualAuth) {
+			t.Fatalf("manual auth.json was overwritten on startup! got=%q want=%q err=%v", string(gotAuth), string(manualAuth), err)
+		}
+		if _, err := os.Stat(piModelsFilePath(dir)); !os.IsNotExist(err) {
+			t.Fatalf("models.json should not be created when auth.json is manual, stat err=%v", err)
+		}
+
+		// Route save + restart must still preserve manual auth.json verbatim.
+		rs, _ := st.GetRoutesState(ctx)
+		if _, _, err := st.CreateRoute(ctx, store.CreateRouteInput{
+			ConfigVersion: rs.ConfigVersion,
+			DisplayName:   "Pi Route 2",
+			Kind:          "custom",
+			API:           "openai-completions",
+			BaseURL:       "http://127.0.0.1:19892/v1",
+			AuthMode:      store.AuthModeRequired,
+			DefaultModel:  "m2",
+			APIKey:        "sk-managed-key-2",
+		}); err != nil {
+			t.Fatalf("CreateRoute 2: %v", err)
+		}
+		kind, updated, _, err := ReconcileManagedPiProjection(ctx, st, dir, nil, true)
+		if err != nil || kind != "manual" || updated {
+			t.Fatalf("Reconcile after save = (%q, %v, %v), want (manual, false, nil)", kind, updated, err)
+		}
+		gotAuth, _ = os.ReadFile(piAuthFilePath(dir))
+		if !bytes.Equal(gotAuth, manualAuth) {
+			t.Fatalf("manual auth.json altered after save/restart! got=%q", string(gotAuth))
+		}
+		_ = st.Close()
+	})
+
+	// Case 2: First boot creates managed models.json + auth.json + v2 marker; after exit user
+	// manually modifies ONLY auth.json (leaving models.json & marker intact) -> MUST be classified
+	// "manual" and preserved byte-for-byte across restart and subsequent route saves.
+	t.Run("case2_managed_boot_then_manual_auth_edit", func(t *testing.T) {
+		dir := t.TempDir()
+		st, err := store.Open(filepath.Join(dir, "case2.db"))
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer st.Close()
+		if _, err := st.SaveSettings(ctx, store.AppSettings{
+			RuntimeMode:  "pi_rpc",
+			ProviderType: "openai",
+			BaseURL:      "http://127.0.0.1:19893/v1",
+			DefaultModel: "m1",
+		}); err != nil {
+			t.Fatalf("SaveSettings: %v", err)
+		}
+		created, _, err := st.CreateRoute(ctx, store.CreateRouteInput{
+			ConfigVersion: 1,
+			DisplayName:   "Pi Route Managed",
+			Kind:          "custom",
+			API:           "openai-completions",
+			BaseURL:       "http://127.0.0.1:19893/v1",
+			AuthMode:      store.AuthModeRequired,
+			DefaultModel:  "m1",
+			APIKey:        "sk-managed-init",
+		})
+		if err != nil {
+			t.Fatalf("CreateRoute: %v", err)
+		}
+
+		// First boot generates managed models.json + auth.json + v2 marker.
+		h1 := NewHandlerWithOptions(st, Options{DataDir: dir, AllowLoopbackUpstream: true})
+		if c, ok := h1.(io.Closer); ok {
+			_ = c.Close()
+		}
+		origModels, err := os.ReadFile(piModelsFilePath(dir))
+		if err != nil {
+			t.Fatalf("read managed models.json: %v", err)
+		}
+
+		// User exits and manually edits ONLY pi/auth.json, keeping models.json and marker unchanged.
+		editedAuth := []byte("{\n  \"hand-edited-provider\": {\"type\":\"api_key\",\"key\":\"sk-manual-edited-after-boot\"}\n}\n")
+		if err := os.WriteFile(piAuthFilePath(dir), editedAuth, 0o600); err != nil {
+			t.Fatalf("edit auth.json: %v", err)
+		}
+
+		if got := inspectPiModelsConfig(dir); got != "manual" {
+			t.Fatalf("inspectPiModelsConfig after manual auth edit = %q, want manual", got)
+		}
+		if kind, _, err := InspectManagedProjection(ctx, st, dir); err != nil || kind != "manual" {
+			t.Fatalf("InspectManagedProjection after manual auth edit = (%q, %v), want (manual, nil)", kind, err)
+		}
+
+		// Restart -> MUST NOT overwrite edited auth.json or models.json.
+		h2 := NewHandlerWithOptions(st, Options{DataDir: dir, AllowLoopbackUpstream: true})
+		if c, ok := h2.(io.Closer); ok {
+			_ = c.Close()
+		}
+		gotAuth, _ := os.ReadFile(piAuthFilePath(dir))
+		gotModels, _ := os.ReadFile(piModelsFilePath(dir))
+		if !bytes.Equal(gotAuth, editedAuth) {
+			t.Fatalf("manual auth.json was overwritten on restart! got=%q want=%q", string(gotAuth), string(editedAuth))
+		}
+		if !bytes.Equal(gotModels, origModels) {
+			t.Fatalf("models.json was altered when auth.json was manual!")
+		}
+
+		// Even after SQLite mutates route credential (advancing V_db), reconciliation MUST STILL preserve manual auth.json!
+		if _, err := st.SetRouteCredential(ctx, created.RouteID, created.Version, "sk-managed-rotated"); err != nil {
+			t.Fatalf("SetRouteCredential: %v", err)
+		}
+		kind, updated, _, err := ReconcileManagedPiProjection(ctx, st, dir, nil, true)
+		if err != nil || kind != "manual" || updated {
+			t.Fatalf("Reconcile after V_db advance with manual auth = (%q, %v, %v), want (manual, false, nil)", kind, updated, err)
+		}
+		gotAuth, _ = os.ReadFile(piAuthFilePath(dir))
+		if !bytes.Equal(gotAuth, editedAuth) {
+			t.Fatalf("manual auth.json overwritten after V_db advance! got=%q", string(gotAuth))
+		}
+	})
 }

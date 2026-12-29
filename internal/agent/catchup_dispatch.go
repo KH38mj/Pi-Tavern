@@ -38,11 +38,24 @@ func (e *Engine) dispatchArchive(ctx context.Context, c store.CatchupCharge, sys
 	if scope == "" || scope != c.Scope || proto != c.Protocol || !store.SameBudgetScope(fresh, cfg) || fresh.ContextWindow != cfg.ContextWindow {
 		return "", store.ErrCatchupDenied
 	}
-	model := resolveRequestedModel(cfg, "", proto == "pi")
+	usePi := proto == "pi"
+	if usePi {
+		if err := e.checkProjectionGate(ctx); err != nil {
+			return "", err
+		}
+	}
+	verifiedRoute, routeSnap, model, routeErr := e.resolveTurnOutboundRoute(ctx, &cfg, "", usePi, true)
+	if routeErr != nil {
+		return "", routeErr
+	}
 	if model == "" {
 		return "", store.ErrCatchupDenied
 	}
-	if err := e.validateRuntimeOutboundURL(cfg.BaseURL, proto == "pi"); err != nil {
+	if err := e.validateRuntimeOutboundURL(cfg.BaseURL, usePi); err != nil {
+		return "", err
+	}
+	outboundGuard := newTurnOutboundGuard(e, routeSnap, !usePi)
+	if err := outboundGuard.Verify(ctx, &cfg); err != nil {
 		return "", err
 	}
 	ctx = withAccounting(ctx, e.store, c.SessionID, c.RunID, "rollup")
@@ -50,15 +63,25 @@ func (e *Engine) dispatchArchive(ctx context.Context, c store.CatchupCharge, sys
 	ctx = context.WithValue(ctx, estimateKey{}, ledger.setEstimate)
 	ctx = context.WithValue(ctx, archiveChargeKey{}, c)
 	var raw string
-	if proto == "pi" {
+	if usePi {
 		var result pirpc.TurnResult
 		result, err = e.piClient.RunTurn(ctx, pirpc.TurnRequest{ContextWindow: cfg.ContextWindow, Model: model, SingleBatchInput: c.Input, ProviderParams: &pirpc.ProviderParams{MaxTokens: &c.Output}, SystemPrompt: sys, UserMessage: user, OnEstimate: ledger.setEstimate, Callbacks: pirpc.StreamCallbacks{
-			ReserveBatch: func() error { return e.reserveArchive(ctx) },
-			OnMeter:      ledger.piEvent,
+			ReserveBatch: func() error {
+				if err := outboundGuard.Verify(ctx, &cfg); err != nil {
+					return err
+				}
+				return e.reserveArchive(ctx)
+			},
+			PreSendBudget: func(pirpc.PreSendBudgetInfo) error { return outboundGuard.Verify(ctx, &cfg) },
+			OnMeter:       ledger.piEvent,
 		}})
 		ledger.piFinish(ctx, err)
 		raw = result.FinalText
 	} else {
+		directAPI, apiErr := resolveDirectAPI(verifiedRoute, cfg)
+		if apiErr != nil {
+			return "", apiErr
+		}
 		cfg.Sampling = &card.PresetSampling{MaxTokens: &c.Output}
 		cfg.EnableZhuyinCodec = false
 		client := *e.httpClient
@@ -66,8 +89,10 @@ func (e *Engine) dispatchArchive(ctx context.Context, c store.CatchupCharge, sys
 		single := &Engine{httpClient: &client, store: e.store}
 		single.allowLoopback.Store(e.allowLoopback.Load())
 		send := single.streamOpenAIOnce
-		if proto == "gemini" {
+		if directAPI == "google-generative-ai" || proto == "gemini" {
 			send = single.streamGeminiOnce
+		} else if directAPI == "openai-responses" {
+			send = single.streamOpenAIResponsesOnce
 		}
 		var out strings.Builder
 		var calls []toolCall

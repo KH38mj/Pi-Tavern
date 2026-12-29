@@ -783,3 +783,125 @@ func TestLegacyRouteRevokeAndRotateSurvivePreferenceSaveAndRestart(t *testing.T)
 		t.Fatalf("preference save reverted rotated key: secret=%q ver=%d, want sk-legacy-rotated-v3 / 3", verified.Secret, verified.CredentialVersion)
 	}
 }
+
+func TestNonCredentialOperationsPreserveRevokedAndRotatedLegacyRoute(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy-noncred.db")
+
+	// Seed pre-P1 legacy DB with key A.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if _, err := rawDB.Exec(`CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
+		t.Fatalf("create app_settings: %v", err)
+	}
+	legacyJSON := `{"runtimeMode":"direct","providerType":"openai","baseUrl":"http://127.0.0.1:19890/v1","apiKey":"sk-legacy-key-A","defaultModel":"legacy-m1","models":["legacy-m1"]}`
+	if _, err := rawDB.Exec(`INSERT INTO app_settings (key, value) VALUES ('main', ?)`, legacyJSON); err != nil {
+		t.Fatalf("insert app_settings: %v", err)
+	}
+	_ = rawDB.Close()
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	rv, err := st.GetRouteView(ctx, LegacyRouteID)
+	if err != nil || rv.CredentialVersion != 1 {
+		t.Fatalf("initial migrated route = (%+v, %v), want ver=1", rv, err)
+	}
+
+	// 1. Revoke -> ver=2.
+	rev, err := st.RevokeRouteCredential(ctx, LegacyRouteID, rv.Version)
+	if err != nil || rev.CredentialStatus != CredentialStatusRevoked || rev.CredentialVersion != 2 {
+		t.Fatalf("revoke = (%+v, %v), want revoked ver=2", rev, err)
+	}
+
+	// Non-credential operations: UpdateSettingsPreferences, SavePersona(isDefault), and echoed GetSettings(true)+SaveSettings.
+	if _, err := st.UpdateSettingsPreferences(ctx, func(cfg *AppSettings) {
+		cfg.ActivePresetName = "test-preset"
+		cfg.StylePrompt = "custom style"
+	}); err != nil {
+		t.Fatalf("UpdateSettingsPreferences: %v", err)
+	}
+	if _, err := st.UpsertPersona(ctx, Persona{
+		ID:          "persona-default-test",
+		Name:        "Traveler",
+		Description: "Default persona description",
+		IsDefault:   true,
+	}); err != nil {
+		t.Fatalf("UpsertPersona(default): %v", err)
+	}
+	if echoed, err := st.GetSettings(ctx, true); err != nil {
+		t.Fatalf("GetSettings(true): %v", err)
+	} else {
+		echoed.Temperature = 0.77
+		if _, err := st.SaveSettings(ctx, echoed); err != nil {
+			t.Fatalf("SaveSettings(echoed): %v", err)
+		}
+	}
+
+	afterRevOps, err := st.GetRouteView(ctx, LegacyRouteID)
+	if err != nil {
+		t.Fatalf("GetRouteView after non-cred ops: %v", err)
+	}
+	if afterRevOps.CredentialStatus != CredentialStatusRevoked || afterRevOps.CredentialVersion != 2 {
+		t.Fatalf("non-cred ops mutated revoked route: %+v", afterRevOps)
+	}
+	if _, err := st.VerifyRouteForOutbound(ctx, LegacyRouteID, nil, true, true); !errors.Is(err, ErrCredentialRevoked) {
+		t.Fatalf("VerifyRouteForOutbound after non-cred ops = %v, want ErrCredentialRevoked", err)
+	}
+
+	// Restart -> still revoked, ver=2.
+	_ = st.Close()
+	st2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer st2.Close()
+
+	afterRestart, err := st2.GetRouteView(ctx, LegacyRouteID)
+	if err != nil || afterRestart.CredentialStatus != CredentialStatusRevoked || afterRestart.CredentialVersion != 2 {
+		t.Fatalf("after restart = (%+v, %v), want revoked ver=2", afterRestart, err)
+	}
+
+	// 2. Rotate to key B -> ver=3.
+	rot, err := st2.SetRouteCredential(ctx, LegacyRouteID, afterRestart.Version, "sk-legacy-key-B")
+	if err != nil || rot.CredentialStatus != CredentialStatusConfigured || rot.CredentialVersion != 3 {
+		t.Fatalf("rotate = (%+v, %v), want configured ver=3", rot, err)
+	}
+
+	// Repeat all non-credential operations after rotate.
+	if _, err := st2.UpdateSettingsPreferences(ctx, func(cfg *AppSettings) {
+		cfg.StylePrompt = "edited style"
+	}); err != nil {
+		t.Fatalf("UpdateSettingsPreferences after rotate: %v", err)
+	}
+	if _, err := st2.UpsertPersona(ctx, Persona{
+		ID:          "persona-default-test",
+		Name:        "Traveler2",
+		Description: "Updated persona description",
+		IsDefault:   true,
+	}); err != nil {
+		t.Fatalf("UpsertPersona(default) after rotate: %v", err)
+	}
+	if echoed, err := st2.GetSettings(ctx, true); err != nil {
+		t.Fatalf("GetSettings(true) after rotate: %v", err)
+	} else {
+		if echoed.APIKey == "sk-legacy-key-B" {
+			t.Fatalf("rotated key B must NEVER be written back into legacy app_settings!")
+		}
+		echoed.Temperature = 0.66
+		if _, err := st2.SaveSettings(ctx, echoed); err != nil {
+			t.Fatalf("SaveSettings(echoed) after rotate: %v", err)
+		}
+	}
+
+	verified, err := st2.VerifyRouteForOutbound(ctx, LegacyRouteID, nil, true, true)
+	if err != nil {
+		t.Fatalf("VerifyRouteForOutbound after rotate+ops: %v", err)
+	}
+	if verified.Secret != "sk-legacy-key-B" || verified.CredentialVersion != 3 {
+		t.Fatalf("non-cred ops reverted rotated key: secret=%q ver=%d, want sk-legacy-key-B / 3", verified.Secret, verified.CredentialVersion)
+	}
+}

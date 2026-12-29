@@ -219,22 +219,36 @@ func buildPiModelsJSON(cfg store.AppSettings) ([]byte, bool) {
 	return raw, true
 }
 
-// inspectPiModelsConfig classifies the isolated Pi models.json without writing:
+// inspectPiModelsConfig classifies the isolated Pi projection files without writing:
 // "missing", "managed" (created/owned by tavern and unchanged since last sync),
-// or "manual" (hand-authored or edited outside the tavern).
+// or "manual" (hand-authored or edited outside the tavern, including manual auth.json).
 func inspectPiModelsConfig(dataDir string) string {
 	if strings.TrimSpace(dataDir) == "" {
 		return "missing"
 	}
-	raw, err := os.ReadFile(filepath.Join(dataDir, "pi", "models.json"))
-	if err != nil {
-		return "missing"
+	rawModels, mErr := os.ReadFile(filepath.Join(dataDir, "pi", "models.json"))
+	modelsExists := mErr == nil
+	rawAuth, aErr := os.ReadFile(filepath.Join(dataDir, "pi", "auth.json"))
+	authExists := aErr == nil
+	marker, hasMarker := readManagedMarker(dataDir)
+	if !modelsExists {
+		if !authExists {
+			return "missing"
+		}
+		if hasMarker && marker.Version >= 2 && marker.CredentialProjectionSHA256 != "" && modelsSHA256(rawAuth) == marker.CredentialProjectionSHA256 {
+			return "managed"
+		}
+		return "manual"
 	}
-	st, ok := readPiModelsManagedState(dataDir)
-	if ok && st.SHA256 == modelsSHA256(raw) {
-		return "managed"
+	if !hasMarker || marker.effectiveModelsSHA256() != modelsSHA256(rawModels) {
+		return "manual"
 	}
-	return "manual"
+	if authExists {
+		if marker.Version < 2 || marker.CredentialProjectionSHA256 == "" || modelsSHA256(rawAuth) != marker.CredentialProjectionSHA256 {
+			return "manual"
+		}
+	}
+	return "managed"
 }
 
 // syncManagedPiModels is called only from explicit settings saves. It never
@@ -1126,10 +1140,10 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		// Multi-route isolation (§4.1): when multi-route config exists, old form submissions
 		// only update global RP/runtime preferences and never overwrite legacy provider/key fields.
 		if multi, mErr := st.HasMultipleOrCustomRoutes(r.Context()); mErr == nil && multi {
-			curr, _ := st.GetSettings(r.Context(), true)
+			curr, _ := st.GetSettings(r.Context(), false)
 			next.ProviderType = curr.ProviderType
 			next.BaseURL = curr.BaseURL
-			next.APIKey = curr.APIKey
+			next.APIKey = ""
 			next.DefaultModel = curr.DefaultModel
 			next.Models = curr.Models
 			next.ModelsSource = curr.ModelsSource
@@ -1201,19 +1215,58 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			}
 		}
 		stored, _ := st.GetSettings(r.Context(), true)
-		if strings.TrimSpace(probe.BaseURL) == "" {
-			probe.BaseURL = stored.BaseURL
-		}
-		// Credentials are strictly scoped to the same endpoint and protocol.
-		// Never borrow stored credentials when multi-route configuration is active
-		// or when endpoint/protocol do not match exactly.
+		rs, rsErr := st.GetRoutesState(r.Context())
+		hasRoutes := rsErr == nil && (len(rs.Routes) > 0 || rs.ConfigVersion > 1)
 		multi, _ := st.HasMultipleOrCustomRoutes(r.Context())
-		if !multi && strings.TrimSpace(probe.APIKey) == "" && store.CredentialScopeMatches(stored.BaseURL, stored.ProviderType, probe.BaseURL, probe.ProviderType) {
-			probe.APIKey = stored.APIKey
+
+		if strings.TrimSpace(probe.BaseURL) == "" {
+			if hasRoutes {
+				if !multi {
+					if rv, rvErr := st.GetRouteView(r.Context(), store.LegacyRouteID); rvErr == nil {
+						probe.BaseURL = rv.BaseURL
+					}
+				}
+			} else {
+				probe.BaseURL = stored.BaseURL
+			}
 		}
 		if strings.TrimSpace(probe.BaseURL) == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请先填写上游地址"})
 			return
+		}
+
+		// Outbound credential resolution:
+		// - Explicit apiKey in request is always used directly (no borrowing).
+		// - When routes are active (including single migrated rt_legacy_v1), NEVER read
+		//   stale app_settings['main'].apiKey. Resolve strictly from SQLite route_credentials
+		//   for the matching legacy route scope, failing closed on revoked/missing credentials
+		//   (0 outbound packets, no anonymous downgrade) while preserving explicit auth_mode='none'.
+		// - When multi-route config is active, never borrow any stored credential.
+		redactSecrets := []string{probe.APIKey, stored.APIKey}
+		if strings.TrimSpace(probe.APIKey) == "" {
+			if hasRoutes {
+				if !multi {
+					if rv, rvErr := st.GetRouteView(r.Context(), store.LegacyRouteID); rvErr == nil {
+						targetProto := strings.TrimSpace(probe.ProviderType)
+						if targetProto == "" {
+							targetProto = rv.API
+						}
+						if store.CredentialScopeMatches(rv.BaseURL, rv.API, probe.BaseURL, targetProto) {
+							verified, vErr := st.VerifyRouteForOutbound(r.Context(), store.LegacyRouteID, nil, eng.AllowLoopbackUpstream(), false)
+							if vErr != nil {
+								writeRouteStoreError(w, vErr)
+								return
+							}
+							if verified.AuthMode == store.AuthModeRequired {
+								probe.APIKey = verified.Secret
+								redactSecrets = append(redactSecrets, verified.Secret)
+							}
+						}
+					}
+				}
+			} else if store.CredentialScopeMatches(stored.BaseURL, stored.ProviderType, probe.BaseURL, probe.ProviderType) {
+				probe.APIKey = stored.APIKey
+			}
 		}
 		// Probing is read-only: it queries the entered upstream endpoint and never
 		// falls back to cached Pi lists or mutates saved settings.
@@ -1223,7 +1276,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			if errors.Is(err, agent.ErrInvalidOutboundURL) || errors.Is(err, agent.ErrOutboundBlocked) || errors.Is(err, store.ErrUnsupportedProtocol) {
 				status = http.StatusBadRequest
 			}
-			writeJSON(w, status, map[string]any{"error": sanitizeProbeError(err, probe.APIKey, stored.APIKey)})
+			writeJSON(w, status, map[string]any{"error": sanitizeProbeError(err, redactSecrets...)})
 			return
 		}
 		if models == nil {
@@ -2222,13 +2275,13 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			return
 		}
 		first := savedList[0]
-		cfg, _ := st.GetSettings(r.Context(), true)
-		cfg.ActivePresetName = first.Name
-		cfg.StylePrompt = first.StylePrompt
-		if first.Temperature > 0 {
-			cfg.Temperature = first.Temperature
-		}
-		updatedCfg, _ := st.SaveSettings(r.Context(), cfg)
+		updatedCfg, _ := st.UpdateSettingsPreferences(r.Context(), func(cfg *store.AppSettings) {
+			cfg.ActivePresetName = first.Name
+			cfg.StylePrompt = first.StylePrompt
+			if first.Temperature > 0 {
+				cfg.Temperature = first.Temperature
+			}
+		})
 		allPresets, _ := st.ListPresets(r.Context())
 		writeJSON(w, http.StatusOK, map[string]any{
 			"imported": savedList,
@@ -2251,12 +2304,11 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		cfg, _ := st.GetSettings(r.Context(), true)
+		cfg, _ := st.GetSettings(r.Context(), false)
 		if cfg.ActivePresetName == saved.Name {
-			cfg.StylePrompt = saved.StylePrompt
-			cfg, _ = st.SaveSettings(r.Context(), cfg)
-		} else {
-			cfg, _ = st.GetSettings(r.Context(), false)
+			cfg, _ = st.UpdateSettingsPreferences(r.Context(), func(next *store.AppSettings) {
+				next.StylePrompt = saved.StylePrompt
+			})
 		}
 		allPresets, _ := st.ListPresets(r.Context())
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -2274,7 +2326,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		}
 		_ = st.DeletePreset(r.Context(), name)
 		allPresets, _ := st.ListPresets(r.Context())
-		cfg, _ := st.GetSettings(r.Context(), true)
+		cfg, _ := st.GetSettings(r.Context(), false)
 		if cfg.ActivePresetName == name {
 			// If it was a built-in preset, refresh stylePrompt back to factory default; otherwise clear activePresetName
 			var restored *store.SavedPreset
@@ -2284,14 +2336,13 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 					break
 				}
 			}
-			if restored != nil {
-				cfg.StylePrompt = restored.StylePrompt
-			} else {
-				cfg.ActivePresetName = ""
-			}
-			cfg, _ = st.SaveSettings(r.Context(), cfg)
-		} else {
-			cfg, _ = st.GetSettings(r.Context(), false)
+			cfg, _ = st.UpdateSettingsPreferences(r.Context(), func(next *store.AppSettings) {
+				if restored != nil {
+					next.StylePrompt = restored.StylePrompt
+				} else {
+					next.ActivePresetName = ""
+				}
+			})
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":       true,

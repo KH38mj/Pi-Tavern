@@ -421,6 +421,34 @@ class TavernInstance:
             except Exception:
                 return e.code, raw
 
+    def upload_preset(self, filename: str, preset_obj: dict[str, Any], timeout: float = 20.0) -> tuple[int, Any]:
+        boundary = "----PiTavernAcceptanceBoundary7MA4YWxkTrZu0gW"
+        payload_bytes = json.dumps(preset_obj).encode("utf-8")
+        body = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="files"; filename="{filename}"\r\n'
+            f"Content-Type: application/json\r\n\r\n"
+        ).encode("utf-8") + payload_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+        req = urllib.request.Request(
+            self.base_url + "/api/presets/upload",
+            data=body,
+            headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "Accept": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                return resp.status, json.loads(raw) if raw else {}
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode("utf-8", errors="replace")
+            try:
+                return e.code, json.loads(raw) if raw else {}
+            except Exception:
+                return e.code, raw
+
     def chat_stream(
         self,
         session_id: str,
@@ -546,6 +574,71 @@ def count_chapters(data_dir: Path, session_id: str) -> int:
         return int(row[0]) if row else 0
     finally:
         conn.close()
+
+
+def read_app_settings_raw(data_dir: Path) -> str:
+    conn = sqlite3.connect(str(data_dir / "pi-tavern.db"))
+    try:
+        row = conn.execute("SELECT value FROM app_settings WHERE key = 'main'").fetchone()
+        return str(row[0]) if row else ""
+    finally:
+        conn.close()
+
+
+def validate_dual_pi_models_response(
+    body: Any,
+    route_a_id: str,
+    route_b_id: str,
+    raw_model_id: str,
+) -> tuple[bool, str]:
+    """Strictly verify GET /api/pi/models binds both same-model routes without cross-binding.
+
+    Checks:
+      1. piModels contains distinct objects for route_a_id and route_b_id with exact
+         (routeId, provider="pt-rt-<routeId>", modelId=raw_model_id, id="pt-rt-<routeId>/<raw_model_id>").
+      2. Flat models string list contains BOTH composite IDs.
+      3. No piModels entry for either route or provider has mismatched/cross-bound fields.
+    """
+    if not isinstance(body, dict):
+        return False, "response_not_object"
+    if not route_a_id or not route_b_id or route_a_id == route_b_id or not raw_model_id:
+        return False, "invalid_expected_ids"
+    pi_models = body.get("piModels")
+    flat_models = body.get("models")
+    if not isinstance(pi_models, list) or not isinstance(flat_models, list):
+        return False, "missing_piModels_or_models_list"
+    if not all(isinstance(x, str) for x in flat_models):
+        return False, "models_not_string_list"
+
+    expected = {
+        route_a_id: (f"pt-rt-{route_a_id}", raw_model_id, f"pt-rt-{route_a_id}/{raw_model_id}"),
+        route_b_id: (f"pt-rt-{route_b_id}", raw_model_id, f"pt-rt-{route_b_id}/{raw_model_id}"),
+    }
+    expected_providers = {v[0]: k for k, v in expected.items()}
+    matched_routes: set[str] = set()
+
+    for m in pi_models:
+        if not isinstance(m, dict):
+            return False, "piModels_entry_not_object"
+        rid = str(m.get("routeId", ""))
+        prov = str(m.get("provider", ""))
+        mid = str(m.get("modelId", ""))
+        comp_id = str(m.get("id", ""))
+        # Reject any cross-binding where routeId or provider belongs to one of our two routes
+        # but the tuple (routeId, provider, modelId, id) is inconsistent.
+        if rid in expected or prov in expected_providers:
+            target_rid = rid if rid in expected else expected_providers[prov]
+            exp_prov, exp_mid, exp_comp = expected[target_rid]
+            if rid != target_rid or prov != exp_prov or mid != exp_mid or comp_id != exp_comp:
+                return False, f"binding_mismatch:rid={rid},prov={prov},modelId={mid},id={comp_id}"
+            matched_routes.add(target_rid)
+
+    if matched_routes != {route_a_id, route_b_id}:
+        return False, f"missing_routes:matched={sorted(matched_routes)}"
+    for rid, (_, _, exp_comp) in expected.items():
+        if exp_comp not in flat_models:
+            return False, f"missing_flat_id:{exp_comp}"
+    return True, "ok"
 
 
 def create_legacy_db(data_dir: Path, settings_obj: dict[str, Any]) -> None:
@@ -1420,6 +1513,349 @@ def run_all(binary: str, runtime_dir: str = "") -> list[CaseReport]:
             finally:
                 srv_rot.stop()
 
+        # --- Review Round 2 #1: All 4 non-credential endpoints (presets upload/entries/delete + default persona)
+        #     must NOT resurrect revoked key A or revert rotated key B (including after restart). ---
+        with tempfile.TemporaryDirectory(prefix="p1-r2-noncred-") as tmp:
+            d_nc = Path(tmp)
+            create_legacy_db(d_nc, {
+                "runtimeMode": "direct",
+                "providerType": "openai",
+                "baseUrl": up_a.base_url,
+                "apiKey": "sk-p1-r2-old-key-A",
+                "defaultModel": "r2-model",
+                "models": ["r2-model"],
+            })
+            srv_nc = TavernInstance(binary, d_nc)
+            srv_nc.start()
+            try:
+                sess_nc = seed_card_and_session(d_nc)
+                _, r0_body = srv_nc.request("GET", "/api/routes")
+                r0 = r0_body["routes"][0]
+                # Revoke key A
+                c_rv, b_rv = srv_nc.request("POST", "/api/routes/credentials", {
+                    "routeId": "rt_legacy_v1",
+                    "version": r0["version"],
+                    "action": "revoke",
+                })
+                assert c_rv == 200
+                rev_ver = b_rv["credentialVersion"]
+
+                def run_all_4_noncred_ops(inst: TavernInstance, tag: str) -> None:
+                    c1, _ = inst.upload_preset(f"r2-{tag}.json", {
+                        "prompts": [{"identifier": "main", "name": "Main", "role": "system", "content": f"style {tag}", "enabled": True}],
+                        "prompt_order": [{"order": [{"identifier": "main", "enabled": True}]}],
+                        "temperature": 0.9,
+                    })
+                    assert c1 == 200, f"presets/upload failed: {c1}"
+                    c2, _ = inst.request("POST", "/api/presets/entries", {
+                        "name": f"r2-{tag}",
+                        "entries": [{"identifier": "main", "name": "Main", "role": "system", "content": f"edited {tag}", "enabled": True}],
+                    })
+                    assert c2 == 200, f"presets/entries failed: {c2}"
+                    c3, _ = inst.request("DELETE", f"/api/presets?name=r2-{tag}")
+                    assert c3 == 200, f"DELETE presets failed: {c3}"
+                    c4, _ = inst.request("POST", "/api/personas", {
+                        "id": f"p-r2-{tag}",
+                        "name": f"Player-{tag}",
+                        "description": f"Persona {tag}",
+                        "isDefault": True,
+                    })
+                    assert c4 == 200, f"POST personas failed: {c4}"
+
+                run_all_4_noncred_ops(srv_nc, "revoked")
+                _, r_after_rev_ops = srv_nc.request("GET", "/api/routes")
+                r_rev_now = r_after_rev_ops["routes"][0]
+                up_a.reset("simple")
+                before_nc_rev = count_assistant_turns(d_nc, sess_nc)
+                _, evs_nc_rev, raw_nc_rev = srv_nc.chat_stream(sess_nc, "After 4 non-cred ops while revoked")
+                after_nc_rev = count_assistant_turns(d_nc, sess_nc)
+                pa_nc_rev = up_a.snapshot()
+                err_nc_rev = extract_sse_error(evs_nc_rev, raw_nc_rev)
+                rev_ops_ok = (
+                    r_rev_now["credentialStatus"] == "revoked"
+                    and r_rev_now["credentialVersion"] == rev_ver
+                    and len(pa_nc_rev) == 0
+                    and (after_nc_rev - before_nc_rev) == 0
+                    and "credential_revoked" in err_nc_rev
+                )
+
+                # Rotate to key B, run all 4 non-cred ops, then restart & send
+                c_rt, b_rt = srv_nc.request("POST", "/api/routes/credentials", {
+                    "routeId": "rt_legacy_v1",
+                    "version": r_rev_now["version"],
+                    "action": "set",
+                    "apiKey": "sk-p1-r2-new-key-B",
+                })
+                assert c_rt == 200
+                rot_ver = b_rt["credentialVersion"]
+                run_all_4_noncred_ops(srv_nc, "rotated")
+            finally:
+                srv_nc.stop()
+
+            srv_nc2 = TavernInstance(binary, d_nc)
+            srv_nc2.start()
+            try:
+                _, r_after_rot = srv_nc2.request("GET", "/api/routes")
+                r_rot_now = r_after_rot["routes"][0]
+                up_a.reset("simple")
+                before_nc_rot = count_assistant_turns(d_nc, sess_nc)
+                sc_nc_rot, evs_nc_rot, raw_nc_rot = srv_nc2.chat_stream(sess_nc, "After 4 non-cred ops + restart on rotated B")
+                after_nc_rot = count_assistant_turns(d_nc, sess_nc)
+                pa_nc_rot = up_a.snapshot()
+                rot_auth_b = len(pa_nc_rot) == 1 and pa_nc_rot[0].auth_header == "Bearer sk-p1-r2-new-key-B"
+                no_key_b_in_legacy = "sk-p1-r2-new-key-B" not in read_app_settings_raw(d_nc)
+                nc_ok = (
+                    rev_ops_ok
+                    and r_rot_now["credentialStatus"] == "configured"
+                    and r_rot_now["credentialVersion"] == rot_ver
+                    and sc_nc_rot == 200
+                    and rot_auth_b
+                    and (after_nc_rot - before_nc_rot) == 1
+                    and no_key_b_in_legacy
+                )
+                reports.append(CaseReport(
+                    case_id="G3-3b-NonCredOps-RevokeRotate-NoResurrect",
+                    group="G3",
+                    run_path="direct/http revoke/rotate + 4 preset/persona ops + restart + chat",
+                    expected_a=1, actual_a=len(pa_nc_rev) + len(pa_nc_rot),
+                    expected_b=0, actual_b=0,
+                    auth_matched=rot_auth_b,
+                    target_error=err_nc_rev,
+                    assistant_commit_delta=(after_nc_rev - before_nc_rev) + (after_nc_rot - before_nc_rot),
+                    passed=nc_ok,
+                    detail="All 4 preset/persona ops kept revoked(0 pkts/0 commits) and rotated B(1 pkt/1 commit, ver unchanged, no app_settings writeback)",
+                ))
+            finally:
+                srv_nc2.stop()
+
+        # --- Review Round 2 #2: Legacy POST /api/settings/models without apiKey on migrated rt_legacy_v1
+        #     must fail closed on revoke (0 pkts, no anonymous downgrade) and use B (never A) after rotate. ---
+        with tempfile.TemporaryDirectory(prefix="p1-r2-settings-models-") as tmp:
+            d_sm = Path(tmp)
+            create_legacy_db(d_sm, {
+                "runtimeMode": "direct",
+                "providerType": "openai",
+                "baseUrl": up_a.base_url,
+                "apiKey": "sk-p1-r2-sm-old-A",
+                "defaultModel": "r2-sm-model",
+                "models": ["r2-sm-model"],
+            })
+            srv_sm = TavernInstance(binary, d_sm)
+            srv_sm.start()
+            try:
+                _, rs_sm = srv_sm.request("GET", "/api/routes")
+                r_sm = rs_sm["routes"][0]
+                # 1) Revoke -> POST /api/settings/models (no apiKey) BEFORE any preset/persona ops -> 400 credential_revoked, 0 pkts
+                c_rv, _ = srv_sm.request("POST", "/api/routes/credentials", {
+                    "routeId": "rt_legacy_v1",
+                    "version": r_sm["version"],
+                    "action": "revoke",
+                })
+                assert c_rv == 200
+                up_a.reset("simple")
+                c_m_rev, b_m_rev = srv_sm.request("POST", "/api/settings/models", {
+                    "providerType": "openai",
+                    "baseUrl": up_a.base_url,
+                })
+                pa_sm_rev = up_a.snapshot()
+                err_sm_rev = str(b_m_rev.get("error", "")) if isinstance(b_m_rev, dict) else str(b_m_rev)
+
+                # 2) Rotate to B -> POST /api/settings/models (no apiKey) -> 200, sends B (never A), app_settings untouched
+                _, rs_sm2 = srv_sm.request("GET", "/api/routes")
+                c_rt, _ = srv_sm.request("POST", "/api/routes/credentials", {
+                    "routeId": "rt_legacy_v1",
+                    "version": rs_sm2["routes"][0]["version"],
+                    "action": "set",
+                    "apiKey": "sk-p1-r2-sm-new-B",
+                })
+                assert c_rt == 200
+                up_a.reset("simple")
+                c_m_rot, b_m_rot = srv_sm.request("POST", "/api/settings/models", {
+                    "providerType": "openai",
+                    "baseUrl": up_a.base_url,
+                })
+                pa_sm_rot = up_a.snapshot()
+                rot_sm_auth = len(pa_sm_rot) == 1 and pa_sm_rot[0].auth_header == "Bearer sk-p1-r2-sm-new-B"
+                no_sm_b_writeback = "sk-p1-r2-sm-new-B" not in read_app_settings_raw(d_sm)
+                sm_ok = (
+                    c_m_rev == 400
+                    and ("credential_revoked" in err_sm_rev or "credential_required" in err_sm_rev)
+                    and len(pa_sm_rev) == 0
+                    and c_m_rot == 200
+                    and rot_sm_auth
+                    and no_sm_b_writeback
+                )
+                reports.append(CaseReport(
+                    case_id="G2-2d-LegacySettingsModels-RevokeRotate-Isolated",
+                    group="G2",
+                    run_path="http POST /api/settings/models (no key) after revoke & rotate",
+                    expected_a=1, actual_a=len(pa_sm_rev) + len(pa_sm_rot),
+                    expected_b=0, actual_b=0,
+                    auth_matched=rot_sm_auth,
+                    target_error=f"{c_m_rev}:{err_sm_rev}",
+                    assistant_commit_delta=0,
+                    passed=sm_ok,
+                    detail="Revoked /api/settings/models=400/0 pkts; rotated=200 with B only, no app_settings writeback",
+                ))
+            finally:
+                srv_sm.stop()
+
+        # --- Review Round 2 #3: Manual pi/auth.json preservation (Case 1: auth.json only without models.json;
+        #     Case 2: managed boot -> manual edit of auth.json -> restart/save) ---
+        with tempfile.TemporaryDirectory(prefix="p1-r2-manual-auth1-") as tmp:
+            d_ma1 = Path(tmp)
+            create_legacy_db(d_ma1, {
+                "runtimeMode": "pi_rpc",
+                "providerType": "openai",
+                "baseUrl": up_a.base_url,
+                "apiKey": "sk-p1-r2-managed-a1",
+                "defaultModel": "org/m1",
+                "models": ["org/m1"],
+            })
+            (d_ma1 / "pi").mkdir(parents=True, exist_ok=True)
+            manual_auth1_bytes = b'{\n  "manual-synth-only": {"type": "api_key", "key": "sk-manual-only-entry"}\n}\n'
+            auth1_path = d_ma1 / "pi" / "auth.json"
+            auth1_path.write_bytes(manual_auth1_bytes)
+            sha1_before = sha256_bytes(manual_auth1_bytes)
+            srv_ma1 = TavernInstance(binary, d_ma1, runtime_dir=runtime_dir)
+            srv_ma1.start()
+            try:
+                c_ma1, b_ma1 = srv_ma1.request("GET", "/api/routes")
+                c_st1, b_st1 = srv_ma1.request("GET", "/api/settings")
+            finally:
+                srv_ma1.stop()
+            sha1_after = sha256_bytes(auth1_path.read_bytes()) if auth1_path.exists() else ""
+            models1_absent = not (d_ma1 / "pi" / "models.json").exists()
+            ma1_ok = (
+                c_ma1 == 200 and c_st1 == 200
+                and b_ma1.get("piModelsConfig") == "manual"
+                and b_st1.get("piModelsConfig") == "manual"
+                and sha1_before == sha1_after
+                and models1_absent
+            )
+            reports.append(CaseReport(
+                case_id="G3-3d-ManualPiAuthOnly-Preserved",
+                group="G3",
+                run_path="pi_rpc/http startup with manual pi/auth.json & no models.json",
+                expected_a=0, actual_a=0,
+                expected_b=0, actual_b=0,
+                auth_matched=True,
+                target_error="" if ma1_ok else f"cfg={b_ma1.get('piModelsConfig')}",
+                assistant_commit_delta=0,
+                passed=ma1_ok,
+                detail="Manual pi/auth.json without models.json preserved byte-for-byte; models.json not created",
+            ))
+
+        with tempfile.TemporaryDirectory(prefix="p1-r2-manual-auth2-") as tmp:
+            d_ma2 = Path(tmp)
+            create_legacy_db(d_ma2, {
+                "runtimeMode": "pi_rpc",
+                "providerType": "openai",
+                "baseUrl": up_a.base_url,
+                "apiKey": "sk-p1-r2-managed-a2",
+                "defaultModel": "org/m2",
+                "models": ["org/m2"],
+            })
+            # First boot creates managed models.json + auth.json + v2 marker
+            srv_ma2_a = TavernInstance(binary, d_ma2, runtime_dir=runtime_dir)
+            srv_ma2_a.start()
+            try:
+                c_init, b_init = srv_ma2_a.request("GET", "/api/routes")
+                assert c_init == 200 and b_init.get("piModelsConfig") == "managed"
+            finally:
+                srv_ma2_a.stop()
+            models2_path = d_ma2 / "pi" / "models.json"
+            auth2_path = d_ma2 / "pi" / "auth.json"
+            models2_sha_before = sha256_bytes(models2_path.read_bytes())
+            # User manually edits ONLY auth.json, leaving models.json and marker untouched
+            edited_auth2_bytes = b'{\n  "manual-edited-after-boot": {"type": "api_key", "key": "sk-manual-edited-entry"}\n}\n'
+            auth2_path.write_bytes(edited_auth2_bytes)
+            auth2_sha_before = sha256_bytes(edited_auth2_bytes)
+            # Restart -> must classify manual and preserve BOTH files byte-for-byte
+            srv_ma2_b = TavernInstance(binary, d_ma2, runtime_dir=runtime_dir)
+            srv_ma2_b.start()
+            try:
+                c_ma2, b_ma2 = srv_ma2_b.request("GET", "/api/routes")
+                # Even rotating credential (advancing SQLite V_db) must still preserve manual auth.json
+                r_ma2 = b_ma2["routes"][0]
+                c_rot2, _ = srv_ma2_b.request("POST", "/api/routes/credentials", {
+                    "routeId": "rt_legacy_v1",
+                    "version": r_ma2["version"],
+                    "action": "set",
+                    "apiKey": "sk-p1-r2-managed-a2-rot",
+                })
+                assert c_rot2 == 200
+            finally:
+                srv_ma2_b.stop()
+            auth2_sha_after = sha256_bytes(auth2_path.read_bytes())
+            models2_sha_after = sha256_bytes(models2_path.read_bytes())
+            ma2_ok = (
+                c_ma2 == 200
+                and b_ma2.get("piModelsConfig") == "manual"
+                and auth2_sha_before == auth2_sha_after
+                and models2_sha_before == models2_sha_after
+            )
+            reports.append(CaseReport(
+                case_id="G3-3d-ManualPiAuthEdited-Preserved",
+                group="G3",
+                run_path="pi_rpc/http managed boot -> manual auth.json edit -> restart + save",
+                expected_a=0, actual_a=0,
+                expected_b=0, actual_b=0,
+                auth_matched=True,
+                target_error="" if ma2_ok else f"cfg={b_ma2.get('piModelsConfig')}",
+                assistant_commit_delta=0,
+                passed=ma2_ok,
+                detail="Manually edited pi/auth.json & models.json preserved byte-for-byte across restart and route mutation",
+            ))
+
+        # --- Review Round 2 #4: Self-check for validate_dual_pi_models_response (ensures wrong bindings fail) ---
+        good_dual = {
+            "models": ["pt-rt-rt_a/shared-m", "pt-rt-rt_b/shared-m"],
+            "piModels": [
+                {"id": "pt-rt-rt_a/shared-m", "provider": "pt-rt-rt_a", "modelId": "shared-m", "routeId": "rt_a"},
+                {"id": "pt-rt-rt_b/shared-m", "provider": "pt-rt-rt_b", "modelId": "shared-m", "routeId": "rt_b"},
+            ],
+        }
+        bad_swapped = {
+            "models": ["pt-rt-rt_a/shared-m", "pt-rt-rt_b/shared-m"],
+            "piModels": [
+                {"id": "pt-rt-rt_a/shared-m", "provider": "pt-rt-rt_a", "modelId": "shared-m", "routeId": "rt_b"},
+                {"id": "pt-rt-rt_b/shared-m", "provider": "pt-rt-rt_b", "modelId": "shared-m", "routeId": "rt_a"},
+            ],
+        }
+        bad_raw_model = {
+            "models": ["pt-rt-rt_a/shared-m", "pt-rt-rt_b/shared-m"],
+            "piModels": [
+                {"id": "pt-rt-rt_a/shared-m", "provider": "pt-rt-rt_a", "modelId": "wrong-m", "routeId": "rt_a"},
+                {"id": "pt-rt-rt_b/shared-m", "provider": "pt-rt-rt_b", "modelId": "shared-m", "routeId": "rt_b"},
+            ],
+        }
+        bad_dup_count = {
+            "models": ["pt-rt-rt_a/shared-m", "pt-rt-rt_a/shared-m"],
+            "piModels": [
+                {"id": "pt-rt-rt_a/shared-m", "provider": "pt-rt-rt_a", "modelId": "shared-m", "routeId": "rt_a"},
+                {"id": "pt-rt-rt_a/shared-m", "provider": "pt-rt-rt_a", "modelId": "shared-m", "routeId": "rt_a"},
+            ],
+        }
+        val_ok = (
+            validate_dual_pi_models_response(good_dual, "rt_a", "rt_b", "shared-m")[0] is True
+            and validate_dual_pi_models_response(bad_swapped, "rt_a", "rt_b", "shared-m")[0] is False
+            and validate_dual_pi_models_response(bad_raw_model, "rt_a", "rt_b", "shared-m")[0] is False
+            and validate_dual_pi_models_response(bad_dup_count, "rt_a", "rt_b", "shared-m")[0] is False
+        )
+        reports.append(CaseReport(
+            case_id="G1-Pi-DualSameModel-Validator-SelfCheck",
+            group="G1",
+            run_path="unit check validate_dual_pi_models_response (good + 3 wrong-binding negatives)",
+            expected_a=0, actual_a=0,
+            expected_b=0, actual_b=0,
+            auth_matched=True,
+            target_error="" if val_ok else "validator_selfcheck_failed",
+            assistant_commit_delta=0,
+            passed=val_ok,
+            detail="Verified (routeId, provider, modelId, composite id) exact binding and rejection of swapped/wrong/duplicate bindings",
+        ))
+
         # --- Case 3c-1: Legacy managed Pi modelsSource="" + unresolved summary + switch main model ---
         with tempfile.TemporaryDirectory(prefix="p1-g3-ms-empty-") as tmp:
             d3m = Path(tmp)
@@ -1987,15 +2423,16 @@ def run_all(binary: str, runtime_dir: str = "") -> list[CaseReport]:
                     })
                     assert c_sel == 200
 
-                    # Verify GET /api/pi/models lists BOTH managed same-model routes
+                    # Verify GET /api/pi/models lists BOTH managed same-model routes with exact
+                    # (routeId, provider, modelId, composite id) bindings and flat models list.
                     c_m, b_m = srv_pi.request("GET", "/api/pi/models")
-                    pi_models = b_m.get("models", []) if isinstance(b_m, dict) else []
-                    model_providers = {(m.get("provider"), m.get("id")) for m in pi_models if isinstance(m, dict)}
-                    has_both = (
-                        c_m == 200
-                        and (f"pt-rt-{pi_route_a}", "shared-pi-model") in model_providers
-                        and (f"pt-rt-{pi_route_b}", "shared-pi-model") in model_providers
+                    has_both, val_reason = validate_dual_pi_models_response(
+                        b_m if c_m == 200 else None,
+                        pi_route_a,
+                        pi_route_b,
+                        "shared-pi-model",
                     )
+                    pi_models_cnt = len(b_m.get("piModels", [])) if isinstance(b_m, dict) and isinstance(b_m.get("piModels"), list) else 0
                     reports.append(CaseReport(
                         case_id="G1-Pi-DualSameModel-ModelsAPI",
                         group="G1",
@@ -2003,10 +2440,10 @@ def run_all(binary: str, runtime_dir: str = "") -> list[CaseReport]:
                         expected_a=0, actual_a=0,
                         expected_b=0, actual_b=0,
                         auth_matched=True,
-                        target_error="" if has_both else f"models={len(pi_models)}",
+                        target_error="" if has_both else f"http={c_m}:{val_reason}",
                         assistant_commit_delta=0,
                         passed=has_both,
-                        detail=f"GET /api/pi/models returned {len(pi_models)} models including both managed routes",
+                        detail=f"GET /api/pi/models verified {pi_models_cnt} piModels with exact (routeId, provider, modelId, id) bindings for both routes",
                     ))
 
                     # Managed Pi mid-turn revoke before tool continuation

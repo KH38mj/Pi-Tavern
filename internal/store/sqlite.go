@@ -893,7 +893,7 @@ func NormalizeCredentialProtocol(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", "openai", "openai-compatible", "openai-completions":
 		return "openai"
-	case "gemini", "google", "google-gemini":
+	case "gemini", "google", "google-gemini", "google-generative-ai":
 		return "gemini"
 	default:
 		return strings.ToLower(strings.TrimSpace(raw))
@@ -910,15 +910,46 @@ func CredentialScopeMatches(storedEndpoint, storedProtocol, targetEndpoint, targ
 		NormalizeCredentialProtocol(storedProtocol) == NormalizeCredentialProtocol(targetProtocol)
 }
 
+// UpdateSettingsPreferences updates non-credential preference fields in app_settings['main']
+// without ever triggering legacy credential mutations, revocations, or route synchronization.
+// Internal callers (presets, default persona, etc.) MUST use this instead of GetSettings(true)+SaveSettings.
+func (s *Store) UpdateSettingsPreferences(ctx context.Context, mutate func(cfg *AppSettings)) (AppSettings, error) {
+	curr, err := s.GetSettings(ctx, true)
+	if err != nil {
+		return curr, err
+	}
+	next := curr
+	if mutate != nil {
+		mutate(&next)
+	}
+	// Preserve legacy provider/credential fields verbatim for downgrade compatibility.
+	next.ProviderType = curr.ProviderType
+	next.BaseURL = curr.BaseURL
+	next.APIKey = curr.APIKey
+	next.DefaultModel = curr.DefaultModel
+	next.Models = curr.Models
+	next.ModelsSource = curr.ModelsSource
+	next.SummaryModel = curr.SummaryModel
+	return s.saveSettingsInternal(ctx, curr, next, false)
+}
+
 func (s *Store) SaveSettings(ctx context.Context, next AppSettings) (AppSettings, error) {
 	curr, _ := s.GetSettings(ctx, true)
-	explicitClear := next.APIKey == "__CLEAR__"
-	explicitNewKey := !explicitClear && strings.TrimSpace(next.APIKey) != ""
+	return s.saveSettingsInternal(ctx, curr, next, true)
+}
+
+func (s *Store) saveSettingsInternal(ctx context.Context, curr, next AppSettings, allowCredentialSync bool) (AppSettings, error) {
+	explicitClear := allowCredentialSync && next.APIKey == "__CLEAR__"
+	rawKeyProvided := !explicitClear && strings.TrimSpace(next.APIKey) != ""
+	sameScope := CredentialScopeMatches(curr.BaseURL, curr.ProviderType, next.BaseURL, next.ProviderType)
+	// An echoed curr.APIKey from an internal GetSettings(true) read on the same scope
+	// does NOT represent explicit user authorization of a new credential.
+	explicitNewKey := allowCredentialSync && rawKeyProvided && (next.APIKey != curr.APIKey || !sameScope)
 	if explicitClear {
 		next.APIKey = ""
-	} else if !explicitNewKey {
+	} else if !rawKeyProvided {
 		// Never carry an existing credential over to a different endpoint or protocol.
-		if CredentialScopeMatches(curr.BaseURL, curr.ProviderType, next.BaseURL, next.ProviderType) {
+		if sameScope {
 			next.APIKey = curr.APIKey
 		} else {
 			next.APIKey = ""
@@ -992,7 +1023,9 @@ func (s *Store) SaveSettings(ctx context.Context, next AppSettings) (AppSettings
 	if err != nil {
 		return next, err
 	}
-	_ = s.syncLegacyRouteFromSettings(ctx, curr, next, explicitNewKey, explicitClear)
+	if allowCredentialSync {
+		_ = s.syncLegacyRouteFromSettings(ctx, curr, next, explicitNewKey, explicitClear)
+	}
 	return s.GetSettings(ctx, false)
 }
 
