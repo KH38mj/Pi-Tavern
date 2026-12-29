@@ -2749,6 +2749,219 @@ def run_all(binary: str, runtime_dir: str = "") -> list[CaseReport]:
             finally:
                 srv_es.stop()
 
+        # =====================================================================
+        # Round 5: Empty primary selection + explicit independent summary (Direct)
+        #   - Normal control: primary B != explicit summary A -> rollup hits A (1/0), +1 chapter.
+        #   - Delete B -> activeSelection.routeId == "" while summaryStatus == "explicit" (A) preserved.
+        #   - Rollup immediately after delete AND after restart -> 400 no_active_route, 0/0 pkts, 0 chapters.
+        #   - Re-select primary A (without modifying summaryMode) -> explicit summary preserved & rollup recovers (+1 chapter, 1/0 pkts).
+        # =====================================================================
+        with tempfile.TemporaryDirectory(prefix="p1-empty-sel-expsum-direct-") as tmp:
+            des_sum = Path(tmp)
+            srv_es_sum = TavernInstance(binary, des_sum)
+            srv_es_sum.start()
+            try:
+                _, st_set = srv_es_sum.request("GET", "/api/settings")
+                cfg_sum = dict(st_set["settings"])
+                cfg_sum["runtimeMode"] = "direct"
+                cfg_sum["rollupChunkTurns"] = 4
+                cfg_sum["hotWindowTurns"] = 6
+                c_mode, _ = srv_es_sum.request("POST", "/api/settings", cfg_sum)
+                assert c_mode == 200
+                _, st_ver = srv_es_sum.request("GET", "/api/settings")
+                assert st_ver["settings"].get("runtimeMode") == "direct"
+
+                sess_id = seed_card_and_session(des_sum, extra_turns=16)
+                _, st0 = srv_es_sum.request("GET", "/api/routes")
+                cv = st0["configVersion"]
+                _, ra_resp = srv_es_sum.request("POST", "/api/routes", {
+                    "configVersion": cv,
+                    "displayName": "EmptySel ExpSum Direct A",
+                    "kind": "custom",
+                    "api": "openai-completions",
+                    "baseUrl": up_a.base_url,
+                    "authMode": "required",
+                    "defaultModel": "sum-model-a",
+                    "apiKey": "sk-p1-fake-expsum-dir-a",
+                })
+                ra_id = ra_resp["route"]["routeId"]
+                cv = ra_resp["configVersion"]
+
+                _, rb_resp = srv_es_sum.request("POST", "/api/routes", {
+                    "configVersion": cv,
+                    "displayName": "EmptySel ExpSum Direct B",
+                    "kind": "custom",
+                    "api": "openai-completions",
+                    "baseUrl": up_b.base_url,
+                    "authMode": "required",
+                    "defaultModel": "main-model-b",
+                    "apiKey": "sk-p1-fake-expsum-dir-b",
+                })
+                rb_id = rb_resp["route"]["routeId"]
+                rb_ver = rb_resp["route"]["version"]
+                cv = rb_resp["configVersion"]
+
+                # Select B as primary and explicitly configure A as summary route.
+                c_sel, sel_b = srv_es_sum.request("POST", "/api/routes/select", {
+                    "configVersion": cv,
+                    "routeId": rb_id,
+                    "modelId": "main-model-b",
+                    "summaryMode": "explicit",
+                    "summaryRouteId": ra_id,
+                    "summaryModelId": "sum-model-a",
+                })
+                assert c_sel == 200
+                cv = sel_b["configVersion"]
+
+                # 1) Normal control: primary B != explicit summary A -> rollup hits A (not B), +1 chapter.
+                up_a.reset("simple")
+                up_b.reset("simple")
+                ch_before = count_chapters(des_sum, sess_id)
+                c_ctrl, b_ctrl = srv_es_sum.request("POST", "/api/sessions/chapters/rollup", {"sessionId": sess_id})
+                ch_after = count_chapters(des_sum, sess_id)
+                pa_c, pb_c = up_a.snapshot(), up_b.snapshot()
+                auth_ok_c = len(pa_c) == 1 and pa_c[0].auth_header == "Bearer sk-p1-fake-expsum-dir-a"
+                ok_ctrl = c_ctrl == 200 and len(pa_c) == 1 and len(pb_c) == 0 and auth_ok_c and (ch_after - ch_before) == 1
+                reports.append(CaseReport(
+                    case_id="G1-EmptySelection-Direct-ExplicitSummary-Control",
+                    group="G1",
+                    run_path="direct/http primary=B explicit summary=A -> POST /api/sessions/chapters/rollup",
+                    expected_a=1, actual_a=len(pa_c),
+                    expected_b=0, actual_b=len(pb_c),
+                    auth_matched=auth_ok_c,
+                    target_error="" if c_ctrl == 200 else str(b_ctrl),
+                    assistant_commit_delta=ch_after - ch_before,
+                    passed=ok_ctrl,
+                    detail="Control (primary B, explicit summary A): 1 pkt to A with A key, 0 to B, +1 chapter",
+                ))
+
+                # 2) Delete B -> activeSelection becomes empty, explicit summary A preserved, rollup blocked.
+                c_del, del_b = srv_es_sum.request("DELETE", f"/api/routes?routeId={rb_id}&version={rb_ver}")
+                assert c_del == 200
+                cv = del_b["configVersion"]
+                _, st_empty = srv_es_sum.request("GET", "/api/routes")
+                sel_empty = st_empty["activeSelection"]
+                preserved_after_del = (
+                    sel_empty.get("routeId") == ""
+                    and sel_empty.get("modelId") == ""
+                    and sel_empty.get("summaryStatus") == "explicit"
+                    and sel_empty.get("summaryRouteId") == ra_id
+                    and sel_empty.get("summaryModelId") == "sum-model-a"
+                )
+                up_a.reset("simple")
+                up_b.reset("simple")
+                ch_before = count_chapters(des_sum, sess_id)
+                c_blk, b_blk = srv_es_sum.request("POST", "/api/sessions/chapters/rollup", {"sessionId": sess_id})
+                ch_after = count_chapters(des_sum, sess_id)
+                pa_blk, pb_blk = up_a.snapshot(), up_b.snapshot()
+                err_blk = str(b_blk.get("error", "")) if isinstance(b_blk, dict) else str(b_blk)
+                ok_blk = (
+                    preserved_after_del
+                    and c_blk == 400
+                    and ("no_active_route" in err_blk or "model_not_selected" in err_blk)
+                    and len(pa_blk) == 0 and len(pb_blk) == 0
+                    and (ch_after - ch_before) == 0
+                )
+                reports.append(CaseReport(
+                    case_id="G1-EmptySelection-Direct-ExplicitSummary-Blocked",
+                    group="G1",
+                    run_path="direct/http delete primary B (explicit summary A preserved) -> POST /api/sessions/chapters/rollup",
+                    expected_a=0, actual_a=len(pa_blk),
+                    expected_b=0, actual_b=len(pb_blk),
+                    auth_matched=preserved_after_del,
+                    target_error=err_blk,
+                    assistant_commit_delta=ch_after - ch_before,
+                    passed=ok_blk,
+                    detail="Empty primary selection blocks explicit summary rollup: 400 no_active_route, 0/0 pkts, 0 chapters, explicit config preserved",
+                ))
+            finally:
+                srv_es_sum.stop()
+
+            # 3) Restart on same data dir -> still blocked, explicit summary still preserved -> re-select A recovers.
+            srv_es_sum2 = TavernInstance(binary, des_sum)
+            srv_es_sum2.start()
+            try:
+                _, st_restart = srv_es_sum2.request("GET", "/api/routes")
+                sel_rst = st_restart["activeSelection"]
+                cv = st_restart["configVersion"]
+                preserved_after_rst = (
+                    sel_rst.get("routeId") == ""
+                    and sel_rst.get("modelId") == ""
+                    and sel_rst.get("summaryStatus") == "explicit"
+                    and sel_rst.get("summaryRouteId") == ra_id
+                    and sel_rst.get("summaryModelId") == "sum-model-a"
+                )
+                up_a.reset("simple")
+                up_b.reset("simple")
+                ch_before = count_chapters(des_sum, sess_id)
+                c_rst, b_rst = srv_es_sum2.request("POST", "/api/sessions/chapters/rollup", {"sessionId": sess_id})
+                ch_after = count_chapters(des_sum, sess_id)
+                pa_rst, pb_rst = up_a.snapshot(), up_b.snapshot()
+                err_rst = str(b_rst.get("error", "")) if isinstance(b_rst, dict) else str(b_rst)
+                ok_rst = (
+                    preserved_after_rst
+                    and c_rst == 400
+                    and ("no_active_route" in err_rst or "model_not_selected" in err_rst)
+                    and len(pa_rst) == 0 and len(pb_rst) == 0
+                    and (ch_after - ch_before) == 0
+                )
+                reports.append(CaseReport(
+                    case_id="G1-EmptySelection-Direct-ExplicitSummary-RestartBlocked",
+                    group="G1",
+                    run_path="direct/http restart -> empty primary (explicit summary A preserved) -> POST /api/sessions/chapters/rollup",
+                    expected_a=0, actual_a=len(pa_rst),
+                    expected_b=0, actual_b=len(pb_rst),
+                    auth_matched=preserved_after_rst,
+                    target_error=err_rst,
+                    assistant_commit_delta=ch_after - ch_before,
+                    passed=ok_rst,
+                    detail="After restart: empty primary still blocks explicit summary rollup (0/0 pkts, 0 chapters, explicit config preserved)",
+                ))
+
+                # 4) Explicitly re-select A as primary (without touching summaryMode) -> explicit summary preserved & recovers.
+                c_re, sel_re = srv_es_sum2.request("POST", "/api/routes/select", {
+                    "configVersion": cv,
+                    "routeId": ra_id,
+                    "modelId": "sum-model-a",
+                })
+                assert c_re == 200
+                _, st_rec = srv_es_sum2.request("GET", "/api/routes")
+                sel_rec = st_rec["activeSelection"]
+                preserved_after_rec = (
+                    sel_rec.get("routeId") == ra_id
+                    and sel_rec.get("summaryStatus") == "explicit"
+                    and sel_rec.get("summaryRouteId") == ra_id
+                    and sel_rec.get("summaryModelId") == "sum-model-a"
+                )
+                up_a.reset("simple")
+                up_b.reset("simple")
+                ch_before = count_chapters(des_sum, sess_id)
+                c_rec, b_rec = srv_es_sum2.request("POST", "/api/sessions/chapters/rollup", {"sessionId": sess_id})
+                ch_after = count_chapters(des_sum, sess_id)
+                pa_rec, pb_rec = up_a.snapshot(), up_b.snapshot()
+                auth_ok_rec = len(pa_rec) == 1 and pa_rec[0].auth_header == "Bearer sk-p1-fake-expsum-dir-a"
+                ok_rec = (
+                    preserved_after_rec
+                    and c_rec == 200
+                    and len(pa_rec) == 1 and len(pb_rec) == 0
+                    and auth_ok_rec
+                    and (ch_after - ch_before) == 1
+                )
+                reports.append(CaseReport(
+                    case_id="G1-EmptySelection-Direct-ExplicitSummary-ReselectRecovers",
+                    group="G1",
+                    run_path="direct/http POST /api/routes/select(A) -> POST /api/sessions/chapters/rollup",
+                    expected_a=1, actual_a=len(pa_rec),
+                    expected_b=0, actual_b=len(pb_rec),
+                    auth_matched=auth_ok_rec and preserved_after_rec,
+                    target_error="" if c_rec == 200 else str(b_rec),
+                    assistant_commit_delta=ch_after - ch_before,
+                    passed=ok_rec,
+                    detail="After explicit primary re-select A: explicit summary preserved & rollup recovers (1/0 pkts, +1 chapter)",
+                ))
+            finally:
+                srv_es_sum2.stop()
+
         # Manual pi/auth.json (re-indent & unrelated record) -> rotate A -> fail-closed before send & after restart.
         for variant_id, edit_kind in [
             ("G4-ManualAuth-Reindent-Rotate-FailClosed", "reindent"),
@@ -3308,6 +3521,204 @@ def run_all(binary: str, runtime_dir: str = "") -> list[CaseReport]:
                     ))
                 finally:
                     srv_pes.stop()
+
+            # Bundled Pi: Round 5 empty primary selection + explicit independent summary regression
+            with tempfile.TemporaryDirectory(prefix="p1-pi-empty-sel-expsum-") as tmp:
+                dpes_sum = Path(tmp)
+                create_legacy_db(dpes_sum, {
+                    "runtimeMode": "pi_rpc",
+                    "providerType": "openai",
+                    "baseUrl": up_a.base_url,
+                    "apiKey": "sk-p1-fake-expsum-pi-a",
+                    "defaultModel": "sum-model-a",
+                    "modelsSource": "",
+                    "rollupChunkTurns": 4,
+                    "hotWindowTurns": 6,
+                })
+                srv_pes_sum = TavernInstance(binary, dpes_sum, runtime_dir=runtime_dir)
+                srv_pes_sum.start()
+                try:
+                    _, st_ver = srv_pes_sum.request("GET", "/api/settings")
+                    assert st_ver["settings"].get("runtimeMode") == "pi_rpc"
+
+                    sess_id = seed_card_and_session(dpes_sum, extra_turns=16)
+                    _, rs0 = srv_pes_sum.request("GET", "/api/routes")
+                    ra_id = rs0["routes"][0]["routeId"]
+                    cv = rs0["configVersion"]
+                    _, rb_resp = srv_pes_sum.request("POST", "/api/routes", {
+                        "configVersion": cv,
+                        "displayName": "EmptySel ExpSum Pi B",
+                        "kind": "custom",
+                        "api": "openai-completions",
+                        "baseUrl": up_b.base_url,
+                        "authMode": "required",
+                        "defaultModel": "main-model-b",
+                        "apiKey": "sk-p1-fake-expsum-pi-b",
+                    })
+                    rb_id = rb_resp["route"]["routeId"]
+                    rb_ver = rb_resp["route"]["version"]
+                    cv = rb_resp["configVersion"]
+
+                    # Select B as primary and explicitly configure A as summary route.
+                    c_sel, sel_b = srv_pes_sum.request("POST", "/api/routes/select", {
+                        "configVersion": cv,
+                        "routeId": rb_id,
+                        "modelId": "main-model-b",
+                        "summaryMode": "explicit",
+                        "summaryRouteId": ra_id,
+                        "summaryModelId": "sum-model-a",
+                    })
+                    assert c_sel == 200
+                    cv = sel_b["configVersion"]
+
+                    # 1) Normal control: primary B != explicit summary A -> rollup hits A (not B), +1 chapter.
+                    up_a.reset("simple")
+                    up_b.reset("simple")
+                    ch_before = count_chapters(dpes_sum, sess_id)
+                    c_ctrl, b_ctrl = srv_pes_sum.request("POST", "/api/sessions/chapters/rollup", {"sessionId": sess_id})
+                    ch_after = count_chapters(dpes_sum, sess_id)
+                    pa_c, pb_c = up_a.snapshot(), up_b.snapshot()
+                    auth_ok_c = len(pa_c) == 1 and pa_c[0].auth_header == "Bearer sk-p1-fake-expsum-pi-a"
+                    ok_ctrl = c_ctrl == 200 and len(pa_c) == 1 and len(pb_c) == 0 and auth_ok_c and (ch_after - ch_before) == 1
+                    reports.append(CaseReport(
+                        case_id="G1-Pi-EmptySelection-ExplicitSummary-Control",
+                        group="G1",
+                        run_path="pi_rpc/http primary=B explicit summary=A -> POST /api/sessions/chapters/rollup",
+                        expected_a=1, actual_a=len(pa_c),
+                        expected_b=0, actual_b=len(pb_c),
+                        auth_matched=auth_ok_c,
+                        target_error="" if c_ctrl == 200 else str(b_ctrl),
+                        assistant_commit_delta=ch_after - ch_before,
+                        passed=ok_ctrl,
+                        detail="Bundled Pi control (primary B, explicit summary A): 1 pkt to A with A key, 0 to B, +1 chapter",
+                    ))
+
+                    # 2) Delete B -> activeSelection empty, explicit summary A preserved, rollup blocked.
+                    c_del, del_b = srv_pes_sum.request("DELETE", f"/api/routes?routeId={rb_id}&version={rb_ver}")
+                    assert c_del == 200
+                    cv = del_b["configVersion"]
+                    _, st_empty = srv_pes_sum.request("GET", "/api/routes")
+                    sel_empty = st_empty["activeSelection"]
+                    preserved_after_del = (
+                        sel_empty.get("routeId") == ""
+                        and sel_empty.get("modelId") == ""
+                        and sel_empty.get("summaryStatus") == "explicit"
+                        and sel_empty.get("summaryRouteId") == ra_id
+                        and sel_empty.get("summaryModelId") == "sum-model-a"
+                    )
+                    up_a.reset("simple")
+                    up_b.reset("simple")
+                    ch_before = count_chapters(dpes_sum, sess_id)
+                    c_blk, b_blk = srv_pes_sum.request("POST", "/api/sessions/chapters/rollup", {"sessionId": sess_id})
+                    ch_after = count_chapters(dpes_sum, sess_id)
+                    pa_blk, pb_blk = up_a.snapshot(), up_b.snapshot()
+                    err_blk = str(b_blk.get("error", "")) if isinstance(b_blk, dict) else str(b_blk)
+                    ok_blk = (
+                        preserved_after_del
+                        and c_blk == 400
+                        and ("no_active_route" in err_blk or "model_not_selected" in err_blk)
+                        and len(pa_blk) == 0 and len(pb_blk) == 0
+                        and (ch_after - ch_before) == 0
+                    )
+                    reports.append(CaseReport(
+                        case_id="G1-Pi-EmptySelection-ExplicitSummary-Blocked",
+                        group="G1",
+                        run_path="pi_rpc/http delete primary B (explicit summary A preserved) -> POST /api/sessions/chapters/rollup",
+                        expected_a=0, actual_a=len(pa_blk),
+                        expected_b=0, actual_b=len(pb_blk),
+                        auth_matched=preserved_after_del,
+                        target_error=err_blk,
+                        assistant_commit_delta=ch_after - ch_before,
+                        passed=ok_blk,
+                        detail="Bundled Pi empty primary blocks explicit summary rollup: 400 no_active_route, 0/0 pkts, 0 chapters, explicit config preserved",
+                    ))
+                finally:
+                    srv_pes_sum.stop()
+
+                # 3) Restart on same data dir -> still blocked, explicit summary preserved -> re-select A recovers.
+                srv_pes_sum2 = TavernInstance(binary, dpes_sum, runtime_dir=runtime_dir)
+                srv_pes_sum2.start()
+                try:
+                    _, st_restart = srv_pes_sum2.request("GET", "/api/routes")
+                    sel_rst = st_restart["activeSelection"]
+                    cv = st_restart["configVersion"]
+                    preserved_after_rst = (
+                        sel_rst.get("routeId") == ""
+                        and sel_rst.get("modelId") == ""
+                        and sel_rst.get("summaryStatus") == "explicit"
+                        and sel_rst.get("summaryRouteId") == ra_id
+                        and sel_rst.get("summaryModelId") == "sum-model-a"
+                    )
+                    up_a.reset("simple")
+                    up_b.reset("simple")
+                    ch_before = count_chapters(dpes_sum, sess_id)
+                    c_rst, b_rst = srv_pes_sum2.request("POST", "/api/sessions/chapters/rollup", {"sessionId": sess_id})
+                    ch_after = count_chapters(dpes_sum, sess_id)
+                    pa_rst, pb_rst = up_a.snapshot(), up_b.snapshot()
+                    err_rst = str(b_rst.get("error", "")) if isinstance(b_rst, dict) else str(b_rst)
+                    ok_rst = (
+                        preserved_after_rst
+                        and c_rst == 400
+                        and ("no_active_route" in err_rst or "model_not_selected" in err_rst)
+                        and len(pa_rst) == 0 and len(pb_rst) == 0
+                        and (ch_after - ch_before) == 0
+                    )
+                    reports.append(CaseReport(
+                        case_id="G1-Pi-EmptySelection-ExplicitSummary-RestartBlocked",
+                        group="G1",
+                        run_path="pi_rpc/http restart -> empty primary (explicit summary A preserved) -> POST /api/sessions/chapters/rollup",
+                        expected_a=0, actual_a=len(pa_rst),
+                        expected_b=0, actual_b=len(pb_rst),
+                        auth_matched=preserved_after_rst,
+                        target_error=err_rst,
+                        assistant_commit_delta=ch_after - ch_before,
+                        passed=ok_rst,
+                        detail="Bundled Pi after restart: empty primary still blocks explicit summary rollup (0/0 pkts, 0 chapters, explicit config preserved)",
+                    ))
+
+                    # 4) Explicitly re-select A as primary (without touching summaryMode) -> explicit summary preserved & recovers.
+                    c_re, _ = srv_pes_sum2.request("POST", "/api/routes/select", {
+                        "configVersion": cv,
+                        "routeId": ra_id,
+                        "modelId": "sum-model-a",
+                    })
+                    assert c_re == 200
+                    _, st_rec = srv_pes_sum2.request("GET", "/api/routes")
+                    sel_rec = st_rec["activeSelection"]
+                    preserved_after_rec = (
+                        sel_rec.get("routeId") == ra_id
+                        and sel_rec.get("summaryStatus") == "explicit"
+                        and sel_rec.get("summaryRouteId") == ra_id
+                        and sel_rec.get("summaryModelId") == "sum-model-a"
+                    )
+                    up_a.reset("simple")
+                    up_b.reset("simple")
+                    ch_before = count_chapters(dpes_sum, sess_id)
+                    c_rec, b_rec = srv_pes_sum2.request("POST", "/api/sessions/chapters/rollup", {"sessionId": sess_id})
+                    ch_after = count_chapters(dpes_sum, sess_id)
+                    pa_rec, pb_rec = up_a.snapshot(), up_b.snapshot()
+                    auth_ok_rec = len(pa_rec) == 1 and pa_rec[0].auth_header == "Bearer sk-p1-fake-expsum-pi-a"
+                    ok_rec = (
+                        preserved_after_rec
+                        and c_rec == 200
+                        and len(pa_rec) == 1 and len(pb_rec) == 0
+                        and auth_ok_rec
+                        and (ch_after - ch_before) == 1
+                    )
+                    reports.append(CaseReport(
+                        case_id="G1-Pi-EmptySelection-ExplicitSummary-ReselectRecovers",
+                        group="G1",
+                        run_path="pi_rpc/http POST /api/routes/select(A) -> POST /api/sessions/chapters/rollup",
+                        expected_a=1, actual_a=len(pa_rec),
+                        expected_b=0, actual_b=len(pb_rec),
+                        auth_matched=auth_ok_rec and preserved_after_rec,
+                        target_error="" if c_rec == 200 else str(b_rec),
+                        assistant_commit_delta=ch_after - ch_before,
+                        passed=ok_rec,
+                        detail="Bundled Pi after explicit primary re-select A: explicit summary preserved & rollup recovers (1/0 pkts, +1 chapter)",
+                    ))
+                finally:
+                    srv_pes_sum2.stop()
 
             # Bundled Pi: Unedited managed control for auth.json rotation + restart (uses ONLY new key v2)
             with tempfile.TemporaryDirectory(prefix="p1-pi-managed-rotctrl-") as tmp:

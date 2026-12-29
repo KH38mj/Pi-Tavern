@@ -34,6 +34,18 @@ func (e *Engine) dispatchArchive(ctx context.Context, c store.CatchupCharge, sys
 	if err != nil {
 		return "", err
 	}
+	if _, sumErr := e.store.ResolveSummaryTarget(ctx); sumErr != nil {
+		if errors.Is(sumErr, store.ErrSummaryRouteUnresolved) {
+			return "", sumErr
+		}
+		rs, rErr := e.store.GetRoutesState(ctx)
+		if rErr != nil {
+			return "", rErr
+		}
+		if rs.ConfigVersion > 1 || len(rs.Routes) > 0 {
+			return "", sumErr
+		}
+	}
 	fresh, proto, scope := e.CatchupScope(ctx, c.SessionID)
 	if scope == "" || scope != c.Scope || proto != c.Protocol || !store.SameBudgetScope(fresh, cfg) || fresh.ContextWindow != cfg.ContextWindow {
 		return "", store.ErrCatchupDenied

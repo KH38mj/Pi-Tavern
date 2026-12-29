@@ -1647,3 +1647,336 @@ func TestEmptySelectionBlocksOldWindowModelOverrideAcrossPaths(t *testing.T) {
 	}
 }
 
+// TestEmptySelectionBlocksExplicitSummaryAcrossPaths verifies §2.2.1 (lines 165, 170):
+// When primary selection is empty (activeSelection.routeId == "") after deleting primary
+// route B, an explicit independent summary route (summary_status == "explicit" -> A) MUST:
+//  1. Work normally in the control case (primary B != explicit summary A) hitting A (not B).
+//  2. Fail closed with ErrNoActiveRoute, 0 outbound packets, and 0 new chapters across manual
+//     rollup, idle rollup, dispatchArchive, and CatchupScope — both immediately after delete
+//     AND after restart (fresh store + engine).
+//  3. Preserve summary_status == "explicit" and its target (A, sum-model-a) intact without
+//     clearing or mutating to follow_active.
+//  4. Recover immediately once a primary route is explicitly re-selected.
+func TestEmptySelectionBlocksExplicitSummaryAcrossPaths(t *testing.T) {
+	ctx := context.Background()
+
+	writeManagedV2 := func(t *testing.T, dataDir string, cfgVer int64, routes []store.ProviderRouteView, secrets map[string]string) {
+		t.Helper()
+		piDir := filepath.Join(dataDir, "pi")
+		if err := os.MkdirAll(piDir, 0o755); err != nil {
+			t.Fatalf("mkdir pi: %v", err)
+		}
+		providers := map[string]any{}
+		authDoc := map[string]any{}
+		for _, r := range routes {
+			pKey := "pt-rt-" + r.RouteID
+			sec := secrets[r.RouteID]
+			providers[pKey] = map[string]any{
+				"api":     r.API,
+				"baseUrl": r.BaseURL,
+				"apiKey":  sec,
+				"models":  []map[string]any{{"id": r.DefaultModel}},
+			}
+			authDoc[pKey] = map[string]any{"type": "api_key", "key": sec}
+		}
+		modelsRaw, _ := json.Marshal(map[string]any{"providers": providers})
+		authRaw, _ := json.Marshal(authDoc)
+		if err := os.WriteFile(filepath.Join(piDir, "models.json"), modelsRaw, 0o600); err != nil {
+			t.Fatalf("write models.json: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(piDir, "auth.json"), authRaw, 0o600); err != nil {
+			t.Fatalf("write auth.json: %v", err)
+		}
+		mSum := sha256.Sum256(modelsRaw)
+		aSum := sha256.Sum256(authRaw)
+		markerRaw := []byte(fmt.Sprintf(`{"version":2,"managed":true,"configVersion":%d,"sha256":"%x","modelsSha256":"%x","credentialProjectionSha256":"%x"}`,
+			cfgVer, mSum, mSum, aSum))
+		if err := os.WriteFile(filepath.Join(dataDir, "pi-models-managed.json"), markerRaw, 0o600); err != nil {
+			t.Fatalf("write marker: %v", err)
+		}
+	}
+
+	for _, runtimeMode := range []string{"direct", "pi_rpc"} {
+		t.Run(runtimeMode, func(t *testing.T) {
+			var packetsA, packetsB atomic.Int32
+			var lastAuthA atomic.Value
+			srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				packetsA.Add(1)
+				lastAuthA.Store(r.Header.Get("Authorization"))
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"<chapter_card><title>Summary A</title><summary>Rolled up by A</summary><state>ok</state><hooks>none</hooks></chapter_card>\"}}]}\n\ndata: [DONE]\n\n")
+			}))
+			defer srvA.Close()
+			srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				packetsB.Add(1)
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"<chapter_card><title>Summary B</title><summary>Rolled up by B</summary><state>ok</state><hooks>none</hooks></chapter_card>\"}}]}\n\ndata: [DONE]\n\n")
+			}))
+			defer srvB.Close()
+
+			dir := t.TempDir()
+			dbPath := filepath.Join(dir, "explicit_summary_empty_sel.db")
+			dataDir := filepath.Join(dir, "data")
+			if err := os.MkdirAll(dataDir, 0o755); err != nil {
+				t.Fatalf("mkdir dataDir: %v", err)
+			}
+			cardPath := filepath.Join(dir, "p1_card.json")
+			cardJSON := `{"spec":"chara_card_v2","spec_version":"2.0","data":{"name":"P1 Tester","description":"Synthetic test card","first_mes":"Hello traveler"}}`
+			if err := os.WriteFile(cardPath, []byte(cardJSON), 0o600); err != nil {
+				t.Fatalf("write synthetic card: %v", err)
+			}
+
+			openEnv := func(piPackets *atomic.Int32, lastPiModel *atomic.Value) (*store.Store, *Engine) {
+				st, err := store.Open(dbPath)
+				if err != nil {
+					t.Fatalf("store.Open: %v", err)
+				}
+				eng := NewEngine(st)
+				eng.SetAllowLoopbackUpstream(true)
+				eng.SetDataDir(dataDir)
+				if runtimeMode == "pi_rpc" {
+					fake := pirpc.NewFakeRuntime()
+					fake.RunTurnFn = func(runCtx context.Context, req pirpc.TurnRequest) (pirpc.TurnResult, error) {
+						if req.Callbacks.PreSendBudget != nil {
+							if err := req.Callbacks.PreSendBudget(pirpc.PreSendBudgetInfo{Turn: 1, Attempt: 1, Bytes: 64, Reply: 32}); err != nil {
+								return pirpc.TurnResult{}, err
+							}
+						}
+						piPackets.Add(1)
+						lastPiModel.Store(req.Model)
+						return pirpc.TurnResult{
+							FinalText:   "<chapter_card><title>Pi Summary A</title><summary>Pi rolled up by A</summary><state>ok</state><hooks>none</hooks></chapter_card>",
+							ActiveModel: req.Model,
+						}, nil
+					}
+					eng.SetRuntime(fake)
+				}
+				return st, eng
+			}
+
+			var piPackets atomic.Int32
+			var lastPiModel atomic.Value
+			st, eng := openEnv(&piPackets, &lastPiModel)
+
+			if err := st.UpsertCardSummaries(ctx, []card.CardSummary{{
+				ID:       "p1-card",
+				Name:     "P1 Tester",
+				FilePath: cardPath,
+			}}); err != nil {
+				t.Fatalf("UpsertCardSummaries: %v", err)
+			}
+			sess, err := st.CreateSession(ctx, "sess-p1-expsum", "p1-card", "Explicit Summary Session", "Hello traveler", `{"hp":10}`)
+			if err != nil {
+				t.Fatalf("CreateSession: %v", err)
+			}
+			// Seed 16 turns so control rollup + post-recovery rollup can each archive a 4-turn chunk.
+			for i := 0; i < 16; i++ {
+				role := "user"
+				if i%2 == 1 {
+					role = "assistant"
+				}
+				if _, err := st.AppendTurn(ctx, sess.ID, role, fmt.Sprintf("turn-%d story event for summary", i), "{}"); err != nil {
+					t.Fatalf("AppendTurn: %v", err)
+				}
+			}
+
+			rs0, _ := st.GetRoutesState(ctx)
+			rA, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+				ConfigVersion: rs0.ConfigVersion,
+				DisplayName:   "ExplicitSummary A",
+				Kind:          "custom",
+				API:           "openai-completions",
+				BaseURL:       srvA.URL + "/v1",
+				AuthMode:      store.AuthModeRequired,
+				DefaultModel:  "sum-model-a",
+				APIKey:        "sk-exp-sum-a",
+			})
+			if err != nil {
+				t.Fatalf("CreateRoute A: %v", err)
+			}
+			rB, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+				ConfigVersion: cfgVer,
+				DisplayName:   "ExplicitSummary B",
+				Kind:          "custom",
+				API:           "openai-completions",
+				BaseURL:       srvB.URL + "/v1",
+				AuthMode:      store.AuthModeRequired,
+				DefaultModel:  "main-model-b",
+				APIKey:        "sk-exp-sum-b",
+			})
+			if err != nil {
+				t.Fatalf("CreateRoute B: %v", err)
+			}
+
+			// Select B as primary and explicitly configure A as summary route.
+			selState, err := st.SelectRoute(ctx, store.SelectRouteInput{
+				ConfigVersion:  cfgVer,
+				RouteID:        rB.RouteID,
+				ModelID:        "main-model-b",
+				SummaryMode:    store.SummaryStatusExplicit,
+				SummaryRouteID: rA.RouteID,
+				SummaryModelID: "sum-model-a",
+			})
+			if err != nil {
+				t.Fatalf("SelectRoute B + explicit summary A: %v", err)
+			}
+
+			cfg := store.DefaultAppSettings()
+			cfg.RuntimeMode = runtimeMode
+			cfg.DefaultModel = "main-model-b"
+			cfg.BaseURL = srvB.URL + "/v1"
+			cfg.APIKey = "sk-legacy-unused"
+			cfg.MagicContextEnabled = true
+			cfg.IdleRollupEnabled = true
+			cfg.HotWindowTurns = 6
+			cfg.RollupChunkTurns = 4
+			cfg.ContextWindow = 32768
+			if _, err := st.SaveSettings(ctx, cfg); err != nil {
+				t.Fatalf("SaveSettings: %v", err)
+			}
+			if runtimeMode == "pi_rpc" {
+				writeManagedV2(t, dataDir, selState.ConfigVersion, []store.ProviderRouteView{rA, rB}, map[string]string{
+					rA.RouteID: "sk-exp-sum-a",
+					rB.RouteID: "sk-exp-sum-b",
+				})
+			}
+
+			// 1. Normal control: primary B != explicit summary A -> rollup hits A (not B) and inserts +1 chapter.
+			chCtrl, err := eng.RollupSessionChapter(ctx, sess.ID, true)
+			if err != nil || chCtrl == nil {
+				t.Fatalf("control RollupSessionChapter failed: ch=%v err=%v", chCtrl, err)
+			}
+			chaptersAfterCtrl, _ := st.ListSessionChapters(ctx, sess.ID)
+			if len(chaptersAfterCtrl) != 1 {
+				t.Fatalf("chapters after control = %d, want 1", len(chaptersAfterCtrl))
+			}
+			if runtimeMode == "direct" {
+				if packetsA.Load() != 1 || packetsB.Load() != 0 {
+					t.Fatalf("control direct packets A=%d B=%d, want 1/0", packetsA.Load(), packetsB.Load())
+				}
+				if got, _ := lastAuthA.Load().(string); got != "Bearer sk-exp-sum-a" {
+					t.Fatalf("control direct auth = %q, want Bearer sk-exp-sum-a", got)
+				}
+			} else {
+				if piPackets.Load() != 1 || packetsB.Load() != 0 {
+					t.Fatalf("control pi_rpc packets pi=%d B=%d, want 1/0", piPackets.Load(), packetsB.Load())
+				}
+				wantModel := "pt-rt-" + rA.RouteID + "/sum-model-a"
+				if got, _ := lastPiModel.Load().(string); got != wantModel {
+					t.Fatalf("control pi_rpc model = %q, want %q", got, wantModel)
+				}
+			}
+
+			// 2. Delete primary B -> activeSelection becomes empty while explicit summary A MUST remain intact.
+			delB, err := st.DeleteRoute(ctx, rB.RouteID, rB.Version)
+			if err != nil {
+				t.Fatalf("DeleteRoute B: %v", err)
+			}
+			if delB.ActiveSelection.RouteID != "" || delB.ActiveSelection.ModelID != "" {
+				t.Fatalf("expected empty activeSelection after deleting B, got %+v", delB.ActiveSelection)
+			}
+			if delB.ActiveSelection.SummaryStatus != store.SummaryStatusExplicit ||
+				delB.ActiveSelection.SummaryRouteID != rA.RouteID ||
+				delB.ActiveSelection.SummaryModelID != "sum-model-a" {
+				t.Fatalf("explicit summary config mutated on deleting B: %+v", delB.ActiveSelection)
+			}
+			if runtimeMode == "pi_rpc" {
+				writeManagedV2(t, dataDir, delB.ConfigVersion, []store.ProviderRouteView{rA}, map[string]string{
+					rA.RouteID: "sk-exp-sum-a",
+				})
+			}
+
+			assertBlocked := func(phase string, curStore *store.Store, curEng *Engine) {
+				t.Helper()
+				baseA, baseB, basePi := packetsA.Load(), packetsB.Load(), piPackets.Load()
+				allTurns, _ := curStore.ListTurns(ctx, sess.ID)
+				if _, err := curStore.ResolveSummaryTarget(ctx); !errors.Is(err, store.ErrNoActiveRoute) {
+					t.Fatalf("%s: ResolveSummaryTarget err = %v, want ErrNoActiveRoute", phase, err)
+				}
+				if _, err := curEng.RollupSessionChapter(ctx, sess.ID, true); !errors.Is(err, store.ErrNoActiveRoute) {
+					t.Fatalf("%s: RollupSessionChapter(manual) err = %v, want ErrNoActiveRoute", phase, err)
+				}
+				if _, err := curEng.rollupSessionChapterLimited(ctx, sess.ID, false, len(allTurns), true); !errors.Is(err, store.ErrNoActiveRoute) {
+					t.Fatalf("%s: rollupSessionChapterLimited(idle) err = %v, want ErrNoActiveRoute", phase, err)
+				}
+				if _, err := curEng.dispatchArchive(ctx, store.CatchupCharge{SessionID: sess.ID}, "sys", "user"); !errors.Is(err, store.ErrNoActiveRoute) {
+					t.Fatalf("%s: dispatchArchive err = %v, want ErrNoActiveRoute", phase, err)
+				}
+				if _, _, scope := curEng.CatchupScope(ctx, sess.ID); scope != "" {
+					t.Fatalf("%s: CatchupScope = %q, want empty", phase, scope)
+				}
+				if packetsA.Load() != baseA || packetsB.Load() != baseB || piPackets.Load() != basePi {
+					t.Fatalf("%s: unexpected outbound packets delta A=%d B=%d pi=%d",
+						phase, packetsA.Load()-baseA, packetsB.Load()-baseB, piPackets.Load()-basePi)
+				}
+				chs, _ := curStore.ListSessionChapters(ctx, sess.ID)
+				if len(chs) != 1 {
+					t.Fatalf("%s: chapters = %d, want 1 (0 new chapters)", phase, len(chs))
+				}
+				rsNow, err := curStore.GetRoutesState(ctx)
+				if err != nil {
+					t.Fatalf("%s: GetRoutesState: %v", phase, err)
+				}
+				if rsNow.ActiveSelection.RouteID != "" ||
+					rsNow.ActiveSelection.SummaryStatus != store.SummaryStatusExplicit ||
+					rsNow.ActiveSelection.SummaryRouteID != rA.RouteID ||
+					rsNow.ActiveSelection.SummaryModelID != "sum-model-a" {
+					t.Fatalf("%s: selection/explicit summary unexpectedly changed: %+v", phase, rsNow.ActiveSelection)
+				}
+			}
+
+			// 3. Immediately after delete -> all summary/archive paths fail closed.
+			assertBlocked("after-delete", st, eng)
+
+			// 4. Simulated restart (reopen DB + fresh Engine) -> still fails closed with explicit summary intact.
+			if err := st.Close(); err != nil {
+				t.Fatalf("close store before restart: %v", err)
+			}
+			st2, eng2 := openEnv(&piPackets, &lastPiModel)
+			defer func() { _ = st2.Close() }()
+			assertBlocked("after-restart", st2, eng2)
+
+			// 5. Operator explicitly re-selects A as primary (omitting SummaryMode) ->
+			//    explicit summary config remains intact and rollup immediately recovers.
+			rsBeforeRec, _ := st2.GetRoutesState(ctx)
+			selRec, err := st2.SelectRoute(ctx, store.SelectRouteInput{
+				ConfigVersion: rsBeforeRec.ConfigVersion,
+				RouteID:       rA.RouteID,
+				ModelID:       "sum-model-a",
+			})
+			if err != nil {
+				t.Fatalf("re-select A: %v", err)
+			}
+			if selRec.ActiveSelection.SummaryStatus != store.SummaryStatusExplicit ||
+				selRec.ActiveSelection.SummaryRouteID != rA.RouteID ||
+				selRec.ActiveSelection.SummaryModelID != "sum-model-a" {
+				t.Fatalf("explicit summary config lost on re-selecting primary: %+v", selRec.ActiveSelection)
+			}
+			if runtimeMode == "pi_rpc" {
+				writeManagedV2(t, dataDir, selRec.ConfigVersion, []store.ProviderRouteView{rA}, map[string]string{
+					rA.RouteID: "sk-exp-sum-a",
+				})
+			}
+
+			baseA, baseB, basePi := packetsA.Load(), packetsB.Load(), piPackets.Load()
+			chRec, err := eng2.RollupSessionChapter(ctx, sess.ID, true)
+			if err != nil || chRec == nil {
+				t.Fatalf("post-recovery RollupSessionChapter failed: ch=%v err=%v", chRec, err)
+			}
+			chsFinal, _ := st2.ListSessionChapters(ctx, sess.ID)
+			if len(chsFinal) != 2 {
+				t.Fatalf("chapters after recovery = %d, want 2 (+1)", len(chsFinal))
+			}
+			if runtimeMode == "direct" {
+				if packetsA.Load()-baseA != 1 || packetsB.Load()-baseB != 0 {
+					t.Fatalf("recovery direct packets delta A=%d B=%d, want 1/0", packetsA.Load()-baseA, packetsB.Load()-baseB)
+				}
+			} else {
+				if piPackets.Load()-basePi != 1 || packetsB.Load()-baseB != 0 {
+					t.Fatalf("recovery pi_rpc packets delta pi=%d B=%d, want 1/0", piPackets.Load()-basePi, packetsB.Load()-baseB)
+				}
+			}
+		})
+	}
+}
+

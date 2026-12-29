@@ -253,6 +253,16 @@ func (e *Engine) resolveTurnOutboundRoute(
 	}
 	hasRouteState := state.ConfigVersion > 1 || len(state.Routes) > 0
 
+	// Step 0: If the archive is enrolled in route management (hasRouteState),
+	// verify there is a non-empty active selection BEFORE processing any summary
+	// target or model override. Under empty primary selection (§2.2.1), chat,
+	// sidecar generate-raw, and summary/archive (both follow_active and explicit)
+	// MUST fail closed with ErrNoActiveRoute and 0 outbound packets while keeping
+	// any explicit summary configuration intact.
+	if hasRouteState && (strings.TrimSpace(state.ActiveSelection.RouteID) == "" || strings.TrimSpace(state.ActiveSelection.ModelID) == "") {
+		return nil, nil, "", store.ErrNoActiveRoute
+	}
+
 	if isSummary {
 		target, sErr := e.store.ResolveSummaryTarget(ctx)
 		if errors.Is(sErr, store.ErrSummaryRouteUnresolved) {
@@ -292,14 +302,6 @@ func (e *Engine) resolveTurnOutboundRoute(
 			return verified, snap, model, nil
 		}
 		return nil, nil, resolveRequestedModel(*cfg, modelOverride, usePi), nil
-	}
-
-	// Step 0: If the archive is enrolled in route management (hasRouteState),
-	// verify there is a non-empty active selection BEFORE processing any model
-	// override. A stale window's full model ID ("pt-rt-<routeId>/<model>") must
-	// NEVER act as an implicit re-selection when activeSelection is empty (§2.2.1).
-	if hasRouteState && (strings.TrimSpace(state.ActiveSelection.RouteID) == "" || strings.TrimSpace(state.ActiveSelection.ModelID) == "") {
-		return nil, nil, "", store.ErrNoActiveRoute
 	}
 
 	// Step 1: Resolve final (targetRouteID, targetModelID) FIRST before building any

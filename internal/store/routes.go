@@ -1258,14 +1258,21 @@ func (s *Store) VerifyRouteForOutbound(
 	}
 }
 
-// ResolveSummaryTarget enforces Branch C (§2.2.1): if summary_status == 'unresolved',
-// it returns ErrSummaryRouteUnresolved with the preserved raw target string.
+// ResolveSummaryTarget enforces Branch C and empty-selection Fail-Closed (§2.2.1):
+// if the archive is route-managed and activeSelection is empty, summary resolution
+// fails closed with ErrNoActiveRoute while preserving any explicit summary config;
+// if summary_status == 'unresolved', it returns ErrSummaryRouteUnresolved with the
+// preserved raw target string.
 func (s *Store) ResolveSummaryTarget(ctx context.Context) (SummaryTargetResult, error) {
 	state, err := s.GetRoutesState(ctx)
 	if err != nil {
 		return SummaryTargetResult{}, err
 	}
 	sel := state.ActiveSelection
+	hasRouteState := state.ConfigVersion > 1 || len(state.Routes) > 0
+	if hasRouteState && (strings.TrimSpace(sel.RouteID) == "" || strings.TrimSpace(sel.ModelID) == "") {
+		return SummaryTargetResult{Status: sel.SummaryStatus}, ErrNoActiveRoute
+	}
 	switch sel.SummaryStatus {
 	case SummaryStatusUnresolved:
 		return SummaryTargetResult{
