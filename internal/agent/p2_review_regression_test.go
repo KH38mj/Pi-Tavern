@@ -558,7 +558,8 @@ func TestP2Review3IncompatibleImageRejectAndToolContinuationStrip(t *testing.T) 
 	}
 
 	// 2) Incompatible current user turn with PNG on text-only Route A -> must reject with store.ErrCapabilityUnsupported and 0 new packets.
-	if _, err := st.AppendTurn(ctx, sess.ID, "user", "bad image on text-only", string(imgState)); err != nil {
+	badImgTurn, err := st.AppendTurn(ctx, sess.ID, "user", "bad image on text-only", string(imgState))
+	if err != nil {
 		t.Fatalf("AppendTurn bad image: %v", err)
 	}
 	mu.Lock()
@@ -566,6 +567,15 @@ func TestP2Review3IncompatibleImageRejectAndToolContinuationStrip(t *testing.T) 
 	mu.Unlock()
 	if err := eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {}); !errors.Is(err, store.ErrCapabilityUnsupported) {
 		t.Fatalf("incompatible image on text-only err = %v, want store.ErrCapabilityUnsupported", err)
+	}
+	// Retry (reuseTurnId) on incompatible image user turn -> also rejected with 0 packets.
+	reuseCtx := WithTurnReuse(ctx, TurnReuseTarget{
+		SessionID: sess.ID,
+		TurnID:    badImgTurn.ID,
+		Version:   TurnReuseVersion(*badImgTurn),
+	})
+	if err := eng.RunTurn(reuseCtx, sess.ID, "", false, func(StreamEvent) {}); !errors.Is(err, store.ErrCapabilityUnsupported) {
+		t.Fatalf("retry (reuseTurnId) image turn on text-only err = %v, want store.ErrCapabilityUnsupported", err)
 	}
 	// Regenerate on incompatible image user turn -> also rejected with 0 packets.
 	if err := eng.RunTurn(ctx, sess.ID, "", true, func(StreamEvent) {}); !errors.Is(err, store.ErrCapabilityUnsupported) {

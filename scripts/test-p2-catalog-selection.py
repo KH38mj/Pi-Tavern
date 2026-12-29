@@ -1172,6 +1172,37 @@ def run_suite(
         empty_nat = empty_nat_res["route"]
         cfg_ver = int(empty_nat_res["configVersion"])
 
+        # Also create and select a native route with a declared defaultModel so bare & full
+        # unknown model overrides on /api/chat/stream are always tested against an active
+        # native route (even when --pi-bin is omitted and P2-10 is skipped).
+        st, def_nat_res = http_json(
+            srv.base_url,
+            "POST",
+            "/api/routes",
+            {
+                "configVersion": cfg_ver,
+                "displayName": "DefaultModel Native Route",
+                "kind": "native",
+                "nativeProvider": "unknown-empty-native",
+                "api": "openai-completions",
+                "baseUrl": f"{review_upstream.base_url}/def-nat/v1",
+                "authMode": "required",
+                "defaultModel": "declared-native-model",
+                "apiKey": "sk-def-nat",
+            },
+        )
+        assert st == 200, f"create defaultModel native failed: {st} {def_nat_res}"
+        def_nat = def_nat_res["route"]
+        cfg_ver = int(def_nat_res["configVersion"])
+        st, sel_def_nat = http_json(
+            srv.base_url,
+            "POST",
+            "/api/routes/select",
+            {"configVersion": cfg_ver, "routeId": def_nat["routeId"], "modelId": "declared-native-model"},
+        )
+        assert st == 200, f"select defaultModel native failed: {st} {sel_def_nat}"
+        cfg_ver = int(sel_def_nat["configVersion"])
+
         r0 = review_upstream.snapshot_len()
         c0 = assistant_turn_count(srv.base_url, sess_rev_id)
         st_esel, body_esel = http_json(
@@ -1180,7 +1211,7 @@ def run_suite(
             "/api/routes/select",
             {"configVersion": cfg_ver, "routeId": empty_nat["routeId"], "modelId": "no-such-model"},
         )
-        # Also test bare & full unknown model overrides on chat/stream.
+        # Test bare & full unknown model overrides on chat/stream against the active native route.
         st_b, evs_b, _ = http_sse(
             srv.base_url,
             "/api/chat/stream",
@@ -1189,7 +1220,7 @@ def run_suite(
         st_f, evs_f, _ = http_sse(
             srv.base_url,
             "/api/chat/stream",
-            {"sessionId": sess_rev_id, "content": "unknown full", "model": f"pt-rt-{empty_nat['routeId']}/no-such-full-id"},
+            {"sessionId": sess_rev_id, "content": "unknown full", "model": f"pt-rt-{def_nat['routeId']}/no-such-full-id"},
         )
         err_b = next((e for e in evs_b if e.get("type") == "error"), None)
         err_f = next((e for e in evs_f if e.get("type") == "error"), None)
