@@ -41,11 +41,63 @@ func scopeBudgetForRoute(cfg *store.AppSettings, verified *store.VerifiedOutboun
 }
 
 type estimateKey struct{}
+type turnModelMaxOutputKey struct{}
+
+func withTurnModelMaxOutput(ctx context.Context, maxOutput int) context.Context {
+	if maxOutput <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, turnModelMaxOutputKey{}, maxOutput)
+}
+
+func turnModelMaxOutputFromContext(ctx context.Context) int {
+	if ctx == nil {
+		return 0
+	}
+	if v, ok := ctx.Value(turnModelMaxOutputKey{}).(int); ok && v > 0 {
+		return v
+	}
+	return 0
+}
+
+// resolveDefaultReplyLimit constrains a non-explicit default output limit (derived
+// from model capabilities) by the actual available context window for this request
+// without masking genuinely over-window inputs.
+func resolveDefaultReplyLimit(window, candidate, payloadBytes int, useTools bool) int {
+	if candidate <= 0 {
+		return 0
+	}
+	if window <= 0 {
+		return candidate
+	}
+	out := candidate
+	if out >= window {
+		if q := window / 4; q > 0 {
+			out = q
+		}
+	}
+	est := contextbudget.Measure(window, payloadBytes, 0, useTools)
+	available := window - est.Input - est.Tools - est.Margin
+	minDefault := min(out, min(2048, window/4))
+	if minDefault < 1 && window >= 4 {
+		minDefault = 1
+	}
+	if out > available && available >= minDefault && available > 0 {
+		out = available
+	}
+	return out
+}
 
 func checkPayload(ctx context.Context, cfg store.AppSettings, raw []byte, tools bool) error {
+	return checkPayloadWithReply(ctx, cfg, raw, tools, 0)
+}
+
+func checkPayloadWithReply(ctx context.Context, cfg store.AppSettings, raw []byte, tools bool, replyOverride int) error {
 	reply := 0
-	if cfg.Sampling != nil && cfg.Sampling.MaxTokens != nil {
+	if cfg.Sampling != nil && cfg.Sampling.MaxTokens != nil && *cfg.Sampling.MaxTokens > 0 {
 		reply = *cfg.Sampling.MaxTokens
+	} else if replyOverride > 0 {
+		reply = replyOverride
 	}
 	r := contextbudget.Measure(cfg.ContextWindow, len(raw), reply, tools)
 	if f, ok := ctx.Value(estimateKey{}).(func(contextbudget.Estimate)); ok {

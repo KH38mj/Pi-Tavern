@@ -133,11 +133,13 @@ class ServerProcess:
         binary: Path,
         data_dir: Path,
         port: int,
+        pi_runtime: Path | None = None,
         pi_bin: Path | None = None,
     ) -> None:
         self.binary = binary
         self.data_dir = data_dir
         self.port = port
+        self.pi_runtime = pi_runtime
         self.pi_bin = pi_bin
         self.base_url = f"http://{HOST}:{port}"
         self.proc: subprocess.Popen[str] | None = None
@@ -156,8 +158,13 @@ class ServerProcess:
         ]
         env = dict(os.environ)
         env["PI_CODING_AGENT_DIR"] = str(self.data_dir / "pi")
-        if self.pi_bin is not None:
-            env["PI_TAVERN_PI_BIN"] = str(self.pi_bin)
+        if self.pi_runtime is not None:
+            env["PI_TAVERN_PI_RUNTIME"] = str(self.pi_runtime.resolve())
+            if self.pi_bin is None:
+                env.pop("PI_TAVERN_PI_BIN", None)
+        elif self.pi_bin is not None:
+            env["PI_TAVERN_PI_BIN"] = str(self.pi_bin.resolve())
+            env.pop("PI_TAVERN_PI_RUNTIME", None)
         self.proc = subprocess.Popen(
             cmd,
             stdout=log_f,
@@ -328,10 +335,34 @@ class ReviewLoopbackServer:
 def run_suite(
     binary: Path,
     runtime_mode: str = "direct",
+    pi_runtime: Path | None = None,
     pi_bin: Path | None = None,
 ) -> int:
     tmp_root = Path(tempfile.mkdtemp(prefix="pi-tavern-p2-e2e-"))
     results: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+
+    def sanitize_diag(text: str) -> str:
+        s = str(text or "")
+        for secret in (KEY_A, KEY_B, str(tmp_root)):
+            if secret:
+                s = s.replace(secret, "[redacted]")
+        return s[:220]
+
+    def record_skip(case_id: str, reason: str) -> None:
+        skipped.append({"case": case_id, "reason": reason})
+        results.append(
+            {
+                "case": case_id,
+                "status": "SKIP",
+                "a_packets": "-",
+                "b_packets": "-",
+                "auth_ok": "-",
+                "error_code": "-",
+                "commit_delta": "-",
+                "note": reason,
+            }
+        )
 
     def record_case(
         case_id: str,
@@ -363,8 +394,15 @@ def run_suite(
     # Synchronization primitives for P2-08 (dual-session interleaving) & P2-09 (mid-turn revoke)
     interleave_armed = threading.Event()
     interleave_step1_seen = threading.Event()
+    interleave_step2_waiting = threading.Event()
     interleave_release_step2 = threading.Event()
     interleave_a_count = [0]
+    interleave_sync_lock = threading.Lock()
+    interleave_sync_events: list[str] = []
+
+    def mark_interleave(event_name: str) -> None:
+        with interleave_sync_lock:
+            interleave_sync_events.append(event_name)
 
     revoke_armed = threading.Event()
     revoke_step1_seen = threading.Event()
@@ -382,9 +420,13 @@ def run_suite(
         if interleave_armed.is_set():
             interleave_a_count[0] += 1
             if interleave_a_count[0] == 1:
+                mark_interleave("s1_step1_hit")
                 interleave_step1_seen.set()
             elif interleave_a_count[0] == 2:
-                interleave_release_step2.wait(timeout=15.0)
+                mark_interleave("s1_step2_waiting")
+                interleave_step2_waiting.set()
+                released = interleave_release_step2.wait(timeout=15.0)
+                mark_interleave("s1_step2_released" if released else "s1_step2_timeout")
         return None
 
     def validator_b(
@@ -463,7 +505,7 @@ def run_suite(
     )
 
     port = find_free_port()
-    srv = ServerProcess(binary, data_dir, port, pi_bin=pi_bin)
+    srv = ServerProcess(binary, data_dir, port, pi_runtime=pi_runtime, pi_bin=pi_bin)
     review_upstream = ReviewLoopbackServer()
 
     try:
@@ -844,7 +886,10 @@ def run_suite(
 
         interleave_a_count[0] = 0
         interleave_step1_seen.clear()
+        interleave_step2_waiting.clear()
         interleave_release_step2.clear()
+        with interleave_sync_lock:
+            interleave_sync_events.clear()
         interleave_armed.set()
 
         sess1_out: dict[str, Any] = {}
@@ -879,9 +924,10 @@ def run_suite(
         )
         assert st == 200
         cfg_ver = int(sel_b2["configVersion"])
+        mark_interleave("select_b_ok")
 
         # Complete Session 2 on Route B while Session 1 is still paused!
-        st2, evs2, _ = http_sse(
+        st2, evs2, err2 = http_sse(
             srv.base_url,
             "/api/chat/stream",
             {
@@ -891,6 +937,7 @@ def run_suite(
                 "configVersion": cfg_ver,
             },
         )
+        mark_interleave(f"s2_http_{st2}")
         # Release Session 1 step 2 -> must continue on Route A with Key A!
         interleave_release_step2.set()
         t1.join(timeout=20.0)
@@ -901,8 +948,25 @@ def run_suite(
         dc1 = assistant_turn_count(srv.base_url, sess1_id) - c1_0
         dc2 = assistant_turn_count(srv.base_url, sess2_id) - c2_0
         auth_ok = all_records_auth_ok(upstream_a, a0, KEY_A) and all_records_auth_ok(upstream_b, b0, KEY_B)
-        s1_deltas = "".join(e.get("delta", "") for e in sess1_out.get("events", []) if e.get("type") == "delta")
+        s1_events = sess1_out.get("events", [])
+        s1_deltas = "".join(e.get("delta", "") for e in s1_events if e.get("type") == "delta")
         s2_deltas = "".join(e.get("delta", "") for e in evs2 if e.get("type") == "delta")
+        s1_err_ev = next((e for e in s1_events if e.get("type") == "error"), None)
+        s2_err_ev = next((e for e in evs2 if e.get("type") == "error"), None)
+        s1_err_str = sanitize_diag(
+            (s1_err_ev or {}).get("code") or (s1_err_ev or {}).get("error") or (sess1_out.get("err") or "")
+        )
+        s2_err_str = sanitize_diag(
+            (s2_err_ev or {}).get("code") or (s2_err_ev or {}).get("error") or (err2 or "")
+        )
+        with interleave_sync_lock:
+            sync_trace = "->".join(interleave_sync_events)
+        p2_08_note = (
+            f"S1 frozen A, S2 ran B; sync=[{sync_trace}]"
+            + (f" s1_err={s1_err_str}" if s1_err_str else "")
+            + (f" s2_err={s2_err_str}" if s2_err_str else "")
+        )
+        p2_08_err_code = s1_err_str or s2_err_str
         ok_p2_08 = (
             sess1_out.get("status") == 200
             and st2 == 200
@@ -914,7 +978,7 @@ def run_suite(
             and f"P2_ROUTE_A_OK:{RECALL_MARKER}" in s1_deltas
             and f"P2_ROUTE_B_OK:{RECALL_MARKER}" in s2_deltas
         )
-        record_case("P2-08_dual_session_interleaving", ok_p2_08, 2, da, 2, db, auth_ok, "", dc1 + dc2, "S1 frozen A, S2 ran B")
+        record_case("P2-08_dual_session_interleaving", ok_p2_08, 2, da, 2, db, auth_ok, p2_08_err_code, dc1 + dc2, p2_08_note)
 
         # ---- CASE P2-09: Mid-turn credential revocation on Route B ----
         # Refresh route_b version before revoking.
@@ -1008,7 +1072,18 @@ def run_suite(
         cfg_ver = int(rstate_cur["configVersion"])
 
         # ---- CASE P2-10: Native deepseek catalog inheritance, dual-account isolation, switch & restart ----
-        has_pi_runtime = pi_bin is not None or bool(os.environ.get("PI_TAVERN_PI_BIN"))
+        has_pi_runtime = (
+            pi_runtime is not None
+            or bool(os.environ.get("PI_TAVERN_PI_RUNTIME", "").strip())
+            or pi_bin is not None
+            or bool(os.environ.get("PI_TAVERN_PI_BIN", "").strip())
+            or (binary.resolve().parent / "runtime").is_dir()
+        )
+        if not has_pi_runtime:
+            record_skip(
+                "P2-10_native_deepseek_dual_acct",
+                "no PI_TAVERN_PI_RUNTIME / --runtime / PI_TAVERN_PI_BIN / --pi-bin configured",
+            )
         if has_pi_runtime:
             KEY_DS1 = "sk-p2-native-ds-acct-1"
             KEY_DS2 = "sk-p2-native-ds-acct-2"
@@ -1420,22 +1495,21 @@ def run_suite(
                 raw = e.read().decode("utf-8", errors="replace")
                 return e.code, {"raw": raw}
 
-        for pname, pmax in (("p256", 256), ("p2048", 2048)):
-            st_p, body_p = upload_preset(
-                f"{pname}.json",
-                {
-                    "openai_max_tokens": pmax,
-                    "prompts": [
-                        {
-                            "identifier": "main",
-                            "name": "Main",
-                            "role": "system",
-                            "content": "Synthetic P2 test preset.",
-                            "enabled": True,
-                        }
-                    ],
-                },
-            )
+        for pname, pmax in (("pempty", None), ("p256", 256), ("p2048", 2048)):
+            preset_payload: dict[str, Any] = {
+                "prompts": [
+                    {
+                        "identifier": "main",
+                        "name": "Main",
+                        "role": "system",
+                        "content": "Synthetic P2 test preset.",
+                        "enabled": True,
+                    }
+                ],
+            }
+            if pmax is not None:
+                preset_payload["openai_max_tokens"] = pmax
+            st_p, body_p = upload_preset(f"{pname}.json", preset_payload)
             assert st_p == 200, f"import preset {pname} failed: {st_p} {body_p}"
 
         st, rt_cap_res = http_json(
@@ -1453,6 +1527,7 @@ def run_suite(
                 "models": [
                     {"id": "small-win", "contextWindow": 4096, "maxOutput": 512},
                     {"id": "large-win", "contextWindow": 65536, "maxOutput": 512},
+                    {"id": "near-win-260k", "contextWindow": 262144, "maxOutput": 260000},
                 ],
                 "apiKey": "sk-cap-only",
             },
@@ -1461,18 +1536,19 @@ def run_suite(
         rt_cap = rt_cap_res["route"]
         cfg_ver = int(rt_cap_res["configVersion"])
 
-        st, sel_small = http_json(
+        # Test maxOutput matrix (no preset, empty preset, p256, p2048) on large-win (window=65536, maxOutput=512).
+        st, sel_large0 = http_json(
             srv.base_url,
             "POST",
             "/api/routes/select",
-            {"configVersion": cfg_ver, "routeId": rt_cap["routeId"], "modelId": "small-win"},
+            {"configVersion": cfg_ver, "routeId": rt_cap["routeId"], "modelId": "large-win"},
         )
         assert st == 200
-        cfg_ver = int(sel_small["configVersion"])
+        cfg_ver = int(sel_large0["configVersion"])
 
         review_upstream.set_mode("ok")
         got_max_tokens: list[int] = []
-        for pname in ("p256", "p2048"):
+        for pname in ("", "pempty", "p256", "p2048"):
             st, cur_s = http_json(srv.base_url, "GET", "/api/settings")
             assert st == 200
             sp = dict(cur_s.get("settings") or {})
@@ -1483,15 +1559,24 @@ def run_suite(
             st_c, _, _ = http_sse(
                 srv.base_url,
                 "/api/chat/stream",
-                {"sessionId": sess_cap_id, "content": f"short prompt for {pname}"},
+                {"sessionId": sess_cap_id, "content": f"short prompt for {pname or 'none'}"},
             )
             assert st_c == 200
             reqs_c = review_upstream.since(r0)
-            assert len(reqs_c) == 1, f"expected 1 packet for {pname}, got {len(reqs_c)}"
+            assert len(reqs_c) == 1, f"expected 1 packet for {pname or 'none'}, got {len(reqs_c)}"
             mt = reqs_c[0]["json"].get("max_tokens") or reqs_c[0]["json"].get("max_completion_tokens") or 0
             got_max_tokens.append(int(mt))
 
-        # Long input (" 195 692 847 935" * 1450) -> rejected on 4096, succeeds on 65536.
+        # Long input (" 195 692 847 935" * 1450) -> rejected on 4096 (small-win), succeeds on 65536 (large-win).
+        st, sel_small = http_json(
+            srv.base_url,
+            "POST",
+            "/api/routes/select",
+            {"configVersion": cfg_ver, "routeId": rt_cap["routeId"], "modelId": "small-win"},
+        )
+        assert st == 200
+        cfg_ver = int(sel_small["configVersion"])
+
         long_prompt = " 195 692 847 935" * 1450
         r0 = review_upstream.snapshot_len()
         c0 = assistant_turn_count(srv.base_url, sess_cap_id)
@@ -1523,8 +1608,32 @@ def run_suite(
         lg_reqs = len(review_upstream.since(r0))
         lg_commits = assistant_turn_count(srv.base_url, sess_cap_id) - c0
 
+        # Near-window maxOutput (260000 in 262144) with NO preset and short "Hi!" must succeed via available-window clamp.
+        st, cur_s = http_json(srv.base_url, "GET", "/api/settings")
+        sp = dict(cur_s.get("settings") or {})
+        sp["activePresetName"] = ""
+        http_json(srv.base_url, "POST", "/api/settings", sp)
+        st, sel_260k = http_json(
+            srv.base_url,
+            "POST",
+            "/api/routes/select",
+            {"configVersion": cfg_ver, "routeId": rt_cap["routeId"], "modelId": "near-win-260k"},
+        )
+        assert st == 200
+        cfg_ver = int(sel_260k["configVersion"])
+        r0 = review_upstream.snapshot_len()
+        c0 = assistant_turn_count(srv.base_url, sess_cap_id)
+        st_260k, _, _ = http_sse(
+            srv.base_url,
+            "/api/chat/stream",
+            {"sessionId": sess_cap_id, "content": "Hi!"},
+        )
+        reqs_260k = review_upstream.since(r0)
+        commits_260k = assistant_turn_count(srv.base_url, sess_cap_id) - c0
+        mt_260k = int((reqs_260k[0]["json"].get("max_tokens") or reqs_260k[0]["json"].get("max_completion_tokens") or 0)) if reqs_260k else 0
+
         ok_p2_13 = (
-            got_max_tokens == [256, 512]
+            got_max_tokens == [512, 512, 256, 512]
             and st_ovf == 200
             and (err_ovf or {}).get("code") == "context_length_exceeded"
             and ovf_reqs == 0
@@ -1532,6 +1641,10 @@ def run_suite(
             and st_ok_lg == 200
             and lg_reqs == 1
             and lg_commits == 1
+            and st_260k == 200
+            and len(reqs_260k) == 1
+            and commits_260k == 1
+            and 0 < mt_260k < 260000
         )
         record_case(
             "P2-13_maxOutput_and_contextWindow",
@@ -1543,10 +1656,12 @@ def run_suite(
             True,
             "context_length_exceeded",
             lg_commits,
-            f"maxTokens={got_max_tokens}",
+            f"maxTokens={got_max_tokens} near260k={mt_260k}",
         )
 
         # ---- CASE P2-14: Direct protocol fallback receipt (normal, fallback, failure controls) ----
+        if runtime_mode != "direct":
+            record_skip("P2-14_direct_fallback_receipt", f"direct-only fallback receipt case (mode={runtime_mode})")
         if runtime_mode == "direct":
             st, sess_fb_resp = http_json(
                 srv.base_url,
@@ -1627,7 +1742,16 @@ def run_suite(
                 f"{r['case']:<36} {r['status']:<6} {r['a_packets']:<11} {r['b_packets']:<11} "
                 f"{str(r['auth_ok']):<7} {r['error_code']:<24} {r['commit_delta']:<8} {r['note']}"
             )
-        print(f"\nALL {len(results)}/{len(results)} P2 DUAL-LOOPBACK CASES PASSED (mode={runtime_mode}).")
+        executed_count = sum(1 for r in results if r["status"] != "SKIP")
+        passed_count = sum(1 for r in results if r["status"] == "PASS")
+        if skipped:
+            print("\nSkipped cases:")
+            for sk in skipped:
+                print(f"  - {sk['case']}: {sk['reason']}")
+        print(
+            f"\nALL {passed_count}/{executed_count} EXECUTED P2 DUAL-LOOPBACK CASES PASSED "
+            f"(mode={runtime_mode}, skipped={len(skipped)})."
+        )
         return 0
     finally:
         srv.stop()
@@ -1645,6 +1769,14 @@ def main() -> int:
         choices=("direct", "pi_rpc"),
         default="direct",
         help="Runtime mode to test (direct or pi_rpc)",
+    )
+    parser.add_argument(
+        "--runtime",
+        "--pi-runtime",
+        dest="pi_runtime",
+        type=Path,
+        default=None,
+        help="Optional path to bundled Pi runtime directory (sets PI_TAVERN_PI_RUNTIME)",
     )
     parser.add_argument(
         "--pi-bin",
@@ -1668,7 +1800,12 @@ def main() -> int:
             check=True,
         )
     try:
-        return run_suite(binary, runtime_mode=args.runtime_mode, pi_bin=args.pi_bin)
+        return run_suite(
+            binary,
+            runtime_mode=args.runtime_mode,
+            pi_runtime=args.pi_runtime,
+            pi_bin=args.pi_bin,
+        )
     finally:
         if built_tmp is not None:
             shutil.rmtree(built_tmp, ignore_errors=True)

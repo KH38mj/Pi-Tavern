@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
+	"github.com/pi-tavern/pi-tavern/internal/pirpc"
 	"github.com/pi-tavern/pi-tavern/internal/store"
 )
 
@@ -138,7 +139,7 @@ func TestP2GetPiModelsFourStateMatrixAndZeroOutbound(t *testing.T) {
 	}
 
 	var resp struct {
-		ConfigVersion        int64 `json:"configVersion"`
+		ConfigVersion        int64  `json:"configVersion"`
 		EffectiveRuntimeMode string `json:"effectiveRuntimeMode"`
 		ActiveModel          string `json:"activeModel"`
 		ActiveSelection      struct {
@@ -395,4 +396,96 @@ func jsonContainsError(raw []byte, want string) bool {
 		return true
 	}
 	return false
+}
+
+func TestP2ReconcileAfterSelectRouteDoesNotSpuriouslyRetireWorkers(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "p2_reconcile.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	state, err := st.GetRoutesState(ctx)
+	if err != nil {
+		t.Fatalf("GetRoutesState: %v", err)
+	}
+	rA, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+		ConfigVersion: state.ConfigVersion,
+		DisplayName:   "Route A",
+		Kind:          "custom",
+		API:           "openai-completions",
+		BaseURL:       "http://127.0.0.1:18080/a/v1",
+		AuthMode:      store.AuthModeRequired,
+		DefaultModel:  "shared",
+		APIKey:        "sk-a",
+	})
+	if err != nil {
+		t.Fatalf("CreateRoute A: %v", err)
+	}
+	rB, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+		ConfigVersion: cfgVer,
+		DisplayName:   "Route B",
+		Kind:          "custom",
+		API:           "openai-completions",
+		BaseURL:       "http://127.0.0.1:18080/b/v1",
+		AuthMode:      store.AuthModeRequired,
+		DefaultModel:  "shared",
+		APIKey:        "sk-b",
+	})
+	if err != nil {
+		t.Fatalf("CreateRoute B: %v", err)
+	}
+
+	piCli := &pirpc.Client{}
+
+	// Initial projection establishes managed v2 state.
+	kind, updated, _, err := ReconcileManagedPiProjection(ctx, st, tmp, piCli, true)
+	if err != nil || kind != "managed" || !updated {
+		t.Fatalf("initial reconcile = (%q, %v, %v), want (managed, true, nil)", kind, updated, err)
+	}
+	epochAfterInit := piCli.PolicyEpoch()
+	if epochAfterInit == 0 {
+		t.Fatalf("expected initial reconcile to bump policyEpoch, got 0")
+	}
+
+	// SelectRoute only changes activeSelection + configVersion; models.json and auth.json bytes are unchanged.
+	if _, err := st.SelectRoute(ctx, store.SelectRouteInput{
+		ConfigVersion: cfgVer,
+		RouteID:       rA.RouteID,
+		ModelID:       "shared",
+	}); err != nil {
+		t.Fatalf("SelectRoute A: %v", err)
+	}
+	state, _ = st.GetRoutesState(ctx)
+	if _, err := st.SelectRoute(ctx, store.SelectRouteInput{
+		ConfigVersion: state.ConfigVersion,
+		RouteID:       rB.RouteID,
+		ModelID:       "shared",
+	}); err != nil {
+		t.Fatalf("SelectRoute B: %v", err)
+	}
+
+	// Reconciling after SelectRoute updates the marker configVersion (BP-3 contract: updated=true)
+	// but must NOT call RetireAllWorkers (policyEpoch unchanged) when models.json and auth.json bytes did not change.
+	kind, updated, _, err = ReconcileManagedPiProjection(ctx, st, tmp, piCli, true)
+	if err != nil || kind != "managed" || !updated {
+		t.Fatalf("post-select reconcile = (%q, %v, %v), want (managed, true, nil)", kind, updated, err)
+	}
+	if got := piCli.PolicyEpoch(); got != epochAfterInit {
+		t.Fatalf("post-select reconcile bumped policyEpoch from %d to %d even though models.json and auth.json bytes did not change", epochAfterInit, got)
+	}
+
+	// Updating a credential changes auth.json bytes, so reconcile MUST retire workers (bump policyEpoch).
+	if _, err := st.SetRouteCredential(ctx, rA.RouteID, rA.Version, "sk-a-rotated"); err != nil {
+		t.Fatalf("SetRouteCredential: %v", err)
+	}
+	kind, updated, _, err = ReconcileManagedPiProjection(ctx, st, tmp, piCli, true)
+	if err != nil || kind != "managed" || !updated {
+		t.Fatalf("post-rotate reconcile = (%q, %v, %v), want (managed, true, nil)", kind, updated, err)
+	}
+	if got := piCli.PolicyEpoch(); got <= epochAfterInit {
+		t.Fatalf("post-rotate reconcile did not bump policyEpoch (got=%d, prev=%d)", got, epochAfterInit)
+	}
 }

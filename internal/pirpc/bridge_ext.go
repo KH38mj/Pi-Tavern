@@ -921,9 +921,29 @@ export default function tavernRpcBridge(pi: ExtensionAPI) {
 			}
 			const limit = ctx.defaultReplyLimit;
 			if (!singleBatch && !explicitPresetMaxApplied && limit && limit > 0) {
+				const hasTools = !!(payload.tools?.length || payload.config?.tools?.length || payload.generationConfig?.tools?.length);
+				const estTools = hasTools ? Math.min(512, Math.floor(limit / 8)) : 0;
+				const estMargin = Math.max(128, Math.floor((limit + 19) / 20));
+				const payloadBytes = Buffer.byteLength(JSON.stringify(payload), "utf8");
+				const estInput = payloadBytes > 0 ? 1 + Math.floor((payloadBytes - 1) / 3) : 0;
+				const availableForReply = limit - estInput - estTools - estMargin;
 				for (const [obj, key] of replySlots) {
-					if (obj && Number.isSafeInteger(obj[key]) && obj[key] >= limit) {
-						obj[key] = Math.floor(limit / 4);
+					if (!obj || !Number.isSafeInteger(obj[key]) || obj[key] <= 0) {
+						continue;
+					}
+					let nextVal = obj[key];
+					if (nextVal >= limit) {
+						const quarter = Math.floor(limit / 4);
+						if (quarter > 0) {
+							nextVal = quarter;
+						}
+					}
+					const minDefaultReply = Math.max(1, Math.min(nextVal, Math.min(2048, Math.floor(limit / 4))));
+					if (nextVal > availableForReply && availableForReply >= minDefaultReply) {
+						nextVal = availableForReply;
+					}
+					if (nextVal !== obj[key]) {
+						obj[key] = nextVal;
 						maxTokensSource = "window_default";
 					}
 				}

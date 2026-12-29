@@ -504,8 +504,10 @@ func InspectManagedProjection(ctx context.Context, st *store.Store, dataDir stri
 	return "manual", expected, nil
 }
 
+var projectionReconcileMu sync.Mutex
+
 // ReconcileManagedPiProjection performs deterministic crash-safe reconciliation (BP-1..BP-5)
-// and retires Pi workers whenever the projection or marker is updated.
+// and retires Pi workers whenever the projection files on disk are updated.
 // When syncIfMissing is true, a "missing" state with routes will be projected.
 func ReconcileManagedPiProjection(
 	ctx context.Context,
@@ -517,6 +519,9 @@ func ReconcileManagedPiProjection(
 	if strings.TrimSpace(dataDir) == "" {
 		return "missing", false, "", nil
 	}
+	projectionReconcileMu.Lock()
+	defer projectionReconcileMu.Unlock()
+
 	cleanOwnedOrphanTmpFiles(dataDir, map[string]bool{
 		"pi-models-managed.json": true,
 	})
@@ -555,16 +560,26 @@ func ReconcileManagedPiProjection(
 		return "managed", false, "", nil
 
 	case "managed_pending_marker":
-		// BP-3 recovery: ensure auth.json is also up to date, then atomically write v2 marker.
+		// BP-3 recovery vs pure configVersion bump (e.g. SelectRoute):
+		// Only retire active/spawning workers when models.json or auth.json bytes
+		// actually changed relative to the previous managed marker.
+		prevMarker, hasPrev := readManagedMarker(dataDir)
+		authChanged := false
 		if rawAuth, aErr := os.ReadFile(piAuthFilePath(dataDir)); aErr != nil || modelsSHA256(rawAuth) != expected.AuthSHA256 {
 			if err := writeFileAtomic(piAuthFilePath(dataDir), expected.AuthBytes, 0o600); err != nil {
 				return state, false, "", store.ErrProjectionSyncPending
 			}
+			authChanged = true
 		}
+		filesChanged := authChanged ||
+			!hasPrev ||
+			prevMarker.Version < 2 ||
+			prevMarker.effectiveModelsSHA256() != expected.ModelsSHA256 ||
+			prevMarker.CredentialProjectionSHA256 != expected.AuthSHA256
 		if err := writeMarker(); err != nil {
 			return state, false, "", store.ErrProjectionSyncPending
 		}
-		if piCli != nil {
+		if filesChanged && piCli != nil {
 			piCli.RetireAllWorkers()
 		}
 		return "managed", true, "", nil

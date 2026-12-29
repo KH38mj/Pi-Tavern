@@ -182,6 +182,7 @@ func (e *Engine) effectiveDataDir() string {
 	}
 	return ""
 }
+
 // SetRuntime injects a Runtime adapter (used by tests and future SDK backend).
 func (e *Engine) SetRuntime(r pirpc.Runtime) {
 	e.piClient = r
@@ -951,6 +952,9 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	}
 	txCtx := store.WithTurnTransaction(ctx, turnTx)
 	txCtx = withTurnContextWindow(txCtx, cfg.ContextWindow)
+	if !usePi && modelCaps.MaxOutput > 0 {
+		txCtx = withTurnModelMaxOutput(txCtx, modelCaps.MaxOutput)
+	}
 	if strictView == nil && wsState.Active {
 		txCtx = withTurnWorkspaceState(txCtx, wsState)
 	}
@@ -2430,6 +2434,16 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 		}
 	}
 	scopeBudget(&cfg, model, usePi)
+	if !usePi {
+		rawBareModel := model
+		if _, parsedModel, isManaged, ok := parseManagedPiRouteModel(model); isManaged && ok {
+			rawBareModel = parsedModel
+		}
+		rawCaps := resolveEffectiveModelCapabilities(verifiedRoute, rawBareModel)
+		if rawCaps.MaxOutput > 0 {
+			ctx = withTurnModelMaxOutput(ctx, rawCaps.MaxOutput)
+		}
+	}
 	charge, hasCharge := ctx.Value(archiveChargeKey{}).(store.CatchupCharge)
 	if hasCharge {
 		outCap := charge.Output
@@ -2973,6 +2987,50 @@ func validateChatCompletionFinishReason(reason string) error {
 	}
 }
 
+// finalizeDirectPayloadMaxOutput ensures every Direct request (Chat Completions,
+// Responses / fallback, Gemini, and tool continuations) enforces an effective output
+// upper limit when the model declares maxOutput—even when no preset is active or the
+// preset omits max_tokens—while never raising a smaller explicit user preset.
+func finalizeDirectPayloadMaxOutput(
+	ctx context.Context,
+	cfg store.AppSettings,
+	payload map[string]any,
+	target map[string]any,
+	field string,
+	useTools bool,
+) ([]byte, int, error) {
+	maxOut := 0
+	explicitUserMax := cfg.Sampling != nil && cfg.Sampling.MaxTokens != nil && *cfg.Sampling.MaxTokens > 0
+	if explicitUserMax {
+		maxOut = *cfg.Sampling.MaxTokens
+		if modelCap := turnModelMaxOutputFromContext(ctx); modelCap > 0 && maxOut > modelCap {
+			maxOut = modelCap
+			target[field] = maxOut
+		}
+	} else if modelCap := turnModelMaxOutputFromContext(ctx); modelCap > 0 {
+		target[field] = modelCap
+		probeBody, err := json.Marshal(payload)
+		if err != nil {
+			return nil, 0, err
+		}
+		maxOut = resolveDefaultReplyLimit(cfg.ContextWindow, modelCap, len(probeBody), useTools)
+		if maxOut > 0 {
+			target[field] = maxOut
+		} else {
+			delete(target, field)
+		}
+	}
+	if enforcedMax := w9EnforcedMaxOutputTokens(ctx, maxOut); enforcedMax != maxOut && enforcedMax > 0 {
+		maxOut = enforcedMax
+		target[field] = maxOut
+	}
+	rawBody, err := json.Marshal(payload)
+	if err != nil {
+		return nil, 0, err
+	}
+	return rawBody, maxOut, nil
+}
+
 func (e *Engine) streamOpenAIOnce(
 	ctx context.Context,
 	cfg store.AppSettings,
@@ -3010,23 +3068,15 @@ func (e *Engine) streamOpenAIOnceWithState(
 		payload["tools"] = activeOpenAIToolDefs(ctx, extraTools)
 	}
 	applyPresetSamplingOpenAI(payload, cfg.Sampling, false)
-	maxOut := 0
-	if cfg.Sampling != nil && cfg.Sampling.MaxTokens != nil {
-		maxOut = *cfg.Sampling.MaxTokens
-	}
-	if enforcedMax := w9EnforcedMaxOutputTokens(ctx, maxOut); enforcedMax != maxOut && enforcedMax > 0 {
-		maxOut = enforcedMax
-		payload["max_tokens"] = maxOut
-	}
 	if effort := thinking.Effort(model, cfg.ThinkingLevel); effort != "" {
 		payload["reasoning_effort"] = effort
 	}
 
-	rawBody, marshalErr := json.Marshal(payload)
+	rawBody, maxOut, marshalErr := finalizeDirectPayloadMaxOutput(ctx, cfg, payload, payload, "max_tokens", useTools)
 	if marshalErr != nil {
 		return nil, stepContinuationState{}, 0, 0, marshalErr
 	}
-	if err := checkPayload(ctx, cfg, rawBody, useTools); err != nil {
+	if err := checkPayloadWithReply(ctx, cfg, rawBody, useTools, maxOut); err != nil {
 		return nil, stepContinuationState{}, 0, 0, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(rawBody))
@@ -3425,11 +3475,11 @@ func (e *Engine) streamGeminiOnceWithState(
 		payload["tools"] = []map[string]any{{"functionDeclarations": decls}}
 	}
 
-	rawBody, marshalErr := json.Marshal(payload)
+	rawBody, maxOut, marshalErr := finalizeDirectPayloadMaxOutput(ctx, cfg, payload, genCfg, "maxOutputTokens", useTools)
 	if marshalErr != nil {
 		return nil, stepContinuationState{}, 0, 0, marshalErr
 	}
-	if err := checkPayload(ctx, cfg, rawBody, useTools); err != nil {
+	if err := checkPayloadWithReply(ctx, cfg, rawBody, useTools, maxOut); err != nil {
 		return nil, stepContinuationState{}, 0, 0, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(rawBody))
@@ -3444,10 +3494,6 @@ func (e *Engine) streamGeminiOnceWithState(
 
 	if err := e.reserveArchive(ctx); err != nil {
 		return nil, stepContinuationState{}, 0, 0, err
-	}
-	maxOut := 0
-	if cfg.Sampling != nil && cfg.Sampling.MaxTokens != nil {
-		maxOut = *cfg.Sampling.MaxTokens
 	}
 	w9Resv, w9Err := w9ReserveBeforeSend(ctx, "gemini", model, rawBody, maxOut)
 	if w9Err != nil {
@@ -3695,22 +3741,14 @@ func (e *Engine) streamOpenAIResponsesOnce(
 	}
 
 	applyPresetSamplingOpenAI(payload, cfg.Sampling, true)
-	maxOut := 0
-	if cfg.Sampling != nil && cfg.Sampling.MaxTokens != nil {
-		maxOut = *cfg.Sampling.MaxTokens
-	}
-	if enforcedMax := w9EnforcedMaxOutputTokens(ctx, maxOut); enforcedMax != maxOut && enforcedMax > 0 {
-		maxOut = enforcedMax
-		payload["max_output_tokens"] = maxOut
-	}
 	if effort := thinking.Effort(model, cfg.ThinkingLevel); effort != "" {
 		payload["reasoning"] = map[string]any{"effort": effort}
 	}
-	rawBody, marshalErr := json.Marshal(payload)
+	rawBody, maxOut, marshalErr := finalizeDirectPayloadMaxOutput(ctx, cfg, payload, payload, "max_output_tokens", useTools)
 	if marshalErr != nil {
 		return nil, 0, 0, marshalErr
 	}
-	if err := checkPayload(ctx, cfg, rawBody, useTools); err != nil {
+	if err := checkPayloadWithReply(ctx, cfg, rawBody, useTools, maxOut); err != nil {
 		return nil, 0, 0, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(rawBody))

@@ -180,27 +180,27 @@ func NewToolResultHistoryMsg(callID, toolName, text string, isError bool, tsMill
 }
 
 type TurnContext struct {
-	DefaultReplyLimit int    `json:"defaultReplyLimit,omitempty"`
-	BudgetTurn        uint64 `json:"budgetTurn,omitempty"`
-	window            int
-	Active            bool            `json:"active"`
-	SystemPrompt      string          `json:"systemPrompt"`
-	HistoryMessages   []HistoryMsg    `json:"historyMessages"`
-	TailContext       string          `json:"tailContext"`
-	HasCardLore       bool            `json:"hasCardLore"`
-	HasMVU            bool            `json:"hasMVU"`
-	HasRecall         bool            `json:"hasRecall"`
-	HasPresetTools    bool            `json:"hasPresetTools"`
-	ProviderParams    *ProviderParams `json:"providerParams,omitempty"`
-	SingleBatchInput   int      `json:"singleBatchInput,omitempty"`
-	StrictView         bool     `json:"strictView,omitempty"`
-	ViewID             string   `json:"viewId,omitempty"`
-	StrictAllowedTools []string       `json:"strictAllowedTools,omitempty"`
-	DisabledTools      []string       `json:"disabledTools,omitempty"`
-	PromptCacheKey     string         `json:"promptCacheKey,omitempty"`
-	TurnAPI            string         `json:"turnAPI,omitempty"`
-	ModelMaxTokens     int            `json:"modelMaxTokens,omitempty"`
-	ModelCompat        map[string]any `json:"modelCompat,omitempty"`
+	DefaultReplyLimit  int    `json:"defaultReplyLimit,omitempty"`
+	BudgetTurn         uint64 `json:"budgetTurn,omitempty"`
+	window             int
+	Active             bool            `json:"active"`
+	SystemPrompt       string          `json:"systemPrompt"`
+	HistoryMessages    []HistoryMsg    `json:"historyMessages"`
+	TailContext        string          `json:"tailContext"`
+	HasCardLore        bool            `json:"hasCardLore"`
+	HasMVU             bool            `json:"hasMVU"`
+	HasRecall          bool            `json:"hasRecall"`
+	HasPresetTools     bool            `json:"hasPresetTools"`
+	ProviderParams     *ProviderParams `json:"providerParams,omitempty"`
+	SingleBatchInput   int             `json:"singleBatchInput,omitempty"`
+	StrictView         bool            `json:"strictView,omitempty"`
+	ViewID             string          `json:"viewId,omitempty"`
+	StrictAllowedTools []string        `json:"strictAllowedTools,omitempty"`
+	DisabledTools      []string        `json:"disabledTools,omitempty"`
+	PromptCacheKey     string          `json:"promptCacheKey,omitempty"`
+	TurnAPI            string          `json:"turnAPI,omitempty"`
+	ModelMaxTokens     int             `json:"modelMaxTokens,omitempty"`
+	ModelCompat        map[string]any  `json:"modelCompat,omitempty"`
 }
 
 type ToolHandlers struct {
@@ -375,21 +375,21 @@ type ExtensionUIResponse struct {
 }
 
 type TurnRequest struct {
-	ContextWindow    int
-	OnEstimate       func(contextbudget.Estimate)
-	Model            string
-	ExpectedAPI      string
-	ThinkingLevel    string
-	UserMessage      string
-	UserImages       []ImageContent
-	SystemPrompt     string
-	HistoryMessages  []HistoryMsg
-	TailContext      string
-	HasCardLore      bool
-	HasMVU           bool
-	HasRecall        bool
-	HasPresetTools   bool
-	ProviderParams   *ProviderParams
+	ContextWindow      int
+	OnEstimate         func(contextbudget.Estimate)
+	Model              string
+	ExpectedAPI        string
+	ThinkingLevel      string
+	UserMessage        string
+	UserImages         []ImageContent
+	SystemPrompt       string
+	HistoryMessages    []HistoryMsg
+	TailContext        string
+	HasCardLore        bool
+	HasMVU             bool
+	HasRecall          bool
+	HasPresetTools     bool
+	ProviderParams     *ProviderParams
 	SingleBatchInput   int
 	StrictView         bool     `json:"strictView,omitempty"`
 	ViewID             string   `json:"viewId,omitempty"`
@@ -400,8 +400,8 @@ type TurnRequest struct {
 	CardVersion        string
 	SessionID          string
 	ResourceApproval   *ResourceApproval
-	Handlers         ToolHandlers
-	Callbacks        StreamCallbacks
+	Handlers           ToolHandlers
+	Callbacks          StreamCallbacks
 }
 
 type TurnResult struct {
@@ -1213,6 +1213,16 @@ func (c *Client) releaseWorker(w *rpcWorker, keep bool) {
 	})
 	c.notifyWaiterLocked()
 	c.poolMu.Unlock()
+}
+
+// PolicyEpoch returns the current worker retirement policy epoch.
+func (c *Client) PolicyEpoch() uint64 {
+	if c == nil {
+		return 0
+	}
+	c.poolMu.Lock()
+	defer c.poolMu.Unlock()
+	return c.policyEpoch
 }
 
 // RetireAllWorkers immediately terminates all idle Pi workers and marks busy

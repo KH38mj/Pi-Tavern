@@ -318,3 +318,212 @@ func TestP2DualSessionInterleavingFreezesRoutePerTurn(t *testing.T) {
 		t.Fatalf("Route B hits=%d badAuth=%v, want 1/false", hitsB.Load(), badAuthB.Load())
 	}
 }
+
+func TestP2DirectNoPresetEnforcesModelMaxOutputAcrossProtocolsFallbackAndContinuation(t *testing.T) {
+	ctx := context.Background()
+	st, eng, sess := newAgentRouteTestEnv(t)
+
+	var (
+		mu       sync.Mutex
+		mode     = "tool_once" // tool_once | fallback_responses | gemini
+		toolSent = false
+		captured []map[string]any
+		paths    []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		captured = append(captured, body)
+		paths = append(paths, r.URL.Path)
+		curMode := mode
+		emitTool := false
+		if curMode == "tool_once" && !toolSent {
+			toolSent = true
+			emitTool = true
+		}
+		mu.Unlock()
+
+		if curMode == "fallback_responses" && r.URL.Path == "/v1/chat/completions" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"This model requires /v1/responses"}}`))
+			return
+		}
+		if r.URL.Path == "/v1/responses" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"RESP_OK\"}\n\n")
+			fmt.Fprint(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n")
+			return
+		}
+		if curMode == "gemini" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"GEM_OK\"}]},\"finishReason\":\"STOP\"}]}\n\n")
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		if emitTool {
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_cap_1\",\"type\":\"function\",\"function\":{\"name\":\"recall_history\",\"arguments\":\"{\\\"start_floor\\\":1,\\\"end_floor\\\":2}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n")
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			return
+		}
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"CHAT_OK\"},\"finish_reason\":null}]}\n\n")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	cfg := store.DefaultAppSettings()
+	cfg.RuntimeMode = "direct"
+	cfg.ActivePresetName = ""
+	if _, err := st.SaveSettings(ctx, cfg); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+	state, _ := st.GetRoutesState(ctx)
+	cfgVer := state.ConfigVersion
+
+	rChat, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+		ConfigVersion: cfgVer,
+		DisplayName:   "Direct Cap Chat",
+		Kind:          "custom",
+		API:           "openai-completions",
+		BaseURL:       srv.URL + "/v1",
+		AuthMode:      store.AuthModeRequired,
+		DefaultModel:  "cap-512",
+		Models: []store.CustomModelSpec{
+			{ID: "cap-512", ContextWindow: 65536, MaxOutput: 512},
+			{ID: "cap-260k", ContextWindow: 262144, MaxOutput: 260000},
+		},
+		APIKey: "sk-cap-chat",
+	})
+	if err != nil {
+		t.Fatalf("CreateRoute chat: %v", err)
+	}
+	rGem, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+		ConfigVersion: cfgVer,
+		DisplayName:   "Direct Cap Gemini",
+		Kind:          "custom",
+		API:           "google-generative-ai",
+		BaseURL:       srv.URL + "/v1beta",
+		AuthMode:      store.AuthModeRequired,
+		DefaultModel:  "gemini-cap-512",
+		Models:        []store.CustomModelSpec{{ID: "gemini-cap-512", ContextWindow: 65536, MaxOutput: 512}},
+		APIKey:        "sk-cap-gem",
+	})
+	if err != nil {
+		t.Fatalf("CreateRoute gemini: %v", err)
+	}
+	selRes, err := st.SelectRoute(ctx, store.SelectRouteInput{
+		ConfigVersion: cfgVer,
+		RouteID:       rChat.RouteID,
+		ModelID:       "cap-512",
+	})
+	if err != nil {
+		t.Fatalf("SelectRoute chat: %v", err)
+	}
+	cfgVer = selRes.ConfigVersion
+
+	// 1. No preset, OpenAI Chat + tool continuation: BOTH step 1 & step 2 must send max_tokens=512.
+	if err := eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {}); err != nil {
+		t.Fatalf("RunTurn no preset tool continuation: %v", err)
+	}
+	mu.Lock()
+	if len(captured) != 2 {
+		mu.Unlock()
+		t.Fatalf("expected 2 chat packets (initial + continuation), got %d", len(captured))
+	}
+	for i, reqBody := range captured {
+		if got, ok := reqBody["max_tokens"].(float64); !ok || int(got) != 512 {
+			mu.Unlock()
+			t.Fatalf("chat step %d without preset: max_tokens=%v, want 512", i+1, reqBody["max_tokens"])
+		}
+	}
+	captured = nil
+	paths = nil
+	mode = "fallback_responses"
+	mu.Unlock()
+
+	// 2. No preset, fallback /chat/completions -> /responses: /responses must send max_output_tokens=512.
+	if _, err := st.AppendTurn(ctx, sess.ID, "user", "fallback test", ""); err != nil {
+		t.Fatalf("AppendTurn: %v", err)
+	}
+	if err := eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {}); err != nil {
+		t.Fatalf("RunTurn fallback responses: %v", err)
+	}
+	mu.Lock()
+	var respBody map[string]any
+	for i, p := range paths {
+		if p == "/v1/responses" {
+			respBody = captured[i]
+		}
+	}
+	mu.Unlock()
+	if respBody == nil {
+		t.Fatalf("expected /v1/responses fallback request")
+	}
+	if got, ok := respBody["max_output_tokens"].(float64); !ok || int(got) != 512 {
+		t.Fatalf("fallback /responses without preset: max_output_tokens=%v, want 512", respBody["max_output_tokens"])
+	}
+
+	// 3. No preset, Gemini Direct: generationConfig.maxOutputTokens must be 512.
+	selGem, err := st.SelectRoute(ctx, store.SelectRouteInput{
+		ConfigVersion: cfgVer,
+		RouteID:       rGem.RouteID,
+		ModelID:       "gemini-cap-512",
+	})
+	if err != nil {
+		t.Fatalf("SelectRoute gemini: %v", err)
+	}
+	cfgVer = selGem.ConfigVersion
+	mu.Lock()
+	captured = nil
+	paths = nil
+	mode = "gemini"
+	mu.Unlock()
+	if _, err := st.AppendTurn(ctx, sess.ID, "user", "gemini test", ""); err != nil {
+		t.Fatalf("AppendTurn: %v", err)
+	}
+	if err := eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {}); err != nil {
+		t.Fatalf("RunTurn gemini: %v", err)
+	}
+	mu.Lock()
+	if len(captured) != 1 {
+		mu.Unlock()
+		t.Fatalf("expected 1 gemini packet, got %d", len(captured))
+	}
+	genCfg, _ := captured[0]["generationConfig"].(map[string]any)
+	mu.Unlock()
+	if got, ok := genCfg["maxOutputTokens"].(float64); !ok || int(got) != 512 {
+		t.Fatalf("gemini without preset: generationConfig.maxOutputTokens=%v, want 512", genCfg["maxOutputTokens"])
+	}
+
+	// 4. Custom model window=262144, maxOutput=260000, no preset: short message succeeds with max_tokens clamped to available window.
+	if _, err := st.SelectRoute(ctx, store.SelectRouteInput{
+		ConfigVersion: cfgVer,
+		RouteID:       rChat.RouteID,
+		ModelID:       "cap-260k",
+	}); err != nil {
+		t.Fatalf("SelectRoute cap-260k: %v", err)
+	}
+	mu.Lock()
+	captured = nil
+	paths = nil
+	mode = "ok"
+	mu.Unlock()
+	if _, err := st.AppendTurn(ctx, sess.ID, "user", "Hi!", ""); err != nil {
+		t.Fatalf("AppendTurn: %v", err)
+	}
+	if err := eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {}); err != nil {
+		t.Fatalf("RunTurn cap-260k without preset should succeed via available-window clamp: %v", err)
+	}
+	mu.Lock()
+	if len(captured) != 1 {
+		mu.Unlock()
+		t.Fatalf("expected 1 cap-260k packet, got %d", len(captured))
+	}
+	got260k, _ := captured[0]["max_tokens"].(float64)
+	mu.Unlock()
+	if got260k <= 0 || got260k >= 260000 {
+		t.Fatalf("cap-260k without preset: expected max_tokens clamped to available window (<260000), got %v", got260k)
+	}
+}
