@@ -30,6 +30,7 @@ import argparse
 import concurrent.futures
 import ctypes
 import hashlib
+import http.client
 import http.server
 import json
 import os
@@ -420,6 +421,28 @@ class TavernInstance:
                 return e.code, json.loads(raw) if raw else {}
             except Exception:
                 return e.code, raw
+
+    def cross_origin_post(self, path: str, body: dict[str, Any], headers: dict[str, str]) -> tuple[int, Any]:
+        # The origin guard can reject on headers alone. A separate body write
+        # can race the early close on Windows, losing the 403 before we read it.
+        # Send these small loopback fixtures together. Never retry a POST or
+        # treat a connection reset as a successful rejection.
+        payload = json.dumps(body).encode("utf-8")
+        lines = [
+            f"POST {path} HTTP/1.1",
+            f"Host: {HOST}:{self.port}",
+            "Accept: application/json",
+            "Content-Type: application/json",
+            f"Content-Length: {len(payload)}",
+            "Connection: close",
+            *(f"{key}: {value}" for key, value in headers.items()),
+        ]
+        head = ("\r\n".join(lines) + "\r\n\r\n").encode("ascii")
+        with socket.create_connection((HOST, self.port), timeout=20.0) as sock:
+            sock.sendall(head + payload)
+            with http.client.HTTPResponse(sock, method="POST") as resp:
+                resp.begin()
+                return resp.status, json.loads(resp.read())
 
     def upload_preset(self, filename: str, preset_obj: dict[str, Any], timeout: float = 20.0) -> tuple[int, Any]:
         boundary = "----PiTavernAcceptanceBoundary7MA4YWxkTrZu0gW"
@@ -1222,6 +1245,7 @@ def run_all(binary: str, runtime_dir: str = "") -> list[CaseReport]:
 
                 # --- Case 2e: Origin: null (card iframe) & Cross-origin rejected 403, 0 pkts ---
                 up_a.reset("simple")
+                up_b.reset("simple")
                 _, routes_pre = srv.request("GET", "/api/routes")
                 bad_headers_list = [
                     {"Origin": "null"},
@@ -1230,25 +1254,29 @@ def run_all(binary: str, runtime_dir: str = "") -> list[CaseReport]:
                 all_403 = True
                 err_codes: list[str] = []
                 for bh in bad_headers_list:
-                    for m, p, body in [
-                        ("POST", "/api/routes", {"configVersion": routes_pre["configVersion"], "displayName": "Evil", "kind": "custom", "api": "openai-completions", "baseUrl": up_a.base_url}),
-                        ("POST", "/api/routes/credentials", {"routeId": route_a, "version": 1, "action": "revoke"}),
-                        ("POST", "/api/routes/probe", {"mode": "stored", "routeId": route_a}),
-                        ("POST", "/api/settings/models", {"baseUrl": up_a.base_url, "providerType": "openai-completions", "apiKey": "sk-evil"}),
+                    for path, body in [
+                        ("/api/routes", {"configVersion": routes_pre["configVersion"], "displayName": "Evil", "kind": "custom", "api": "openai-completions", "baseUrl": up_a.base_url}),
+                        ("/api/routes/credentials", {"routeId": route_a, "version": 1, "action": "revoke"}),
+                        ("/api/routes/probe", {"mode": "stored", "routeId": route_a}),
+                        ("/api/settings/models", {"baseUrl": up_a.base_url, "providerType": "openai-completions", "apiKey": "sk-evil"}),
                     ]:
-                        rc, rb = srv.request(m, p, body, headers=bh)
-                        if rc != 403:
+                        rc, rb = srv.cross_origin_post(path, body, bh)
+                        if rc != 403 or rb.get("error") != "cross-origin browser API access denied":
                             all_403 = False
                         err_codes.append(f"{rc}:{rb.get('error', '') if isinstance(rb, dict) else ''}")
                 _, routes_post = srv.request("GET", "/api/routes")
-                pa = up_a.snapshot()
-                ok = all_403 and len(pa) == 0 and routes_pre["configVersion"] == routes_post["configVersion"]
+                pa, pb = up_a.snapshot(), up_b.snapshot()
+                ok = (
+                    all_403 and len(err_codes) == 8 and not pa and not pb
+                    and routes_pre["configVersion"] == routes_post["configVersion"]
+                    and routes_pre["activeSelection"] == routes_post["activeSelection"]
+                )
                 reports.append(CaseReport(
                     case_id="G2-2e-CardIframe-CrossOrigin-403",
                     group="G2",
                     run_path="http Origin:null & cross-site -> /api/routes*, /api/settings/models",
                     expected_a=0, actual_a=len(pa),
-                    expected_b=0, actual_b=0,
+                    expected_b=0, actual_b=len(pb),
                     auth_matched=True,
                     target_error=err_codes[0] if err_codes else "",
                     assistant_commit_delta=0,
