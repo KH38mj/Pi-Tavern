@@ -10,7 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/pi-tavern/pi-tavern/internal/pirpc"
 	"github.com/pi-tavern/pi-tavern/internal/store"
@@ -65,6 +67,7 @@ func piAuthFilePath(dataDir string) string {
 // managedProjectionBundle holds deterministic bytes and digests for SQLite configVersion.
 type managedProjectionBundle struct {
 	ConfigVersion    int64
+	RouteCount       int
 	ModelsBytes      []byte
 	AuthBytes        []byte
 	ModelsSHA256     string
@@ -149,12 +152,14 @@ func BuildManagedPiProjection(records []store.ProjectionRouteRecord, configVersi
 		// Auth projection boundary:
 		// Only project literal, non-revoked, version-matched secrets for auth_mode="required".
 		// NEVER project dummy keys for auth_mode="none" or revoked/missing routes.
+		// NOTE: Pi's models.json provider entry uses "apiKey", whereas Pi's auth.json
+		// ApiKeyCredential entry uses "key" (not "apiKey").
 		if r.AuthMode == store.AuthModeRequired && strings.TrimSpace(rec.Secret) != "" {
 			if store.ValidateCredentialSecret(rec.Secret) == nil {
 				pDef["apiKey"] = rec.Secret
 				authMap[provKey] = map[string]any{
-					"type":   "api_key",
-					"apiKey": rec.Secret,
+					"type": "api_key",
+					"key":  rec.Secret,
 				}
 			}
 		}
@@ -175,6 +180,7 @@ func BuildManagedPiProjection(records []store.ProjectionRouteRecord, configVersi
 
 	return managedProjectionBundle{
 		ConfigVersion:    configVersion,
+		RouteCount:       len(sorted),
 		ModelsBytes:      modelsBytes,
 		AuthBytes:        authBytes,
 		ModelsSHA256:     modelsSHA256(modelsBytes),
@@ -209,16 +215,36 @@ func compatToMap(c *store.RouteCompat) map[string]any {
 	return m
 }
 
-// writeFileAtomic writes data to a same-directory temporary file, fsyncs it,
-// atomically renames it over targetPath, and fsyncs the parent directory.
+const projectionTmpMarker = ".pt-proj."
+
+var (
+	// activeProjectionTmpFiles tracks in-flight temp file paths created by this process
+	// so concurrent reconciliations never delete a file being written.
+	activeProjectionTmpFiles sync.Map
+
+	// projectionWriteFileAtomicHook is an optional test-only hook for deterministic
+	// cross-platform fault injection in unit tests (nil in production).
+	projectionWriteFileAtomicHook func(targetPath string, data []byte, perm os.FileMode) error
+)
+
+// writeFileAtomic writes data to a same-directory owned temporary file
+// (<targetPath>.pt-proj.<pid>.<12-hex>.tmp), fsyncs it, atomically renames it
+// over targetPath, and fsyncs the parent directory.
 func writeFileAtomic(targetPath string, data []byte, perm os.FileMode) error {
+	if hook := projectionWriteFileAtomicHook; hook != nil {
+		return hook(targetPath, data, perm)
+	}
 	dir := filepath.Dir(targetPath)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	var rnd [6]byte
 	_, _ = rand.Read(rnd[:])
-	tmpPath := targetPath + "." + hex.EncodeToString(rnd[:]) + ".tmp"
+	tmpPath := fmt.Sprintf("%s%s%d.%s.tmp", targetPath, projectionTmpMarker, os.Getpid(), hex.EncodeToString(rnd[:]))
+	cleanTmp := filepath.Clean(tmpPath)
+	activeProjectionTmpFiles.Store(cleanTmp, struct{}{})
+	defer activeProjectionTmpFiles.Delete(cleanTmp)
+
 	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
 	if err != nil {
 		return err
@@ -248,15 +274,76 @@ func writeFileAtomic(targetPath string, data []byte, perm os.FileMode) error {
 	return nil
 }
 
-func cleanTmpFiles(dir string) {
+// parseOwnedProjectionTmpName validates that name strictly matches
+// <allowedBase>.pt-proj.<pid>.<12-hex>.tmp and returns the owning pid.
+func parseOwnedProjectionTmpName(name string, allowedBases map[string]bool) (int, bool) {
+	if !strings.HasSuffix(name, ".tmp") {
+		return 0, false
+	}
+	trimmed := strings.TrimSuffix(name, ".tmp")
+	idx := strings.Index(trimmed, projectionTmpMarker)
+	if idx <= 0 {
+		return 0, false
+	}
+	base := trimmed[:idx]
+	if !allowedBases[base] {
+		return 0, false
+	}
+	rest := trimmed[idx+len(projectionTmpMarker):]
+	dot := strings.IndexByte(rest, '.')
+	if dot <= 0 || dot >= len(rest)-1 {
+		return 0, false
+	}
+	pidStr := rest[:dot]
+	randHex := rest[dot+1:]
+	if len(randHex) != 12 {
+		return 0, false
+	}
+	for i := 0; i < len(randHex); i++ {
+		c := randHex[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return 0, false
+		}
+	}
+	pid, err := strconv.Atoi(pidStr)
+	if err != nil || pid <= 0 {
+		return 0, false
+	}
+	return pid, true
+}
+
+// cleanOwnedOrphanTmpFiles removes ONLY abandoned temporary files provably
+// created by Pi-Tavern's projection writer (<allowedBase>.pt-proj.<pid>.<12-hex>.tmp).
+// User files (e.g. notes.tmp, draft.tmp, models.json.tmp) and files currently
+// being written by this or any live process are NEVER deleted.
+func cleanOwnedOrphanTmpFiles(dir string, allowedBases map[string]bool) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
+	myPID := os.Getpid()
 	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), ".tmp") {
-			_ = os.Remove(filepath.Join(dir, e.Name()))
+		if e.IsDir() {
+			continue
 		}
+		pid, ok := parseOwnedProjectionTmpName(e.Name(), allowedBases)
+		if !ok {
+			continue
+		}
+		fullPath := filepath.Clean(filepath.Join(dir, e.Name()))
+		if _, inFlight := activeProjectionTmpFiles.Load(fullPath); inFlight {
+			continue
+		}
+		if pid == myPID {
+			// Same PID and not registered in activeProjectionTmpFiles: never delete
+			// unless provably abandoned; conservative check avoids racing with tests
+			// or external callers sharing our PID.
+			continue
+		}
+		if isProcessAlive(pid) {
+			continue
+		}
+		_ = os.Remove(fullPath)
 	}
 }
 
@@ -341,8 +428,13 @@ func ReconcileManagedPiProjection(
 	if strings.TrimSpace(dataDir) == "" {
 		return "missing", false, "", nil
 	}
-	cleanTmpFiles(dataDir)
-	cleanTmpFiles(filepath.Join(dataDir, "pi"))
+	cleanOwnedOrphanTmpFiles(dataDir, map[string]bool{
+		"pi-models-managed.json": true,
+	})
+	cleanOwnedOrphanTmpFiles(filepath.Join(dataDir, "pi"), map[string]bool{
+		"models.json": true,
+		"auth.json":   true,
+	})
 
 	state, expected, err := InspectManagedProjection(ctx, st, dataDir)
 	if err != nil {
@@ -405,7 +497,7 @@ func ReconcileManagedPiProjection(
 		return "managed", true, "", nil
 
 	case "missing":
-		if !syncIfMissing {
+		if !syncIfMissing || expected.RouteCount == 0 {
 			return "missing", false, "", nil
 		}
 		if err := writeFileAtomic(piModelsFilePath(dataDir), expected.ModelsBytes, 0o600); err != nil {

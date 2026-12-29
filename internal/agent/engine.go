@@ -1320,18 +1320,20 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: title, ToolDetail: tr.Detail})
 		return true
 	}
+	outboundGuard := newTurnOutboundGuard(e, routeSnap, !usePi)
 	if usePi {
 		run := func(kind w9AttemptKind) (bool, error) {
-			if err := e.checkProjectionGate(txCtx); err != nil {
-				return false, err
-			}
-			if err := e.verifyOutboundBeforeAttempt(txCtx, routeSnap, &cfg, false); err != nil {
+			if outboundGuard != nil {
+				if err := outboundGuard.Verify(txCtx, &cfg); err != nil {
+					return false, err
+				}
+			} else if err := e.checkProjectionGate(txCtx); err != nil {
 				return false, err
 			}
 			if err := strictView.verify(txCtx, e.store, sessionID); err != nil {
 				return false, err
 			}
-			return e.runTurnViaPiRPC(w9WithAttemptMeta(txCtx, 0, kind), cfg, model, sess, isScratch, parsedCard, promptTurns, coldCutIdx, sysPrompt, dynamicContextBlock, msgs, &currVarsJSON, &varsDirty, &traces, &finalBuilder, lastUserMsg, outputScript, presetToolRuntimes, emit)
+			return e.runTurnViaPiRPC(withTurnOutboundGuard(w9WithAttemptMeta(txCtx, 0, kind), outboundGuard), cfg, model, sess, isScratch, parsedCard, promptTurns, coldCutIdx, sysPrompt, dynamicContextBlock, msgs, &currVarsJSON, &varsDirty, &traces, &finalBuilder, lastUserMsg, outputScript, presetToolRuntimes, emit)
 		}
 		checkPrefix()
 		handled, err := run(w9AttemptMain)
@@ -1457,9 +1459,11 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 					callErr = txCtx.Err()
 					return
 				}
-				if err := e.verifyOutboundBeforeAttempt(txCtx, routeSnap, &cfg, true); err != nil {
-					callErr = err
-					return
+				if outboundGuard != nil {
+					if err := outboundGuard.Verify(txCtx, &cfg); err != nil {
+						callErr = err
+						return
+					}
 				}
 				if err := checkTurnApproval(txCtx); err != nil {
 					callErr = fmt.Errorf("运行时资源批准已撤销: %w", err)
@@ -1615,6 +1619,13 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		}
 	}
 
+	if outboundGuard != nil {
+		if err := outboundGuard.Verify(txCtx, &cfg); err != nil {
+			_ = e.store.RevokeTurnTransaction(context.Background(), turnTx.RunID, "outbound authorization invalidated: "+err.Error())
+			txActive = false
+			return err
+		}
+	}
 	if err := checkTurnApproval(txCtx); err != nil {
 		_ = e.store.RevokeTurnTransaction(context.Background(), turnTx.RunID, "runtime resource approval revoked: "+err.Error())
 		txActive = false
@@ -2355,8 +2366,19 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 		if userText == "" {
 			userText = "请按指令直接输出结果。"
 		}
+		rawGuard := newTurnOutboundGuard(e, routeSnap, false)
 		piReq := pirpc.TurnRequest{
-			OnEstimate: account(ctx).setEstimate, Callbacks: pirpc.StreamCallbacks{OnMeter: account(ctx).piEvent},
+			OnEstimate: account(ctx).setEstimate,
+			Callbacks: pirpc.StreamCallbacks{
+				OnMeter: account(ctx).piEvent,
+				PreSendBudget: func(pirpc.PreSendBudgetInfo) error {
+					if rawGuard == nil {
+						return nil
+					}
+					cfgCopy := cfg
+					return rawGuard.Verify(ctx, &cfgCopy)
+				},
+			},
 			ContextWindow:   cfg.ContextWindow,
 			Model:           model,
 			ThinkingLevel:   cfg.ThinkingLevel,
@@ -2374,6 +2396,12 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 		account(ctx).piFinish(ctx, pErr)
 		if pErr != nil {
 			return "", pErr
+		}
+		if rawGuard != nil {
+			cfgCopy := cfg
+			if authErr := rawGuard.Verify(ctx, &cfgCopy); authErr != nil {
+				return "", authErr
+			}
 		}
 		txt := res.FinalText
 		if decoder != nil {

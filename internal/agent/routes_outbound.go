@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/pi-tavern/pi-tavern/internal/store"
 )
@@ -200,6 +201,84 @@ func (e *Engine) verifyOutboundBeforeAttempt(
 	}
 	applyVerifiedRouteToSettings(cfg, verified)
 	return nil
+}
+
+// turnOutboundGuard binds a single turn to its initial route/credential snapshot
+// and re-verifies SQLite before every outbound send (including Pi RPC tool
+// continuations and retries) and before committing the turn. Once invalidated,
+// the failure is latched for the lifetime of the turn so subsequent
+// re-authorization can never resurrect an old in-flight turn.
+type turnOutboundGuard struct {
+	mu         sync.Mutex
+	engine     *Engine
+	snap       *store.OutboundRouteSnapshot
+	directMode bool
+	stickyErr  error
+}
+
+func newTurnOutboundGuard(e *Engine, snap *store.OutboundRouteSnapshot, directMode bool) *turnOutboundGuard {
+	if e == nil || snap == nil {
+		return nil
+	}
+	snapCopy := *snap
+	return &turnOutboundGuard{
+		engine:     e,
+		snap:       &snapCopy,
+		directMode: directMode,
+	}
+}
+
+func (g *turnOutboundGuard) Verify(ctx context.Context, cfg *store.AppSettings) error {
+	if g == nil || g.snap == nil {
+		return nil
+	}
+	g.mu.Lock()
+	if g.stickyErr != nil {
+		err := g.stickyErr
+		g.mu.Unlock()
+		return err
+	}
+	g.mu.Unlock()
+
+	if !g.directMode {
+		if err := g.engine.checkProjectionGate(ctx); err != nil {
+			g.latch(err)
+			return err
+		}
+	}
+	if err := g.engine.verifyOutboundBeforeAttempt(ctx, g.snap, cfg, g.directMode); err != nil {
+		g.latch(err)
+		return err
+	}
+	return nil
+}
+
+type turnOutboundGuardKey struct{}
+
+func withTurnOutboundGuard(ctx context.Context, g *turnOutboundGuard) context.Context {
+	if g == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, turnOutboundGuardKey{}, g)
+}
+
+func turnOutboundGuardFromContext(ctx context.Context) *turnOutboundGuard {
+	if ctx == nil {
+		return nil
+	}
+	g, _ := ctx.Value(turnOutboundGuardKey{}).(*turnOutboundGuard)
+	return g
+}
+
+func (g *turnOutboundGuard) latch(err error) {
+	if g == nil || err == nil {
+		return
+	}
+	g.mu.Lock()
+	if g.stickyErr == nil {
+		g.stickyErr = err
+	}
+	g.mu.Unlock()
 }
 
 // ProbeModels probes an upstream endpoint's model listing using explicit canonical API

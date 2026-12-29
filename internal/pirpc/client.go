@@ -1922,6 +1922,7 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 		}
 	}
 	if preSendErr != nil {
+		workerHealthy = false
 		return result, preSendErr
 	}
 	if blocked {

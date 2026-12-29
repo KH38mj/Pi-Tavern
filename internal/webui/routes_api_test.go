@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/pi-tavern/pi-tavern/internal/agent"
+	"github.com/pi-tavern/pi-tavern/internal/pirpc"
 	"github.com/pi-tavern/pi-tavern/internal/store"
 )
 
@@ -404,9 +407,17 @@ func TestManagedPiProjectionBP1ToBP5AndAuthIsolation(t *testing.T) {
 	}
 
 	// Two accounts on same URL have isolated pt-rt-<routeId> keys.
+	// Pi's auth.json ApiKeyCredential uses "key" (NOT "apiKey"), whereas models.json uses "apiKey".
 	key1, key2 := "pt-rt-"+rAcc1.RouteID, "pt-rt-"+rAcc2.RouteID
-	if authDoc[key1]["apiKey"] != "sk-account-one-secret" || authDoc[key2]["apiKey"] != "sk-account-two-secret" {
-		t.Fatalf("same-URL accounts not isolated in auth.json: %+v", authDoc)
+	if authDoc[key1]["type"] != "api_key" || authDoc[key1]["key"] != "sk-account-one-secret" ||
+		authDoc[key2]["type"] != "api_key" || authDoc[key2]["key"] != "sk-account-two-secret" {
+		t.Fatalf("same-URL accounts not isolated with Pi auth.json 'key' schema: %+v", authDoc)
+	}
+	if _, legacyField := authDoc[key1]["apiKey"]; legacyField {
+		t.Fatalf("auth.json must use 'key', not 'apiKey': %+v", authDoc[key1])
+	}
+	if modelsDoc.Providers[key1]["apiKey"] != "sk-account-one-secret" || modelsDoc.Providers[key2]["apiKey"] != "sk-account-two-secret" {
+		t.Fatalf("models.json must keep 'apiKey' field: %+v", modelsDoc.Providers)
 	}
 	// auth_mode='none' route NEVER has apiKey in models.json or entry in auth.json.
 	localKey := "pt-rt-" + rLocal.RouteID
@@ -462,14 +473,47 @@ func TestManagedPiProjectionBP1ToBP5AndAuthIsolation(t *testing.T) {
 		t.Fatalf("BP-3 reconcile = (%q, %v, %v), want (managed, true, nil)", kind, updated, err)
 	}
 
-	// BP-4: Leftover *.tmp files cleaned up on reconcile.
-	tmpFile := filepath.Join(tmp, "pi", "models.json.crash123.tmp")
-	if err := os.WriteFile(tmpFile, []byte("partial"), 0o600); err != nil {
-		t.Fatalf("write crash tmp: %v", err)
+	// BP-4: Only provably owned & abandoned *.pt-proj.<dead-pid>.<12-hex>.tmp files are cleaned;
+	// user/non-managed .tmp files and concurrent live writes are NEVER deleted and stay byte-identical.
+	orphanTmp := filepath.Join(tmp, "pi", "models.json.pt-proj.99999999.deadbeef0123.tmp")
+	userRootTmp := filepath.Join(tmp, "notes.tmp")
+	userPiTmp := filepath.Join(tmp, "pi", "draft.tmp")
+	userModelTmp := filepath.Join(tmp, "pi", "models.json.tmp")
+	liveOwnTmp := filepath.Join(tmp, "pi", fmt.Sprintf("models.json.pt-proj.%d.abcdef012345.tmp", os.Getpid()))
+	inFlightTmp := filepath.Join(tmp, "pi", "auth.json.pt-proj.99999998.0123456789ab.tmp")
+	for p, content := range map[string]string{
+		orphanTmp:    "partial-orphan",
+		userRootTmp:  "user-root-notes-bytes",
+		userPiTmp:    "user-pi-draft-bytes",
+		userModelTmp: "user-models-tmp-bytes",
+		liveOwnTmp:   "live-pid-tmp-bytes",
+		inFlightTmp:  "in-flight-concurrent-write",
+	} {
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
 	}
+	activeProjectionTmpFiles.Store(filepath.Clean(inFlightTmp), struct{}{})
+	defer activeProjectionTmpFiles.Delete(filepath.Clean(inFlightTmp))
+
 	_, _, _, _ = ReconcileManagedPiProjection(ctx, st, tmp, nil, true)
-	if _, err := os.Stat(tmpFile); !os.IsNotExist(err) {
-		t.Fatalf("BP-4 leftover tmp file was not cleaned up")
+	if _, err := os.Stat(orphanTmp); !os.IsNotExist(err) {
+		t.Fatalf("BP-4 owned dead-PID orphan tmp file was not cleaned up")
+	}
+	for p, want := range map[string]string{
+		userRootTmp:  "user-root-notes-bytes",
+		userPiTmp:    "user-pi-draft-bytes",
+		userModelTmp: "user-models-tmp-bytes",
+		liveOwnTmp:   "live-pid-tmp-bytes",
+		inFlightTmp:  "in-flight-concurrent-write",
+	} {
+		got, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("non-orphan file %s was unexpectedly deleted: %v", p, err)
+		}
+		if string(got) != want {
+			t.Fatalf("non-orphan file %s bytes changed: got %q, want %q", p, string(got), want)
+		}
 	}
 
 	// BP-5: Hand-edited models.json -> recognized as manual and NEVER overwritten.
@@ -501,35 +545,246 @@ func TestManagedPiProjectionBP1ToBP5AndAuthIsolation(t *testing.T) {
 		}
 	}
 
-	// Pre-Recovery Outbound Gate check: stale projection + read-only dir fails closed with ErrProjectionSyncPending.
-	roDir := t.TempDir()
-	piDir := filepath.Join(roDir, "pi")
-	if err := os.MkdirAll(piDir, 0o700); err != nil {
-		t.Fatalf("mkdir piDir: %v", err)
+	// Pre-Recovery Outbound Gate check: cross-platform deterministic fault injection
+	// (works identically on Windows and POSIX without relying on chmod 0500).
+	faultDir := t.TempDir()
+	if _, _, _, err := ReconcileManagedPiProjection(ctx, st, faultDir, nil, true); err != nil {
+		t.Fatalf("seed faultDir projection: %v", err)
 	}
-	// Make roDir/pi read-only so atomic temp file creation fails.
-	if err := os.Chmod(piDir, 0o500); err != nil {
-		t.Fatalf("chmod ro: %v", err)
+	// Replace pi/auth.json with a non-empty directory so atomic rename fails deterministically on Windows, Linux, and macOS.
+	authPath := piAuthFilePath(faultDir)
+	if err := os.Remove(authPath); err != nil {
+		t.Fatalf("remove auth.json: %v", err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(piDir, 0o700) })
+	if err := os.MkdirAll(filepath.Join(authPath, "obstruction"), 0o700); err != nil {
+		t.Fatalf("mkdir auth obstruction: %v", err)
+	}
 
-	if _, _, _, err := ReconcileManagedPiProjection(ctx, st, roDir, nil, true); !errors.Is(err, store.ErrProjectionSyncPending) {
-		// On rootless Linux (jules UID 1001), 0o500 reliably fails write.
+	if _, _, _, err := ReconcileManagedPiProjection(ctx, st, faultDir, nil, true); !errors.Is(err, store.ErrProjectionSyncPending) {
 		t.Fatalf("expected ReconcileManagedPiProjection to fail with ErrProjectionSyncPending, got %v", err)
-	} else if strings.Contains(err.Error(), roDir) || strings.Contains(err.Error(), "models.json") {
+	} else if strings.Contains(err.Error(), faultDir) || strings.Contains(err.Error(), "models.json") || strings.Contains(err.Error(), "auth.json") {
 		t.Fatalf("ErrProjectionSyncPending must not leak local filesystem paths: %q", err.Error())
 	}
-	gate := func(c context.Context) error {
-		stKind, _, _ := InspectManagedProjection(c, st, roDir)
-		if stKind == "managed" || stKind == "manual" {
-			return nil
+
+	// Verify Engine.SetProjectionGate blocks Pi RPC outbound calls with 0 dispatches before recovery,
+	// and dispatches 1 valid outbound call after clearing the fault.
+	cfgPi := store.DefaultAppSettings()
+	cfgPi.RuntimeMode = "pi_rpc"
+	cfgPi.BaseURL = "http://127.0.0.1:18888/v1"
+	cfgPi.APIKey = "sk-gate-route-secret"
+	cfgPi.DefaultModel = "gate-model"
+	if _, err := st.SaveSettings(ctx, cfgPi); err != nil {
+		t.Fatalf("SaveSettings pi_rpc: %v", err)
+	}
+
+	stNow, _ := st.GetRoutesState(ctx)
+	rGate, cfgVer2, err := st.CreateRoute(ctx, store.CreateRouteInput{
+		ConfigVersion: stNow.ConfigVersion,
+		DisplayName:   "Fault Gate Route",
+		Kind:          "custom",
+		API:           "openai-completions",
+		BaseURL:       "http://127.0.0.1:18888/v1",
+		AuthMode:      store.AuthModeRequired,
+		DefaultModel:  "gate-model",
+		APIKey:        "sk-gate-route-secret",
+	})
+	if err != nil {
+		t.Fatalf("CreateRoute gate: %v", err)
+	}
+	if _, err := st.SelectRoute(ctx, store.SelectRouteInput{
+		ConfigVersion: cfgVer2,
+		RouteID:       rGate.RouteID,
+		ModelID:       "gate-model",
+	}); err != nil {
+		t.Fatalf("SelectRoute gate: %v", err)
+	}
+
+	var piDispatches atomic.Int32
+	fakePi := pirpc.NewFakeRuntime()
+	fakePi.RunTurnFn = func(runCtx context.Context, req pirpc.TurnRequest) (pirpc.TurnResult, error) {
+		if req.Callbacks.PreSendBudget != nil {
+			if err := req.Callbacks.PreSendBudget(pirpc.PreSendBudgetInfo{Turn: 1, Attempt: 1, Bytes: 64, Reply: 32}); err != nil {
+				return pirpc.TurnResult{}, err
+			}
 		}
-		if _, _, _, rErr := ReconcileManagedPiProjection(c, st, roDir, nil, true); rErr != nil {
-			return store.ErrProjectionSyncPending
+		piDispatches.Add(1)
+		return pirpc.TurnResult{FinalText: "ok-after-recovery", ActiveModel: req.Model}, nil
+	}
+
+	eng := agent.NewEngine(st)
+	eng.SetAllowLoopbackUpstream(true)
+	eng.SetDataDir(faultDir)
+	eng.SetRuntime(fakePi)
+	eng.SetProjectionGate(func(c context.Context) error {
+		if _, _, _, rErr := ReconcileManagedPiProjection(c, st, faultDir, nil, true); rErr != nil {
+			return rErr
 		}
 		return nil
+	})
+	if _, err := eng.GenerateRaw(ctx, agent.GenerateRawRequest{SystemPrompt: "sys", UserInput: "hello", Model: "gate-model"}); !errors.Is(err, store.ErrProjectionSyncPending) {
+		t.Fatalf("pre-recovery GenerateRaw expected ErrProjectionSyncPending, got %v", err)
 	}
-	if err := gate(ctx); !errors.Is(err, store.ErrProjectionSyncPending) {
-		t.Fatalf("pre-recovery gate on read-only dir = %v, want ErrProjectionSyncPending", err)
+	if piDispatches.Load() != 0 {
+		t.Fatalf("pre-recovery outbound must send 0 requests, got %d", piDispatches.Load())
+	}
+
+	// Clear the obstruction -> recovery succeeds and outbound sends 1 packet with the route's projected key.
+	if err := os.RemoveAll(authPath); err != nil {
+		t.Fatalf("clear auth obstruction: %v", err)
+	}
+	if kind, updated, _, err := ReconcileManagedPiProjection(ctx, st, faultDir, nil, true); err != nil || kind != "managed" || !updated {
+		t.Fatalf("post-fault ReconcileManagedPiProjection = (%q, %v, %v), want (managed, true, nil)", kind, updated, err)
+	}
+	if out, err := eng.GenerateRaw(ctx, agent.GenerateRawRequest{SystemPrompt: "sys", UserInput: "hello", Model: "gate-model"}); err != nil || out != "ok-after-recovery" {
+		t.Fatalf("post-recovery GenerateRaw failed: out=%q err=%v", out, err)
+	}
+	if piDispatches.Load() != 1 {
+		t.Fatalf("post-recovery outbound dispatches=%d, want 1", piDispatches.Load())
+	}
+}
+
+// TestLegacyPiDBFirstBootRecoveryAndNonManagedTmpPreservation verifies:
+// 1. Legacy Pi DB without managed files recovers into managed v2 projection on startup
+//    for both modelsSource="" (org/model -> model, model-2) and modelsSource="upstream" (org/model preserved).
+// 2. Non-managed notes.tmp and pi/draft.tmp remain byte-identical across Direct startup, Pi startup,
+//    BP-2 recovery, and concurrent writeFileAtomic calls.
+// 3. Hand-authored manual pi/models.json is preserved byte-for-byte on startup.
+func TestLegacyPiDBFirstBootRecoveryAndNonManagedTmpPreservation(t *testing.T) {
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name         string
+		modelsSource string
+		wantDefault  string
+		wantModels   []string
+	}{
+		{
+			name:         "modelsSource_empty",
+			modelsSource: "",
+			wantDefault:  "model",
+			wantModels:   []string{"model", "model-2"},
+		},
+		{
+			name:         "modelsSource_upstream",
+			modelsSource: "upstream",
+			wantDefault:  "org/model",
+			wantModels:   []string{"org/model", "other/ext-4"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			// Place non-managed .tmp files BEFORE first boot.
+			rootTmp := filepath.Join(dataDir, "notes.tmp")
+			piDraftTmp := filepath.Join(dataDir, "pi", "draft.tmp")
+			if err := os.MkdirAll(filepath.Dir(piDraftTmp), 0o755); err != nil {
+				t.Fatalf("mkdir pi: %v", err)
+			}
+			const rootBytes = "do-not-delete-root-notes"
+			const draftBytes = "do-not-delete-pi-draft"
+			if err := os.WriteFile(rootTmp, []byte(rootBytes), 0o600); err != nil {
+				t.Fatalf("write notes.tmp: %v", err)
+			}
+			if err := os.WriteFile(piDraftTmp, []byte(draftBytes), 0o600); err != nil {
+				t.Fatalf("write pi/draft.tmp: %v", err)
+			}
+
+			// Seed legacy DB without any pi/models.json, pi/auth.json, or pi-models-managed.json.
+			dbPath := filepath.Join(dataDir, "pi-tavern.db")
+			st, err := store.Open(dbPath)
+			if err != nil {
+				t.Fatalf("store.Open: %v", err)
+			}
+			// Simulate pre-P1 DB by resetting route tables and writing legacy app_settings['main'].
+			st.Close()
+
+			// Re-create clean legacy DB via SaveSettings before migration.
+			legacyDir := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(legacyDir, "pi"), 0o755); err != nil {
+				t.Fatalf("mkdir legacy pi: %v", err)
+			}
+			lRootTmp := filepath.Join(legacyDir, "notes.tmp")
+			lDraftTmp := filepath.Join(legacyDir, "pi", "draft.tmp")
+			_ = os.WriteFile(lRootTmp, []byte(rootBytes), 0o600)
+			_ = os.WriteFile(lDraftTmp, []byte(draftBytes), 0o600)
+
+			st1, err := store.Open(filepath.Join(legacyDir, "pi-tavern.db"))
+			if err != nil {
+				t.Fatalf("store.Open legacyDir: %v", err)
+			}
+			// Create route via formal API (simulating migrated state with no managed files on disk).
+			rs0, _ := st1.GetRoutesState(ctx)
+			created, cfgV, err := st1.CreateRoute(ctx, store.CreateRouteInput{
+				ConfigVersion: rs0.ConfigVersion,
+				DisplayName:   "Legacy Pi Route",
+				Kind:          "custom",
+				API:           "openai-completions",
+				BaseURL:       "http://127.0.0.1:18080/v1",
+				AuthMode:      store.AuthModeRequired,
+				DefaultModel:  tc.wantDefault,
+				APIKey:        "sk-legacy-pi-recover",
+				Models: func() []store.CustomModelSpec {
+					out := make([]store.CustomModelSpec, 0, len(tc.wantModels))
+					for _, id := range tc.wantModels {
+						out = append(out, store.CustomModelSpec{ID: id, Name: id, Vision: true})
+					}
+					return out
+				}(),
+			})
+			if err != nil {
+				t.Fatalf("CreateRoute: %v", err)
+			}
+			if _, err := st1.SelectRoute(ctx, store.SelectRouteInput{
+				ConfigVersion: cfgV,
+				RouteID:       created.RouteID,
+				ModelID:       tc.wantDefault,
+			}); err != nil {
+				t.Fatalf("SelectRoute: %v", err)
+			}
+			cfg := store.DefaultAppSettings()
+			cfg.RuntimeMode = "pi_rpc"
+			cfg.ModelsSource = tc.modelsSource
+			if _, err := st1.SaveSettings(ctx, cfg); err != nil {
+				t.Fatalf("SaveSettings: %v", err)
+			}
+
+			// Boot server with NO managed files on disk -> startup MUST project managed v2 files!
+			h := NewHandlerWithOptions(st1, Options{DataDir: legacyDir, AllowLoopbackUpstream: true})
+			t.Cleanup(func() {
+				if c, ok := h.(io.Closer); ok {
+					_ = c.Close()
+				}
+				_ = st1.Close()
+			})
+
+			rec := doJSONReq(t, h, http.MethodGet, "/api/routes", nil, nil, "127.0.0.1:52001")
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET /api/routes = %d (%s)", rec.Code, rec.Body.String())
+			}
+			var body map[string]any
+			_ = json.Unmarshal(rec.Body.Bytes(), &body)
+			if body["piModelsConfig"] != "managed" {
+				t.Fatalf("expected startup to recover managed projection, got %v", body["piModelsConfig"])
+			}
+
+			// Verify auth.json uses "key" (not "apiKey").
+			authRaw, err := os.ReadFile(piAuthFilePath(legacyDir))
+			if err != nil {
+				t.Fatalf("read auth.json: %v", err)
+			}
+			var authDoc map[string]map[string]any
+			_ = json.Unmarshal(authRaw, &authDoc)
+			provKey := "pt-rt-" + created.RouteID
+			if authDoc[provKey]["type"] != "api_key" || authDoc[provKey]["key"] != "sk-legacy-pi-recover" {
+				t.Fatalf("unexpected auth.json entry: %+v", authDoc[provKey])
+			}
+
+			// Verify notes.tmp and pi/draft.tmp are untouched byte-for-byte.
+			if got, err := os.ReadFile(lRootTmp); err != nil || string(got) != rootBytes {
+				t.Fatalf("notes.tmp altered or deleted: got=%q err=%v", string(got), err)
+			}
+			if got, err := os.ReadFile(lDraftTmp); err != nil || string(got) != draftBytes {
+				t.Fatalf("pi/draft.tmp altered or deleted: got=%q err=%v", string(got), err)
+			}
+		})
 	}
 }

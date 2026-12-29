@@ -912,9 +912,11 @@ func CredentialScopeMatches(storedEndpoint, storedProtocol, targetEndpoint, targ
 
 func (s *Store) SaveSettings(ctx context.Context, next AppSettings) (AppSettings, error) {
 	curr, _ := s.GetSettings(ctx, true)
-	if next.APIKey == "__CLEAR__" {
+	explicitClear := next.APIKey == "__CLEAR__"
+	explicitNewKey := !explicitClear && strings.TrimSpace(next.APIKey) != ""
+	if explicitClear {
 		next.APIKey = ""
-	} else if strings.TrimSpace(next.APIKey) == "" {
+	} else if !explicitNewKey {
 		// Never carry an existing credential over to a different endpoint or protocol.
 		if CredentialScopeMatches(curr.BaseURL, curr.ProviderType, next.BaseURL, next.ProviderType) {
 			next.APIKey = curr.APIKey
@@ -990,7 +992,7 @@ func (s *Store) SaveSettings(ctx context.Context, next AppSettings) (AppSettings
 	if err != nil {
 		return next, err
 	}
-	_ = s.syncLegacyRouteFromSettings(ctx, next)
+	_ = s.syncLegacyRouteFromSettings(ctx, curr, next, explicitNewKey, explicitClear)
 	return s.GetSettings(ctx, false)
 }
 

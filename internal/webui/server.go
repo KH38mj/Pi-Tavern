@@ -382,11 +382,20 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		}
 	}
 	if strings.TrimSpace(opts.DataDir) != "" {
-		// Pre-Recovery Outbound Gate: reconcile BP-2/BP-3 managed projections on startup
+		// Pre-Recovery Outbound Gate: reconcile BP-2/BP-3 managed projections (and
+		// first-boot legacy Pi DB migrations without existing managed files) on startup
 		// and before every Pi RPC turn; fail closed if recovery cannot complete.
-		_, _, _, _ = ReconcileManagedPiProjection(context.Background(), st, opts.DataDir, piCli, false)
+		// Standalone direct mode never touches <dataDir>/pi/ files when missing.
+		syncMissingForPi := func(ctx context.Context) bool {
+			cfg, err := st.GetSettings(ctx, false)
+			if err != nil {
+				return false
+			}
+			return !strings.EqualFold(strings.TrimSpace(cfg.RuntimeMode), "direct")
+		}
+		_, _, _, _ = ReconcileManagedPiProjection(context.Background(), st, opts.DataDir, piCli, syncMissingForPi(context.Background()))
 		eng.SetProjectionGate(func(ctx context.Context) error {
-			_, _, _, rErr := ReconcileManagedPiProjection(ctx, st, opts.DataDir, piCli, false)
+			_, _, _, rErr := ReconcileManagedPiProjection(ctx, st, opts.DataDir, piCli, syncMissingForPi(ctx))
 			return rErr
 		})
 	}
@@ -1138,8 +1147,10 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		piModelsNotice := ""
 		if eng.UsePiRPC(saved) {
 			eff = "pi_rpc"
-			if multi, mErr := st.HasMultipleOrCustomRoutes(r.Context()); mErr == nil && multi {
-				kind, updated, notice, pErr := ReconcileManagedPiProjection(r.Context(), st, opts.DataDir, piCli, false)
+			rs, rsErr := st.GetRoutesState(r.Context())
+			hasManagedRoutes := rsErr == nil && (len(rs.Routes) > 0 || rs.ConfigVersion > 1)
+			if hasManagedRoutes {
+				kind, updated, notice, pErr := ReconcileManagedPiProjection(r.Context(), st, opts.DataDir, piCli, true)
 				if pErr != nil {
 					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "写入隔离 Pi 配置失败: " + pErr.Error()})
 					return

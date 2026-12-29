@@ -691,3 +691,95 @@ func TestCredentialLifecycleRotationDeleteRevoke(t *testing.T) {
 		t.Fatalf("recreated route credentialStatus = %q, want missing", r1Recreated.CredentialStatus)
 	}
 }
+
+// TestLegacyRouteRevokeAndRotateSurvivePreferenceSaveAndRestart verifies Review Item #1:
+// After migrating a legacy single route and revoking or rotating its credential,
+// saving non-credential preferences (e.g. CacheTTLSeconds=7200 with empty APIKey)
+// or restarting/re-migrating must NEVER resurrect the revoked key, revert a rotated key,
+// or reset credential_version. Only explicit re-authorization recovers new turns.
+func TestLegacyRouteRevokeAndRotateSurvivePreferenceSaveAndRestart(t *testing.T) {
+	ctx := context.Background()
+	legacy := DefaultAppSettings()
+	legacy.RuntimeMode = "direct"
+	legacy.ProviderType = "openai"
+	legacy.BaseURL = "http://127.0.0.1:19111/v1"
+	legacy.APIKey = "sk-legacy-orig-key"
+	legacy.DefaultModel = "legacy-m1"
+	legacy.Models = []string{"legacy-m1"}
+	legacy.CacheTTLSeconds = 3600
+
+	st, dbPath := seedLegacyDB(t, legacy)
+
+	// 1. Revoke rt_legacy_v1.
+	rs0, err := st.GetRoutesState(ctx)
+	if err != nil || len(rs0.Routes) != 1 {
+		t.Fatalf("initial routes = (%+v, %v)", rs0, err)
+	}
+	rev, err := st.RevokeRouteCredential(ctx, LegacyRouteID, rs0.Routes[0].Version)
+	if err != nil {
+		t.Fatalf("RevokeRouteCredential: %v", err)
+	}
+	if rev.CredentialStatus != CredentialStatusRevoked || rev.CredentialVersion != 2 {
+		t.Fatalf("revoked = %+v, want status=revoked ver=2", rev)
+	}
+
+	// 2. GET settings (masked, APIKey==""), change only CacheTTLSeconds=7200, SaveSettings.
+	masked, err := st.GetSettings(ctx, false)
+	if err != nil {
+		t.Fatalf("GetSettings: %v", err)
+	}
+	masked.CacheTTLSeconds = 7200
+	if _, err := st.SaveSettings(ctx, masked); err != nil {
+		t.Fatalf("SaveSettings(pref): %v", err)
+	}
+
+	// Route MUST remain revoked with credential_version == 2 (NOT resurrected!).
+	rvAfterPref, err := st.GetRouteView(ctx, LegacyRouteID)
+	if err != nil {
+		t.Fatalf("GetRouteView after pref save: %v", err)
+	}
+	if rvAfterPref.CredentialStatus != CredentialStatusRevoked || rvAfterPref.CredentialVersion != 2 {
+		t.Fatalf("preference save resurrected/mutated revoked route: %+v", rvAfterPref)
+	}
+	if _, err := st.VerifyRouteForOutbound(ctx, LegacyRouteID, nil, true, true); !errors.Is(err, ErrCredentialRevoked) {
+		t.Fatalf("VerifyRouteForOutbound after pref save = %v, want ErrCredentialRevoked", err)
+	}
+
+	// 3. Restart / re-open DB -> migration must be no-op and route stays revoked.
+	_ = st.Close()
+	st2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("re-open DB: %v", err)
+	}
+	t.Cleanup(func() { _ = st2.Close() })
+	rvAfterRestart, err := st2.GetRouteView(ctx, LegacyRouteID)
+	if err != nil {
+		t.Fatalf("GetRouteView after restart: %v", err)
+	}
+	if rvAfterRestart.CredentialStatus != CredentialStatusRevoked || rvAfterRestart.CredentialVersion != 2 {
+		t.Fatalf("restart resurrected revoked route: %+v", rvAfterRestart)
+	}
+
+	// 4. Explicit re-authorization -> configured with monotonic credential_version == 3.
+	reauth, err := st2.SetRouteCredential(ctx, LegacyRouteID, rvAfterRestart.Version, "sk-legacy-rotated-v3")
+	if err != nil {
+		t.Fatalf("SetRouteCredential reauth: %v", err)
+	}
+	if reauth.CredentialStatus != CredentialStatusConfigured || reauth.CredentialVersion != 3 {
+		t.Fatalf("reauth = %+v, want configured ver=3", reauth)
+	}
+
+	// 5. Save non-credential preference again -> must NOT revert rotated key to sk-legacy-orig-key or reset version!
+	masked2, _ := st2.GetSettings(ctx, false)
+	masked2.CacheTTLSeconds = 9000
+	if _, err := st2.SaveSettings(ctx, masked2); err != nil {
+		t.Fatalf("SaveSettings(pref after rotate): %v", err)
+	}
+	verified, err := st2.VerifyRouteForOutbound(ctx, LegacyRouteID, nil, true, true)
+	if err != nil {
+		t.Fatalf("VerifyRouteForOutbound after rotate+pref: %v", err)
+	}
+	if verified.Secret != "sk-legacy-rotated-v3" || verified.CredentialVersion != 3 {
+		t.Fatalf("preference save reverted rotated key: secret=%q ver=%d, want sk-legacy-rotated-v3 / 3", verified.Secret, verified.CredentialVersion)
+	}
+}

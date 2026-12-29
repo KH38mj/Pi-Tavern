@@ -64,6 +64,7 @@ func (e *Engine) runTurnViaPiRPC(
 	if e.piClient == nil {
 		return false, fmt.Errorf("本机 Pi RPC 客户端未初始化")
 	}
+	outboundGuard := turnOutboundGuardFromContext(ctx)
 	strictView := strictTurnViewFromContext(ctx)
 	evalCtrl := recallExperimentControlsFromContext(ctx)
 
@@ -744,6 +745,7 @@ func (e *Engine) runTurnViaPiRPC(
 			piReq.ResourceApproval = turnResourceApprovalFromContext(ctx)
 		}
 	}
+	var w9PreSend func(pirpc.PreSendBudgetInfo) error
 	if w9Guard := w9BudgetGuardFromContext(ctx); w9Guard != nil {
 		curMax := 0
 		if piReq.ProviderParams != nil && piReq.ProviderParams.MaxTokens != nil {
@@ -756,7 +758,7 @@ func (e *Engine) runTurnViaPiRPC(
 			v := enforcedMax
 			piReq.ProviderParams.MaxTokens = &v
 		}
-		piReq.Callbacks.PreSendBudget = func(info pirpc.PreSendBudgetInfo) error {
+		w9PreSend = func(info pirpc.PreSendBudgetInfo) error {
 			return w9Guard.ReservePiSend(ctx, info)
 		}
 		origMeter := piReq.Callbacks.OnMeter
@@ -774,6 +776,20 @@ func (e *Engine) runTurnViaPiRPC(
 			}
 		}
 	}
+	if outboundGuard != nil || w9PreSend != nil {
+		piReq.Callbacks.PreSendBudget = func(info pirpc.PreSendBudgetInfo) error {
+			if outboundGuard != nil {
+				cfgCopy := cfg
+				if err := outboundGuard.Verify(ctx, &cfgCopy); err != nil {
+					return err
+				}
+			}
+			if w9PreSend != nil {
+				return w9PreSend(info)
+			}
+			return nil
+		}
+	}
 	res, err := e.piClient.RunTurn(ctx, piReq)
 
 	account(ctx).piFinish(ctx, err)
@@ -787,6 +803,12 @@ func (e *Engine) runTurnViaPiRPC(
 	}
 	if err != nil {
 		return false, err
+	}
+	if outboundGuard != nil {
+		cfgCopy := cfg
+		if authErr := outboundGuard.Verify(ctx, &cfgCopy); authErr != nil {
+			return false, authErr
+		}
 	}
 	if ctx.Err() != nil {
 		return false, ctx.Err()

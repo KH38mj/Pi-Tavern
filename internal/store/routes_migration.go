@@ -276,7 +276,11 @@ func (s *Store) migrateLegacyRoutes() error {
 // called in legacy single-config mode (0 routes or only rt_legacy_v1). When multiple
 // routes or non-legacy routes exist, this is a strict no-op so old forms never overwrite
 // multi-route credentials or selections.
-func (s *Store) syncLegacyRouteFromSettings(ctx context.Context, cfg AppSettings) error {
+//
+// Crucially, saving non-credential preferences (explicitNewKey == false && explicitClear == false)
+// NEVER touches route_credentials, credential_ref, auth_mode, revoked_at, or credential_version,
+// so revoked or rotated credentials can never be resurrected or reverted from app_settings['main'].
+func (s *Store) syncLegacyRouteFromSettings(ctx context.Context, prev, cfg AppSettings, explicitNewKey, explicitClear bool) error {
 	multi, err := s.HasMultipleOrCustomRoutes(ctx)
 	if err != nil || multi {
 		return err
@@ -285,38 +289,128 @@ func (s *Store) syncLegacyRouteFromSettings(ctx context.Context, cfg AppSettings
 	if !ok {
 		return nil
 	}
+	providerFieldsChanged := strings.TrimSpace(prev.ProviderType) != strings.TrimSpace(cfg.ProviderType) ||
+		strings.TrimSpace(prev.BaseURL) != strings.TrimSpace(cfg.BaseURL) ||
+		strings.TrimSpace(prev.DefaultModel) != strings.TrimSpace(cfg.DefaultModel) ||
+		strings.TrimSpace(prev.ModelsSource) != strings.TrimSpace(cfg.ModelsSource) ||
+		strings.TrimSpace(prev.SummaryModel) != strings.TrimSpace(cfg.SummaryModel) ||
+		strings.TrimSpace(prev.RuntimeMode) != strings.TrimSpace(cfg.RuntimeMode) ||
+		!stringSliceEqual(prev.Models, cfg.Models)
+	if !explicitNewKey && !explicitClear && !providerFieldsChanged {
+		// Pure preference save (e.g. cacheTtlSeconds, temperature, hotWindowTurns):
+		// leave rt_legacy_v1, its credential state, and route_selection untouched.
+		return nil
+	}
 	now := time.Now().UnixMilli()
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		_, currConfigVer, _, err := readSelectionTx(ctx, conn)
 		if err != nil {
 			return err
 		}
-		var exists int
-		_ = conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM provider_routes WHERE id = ?`, LegacyRouteID).Scan(&exists)
-		if exists == 0 {
+		var (
+			currAPI      string
+			currBaseURL  string
+			currAuthMode string
+			currCredRef  sql.NullString
+		)
+		err = conn.QueryRowContext(ctx, `
+			SELECT api, base_url, auth_mode, credential_ref
+			FROM provider_routes
+			WHERE id = ?
+		`, LegacyRouteID).Scan(&currAPI, &currBaseURL, &currAuthMode, &currCredRef)
+		if errors.Is(err, sql.ErrNoRows) {
 			// Fresh DB using legacy SaveSettings or deleted legacy route: do not auto-create rt_legacy_v1.
 			return nil
 		}
+		if err != nil {
+			return err
+		}
+
+		var prevCredVer int64
+		_ = conn.QueryRowContext(ctx, `SELECT COALESCE(MAX(credential_version), 0) FROM route_credentials WHERE route_id = ?`, LegacyRouteID).Scan(&prevCredVer)
+
+		scopeChanged := CanonicalEndpointForRoute("custom", "", currBaseURL) != CanonicalEndpointForRoute("custom", "", baseURL) ||
+			strings.TrimSpace(currAPI) != strings.TrimSpace(api)
 
 		overridesJSON, _ := json.Marshal(overrides)
-		if _, err := conn.ExecContext(ctx, `UPDATE provider_routes SET credential_ref = NULL WHERE id = ?`, LegacyRouteID); err != nil {
-			return err
-		}
-		if _, err := conn.ExecContext(ctx, `DELETE FROM route_credentials WHERE route_id = ?`, LegacyRouteID); err != nil {
-			return err
-		}
-		if _, err := conn.ExecContext(ctx, `
-			UPDATE provider_routes
-			SET api = ?, base_url = ?, auth_mode = ?, default_model = ?,
-			    model_overrides_json = ?, version = version + 1, updated_at = ?
-			WHERE id = ?
-		`, api, baseURL, authMode, defaultModel, string(overridesJSON), now, LegacyRouteID); err != nil {
-			return err
-		}
 
-		if strings.TrimSpace(cfg.APIKey) != "" {
+		// Determine credential & auth_mode transition without EVER resurrecting revoked/old keys.
+		switch {
+		case scopeChanged:
+			// Endpoint or protocol changed: detach old credential.
+			if _, err := conn.ExecContext(ctx, `UPDATE provider_routes SET credential_ref = NULL WHERE id = ?`, LegacyRouteID); err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(ctx, `DELETE FROM route_credentials WHERE route_id = ?`, LegacyRouteID); err != nil {
+				return err
+			}
+			nextAuth := AuthModeRequired
+			if !explicitNewKey && authMode == AuthModeNone {
+				nextAuth = AuthModeNone
+			}
+			if _, err := conn.ExecContext(ctx, `
+				UPDATE provider_routes
+				SET api = ?, base_url = ?, auth_mode = ?, default_model = ?,
+				    model_overrides_json = ?, version = version + 1, updated_at = ?
+				WHERE id = ?
+			`, api, baseURL, nextAuth, defaultModel, string(overridesJSON), now, LegacyRouteID); err != nil {
+				return err
+			}
+			if explicitNewKey && ValidateCredentialSecret(cfg.APIKey) == nil {
+				credRef, err := newRandomCredentialRef()
+				if err != nil {
+					return err
+				}
+				canonEndpoint := CanonicalEndpointForRoute("custom", "", baseURL)
+				if _, err := conn.ExecContext(ctx, `
+					INSERT INTO route_credentials (
+						credential_ref, route_id, canonical_endpoint, canonical_api,
+						secret_value, credential_version, revoked_at, updated_at
+					) VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+				`, credRef, LegacyRouteID, canonEndpoint, api, cfg.APIKey, prevCredVer+1, now); err != nil {
+					return err
+				}
+				if _, err := conn.ExecContext(ctx, `
+					UPDATE provider_routes SET auth_mode = 'required', credential_ref = ?, updated_at = ? WHERE id = ?
+				`, credRef, now, LegacyRouteID); err != nil {
+					return err
+				}
+			}
+
+		case explicitClear:
+			// Explicit __CLEAR__: revoke existing credential (monotonically bumping credential_version)
+			// and keep auth_mode = 'required' unless direct loopback anonymous mode was intended.
+			if currCredRef.Valid && currCredRef.String != "" {
+				if _, err := conn.ExecContext(ctx, `
+					UPDATE route_credentials
+					SET revoked_at = ?, secret_value = '', credential_version = ?, updated_at = ?
+					WHERE route_id = ? AND credential_ref = ?
+				`, now, prevCredVer+1, now, LegacyRouteID, currCredRef.String); err != nil {
+					return err
+				}
+			}
+			if _, err := conn.ExecContext(ctx, `
+				UPDATE provider_routes
+				SET api = ?, base_url = ?, default_model = ?,
+				    model_overrides_json = ?, version = version + 1, updated_at = ?
+				WHERE id = ?
+			`, api, baseURL, defaultModel, string(overridesJSON), now, LegacyRouteID); err != nil {
+				return err
+			}
+
+		case explicitNewKey:
+			// Explicit new key supplied: rotate monotonically with fresh credential_ref.
+			if err := ValidateCredentialSecret(cfg.APIKey); err != nil {
+				return err
+			}
 			credRef, err := newRandomCredentialRef()
 			if err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(ctx, `UPDATE provider_routes SET credential_ref = NULL WHERE id = ?`, LegacyRouteID); err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(ctx, `DELETE FROM route_credentials WHERE route_id = ?`, LegacyRouteID); err != nil {
 				return err
 			}
 			canonEndpoint := CanonicalEndpointForRoute("custom", "", baseURL)
@@ -324,13 +418,26 @@ func (s *Store) syncLegacyRouteFromSettings(ctx context.Context, cfg AppSettings
 				INSERT INTO route_credentials (
 					credential_ref, route_id, canonical_endpoint, canonical_api,
 					secret_value, credential_version, revoked_at, updated_at
-				) VALUES (?, ?, ?, ?, ?, 1, 0, ?)
-			`, credRef, LegacyRouteID, canonEndpoint, api, cfg.APIKey, now); err != nil {
+				) VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+			`, credRef, LegacyRouteID, canonEndpoint, api, cfg.APIKey, prevCredVer+1, now); err != nil {
 				return err
 			}
 			if _, err := conn.ExecContext(ctx, `
-				UPDATE provider_routes SET auth_mode = 'required', credential_ref = ?, updated_at = ? WHERE id = ?
-			`, credRef, now, LegacyRouteID); err != nil {
+				UPDATE provider_routes
+				SET api = ?, base_url = ?, auth_mode = 'required', credential_ref = ?, default_model = ?,
+				    model_overrides_json = ?, version = version + 1, updated_at = ?
+				WHERE id = ?
+			`, api, baseURL, credRef, defaultModel, string(overridesJSON), now, LegacyRouteID); err != nil {
+				return err
+			}
+
+		default:
+			// Same scope, no explicit key change: preserve auth_mode, credential_ref, and route_credentials verbatim!
+			if _, err := conn.ExecContext(ctx, `
+				UPDATE provider_routes
+				SET default_model = ?, model_overrides_json = ?, version = version + 1, updated_at = ?
+				WHERE id = ?
+			`, defaultModel, string(overridesJSON), now, LegacyRouteID); err != nil {
 				return err
 			}
 		}
@@ -355,4 +462,16 @@ func (s *Store) syncLegacyRouteFromSettings(ctx context.Context, cfg AppSettings
 		`, activeRouteArg, activeModelArg, sumStatus, sumRouteArg, sumModel, sumUnresolved, currConfigVer+1, now)
 		return err
 	})
+}
+
+func stringSliceEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }

@@ -28,11 +28,13 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import ctypes
 import hashlib
 import http.server
 import json
 import os
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -197,6 +199,125 @@ class LoopbackUpstream:
             self._server = None
 
 
+def _create_win_job_object():
+    """Create a per-process Windows Job Object with KILL_ON_JOB_CLOSE (scoped to this process tree)."""
+    if os.name != "nt":
+        return None
+    from ctypes import wintypes as w
+
+    if ctypes.sizeof(w.HANDLE) != 8:
+        return None
+    dll = ctypes.WinDLL("kernel32", use_last_error=True)
+    dll.CreateJobObjectW.restype = w.HANDLE
+    job = w.HANDLE(dll.CreateJobObjectW(None, None))
+    if not job:
+        return None
+    limits = (w.DWORD * 36)()
+    limits[4] = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not dll.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+        dll.CloseHandle(job)
+        return None
+    return job
+
+
+def _assign_win_job(job, proc: subprocess.Popen[bytes]) -> bool:
+    if os.name != "nt" or not job:
+        return False
+    from ctypes import wintypes as w
+
+    dll = ctypes.WinDLL("kernel32", use_last_error=True)
+    proc_handle = w.HANDLE(int(proc._handle))
+    return bool(dll.AssignProcessToJobObject(job, proc_handle))
+
+
+def _close_win_job(job, *, terminate: bool = True) -> None:
+    if os.name != "nt" or not job:
+        return
+    dll = ctypes.WinDLL("kernel32", use_last_error=True)
+    if terminate:
+        try:
+            dll.TerminateJobObject(job, 1)
+        except Exception:
+            pass
+    try:
+        dll.CloseHandle(job)
+    except Exception:
+        pass
+
+
+def _reap_process_tree(proc: subprocess.Popen[bytes], job: Any = None, data_dir: Path | None = None) -> None:
+    """Terminate ONLY this spawned process tree and wait for descendant handles (e.g. pi-rpc-cwd) to release."""
+    if os.name == "nt":
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        if job is not None:
+            _close_win_job(job, terminate=True)
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+        # Wait briefly for Windows directory handles on pi-rpc-cwd to release before temp dir cleanup.
+        if data_dir is not None:
+            cwd_dir = data_dir / "pi-rpc-cwd"
+            deadline = time.time() + 5.0
+            while cwd_dir.exists() and time.time() < deadline:
+                probe = cwd_dir.parent / f".pi-rpc-cwd-probe-{os.getpid()}"
+                try:
+                    os.rename(cwd_dir, probe)
+                    os.rename(probe, cwd_dir)
+                    break
+                except OSError:
+                    time.sleep(0.1)
+    else:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except Exception:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+
+
 class TavernInstance:
     """Manages a single isolated pi-tavern server process."""
 
@@ -214,6 +335,7 @@ class TavernInstance:
         self.web_token_file = web_token_file
         self.runtime_dir = runtime_dir
         self.proc: subprocess.Popen[bytes] | None = None
+        self._win_job: Any = None
 
     def start(self) -> None:
         cmd = [
@@ -227,16 +349,26 @@ class TavernInstance:
         if self.web_token_file is not None:
             cmd.extend(["-web-token-file", str(self.web_token_file)])
         env = os.environ.copy()
+        env["NO_PROXY"] = HOST
+        env["no_proxy"] = HOST
+        env["PI_OFFLINE"] = "1"
         if self.runtime_dir:
             env["PI_TAVERN_PI_RUNTIME"] = self.runtime_dir
         else:
             env.pop("PI_TAVERN_PI_RUNTIME", None)
-        self.proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            env=env,
-        )
+        popen_kwargs: dict[str, Any] = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.PIPE,
+            "env": env,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+            self._win_job = _create_win_job_object()
+        else:
+            popen_kwargs["start_new_session"] = True
+        self.proc = subprocess.Popen(cmd, **popen_kwargs)
+        if os.name == "nt" and self._win_job is not None:
+            _assign_win_job(self._win_job, self.proc)
         deadline = time.time() + 15.0
         while time.time() < deadline:
             if self.proc.poll() is not None:
@@ -252,13 +384,8 @@ class TavernInstance:
 
     def stop(self) -> None:
         if self.proc is not None:
-            if self.proc.poll() is None:
-                self.proc.terminate()
-                try:
-                    self.proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    self.proc.kill()
-                    self.proc.wait(timeout=5)
+            _reap_process_tree(self.proc, self._win_job, self.data_dir)
+            self._win_job = None
             if self.proc.stderr is not None:
                 self.proc.stderr.close()
             self.proc = None
@@ -1180,6 +1307,42 @@ def run_all(binary: str, runtime_dir: str = "") -> list[CaseReport]:
                     passed=(len(pa2) == 0 and (after2 - before2) == 0 and err2 != ""),
                     detail="Revoked route stays auth_mode=required, 0 packets, 0 commit",
                 ))
+
+                # Review #1 negative control: saving non-credential preference (cacheTtlSeconds=7200, empty apiKey)
+                # must NOT resurrect the revoked legacy key or reset credentialVersion.
+                _, st_get = srv.request("GET", "/api/settings")
+                pref_cfg = dict(st_get["settings"])
+                pref_cfg["cacheTtlSeconds"] = 7200
+                pref_cfg["apiKey"] = ""
+                c_ps, _ = srv.request("POST", "/api/settings", pref_cfg)
+                _, rstate_after_pref = srv.request("GET", "/api/routes")
+                up_a.reset("simple")
+                before_pref = count_assistant_turns(d3a, sess_id)
+                sc_p, evs_p, raw_p = srv.chat_stream(sess_id, "After pref save must remain revoked")
+                after_pref = count_assistant_turns(d3a, sess_id)
+                pa_pref = up_a.snapshot()
+                err_pref = extract_sse_error(evs_p, raw_p)
+                r_pref = rstate_after_pref["routes"][0]
+                pref_ok = (
+                    c_ps == 200
+                    and r_pref["credentialStatus"] == "revoked"
+                    and r_pref["credentialVersion"] == rb2["credentialVersion"]
+                    and len(pa_pref) == 0
+                    and (after_pref - before_pref) == 0
+                    and "credential_revoked" in err_pref
+                )
+                reports.append(CaseReport(
+                    case_id="G3-3b-Revoked-PrefSave-NoResurrection",
+                    group="G3",
+                    run_path="direct/http POST /api/settings(cacheTtl=7200) + chat/stream",
+                    expected_a=0, actual_a=len(pa_pref),
+                    expected_b=0, actual_b=0,
+                    auth_matched=True,
+                    target_error=err_pref,
+                    assistant_commit_delta=after_pref - before_pref,
+                    passed=pref_ok,
+                    detail="Non-credential POST /api/settings kept revoked status & credentialVersion; 0 pkts, 0 commit",
+                ))
             finally:
                 srv.stop()
 
@@ -1513,15 +1676,24 @@ def run_all(binary: str, runtime_dir: str = "") -> list[CaseReport]:
             finally:
                 srv.stop()
 
-            # --- Case 4b-1: BP-2 crash + read-only dir -> Pre-Recovery Fail-Closed (0 outbound) ---
+            # --- Case 4b-1: BP-2 crash + cross-platform deterministic fault injection -> Pre-Recovery Fail-Closed (0 outbound) ---
             models_path.write_bytes(old_models_bytes)
-            auth_path.write_bytes(old_auth_bytes)
             marker_path.write_bytes(old_marker_bytes)
-            tmp_leftover = d4 / "pi" / "models.json.deadbeef.tmp"
-            tmp_leftover.write_bytes(b"partial")
+            # Place BOTH an owned dead-PID orphan tmp file (must be cleaned) AND non-managed user .tmp files (must stay byte-identical).
+            tmp_leftover = d4 / "pi" / "models.json.pt-proj.99999999.deadbeef0123.tmp"
+            tmp_leftover.write_bytes(b"partial-owned-orphan")
+            user_root_tmp = d4 / "notes.tmp"
+            user_pi_tmp = d4 / "pi" / "draft.tmp"
+            user_root_bytes = b"user-notes-must-survive"
+            user_pi_bytes = b"user-draft-must-survive"
+            user_root_tmp.write_bytes(user_root_bytes)
+            user_pi_tmp.write_bytes(user_pi_bytes)
 
-            os.chmod(d4 / "pi", 0o555)
-            srv_ro = TavernInstance(binary, d4)
+            # Replace pi/auth.json with a non-empty directory so atomic rename fails deterministically on Windows, Linux, and macOS.
+            if auth_path.exists():
+                auth_path.unlink()
+            (auth_path / "obstruction").mkdir(parents=True, exist_ok=True)
+            srv_ro = TavernInstance(binary, d4, runtime_dir=runtime_dir)
             try:
                 srv_ro.start()
                 up_a.reset("simple")
@@ -1540,37 +1712,49 @@ def run_all(binary: str, runtime_dir: str = "") -> list[CaseReport]:
                 reports.append(CaseReport(
                     case_id="G4-4b1-BP2-PreRecovery-FailClosed",
                     group="G4",
-                    run_path="pi_rpc/http POST /api/chat/stream (BP-2 read-only pi dir)",
+                    run_path="pi_rpc/http POST /api/chat/stream (BP-2 deterministic fault)",
                     expected_a=0, actual_a=len(pa),
                     expected_b=0, actual_b=len(pb),
                     auth_matched=True,
                     target_error=err_msg,
                     assistant_commit_delta=after - before,
                     passed=ok_ro,
-                    detail="Stale BP-2 projection with read-only dir blocked outbound (0 pkts, 0 commit, 0 path leak)",
+                    detail="Stale BP-2 projection with deterministic write obstruction blocked outbound (0 pkts, 0 commit, 0 path leak)",
                 ))
             finally:
                 srv_ro.stop()
-                os.chmod(d4 / "pi", 0o755)
+                if auth_path.is_dir():
+                    shutil.rmtree(auth_path)
+                # Restore stale BP-2 state cleanly before G4-4b2 recovery run.
+                models_path.write_bytes(old_models_bytes)
+                auth_path.write_bytes(old_auth_bytes)
+                marker_path.write_bytes(old_marker_bytes)
+                tmp_leftover.write_bytes(b"partial-owned-orphan")
 
-            # --- Case 4b-2: BP-2 recovery on restart -> .tmp cleaned, projection & outbound consistent ---
+            # --- Case 4b-2: BP-2 recovery on restart -> owned orphan .tmp cleaned, user .tmp preserved, projection & outbound consistent ---
             srv_bp2 = TavernInstance(binary, d4, runtime_dir=runtime_dir)
             srv_bp2.start()
             try:
                 c, body = srv_bp2.request("GET", "/api/routes")
                 tmp_cleaned = not tmp_leftover.exists()
+                user_tmps_preserved = (
+                    user_root_tmp.exists() and user_root_tmp.read_bytes() == user_root_bytes
+                    and user_pi_tmp.exists() and user_pi_tmp.read_bytes() == user_pi_bytes
+                )
                 marker_v2 = json.loads(marker_path.read_text(encoding="utf-8"))
                 reconciled_ok = (
                     c == 200
                     and body["piModelsConfig"] == "managed"
                     and tmp_cleaned
+                    and user_tmps_preserved
                     and marker_v2["version"] == 2
                     and marker_v2["configVersion"] == body["configVersion"]
                     and sha256_bytes(models_path.read_bytes()) == marker_v2["modelsSha256"]
                 )
-                # Verify projected models.json/auth.json contain Route B's v2 key
+                # Verify projected models.json/auth.json contain Route B's v2 key using Pi's auth.json "key" schema
                 auth_proj = json.loads(auth_path.read_text(encoding="utf-8"))
-                proj_key_ok = auth_proj.get(f"pt-rt-{route_b}", {}).get("apiKey") == "sk-p1-fake-g4-b-v2"
+                rb_auth = auth_proj.get(f"pt-rt-{route_b}", {})
+                proj_key_ok = rb_auth.get("type") == "api_key" and rb_auth.get("key") == "sk-p1-fake-g4-b-v2" and "apiKey" not in rb_auth
                 if not runtime_dir:
                     switch_to_direct_preserving_routes(srv_bp2, up_a.base_url)
                 up_a.reset("simple")

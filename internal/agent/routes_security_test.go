@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
+	"github.com/pi-tavern/pi-tavern/internal/pirpc"
 	"github.com/pi-tavern/pi-tavern/internal/store"
 )
 
@@ -663,4 +664,178 @@ func TestSummaryTargetSUMN1LegacyUnresolved(t *testing.T) {
 	if chatHits.Load() != 1 || !strings.Contains(reply.String(), "legacy main chat ok") {
 		t.Fatalf("SUM-N1 main chat hits=%d reply=%q, want 1 / legacy main chat ok", chatHits.Load(), reply.String())
 	}
+}
+
+// TestPiRPCMidTurnRevokeAndRotateBlocksContinuationAndRollsBack verifies Review Item #2:
+// During a Pi RPC turn with a tool continuation:
+// 1. Revoking or rotating the route's credential after packet 1 causes PreSendBudget
+//    (invoked by Pi's before_provider_request -> /budget gate) to abort BEFORE packet 2
+//    with 0 continuation packets, 0 assistant commits, and full rollback of staged state.
+// 2. Re-authorizing the route does NOT resurrect the invalidated old turn (sticky latch).
+// 3. Positive controls: normal tool continuation succeeds (2 packets, 1 commit), and
+//    another route (Route B) remains usable while Route A is revoked.
+func TestPiRPCMidTurnRevokeAndRotateBlocksContinuationAndRollsBack(t *testing.T) {
+	ctx := context.Background()
+
+	runScenario := func(t *testing.T, mode string) {
+		st, eng, sess := newAgentRouteTestEnv(t)
+		rs0, err := st.GetRoutesState(ctx)
+		if err != nil {
+			t.Fatalf("GetRoutesState: %v", err)
+		}
+		rA, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+			ConfigVersion: rs0.ConfigVersion,
+			DisplayName:   "Pi Route A",
+			Kind:          "custom",
+			API:           "openai-completions",
+			BaseURL:       "http://127.0.0.1:19201/v1",
+			AuthMode:      store.AuthModeRequired,
+			DefaultModel:  "shared-model",
+			APIKey:        "sk-pi-route-a-v1",
+		})
+		if err != nil {
+			t.Fatalf("CreateRoute A: %v", err)
+		}
+		rB, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+			ConfigVersion: cfgVer,
+			DisplayName:   "Pi Route B",
+			Kind:          "custom",
+			API:           "openai-completions",
+			BaseURL:       "http://127.0.0.1:19202/v1",
+			AuthMode:      store.AuthModeRequired,
+			DefaultModel:  "shared-model",
+			APIKey:        "sk-pi-route-b-v1",
+		})
+		if err != nil {
+			t.Fatalf("CreateRoute B: %v", err)
+		}
+		selRes, err := st.SelectRoute(ctx, store.SelectRouteInput{
+			ConfigVersion: cfgVer,
+			RouteID:       rA.RouteID,
+			ModelID:       "shared-model",
+		})
+		if err != nil {
+			t.Fatalf("SelectRoute A: %v", err)
+		}
+		cfgVer = selRes.ConfigVersion
+
+		cfg := store.DefaultAppSettings()
+		cfg.RuntimeMode = "pi_rpc"
+		cfg.BaseURL = "http://127.0.0.1:19201/v1"
+		cfg.APIKey = "sk-pi-route-a-v1"
+		cfg.DefaultModel = "shared-model"
+		if _, err := st.SaveSettings(ctx, cfg); err != nil {
+			t.Fatalf("SaveSettings: %v", err)
+		}
+
+		var packetsSent atomic.Int32
+		fake := pirpc.NewFakeRuntime()
+		fake.RunTurnFn = func(runCtx context.Context, req pirpc.TurnRequest) (pirpc.TurnResult, error) {
+			if req.Callbacks.PreSendBudget == nil {
+				return pirpc.TurnResult{}, errors.New("expected PreSendBudget gate to be wired for Pi RPC turn")
+			}
+			// Packet 1 (initial request)
+			if err := req.Callbacks.PreSendBudget(pirpc.PreSendBudgetInfo{Turn: 1, Attempt: 1, Bytes: 120, Reply: 64}); err != nil {
+				return pirpc.TurnResult{}, err
+			}
+			packetsSent.Add(1)
+
+			// Simulate mid-turn mutation before tool continuation packet 2.
+			switch mode {
+			case "revoke":
+				if _, err := st.RevokeRouteCredential(ctx, rA.RouteID, rA.Version); err != nil {
+					return pirpc.TurnResult{}, err
+				}
+			case "rotate":
+				if _, err := st.SetRouteCredential(ctx, rA.RouteID, rA.Version, "sk-pi-route-a-v2"); err != nil {
+					return pirpc.TurnResult{}, err
+				}
+			}
+
+			// Packet 2 (tool continuation) MUST be blocked by PreSendBudget before sending.
+			if err := req.Callbacks.PreSendBudget(pirpc.PreSendBudgetInfo{Turn: 1, Attempt: 2, Bytes: 240, Reply: 64, Tools: true}); err != nil {
+				// Even if the route is re-authorized right now, the old turn MUST NOT resurrect!
+				if mode == "revoke" {
+					rvNow, _ := st.GetRouteView(ctx, rA.RouteID)
+					_, _ = st.SetRouteCredential(ctx, rA.RouteID, rvNow.Version, "sk-pi-route-a-reauth")
+					if retryErr := req.Callbacks.PreSendBudget(pirpc.PreSendBudgetInfo{Turn: 1, Attempt: 3, Bytes: 260, Reply: 64}); retryErr == nil {
+						return pirpc.TurnResult{}, errors.New("old turn unexpectedly resurrected after re-authorization")
+					}
+				}
+				return pirpc.TurnResult{}, err
+			}
+			packetsSent.Add(1)
+			if req.Callbacks.OnTextDelta != nil {
+				req.Callbacks.OnTextDelta("pi continuation ok")
+			}
+			return pirpc.TurnResult{FinalText: "pi continuation ok", ActiveModel: req.Model}, nil
+		}
+		eng.SetRuntime(fake)
+
+		beforeTurns, _ := st.ListTurns(ctx, sess.ID)
+		err = eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {})
+		afterTurns, _ := st.ListTurns(ctx, sess.ID)
+
+		switch mode {
+		case "revoke":
+			if !errors.Is(err, store.ErrCredentialRevoked) {
+				t.Fatalf("mid-turn revoke err = %v, want ErrCredentialRevoked", err)
+			}
+			if packetsSent.Load() != 1 {
+				t.Fatalf("mid-turn revoke sent %d packets, want 1 (0 continuation)", packetsSent.Load())
+			}
+			if len(afterTurns) != len(beforeTurns) {
+				t.Fatalf("mid-turn revoke committed assistant turn: before=%d after=%d", len(beforeTurns), len(afterTurns))
+			}
+			// Positive control: Route B remains immediately usable!
+			if _, err := st.SelectRoute(ctx, store.SelectRouteInput{
+				ConfigVersion: cfgVer + 2, // revoke + reauth bumped config_version by 2
+				RouteID:       rB.RouteID,
+				ModelID:       "shared-model",
+			}); err != nil {
+				stNow, _ := st.GetRoutesState(ctx)
+				if _, err := st.SelectRoute(ctx, store.SelectRouteInput{
+					ConfigVersion: stNow.ConfigVersion,
+					RouteID:       rB.RouteID,
+					ModelID:       "shared-model",
+				}); err != nil {
+					t.Fatalf("SelectRoute B: %v", err)
+				}
+			}
+			mode = "normal"
+			packetsSent.Store(0)
+			if err := eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {}); err != nil {
+				t.Fatalf("Route B positive control failed: %v", err)
+			}
+			if packetsSent.Load() != 2 {
+				t.Fatalf("Route B positive control packets = %d, want 2", packetsSent.Load())
+			}
+
+		case "rotate":
+			if !errors.Is(err, store.ErrCredentialScopeMismatch) {
+				t.Fatalf("mid-turn rotate err = %v, want ErrCredentialScopeMismatch", err)
+			}
+			if packetsSent.Load() != 1 {
+				t.Fatalf("mid-turn rotate sent %d packets, want 1 (0 continuation)", packetsSent.Load())
+			}
+			if len(afterTurns) != len(beforeTurns) {
+				t.Fatalf("mid-turn rotate committed assistant turn: before=%d after=%d", len(beforeTurns), len(afterTurns))
+			}
+
+		case "normal":
+			if err != nil {
+				t.Fatalf("normal continuation err = %v, want nil", err)
+			}
+			if packetsSent.Load() != 2 {
+				t.Fatalf("normal continuation sent %d packets, want 2", packetsSent.Load())
+			}
+			if len(afterTurns) != len(beforeTurns)+1 {
+				t.Fatalf("normal continuation turns before=%d after=%d, want +1", len(beforeTurns), len(afterTurns))
+			}
+		}
+	}
+
+	t.Run("revoke_blocks_continuation_and_other_route_works", func(t *testing.T) { runScenario(t, "revoke") })
+	t.Run("rotate_blocks_continuation_and_rolls_back", func(t *testing.T) { runScenario(t, "rotate") })
+	t.Run("normal_continuation_succeeds", func(t *testing.T) { runScenario(t, "normal") })
 }
