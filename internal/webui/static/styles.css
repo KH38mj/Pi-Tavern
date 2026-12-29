@@ -5615,3 +5615,517 @@ dialog.prompt-dialog {
 .import-diag-reason {
   color: var(--secondary);
 }
+
+/* =========================================================================
+   P4: Multi-Route Composer Strip & Settings Routes Workbench
+   ========================================================================= */
+.composer-toolbar #routeSelect {
+  max-width: 170px;
+  min-width: 0;
+  text-overflow: ellipsis;
+}
+
+.composer-route-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 2px 6px;
+  min-width: 0;
+}
+
+.route-meta-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--hairline);
+  background: var(--surface);
+  color: var(--secondary);
+  font-size: 0.72rem;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.route-meta-primary {
+  color: var(--text);
+  font-weight: 600;
+  background: var(--sheet-elevated);
+}
+
+.route-meta-proto {
+  font-family: var(--mono);
+  font-size: 0.68rem;
+  color: var(--text);
+}
+
+.route-meta-ok {
+  border-color: color-mix(in srgb, var(--live) 45%, var(--hairline));
+  background: var(--add-fill);
+  color: var(--add-text);
+}
+
+.route-meta-warn {
+  border-color: color-mix(in srgb, var(--badge-warn-fg) 50%, var(--hairline));
+  background: var(--mod-fill);
+  color: var(--mod-text);
+}
+
+.route-meta-error {
+  border-color: color-mix(in srgb, var(--removed) 55%, var(--hairline));
+  background: var(--del-fill);
+  color: var(--del-text);
+}
+
+.route-meta-muted {
+  color: var(--muted);
+}
+
+button.route-meta-action {
+  cursor: pointer;
+  min-height: 24px;
+  font: inherit;
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
+button.route-meta-action:hover {
+  filter: brightness(1.08);
+}
+
+/* Routes workbench inside settings modal */
+.routes-workbench {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  margin-bottom: 12px;
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  background: var(--surface);
+  min-width: 0;
+}
+
+.routes-workbench-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.routes-workbench-title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.routes-workbench-title strong {
+  font-size: 0.88rem;
+  color: var(--text);
+}
+
+.routes-workbench-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.routes-recovery-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.routes-banner-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--hairline);
+  background: var(--sheet-elevated);
+  font-size: 0.76rem;
+  line-height: 1.45;
+  color: var(--text);
+}
+
+.routes-banner-item.is-warn {
+  border-color: color-mix(in srgb, var(--badge-warn-fg) 55%, var(--hairline));
+  background: var(--mod-fill);
+  color: var(--mod-text);
+}
+
+.routes-banner-item.is-error {
+  border-color: color-mix(in srgb, var(--removed) 55%, var(--hairline));
+  background: var(--del-fill);
+  color: var(--del-text);
+}
+
+.routes-action-status {
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--live) 45%, var(--hairline));
+  background: var(--add-fill);
+  color: var(--add-text);
+  font-size: 0.76rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.routes-action-status.is-error {
+  border-color: color-mix(in srgb, var(--removed) 55%, var(--hairline));
+  background: var(--del-fill);
+  color: var(--del-text);
+}
+
+.routes-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.routes-empty {
+  padding: 12px;
+  border: 1px dashed var(--hairline);
+  border-radius: 8px;
+  color: var(--secondary);
+  font-size: 0.78rem;
+  line-height: 1.5;
+  text-align: center;
+}
+
+.route-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--hairline);
+  border-radius: 9px;
+  background: var(--bg);
+  min-width: 0;
+}
+
+.route-card.is-active {
+  border-color: color-mix(in srgb, var(--accent) 65%, var(--hairline));
+  background: color-mix(in srgb, var(--active) 65%, var(--bg));
+}
+
+.route-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.route-card-name-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.route-card-name {
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.route-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.74rem;
+  color: var(--secondary);
+  overflow-wrap: anywhere;
+}
+
+.route-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.route-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--hairline);
+  background: var(--surface);
+  color: var(--secondary);
+  font-size: 0.68rem;
+  line-height: 1.4;
+  font-weight: 600;
+}
+
+.route-pill-accent {
+  border-color: color-mix(in srgb, var(--accent) 65%, var(--hairline));
+  background: var(--active);
+  color: var(--text);
+}
+
+.route-pill-ok {
+  border-color: color-mix(in srgb, var(--live) 45%, var(--hairline));
+  background: var(--add-fill);
+  color: var(--add-text);
+}
+
+.route-pill-warn {
+  border-color: color-mix(in srgb, var(--badge-warn-fg) 50%, var(--hairline));
+  background: var(--mod-fill);
+  color: var(--mod-text);
+}
+
+.route-pill-error {
+  border-color: color-mix(in srgb, var(--removed) 55%, var(--hairline));
+  background: var(--del-fill);
+  color: var(--del-text);
+}
+
+.route-subpanel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--hairline));
+  border-radius: 9px;
+  background: var(--sheet-elevated);
+  min-width: 0;
+}
+
+.route-subpanel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.route-subpanel-head strong {
+  font-size: 0.84rem;
+  color: var(--text);
+}
+
+.route-subpanel-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.route-editor-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.route-editor-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.route-editor-grid label input,
+.route-editor-grid label select {
+  width: 100%;
+  min-width: 0;
+}
+
+.route-models-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.route-models-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.route-models-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.route-model-row {
+  display: grid;
+  grid-template-columns: minmax(120px, 1.5fr) minmax(90px, 1fr) 82px 72px auto auto auto;
+  align-items: center;
+  gap: 6px;
+  padding: 6px;
+  border: 1px solid var(--hairline);
+  border-radius: 7px;
+  background: var(--bg);
+}
+
+.route-model-row input[type="text"],
+.route-model-row input[type="number"] {
+  min-width: 0;
+  width: 100%;
+  padding: 4px 6px;
+  font-size: 0.76rem;
+}
+
+.route-model-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 0.72rem;
+  color: var(--secondary);
+  white-space: nowrap;
+}
+
+.route-compat-details {
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  padding: 6px 10px;
+  background: var(--bg);
+}
+
+.route-compat-details summary {
+  cursor: pointer;
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--secondary);
+}
+
+.route-compat-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.route-compat-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.74rem;
+  color: var(--secondary);
+}
+
+.route-inline-error {
+  padding: 6px 10px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--removed) 55%, var(--hairline));
+  background: var(--del-fill);
+  color: var(--del-text);
+  font-size: 0.75rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.summary-route-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--hairline);
+}
+
+.summary-route-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.summary-route-head strong {
+  font-size: 0.82rem;
+  color: var(--text);
+}
+
+.summary-route-controls {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.summary-route-controls label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.summary-route-controls select {
+  width: 100%;
+  min-width: 0;
+}
+
+.mem-summary-route-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 10px;
+  margin-bottom: 8px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--badge-warn-fg) 55%, var(--hairline));
+  background: var(--mod-fill);
+  color: var(--mod-text);
+  font-size: 0.74rem;
+  line-height: 1.4;
+}
+
+.btn-danger {
+  border-color: color-mix(in srgb, var(--removed) 55%, var(--hairline)) !important;
+  color: var(--del-text) !important;
+}
+
+.btn-danger:hover {
+  background: var(--del-fill) !important;
+}
+
+@media (max-width: 768px) {
+  .composer-toolbar #routeSelect {
+    max-width: 126px;
+  }
+
+  .route-editor-grid,
+  .route-compat-grid,
+  .summary-route-controls {
+    grid-template-columns: 1fr;
+  }
+
+  .route-model-row {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 520px) {
+  .routes-workbench {
+    padding: 10px;
+  }
+
+  .route-card-actions {
+    gap: 4px;
+  }
+
+  .route-meta-chip {
+    font-size: 0.68rem;
+    padding: 2px 6px;
+  }
+}

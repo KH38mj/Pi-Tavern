@@ -30,6 +30,14 @@ import {
   formatActivityCandidate, formatActivityDuration, formatActivityTurn, isStaleUsageResponse,
   mergeUsageAndActivity, normalizeActivityList
 } from './activity-view.js';
+import {
+  PROTOCOL_OPTIONS, NATIVE_PROVIDER_SUGGESTIONS, COMPAT_BOOLEAN_KEYS, COMPAT_MAX_TOKENS_OPTIONS,
+  isDirectSupportedProtocol, protocolShortLabel, suggestApiForNativeProvider,
+  credentialStatusInfo, piModelsConfigStatusInfo, unselectableReasonLabel, formatRouteApiError,
+  isMultiRouteMode, modelsForRoute, findCatalogModel, preferredModelForRoute,
+  modelSupportsVision, summarizeModelCapabilities, buildCreateRoutePayload, buildUpdateRoutePayload,
+  buildStoredProbePayload, buildDraftProbePayload, formatTurnRouteSummary
+} from './routes-ui.js';
 
 (() => {
   'use strict';
@@ -92,6 +100,17 @@ import {
     let usageAttempts = [], usageActivity = [], usageEphemeral = false, usageError = '', usageMeta = null, usageRefreshSeq = 0;
     const expandedUsageRuns = new Set(), seenUsageRuns = new Set();
     let piModels = [], piStatus = null, piModelsConfig = 'missing', effectiveRuntimeMode = 'direct', selectedRuntimeMode = '';
+    let routesState = {
+      configVersion: 1,
+      schemaVersion: 1,
+      activeSelection: { routeId: '', modelId: '', summaryStatus: 'follow_active', summaryRouteId: '', summaryModelId: '', summaryUnresolvedRaw: '' },
+      routes: [],
+      piModelsConfig: 'missing',
+      piModelsNotice: ''
+    };
+    let routeCatalog = [], routesReadOnlyNotice = '';
+    let routeEditorState = null, routeCredTargetId = '';
+    let lastTurnRoute = null, lastTurnCompatNote = '';
     let settingsDraftModelsSource = '', settingsFetchSeq = 0, chatSelectSnapshot = null;
     let personas = [], editingPersonaId = '', editingPersonaAvatar = '', effectivePersona = null;
     let worldbooks = [], externalEntries = [], pendingImages = [];
@@ -423,6 +442,17 @@ import {
         throw await parseApiError(res, route);
       }
       return res.json();
+    }
+    async function trustedRouteApi(path, body, method = 'POST') {
+      const route = path.split('?')[0];
+      if (typeof archiveChannel?.routeRequest === 'function') {
+        const res = await archiveChannel.routeRequest(`/api/${path}`, method, body);
+        if (!res.ok) {
+          throw await parseApiError(res, route);
+        }
+        return res.json();
+      }
+      return api(path, body, method);
     }
     const query = id => `?id=${encodeURIComponent(id)}`;
     const hasCardAvatar = card => /\.png$/i.test(card?.filePath || '') ||
@@ -1050,6 +1080,7 @@ import {
       if (!pendingImages.length) {
         strip.hidden = true;
         strip.replaceChildren();
+        renderComposerRouteMeta();
         return;
       }
       strip.hidden = false;
@@ -1065,6 +1096,7 @@ import {
         item.append(img, rm);
         return item;
       }));
+      renderComposerRouteMeta();
     }
     async function addComposerImageFiles(files) {
       for (const f of files || []) {
@@ -3863,6 +3895,25 @@ import {
       if ($('memContextRetryInput')) $('memContextRetryInput').checked = settings?.contextRetry === true;
       if ($('memIdleRollupInput')) $('memIdleRollupInput').checked = settings?.idleRollupEnabled === true;
       if ($('memSummaryModelInput') && document.activeElement !== $('memSummaryModelInput')) $('memSummaryModelInput').value = settings?.summaryModel || '';
+      const sumNotice = $('memSummaryRouteNotice');
+      if (sumNotice) {
+        const sel = routesState?.activeSelection || {};
+        sumNotice.replaceChildren();
+        if (sel.summaryStatus === 'unresolved') {
+          sumNotice.hidden = false;
+          sumNotice.className = 'mem-cfg-wide mem-summary-route-notice is-warn';
+          const copy = node('span', '', `摘要线路未解析（原目标：${sel.summaryUnresolvedRaw || '未知'}），已阻断自动/手动摘要以防误发主线路。`);
+          const fixBtn = button('btn-mini', '前往设置处理', () => openSettings());
+          sumNotice.append(copy, fixBtn);
+        } else if (sel.summaryStatus === 'explicit' && sel.summaryRouteId) {
+          const sr = (routesState?.routes || []).find(r => r.routeId === sel.summaryRouteId);
+          sumNotice.hidden = false;
+          sumNotice.className = 'mem-cfg-wide mem-summary-route-notice';
+          sumNotice.textContent = `当前摘要线路：${sr ? sr.displayName : sel.summaryRouteId} · ${sel.summaryModelId || ''}`;
+        } else {
+          sumNotice.hidden = true;
+        }
+      }
       renderComposerContextStatus();
 
       const countBadge = $('tabMemoryCount');
@@ -4246,6 +4297,900 @@ import {
       const s = recent().find(s => !s.ephemeral && s.cardId === active.cardId && (greetingIndices.get(s.id) ?? s.greetingIndex) === i);
       return s ? select(s.id, null, i) : create(active.cardId, i);
     }
+    function setRoutesActionStatus(text, isError = false) {
+      const el = $('routesActionStatus');
+      if (!el) return;
+      if (!text) {
+        el.hidden = true;
+        el.textContent = '';
+        el.classList.remove('is-error');
+        return;
+      }
+      el.hidden = false;
+      el.textContent = text;
+      el.classList.toggle('is-error', Boolean(isError));
+    }
+
+    function activeRouteObj() {
+      const rid = routesState?.activeSelection?.routeId || '';
+      if (!rid) return null;
+      return (routesState?.routes || []).find(r => r.routeId === rid) || null;
+    }
+
+    function renderComposerRouteControls() {
+      const routeSel = $('routeSelect');
+      const modelSel = $('modelSelect');
+      const routes = Array.isArray(routesState?.routes) ? routesState.routes : [];
+      const activeSel = routesState?.activeSelection || {};
+
+      if (!routes.length) {
+        if (routeSel) {
+          routeSel.hidden = true;
+          routeSel.replaceChildren();
+        }
+        renderComposerRouteMeta();
+        return;
+      }
+
+      if (routeSel) {
+        routeSel.hidden = false;
+        const opts = [];
+        if (!activeSel.routeId) {
+          const blank = node('option', '', '未选择线路');
+          blank.value = '';
+          opts.push(blank);
+        }
+        for (const rt of routes) {
+          const cred = credentialStatusInfo(rt, effectiveRuntimeMode);
+          const protoOk = effectiveRuntimeMode === 'pi_rpc' || isDirectSupportedProtocol(rt.api);
+          const suffix = !protoOk ? ' · 需 Pi' : (!cred.ready ? ` · ${cred.text}` : '');
+          const opt = node('option', '', `${rt.displayName} (${protocolShortLabel(rt.api)}${suffix})`);
+          opt.value = rt.routeId;
+          opts.push(opt);
+        }
+        routeSel.replaceChildren(...opts);
+        routeSel.value = activeSel.routeId || '';
+      }
+
+      if (modelSel) {
+        const rid = activeSel.routeId || '';
+        const list = rid ? modelsForRoute(rid, routeCatalog, routesState) : [];
+        if (list.length) {
+          const opts = list.map(m => {
+            const label = m.name && m.name !== m.modelId ? `${m.modelId} · ${m.name}` : m.modelId;
+            const suffix = m.selectable === false && m.unselectableReason ? ` [${unselectableReasonLabel(m.unselectableReason)}]` : '';
+            const opt = node('option', '', label + suffix);
+            opt.value = m.modelId;
+            return opt;
+          });
+          modelSel.replaceChildren(...opts);
+          const wanted = activeSel.modelId || list[0].modelId;
+          if (!list.some(m => m.modelId === wanted) && wanted) {
+            const extra = node('option', '', wanted);
+            extra.value = wanted;
+            modelSel.append(extra);
+          }
+          modelSel.value = wanted;
+        } else if (activeSel.modelId) {
+          const opt = node('option', '', activeSel.modelId);
+          opt.value = activeSel.modelId;
+          modelSel.replaceChildren(opt);
+          modelSel.value = activeSel.modelId;
+        } else if (!rid) {
+          const opt = node('option', '', '请先选择线路');
+          opt.value = '';
+          modelSel.replaceChildren(opt);
+          modelSel.value = '';
+        }
+      }
+      renderComposerRouteMeta();
+    }
+
+    function renderComposerRouteMeta() {
+      const bar = $('composerRouteMeta');
+      if (!bar) return;
+      const rt = activeRouteObj();
+      const activeSel = routesState?.activeSelection || {};
+      const piInfo = piModelsConfigStatusInfo(routesState?.piModelsConfig || piModelsConfig, routesState?.piModelsNotice || '');
+      const chips = [];
+
+      if (rt) {
+        const cred = credentialStatusInfo(rt, effectiveRuntimeMode);
+        const protoOk = effectiveRuntimeMode === 'pi_rpc' || isDirectSupportedProtocol(rt.api);
+        const modelId = activeSel.modelId || $('modelSelect')?.value || rt.defaultModel || '';
+        const modelEntry = findCatalogModel(rt.routeId, modelId, routeCatalog, routesState);
+
+        chips.push(node('span', 'route-meta-chip route-meta-primary', `${rt.displayName} · ${modelId || '未选模型'}`));
+        const apiPill = node('span', `route-meta-chip ${protoOk ? 'route-meta-proto' : 'route-meta-error'}`,
+          protoOk ? protocolShortLabel(rt.api) : `${protocolShortLabel(rt.api)}（需 Pi）`);
+        chips.push(apiPill);
+
+        if (!cred.ready) {
+          const credBtn = button(`route-meta-chip route-meta-action ${cred.tone === 'error' ? 'route-meta-error' : 'route-meta-warn'}`,
+            `${cred.text} · 去配置`, () => { openSettings(); openRouteCredPanel(rt); });
+          chips.push(credBtn);
+        }
+
+        for (const cap of summarizeModelCapabilities(modelEntry)) {
+          const cls = cap.tone === 'warn' ? 'route-meta-warn' : cap.tone === 'ok' ? 'route-meta-ok' : 'route-meta-muted';
+          chips.push(node('span', `route-meta-chip ${cls}`, cap.text));
+        }
+
+        if (pendingImages.length > 0 && modelEntry && !modelSupportsVision(modelEntry)) {
+          chips.push(node('span', 'route-meta-chip route-meta-error', '当前模型仅支持文本，附带图片将被拒绝'));
+        }
+      } else if ((routesState?.routes || []).length > 0) {
+        const pickBtn = button('route-meta-chip route-meta-action route-meta-warn', '未选择主线路 · 前往设置', () => openSettings());
+        chips.push(pickBtn);
+      }
+
+      if (lastTurnRoute && (!rt || lastTurnRoute.routeId === rt.routeId)) {
+        const actualText = formatTurnRouteSummary(lastTurnRoute);
+        if (actualText) {
+          chips.push(node('span', `route-meta-chip ${lastTurnRoute.fallbackUsed ? 'route-meta-warn' : 'route-meta-muted'}`, `本轮实发：${actualText}`));
+        }
+      }
+
+      if (lastTurnCompatNote) {
+        const notePill = node('span', 'route-meta-chip route-meta-warn', `未生效预设项：${lastTurnCompatNote}`);
+        notePill.title = lastTurnCompatNote;
+        chips.push(notePill);
+      }
+
+      if (activeSel.summaryStatus === 'unresolved') {
+        const sumBtn = button('route-meta-chip route-meta-action route-meta-warn',
+          `摘要线路未解析 (${activeSel.summaryUnresolvedRaw || '需处理'})`, () => openSettings());
+        chips.push(sumBtn);
+      }
+
+      if (effectiveRuntimeMode === 'pi_rpc' && piInfo.needsRecovery) {
+        const syncBtn = button('route-meta-chip route-meta-action route-meta-error',
+          'Pi 投影待恢复 · 点击同步', () => run(() => syncPiModelsNow(false, 'both')));
+        chips.push(syncBtn);
+      }
+
+      bar.replaceChildren(...chips);
+      bar.hidden = chips.length === 0;
+    }
+
+    function populateRouteEditorStaticOptions() {
+      const apiSel = $('routeEdApi');
+      if (apiSel && !apiSel.options.length) {
+        apiSel.replaceChildren(...PROTOCOL_OPTIONS.map(p => {
+          const opt = node('option', '', p.label);
+          opt.value = p.value;
+          return opt;
+        }));
+      }
+      const dl = $('nativeProviderSuggestions');
+      if (dl && !dl.children.length) {
+        dl.replaceChildren(...NATIVE_PROVIDER_SUGGESTIONS.map(p => {
+          const opt = document.createElement('option');
+          opt.value = p.id;
+          opt.label = `${p.label} (${p.defaultApi})`;
+          return opt;
+        }));
+      }
+      const compatGrid = $('routeEdCompatGrid');
+      if (compatGrid && !compatGrid.children.length) {
+        for (const item of COMPAT_BOOLEAN_KEYS) {
+          const lbl = document.createElement('label');
+          lbl.className = 'route-compat-check';
+          const cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.dataset.compatKey = item.key;
+          lbl.append(cb, node('span', '', item.label));
+          compatGrid.append(lbl);
+        }
+        const mtfWrap = document.createElement('label');
+        mtfWrap.className = 'route-compat-select';
+        mtfWrap.append(node('span', '', 'maxTokensField'));
+        const sel = document.createElement('select');
+        sel.id = 'routeEdCompatMaxTokens';
+        sel.replaceChildren(...COMPAT_MAX_TOKENS_OPTIONS.map(o => {
+          const opt = node('option', '', o.label);
+          opt.value = o.value;
+          return opt;
+        }));
+        mtfWrap.append(sel);
+        compatGrid.append(mtfWrap);
+      }
+    }
+
+    function renderCustomModelRows(models) {
+      const list = $('routeEdModelsList');
+      if (!list) return;
+      const items = Array.isArray(models) && models.length ? models : [];
+      list.replaceChildren();
+      if (!items.length) {
+        list.append(node('div', 'drop-hint', '暂无自定义模型，可点击「草稿探活拉取模型」或「+ 添加模型」手动添加。'));
+        return;
+      }
+      for (const spec of items) {
+        appendCustomModelRow(spec);
+      }
+    }
+
+    function appendCustomModelRow(spec = {}) {
+      const list = $('routeEdModelsList');
+      if (!list) return;
+      const emptyHint = list.querySelector('.drop-hint');
+      if (emptyHint) emptyHint.remove();
+      const row = node('div', 'route-model-row');
+
+      const idIn = document.createElement('input');
+      idIn.type = 'text';
+      idIn.className = 'rm-id';
+      idIn.placeholder = '模型 ID (必填，如 org/model)';
+      idIn.spellcheck = false;
+      idIn.value = spec.id || '';
+      idIn.setAttribute('aria-label', '模型 ID');
+
+      const nameIn = document.createElement('input');
+      nameIn.type = 'text';
+      nameIn.className = 'rm-name';
+      nameIn.placeholder = '展示名 (可选)';
+      nameIn.value = spec.name || '';
+      nameIn.setAttribute('aria-label', '模型展示名');
+
+      const winIn = document.createElement('input');
+      winIn.type = 'number';
+      winIn.className = 'rm-window';
+      winIn.min = '0';
+      winIn.max = '10000000';
+      winIn.placeholder = '窗口 (0=未知)';
+      winIn.value = spec.contextWindow ? String(spec.contextWindow) : '';
+      winIn.setAttribute('aria-label', '上下文窗口');
+
+      const outIn = document.createElement('input');
+      outIn.type = 'number';
+      outIn.className = 'rm-maxout';
+      outIn.min = '0';
+      outIn.max = '1000000';
+      outIn.placeholder = '最大输出';
+      outIn.value = spec.maxOutput ? String(spec.maxOutput) : '';
+      outIn.setAttribute('aria-label', '最大输出');
+
+      const visLbl = document.createElement('label');
+      visLbl.className = 'rm-flag';
+      const visCb = document.createElement('input');
+      visCb.type = 'checkbox';
+      visCb.className = 'rm-vision';
+      visCb.checked = Boolean(spec.vision);
+      visLbl.append(visCb, node('span', '', '图片'));
+
+      const thkLbl = document.createElement('label');
+      thkLbl.className = 'rm-flag';
+      const thkCb = document.createElement('input');
+      thkCb.type = 'checkbox';
+      thkCb.className = 'rm-thinking';
+      thkCb.checked = Boolean(spec.thinking);
+      thkLbl.append(thkCb, node('span', '', '思考'));
+
+      const defBtn = button('btn-mini rm-def-btn', '默认', () => {
+        const mid = idIn.value.trim();
+        if (mid && $('routeEdDefaultModel')) $('routeEdDefaultModel').value = mid;
+      }, '设为本线路默认模型');
+
+      const rmBtn = button('btn-mini rm-del-btn', '×', () => {
+        row.remove();
+        if (!list.querySelector('.route-model-row')) {
+          list.append(node('div', 'drop-hint', '暂无自定义模型，可点击「草稿探活拉取模型」或「+ 添加模型」手动添加。'));
+        }
+      }, '移除此模型');
+
+      row.append(idIn, nameIn, winIn, outIn, visLbl, thkLbl, defBtn, rmBtn);
+      list.append(row);
+    }
+
+    function readRouteEditorDraft() {
+      const kind = routeEditorState?.kind === 'native' ? 'native' : 'custom';
+      const models = [];
+      for (const row of ($('routeEdModelsList')?.querySelectorAll('.route-model-row') || [])) {
+        const id = row.querySelector('.rm-id')?.value.trim() || '';
+        if (!id) continue;
+        const name = row.querySelector('.rm-name')?.value.trim() || '';
+        const cwRaw = row.querySelector('.rm-window')?.value.trim() || '';
+        const moRaw = row.querySelector('.rm-maxout')?.value.trim() || '';
+        models.push({
+          id,
+          name,
+          contextWindow: cwRaw === '' ? 0 : Number(cwRaw),
+          maxOutput: moRaw === '' ? 0 : Number(moRaw),
+          vision: Boolean(row.querySelector('.rm-vision')?.checked),
+          thinking: Boolean(row.querySelector('.rm-thinking')?.checked)
+        });
+      }
+      const compat = {};
+      for (const cb of ($('routeEdCompatGrid')?.querySelectorAll('input[data-compat-key]') || [])) {
+        if (cb.checked) compat[cb.dataset.compatKey] = true;
+      }
+      const mtf = $('routeEdCompatMaxTokens')?.value || '';
+      if (mtf) compat.maxTokensField = mtf;
+      return {
+        kind,
+        displayName: $('routeEdDisplayName')?.value.trim() || '',
+        nativeProvider: $('routeEdNativeProvider')?.value.trim() || '',
+        providerBrand: $('routeEdBrand')?.value.trim() || '',
+        api: $('routeEdApi')?.value || '',
+        authMode: kind === 'native' ? 'required' : ($('routeEdAuthMode')?.value === 'none' ? 'none' : 'required'),
+        baseUrl: $('routeEdBaseUrl')?.value.trim() || '',
+        apiKey: $('routeEdApiKey')?.value.trim() || '',
+        defaultModel: $('routeEdDefaultModel')?.value.trim() || '',
+        models,
+        compat
+      };
+    }
+
+    function openRouteEditor(mode, route = null) {
+      populateRouteEditorStaticOptions();
+      closeRouteCredPanel();
+      const isEdit = mode === 'edit' && route;
+      const kind = isEdit ? (route.kind === 'native' ? 'native' : 'custom') : (mode === 'native' ? 'native' : 'custom');
+      routeEditorState = {
+        mode: isEdit ? 'edit' : 'create',
+        kind,
+        routeId: isEdit ? route.routeId : '',
+        version: isEdit ? route.version : 0
+      };
+      const panel = $('routeEditorPanel');
+      if (!panel) return;
+      panel.hidden = false;
+      $('routeEditorTitle').textContent = isEdit
+        ? `编辑${kind === 'native' ? '原生供应商' : '自定义中转'}线路：${route.displayName}`
+        : (kind === 'native' ? '添加原生供应商线路' : '添加自定义中转线路');
+
+      $('routeEdNativeProviderWrap').hidden = kind !== 'native';
+      $('routeEdBrandWrap').hidden = kind === 'native';
+      $('routeEdAuthModeWrap').hidden = kind === 'native';
+      $('routeEdModelsWrap').hidden = kind === 'native';
+      $('btnRouteDraftProbe').hidden = kind === 'native';
+      $('routeEdApiKeyWrap').hidden = isEdit;
+      $('routeEdEditCredNote').hidden = !isEdit;
+      $('routeEdBaseUrlLabel').textContent = kind === 'native' ? '自定义覆盖地址（可选，留空用 Pi 原生默认端点）' : '接口地址 (Base URL，必填)';
+
+      $('routeEdDisplayName').value = isEdit ? (route.displayName || '') : '';
+      const npIn = $('routeEdNativeProvider');
+      npIn.value = isEdit ? (route.nativeProvider || '') : '';
+      npIn.readOnly = isEdit;
+      $('routeEdBrand').value = isEdit ? (route.providerBrand || '') : '';
+      $('routeEdApi').value = isEdit ? (route.api || 'openai-completions') : (kind === 'native' ? 'anthropic-messages' : 'openai-completions');
+      $('routeEdAuthMode').value = isEdit && route.authMode === 'none' ? 'none' : 'required';
+      $('routeEdBaseUrl').value = isEdit ? (route.baseUrl || '') : '';
+      $('routeEdApiKey').value = '';
+      $('routeEdApiKey').disabled = !isEdit && $('routeEdAuthMode').value === 'none';
+      $('routeEdDefaultModel').value = isEdit ? (route.defaultModel || '') : '';
+
+      const initModels = isEdit && Array.isArray(route.modelOverrides?.models)
+        ? route.modelOverrides.models
+        : (kind === 'custom' ? [] : []);
+      renderCustomModelRows(initModels);
+
+      const compat = (isEdit && route.compat && typeof route.compat === 'object') ? route.compat : {};
+      for (const cb of ($('routeEdCompatGrid')?.querySelectorAll('input[data-compat-key]') || [])) {
+        cb.checked = Boolean(compat[cb.dataset.compatKey]);
+      }
+      if ($('routeEdCompatMaxTokens')) $('routeEdCompatMaxTokens').value = compat.maxTokensField || '';
+      if ($('routeEdCompatDetails')) $('routeEdCompatDetails').open = Object.keys(compat).length > 0;
+      if ($('routeEdError')) { $('routeEdError').hidden = true; $('routeEdError').textContent = ''; }
+      $('routeEdDisplayName').focus();
+    }
+
+    function closeRouteEditor() {
+      routeEditorState = null;
+      if ($('routeEdApiKey')) $('routeEdApiKey').value = '';
+      if ($('routeEditorPanel')) $('routeEditorPanel').hidden = true;
+      if ($('routeEdError')) { $('routeEdError').hidden = true; $('routeEdError').textContent = ''; }
+    }
+
+    function openRouteCredPanel(route) {
+      if (!route) return;
+      closeRouteEditor();
+      routeCredTargetId = route.routeId;
+      const panel = $('routeCredentialPanel');
+      if (!panel) return;
+      panel.hidden = false;
+      const cred = credentialStatusInfo(route, effectiveRuntimeMode);
+      $('routeCredTitle').textContent = `管理凭证：${route.displayName}`;
+      $('routeCredMeta').textContent = `线路 ID：${route.routeId} · 协议：${protocolShortLabel(route.api)} · 当前状态：${cred.text}`;
+      $('routeCredApiKey').value = '';
+      $('btnRevokeRouteCred').disabled = route.credentialStatus !== 'configured';
+      if ($('routeCredError')) { $('routeCredError').hidden = true; $('routeCredError').textContent = ''; }
+      $('routeCredApiKey').focus();
+    }
+
+    function closeRouteCredPanel() {
+      routeCredTargetId = '';
+      if ($('routeCredApiKey')) $('routeCredApiKey').value = '';
+      if ($('routeCredentialPanel')) $('routeCredentialPanel').hidden = true;
+      if ($('routeCredError')) { $('routeCredError').hidden = true; $('routeCredError').textContent = ''; }
+    }
+
+    function populateSummaryModelOptions(routeId, preferredModel = '') {
+      const sel = $('cfgSummaryModel');
+      if (!sel) return;
+      const list = modelsForRoute(routeId, routeCatalog, routesState);
+      const opts = list.map(m => {
+        const opt = node('option', '', m.modelId);
+        opt.value = m.modelId;
+        return opt;
+      });
+      if (preferredModel && !list.some(m => m.modelId === preferredModel)) {
+        const opt = node('option', '', preferredModel);
+        opt.value = preferredModel;
+        opts.push(opt);
+      }
+      if (!opts.length) {
+        const opt = node('option', '', '无可用模型');
+        opt.value = '';
+        opts.push(opt);
+      }
+      sel.replaceChildren(...opts);
+      if (preferredModel && [...sel.options].some(o => o.value === preferredModel)) {
+        sel.value = preferredModel;
+      } else if (sel.options.length) {
+        sel.value = sel.options[0].value;
+      }
+    }
+
+    function renderSummaryRouteSection() {
+      const sec = $('summaryRouteSection');
+      if (!sec) return;
+      const routes = Array.isArray(routesState?.routes) ? routesState.routes : [];
+      if (!routes.length) {
+        sec.hidden = true;
+        return;
+      }
+      sec.hidden = false;
+      const activeSel = routesState?.activeSelection || {};
+      const badge = $('summaryRouteBadge');
+      const modeSel = $('cfgSummaryMode');
+      const routeSel = $('cfgSummaryRoute');
+      const modelSel = $('cfgSummaryModel');
+
+      if (badge) {
+        if (activeSel.summaryStatus === 'unresolved') {
+          badge.textContent = `未解析 (${activeSel.summaryUnresolvedRaw || '需处理'})`;
+          badge.className = 'route-pill route-pill-warn';
+        } else if (activeSel.summaryStatus === 'explicit') {
+          const sr = routes.find(r => r.routeId === activeSel.summaryRouteId);
+          badge.textContent = `独立：${sr ? sr.displayName : activeSel.summaryRouteId} · ${activeSel.summaryModelId}`;
+          badge.className = 'route-pill route-pill-ok';
+        } else {
+          badge.textContent = '跟随主线路';
+          badge.className = 'route-pill route-pill-muted';
+        }
+      }
+
+      if (routeSel) {
+        routeSel.replaceChildren(...routes.map(r => {
+          const opt = node('option', '', `${r.displayName} (${protocolShortLabel(r.api)})`);
+          opt.value = r.routeId;
+          return opt;
+        }));
+      }
+
+      const mode = activeSel.summaryStatus === 'explicit' ? 'explicit' : 'follow_active';
+      if (modeSel && document.activeElement !== modeSel) modeSel.value = mode;
+      const showExplicit = (modeSel?.value || mode) === 'explicit';
+      if (routeSel) {
+        routeSel.hidden = !showExplicit;
+        if (showExplicit) {
+          const targetRid = activeSel.summaryRouteId && routes.some(r => r.routeId === activeSel.summaryRouteId)
+            ? activeSel.summaryRouteId : (routes[0]?.routeId || '');
+          if (document.activeElement !== routeSel) routeSel.value = targetRid;
+          populateSummaryModelOptions(routeSel.value, activeSel.summaryModelId || '');
+        }
+      }
+      if (modelSel) modelSel.hidden = !showExplicit;
+    }
+
+    function renderRoutesWorkbench() {
+      const wb = $('routesWorkbench');
+      if (!wb) return;
+      const routes = Array.isArray(routesState?.routes) ? routesState.routes : [];
+      const activeSel = routesState?.activeSelection || {};
+      const verBadge = $('routesConfigVerBadge');
+      if (verBadge) verBadge.textContent = `v${routesState?.configVersion || 1}`;
+
+      // Toggle legacy single-endpoint section cleanly when multi-route is active.
+      const legacySec = $('directEndpointSection');
+      if (legacySec) {
+        legacySec.hidden = isMultiRouteMode(routesState);
+      }
+
+      // Render recovery / status banners.
+      const banner = $('routesRecoveryBanner');
+      if (banner) {
+        banner.replaceChildren();
+        const alerts = [];
+        const piInfo = piModelsConfigStatusInfo(routesState?.piModelsConfig || piModelsConfig, routesState?.piModelsNotice || '');
+        if (routesReadOnlyNotice) {
+          alerts.push({ tone: 'warn', text: routesReadOnlyNotice });
+        }
+        if (piInfo.manual) {
+          alerts.push({ tone: 'warn', text: piInfo.text });
+        } else if (piInfo.needsRecovery) {
+          alerts.push({
+            tone: 'error',
+            text: piInfo.text,
+            actions: [button('btn-mini', '重试同步 Pi 投影', () => run(() => syncPiModelsNow(false, 'both')))]
+          });
+        }
+        if (activeSel.summaryStatus === 'unresolved') {
+          alerts.push({
+            tone: 'warn',
+            text: `摘要线路未解析（原目标：${activeSel.summaryUnresolvedRaw || '未知'}）。主对话不受影响，但手动摘要与后台自动归档已 Fail-Closed 阻断。`,
+            actions: [
+              button('btn-mini', '显式跟随主线路', () => run(async () => {
+                await applySummaryModeDirect('follow_active');
+              })),
+              button('btn-mini', '指定新摘要线路', () => {
+                if ($('cfgSummaryMode')) {
+                  $('cfgSummaryMode').value = 'explicit';
+                  $('cfgSummaryMode').dispatchEvent(new Event('change', { bubbles: true }));
+                  $('cfgSummaryRoute')?.focus();
+                }
+              })
+            ]
+          });
+        }
+        if (alerts.length) {
+          banner.hidden = false;
+          for (const a of alerts) {
+            const item = node('div', `routes-banner-item is-${a.tone}`);
+            item.append(node('span', 'routes-banner-text', a.text));
+            if (a.actions?.length) {
+              const actWrap = node('div', 'routes-banner-actions');
+              actWrap.append(...a.actions);
+              item.append(actWrap);
+            }
+            banner.append(item);
+          }
+        } else {
+          banner.hidden = true;
+        }
+      }
+
+      // Render route cards.
+      const list = $('routesList');
+      if (list) {
+        list.replaceChildren();
+        if (!routes.length) {
+          list.append(node('div', 'routes-empty-hint', '尚未保存多线路配置。点击上方「+ 原生供应商」或「+ 自定义中转」添加线路，或直接使用下方快速单配置。'));
+        } else {
+          for (const rt of routes) {
+            const isActive = activeSel.routeId === rt.routeId;
+            const isSummary = activeSel.summaryStatus === 'explicit' && activeSel.summaryRouteId === rt.routeId;
+            const cred = credentialStatusInfo(rt, effectiveRuntimeMode);
+            const protoOk = effectiveRuntimeMode === 'pi_rpc' || isDirectSupportedProtocol(rt.api);
+            const rtModels = modelsForRoute(rt.routeId, routeCatalog, routesState);
+
+            const card = node('article', `route-card${isActive ? ' is-active' : ''}`);
+            card.setAttribute('role', 'listitem');
+            card.dataset.routeId = rt.routeId;
+
+            const top = node('div', 'route-card-top');
+            const titleGroup = node('div', 'route-card-title-group');
+            titleGroup.append(
+              node('strong', 'route-card-name', rt.displayName),
+              node('span', 'route-pill route-pill-muted', rt.kind === 'native' ? `原生 · ${rt.nativeProvider}` : '自定义'),
+              node('span', `route-pill ${protoOk ? 'route-pill-proto' : 'route-pill-error'}`, protoOk ? protocolShortLabel(rt.api) : `${protocolShortLabel(rt.api)} · 需 Pi`),
+              node('span', `route-pill route-pill-${cred.tone}`, cred.text)
+            );
+            if (isActive) titleGroup.append(node('span', 'route-pill route-pill-active', '当前主线路'));
+            if (isSummary) titleGroup.append(node('span', 'route-pill route-pill-ok', '摘要线路'));
+            top.append(titleGroup);
+
+            const actions = node('div', 'route-card-actions');
+            const actBtn = button('btn-mini', isActive ? '已激活' : '设为当前', () => run(async () => {
+              const targetModel = preferredModelForRoute(rt, routeCatalog, routesState);
+              if (!targetModel) {
+                setRoutesActionStatus(`线路「${rt.displayName}」尚未声明可用模型，请先编辑添加模型。`, true);
+                openRouteEditor('edit', rt);
+                return;
+              }
+              await selectActiveRouteModel(rt.routeId, targetModel);
+            }));
+            actBtn.disabled = isActive;
+            actBtn.dataset.routeAction = 'select';
+
+            const editBtn = button('btn-mini', '编辑', () => openRouteEditor('edit', rt));
+            editBtn.dataset.routeAction = 'edit';
+
+            const credBtn = button('btn-mini', '凭证', () => openRouteCredPanel(rt));
+            credBtn.dataset.routeAction = 'cred';
+
+            const probeBtn = button('btn-mini', '探活', () => run(() => storedProbeRoute(rt)));
+            probeBtn.dataset.routeAction = 'probe';
+
+            const delBtn = button('btn-mini btn-danger', '删除', () => run(() => deleteRouteById(rt)));
+            delBtn.dataset.routeAction = 'delete';
+
+            actions.append(actBtn, editBtn, credBtn, probeBtn, delBtn);
+            top.append(actions);
+
+            const meta = node('div', 'route-card-meta');
+            const endpointLabel = rt.baseUrl || (rt.kind === 'native' ? `Pi 原生默认 (${rt.nativeProvider})` : '未设地址');
+            const activeModelText = isActive && activeSel.modelId ? `当前模型：${activeSel.modelId}` : (rt.defaultModel ? `默认模型：${rt.defaultModel}` : '未设默认模型');
+            meta.append(
+              node('span', 'route-meta-endpoint', endpointLabel),
+              node('span', 'route-meta-models', `${activeModelText} · 目录 ${rtModels.length} 个`)
+            );
+
+            card.append(top, meta);
+            list.append(card);
+          }
+        }
+      }
+      renderSummaryRouteSection();
+    }
+
+    async function loadRoutesState(inheritedSeq = null) {
+      const reqSeq = inheritedSeq !== null ? inheritedSeq : ++settingsFetchSeq;
+      try {
+        const [rRes, catRes] = await Promise.all([
+          api('routes'),
+          api('pi/models').catch(() => null)
+        ]);
+        if (reqSeq !== settingsFetchSeq) return;
+        routesState = {
+          configVersion: Number(rRes?.configVersion) || 1,
+          schemaVersion: Number(rRes?.schemaVersion) || 1,
+          activeSelection: rRes?.activeSelection || { routeId: '', modelId: '', summaryStatus: 'follow_active', summaryRouteId: '', summaryModelId: '', summaryUnresolvedRaw: '' },
+          routes: Array.isArray(rRes?.routes) ? rRes.routes : [],
+          piModelsConfig: rRes?.piModelsConfig || piModelsConfig,
+          piModelsNotice: rRes?.piModelsNotice || ''
+        };
+        if (rRes?.piModelsConfig) piModelsConfig = rRes.piModelsConfig;
+        if (catRes) {
+          routeCatalog = Array.isArray(catRes.piModels) ? catRes.piModels : [];
+          if (effectiveRuntimeMode === 'pi_rpc') piModels = routeCatalog;
+          if (catRes.pi) piStatus = catRes.pi;
+          if (catRes.piModelsConfig) {
+            piModelsConfig = catRes.piModelsConfig;
+            routesState.piModelsConfig = catRes.piModelsConfig;
+          }
+        }
+        renderComposerRouteControls();
+        renderRoutesWorkbench();
+        syncPiRuntimeUI();
+        renderMemoryPanel();
+      } catch (err) {
+        if (reqSeq !== settingsFetchSeq) return;
+        if (err?.status === 403 || err?.code === 'denied') {
+          routesReadOnlyNotice = formatRouteApiError(err);
+          renderRoutesWorkbench();
+        }
+      }
+    }
+
+    async function selectActiveRouteModel(routeId, modelId) {
+      try {
+        const res = await trustedRouteApi('routes/select', {
+          configVersion: routesState.configVersion,
+          routeId: String(routeId || ''),
+          modelId: String(modelId || '')
+        }, 'POST');
+        routesReadOnlyNotice = '';
+        routesState.configVersion = Number(res.configVersion) || routesState.configVersion;
+        if (res.activeSelection) routesState.activeSelection = res.activeSelection;
+        lastTurnRoute = null;
+        lastTurnCompatNote = '';
+        await loadRoutesState();
+        const rt = activeRouteObj();
+        const label = rt ? `${rt.displayName} · ${routesState.activeSelection.modelId}` : '已清空主线路';
+        setRoutesActionStatus(`已切换当前线路：${label}`);
+        showToast(`已切换线路：${label}`);
+        return true;
+      } catch (err) {
+        if (err?.status === 403 || err?.code === 'denied') routesReadOnlyNotice = formatRouteApiError(err);
+        const msg = formatRouteApiError(err, '切换线路失败');
+        setRoutesActionStatus(msg, true);
+        showToast(msg, { tone: 'error' });
+        if (err?.status === 409 || err?.code === 'revision_conflict') {
+          await loadRoutesState();
+        } else {
+          renderComposerRouteControls();
+        }
+        return false;
+      }
+    }
+
+    async function applySummaryModeDirect(summaryMode, summaryRouteId = '', summaryModelId = '') {
+      const activeSel = routesState?.activeSelection || {};
+      const payload = {
+        configVersion: routesState.configVersion,
+        routeId: activeSel.routeId || '',
+        modelId: activeSel.modelId || '',
+        summaryMode
+      };
+      if (summaryMode === 'explicit') {
+        payload.summaryRouteId = summaryRouteId;
+        payload.summaryModelId = summaryModelId;
+      }
+      try {
+        const res = await trustedRouteApi('routes/select', payload, 'POST');
+        routesState.configVersion = Number(res.configVersion) || routesState.configVersion;
+        if (res.activeSelection) routesState.activeSelection = res.activeSelection;
+        await loadRoutesState();
+        setRoutesActionStatus(summaryMode === 'follow_active' ? '已设置摘要线路跟随当前主线路' : `已设置独立摘要线路：${summaryModelId}`);
+      } catch (err) {
+        const msg = formatRouteApiError(err, '更新摘要线路失败');
+        setRoutesActionStatus(msg, true);
+        if (err?.status === 409 || err?.code === 'revision_conflict') await loadRoutesState();
+      }
+    }
+
+    async function submitRouteEditor() {
+      if (!routeEditorState) return;
+      const errEl = $('routeEdError');
+      if (errEl) { errEl.hidden = true; errEl.textContent = ''; }
+      const draft = readRouteEditorDraft();
+      if (!draft.displayName) {
+        if (errEl) { errEl.textContent = '请填写线路显示名（1–64 字符）。'; errEl.hidden = false; }
+        return;
+      }
+      if (draft.kind === 'native' && !draft.nativeProvider) {
+        if (errEl) { errEl.textContent = '请填写原生供应商 ID（如 anthropic、openai、deepseek）。'; errEl.hidden = false; }
+        return;
+      }
+      if (draft.kind === 'custom' && !draft.baseUrl) {
+        if (errEl) { errEl.textContent = '自定义中转线路必须填写接口地址 (Base URL)。'; errEl.hidden = false; }
+        return;
+      }
+      try {
+        let res;
+        if (routeEditorState.mode === 'create') {
+          const payload = buildCreateRoutePayload(draft, routesState.configVersion);
+          res = await trustedRouteApi('routes', payload, 'POST');
+          setRoutesActionStatus(`已添加线路：${res.route?.displayName || draft.displayName}${res.piModelsNotice ? ' · ' + res.piModelsNotice : ''}`);
+        } else {
+          const payload = buildUpdateRoutePayload(draft, routeEditorState.routeId, routeEditorState.version);
+          res = await trustedRouteApi('routes', payload, 'PUT');
+          const extra = res.credentialDetached ? '（端点或协议已变更，旧凭证已自动解绑，请重新配置密钥）' : '';
+          setRoutesActionStatus(`已更新线路：${res.route?.displayName || draft.displayName}${extra}`);
+        }
+        closeRouteEditor();
+        await loadRoutesState();
+      } catch (err) {
+        if (err?.status === 403 || err?.code === 'denied') routesReadOnlyNotice = formatRouteApiError(err);
+        const msg = formatRouteApiError(err, '保存线路失败');
+        if (errEl) { errEl.textContent = msg; errEl.hidden = false; }
+        setRoutesActionStatus(msg, true);
+        if (err?.status === 409 || err?.code === 'revision_conflict') {
+          await loadRoutesState();
+        }
+      }
+    }
+
+    async function probeDraftRoute() {
+      const errEl = $('routeEdError');
+      if (errEl) { errEl.hidden = true; errEl.textContent = ''; }
+      const draft = readRouteEditorDraft();
+      if (!draft.baseUrl) {
+        if (errEl) { errEl.textContent = '草稿探活前请先填写接口地址 (Base URL)。'; errEl.hidden = false; }
+        return;
+      }
+      setRoutesActionStatus('正在执行草稿探活（不借用已存凭证）…');
+      try {
+        const payload = buildDraftProbePayload(draft);
+        const res = await trustedRouteApi('routes/probe', payload, 'POST');
+        const models = Array.isArray(res?.models) ? res.models.filter(Boolean) : [];
+        if (!models.length) {
+          if (errEl) { errEl.textContent = '探活成功，但上游未返回任何模型。'; errEl.hidden = false; }
+          setRoutesActionStatus('草稿探活未返回模型', true);
+          return;
+        }
+        const existing = draft.models || [];
+        const existingMap = new Map(existing.map(m => [m.id, m]));
+        const merged = models.map(id => existingMap.get(id) || { id, name: '', contextWindow: 0, maxOutput: 0, vision: false, thinking: false });
+        for (const m of existing) {
+          if (!models.includes(m.id)) merged.push(m);
+        }
+        renderCustomModelRows(merged);
+        if ($('routeEdDefaultModel') && !$('routeEdDefaultModel').value.trim()) {
+          $('routeEdDefaultModel').value = models[0];
+        }
+        setRoutesActionStatus(`草稿探活成功：已拉取 ${models.length} 个模型`);
+      } catch (err) {
+        const msg = formatRouteApiError(err, '草稿探活失败');
+        if (errEl) { errEl.textContent = msg; errEl.hidden = false; }
+        setRoutesActionStatus(msg, true);
+      }
+    }
+
+    async function storedProbeRoute(route) {
+      if (!route) return;
+      setRoutesActionStatus(`正在用已存凭证探活「${route.displayName}」…`);
+      try {
+        const res = await trustedRouteApi('routes/probe', buildStoredProbePayload(route.routeId), 'POST');
+        const models = Array.isArray(res?.models) ? res.models.filter(Boolean) : [];
+        setRoutesActionStatus(`已存线路「${route.displayName}」探活成功：返回 ${models.length} 个模型${models.length ? `（${models.slice(0, 3).join('、')}${models.length > 3 ? ' 等' : ''}）` : ''}`);
+      } catch (err) {
+        const msg = formatRouteApiError(err, '已存线路探活失败');
+        setRoutesActionStatus(`「${route.displayName}」${msg}`, true);
+      }
+    }
+
+    async function saveRouteCredential() {
+      const rt = (routesState?.routes || []).find(r => r.routeId === routeCredTargetId);
+      if (!rt) return;
+      const errEl = $('routeCredError');
+      if (errEl) { errEl.hidden = true; errEl.textContent = ''; }
+      const apiKey = $('routeCredApiKey')?.value.trim() || '';
+      if (!apiKey) {
+        if (errEl) { errEl.textContent = '请输入新的 API 密钥。'; errEl.hidden = false; }
+        return;
+      }
+      try {
+        const res = await trustedRouteApi('routes/credentials', {
+          routeId: rt.routeId,
+          version: rt.version,
+          action: 'set',
+          apiKey
+        }, 'POST');
+        if ($('routeCredApiKey')) $('routeCredApiKey').value = '';
+        closeRouteCredPanel();
+        await loadRoutesState();
+        setRoutesActionStatus(`已更新「${rt.displayName}」凭证（v${res.credentialVersion || 1}）${res.piModelsNotice ? ' · ' + res.piModelsNotice : ''}`);
+      } catch (err) {
+        const msg = formatRouteApiError(err, '保存凭证失败');
+        if (errEl) { errEl.textContent = msg; errEl.hidden = false; }
+        setRoutesActionStatus(msg, true);
+        if (err?.status === 409 || err?.code === 'revision_conflict') await loadRoutesState();
+      }
+    }
+
+    async function revokeRouteCredential() {
+      const rt = (routesState?.routes || []).find(r => r.routeId === routeCredTargetId);
+      if (!rt) return;
+      const ans = await promptDialog.confirm({
+        title: '撤销线路凭证',
+        message: `确认撤销「${rt.displayName}」的密钥？撤权后将立即阻断该线路后续出站请求，不会自动降级匿名。`
+      });
+      if (!ans?.confirmed) return;
+      const errEl = $('routeCredError');
+      if (errEl) { errEl.hidden = true; errEl.textContent = ''; }
+      try {
+        await trustedRouteApi('routes/credentials', {
+          routeId: rt.routeId,
+          version: rt.version,
+          action: 'revoke'
+        }, 'POST');
+        closeRouteCredPanel();
+        await loadRoutesState();
+        setRoutesActionStatus(`已撤销「${rt.displayName}」密钥（保持需认证态，不再发包）`);
+      } catch (err) {
+        const msg = formatRouteApiError(err, '撤销凭证失败');
+        if (errEl) { errEl.textContent = msg; errEl.hidden = false; }
+        setRoutesActionStatus(msg, true);
+        if (err?.status === 409 || err?.code === 'revision_conflict') await loadRoutesState();
+      }
+    }
+
+    async function deleteRouteById(route) {
+      if (!route) return;
+      const ans = await promptDialog.confirm({
+        title: '删除模型线路',
+        message: `确认删除线路「${route.displayName}」？该线路的凭证将被物理清除；若正在作为当前主线路将置空，若作为独立摘要线路将转为未解析阻断态。`
+      });
+      if (!ans?.confirmed) return;
+      try {
+        await trustedRouteApi('routes', { routeId: route.routeId, version: route.version }, 'DELETE');
+        if (routeEditorState?.routeId === route.routeId) closeRouteEditor();
+        if (routeCredTargetId === route.routeId) closeRouteCredPanel();
+        lastTurnRoute = null;
+        lastTurnCompatNote = '';
+        await loadRoutesState();
+        setRoutesActionStatus(`已删除线路：${route.displayName}`);
+      } catch (err) {
+        const msg = formatRouteApiError(err, '删除线路失败');
+        setRoutesActionStatus(msg, true);
+        if (err?.status === 409 || err?.code === 'revision_conflict') await loadRoutesState();
+      }
+    }
+
     function populateModelSelects(models, preferred, groupedOverride = null, exact = false, target = 'both') {
       const selectTargets = target === 'draft'
         ? [$('cfgDefaultModel')]
@@ -4343,16 +5288,12 @@ import {
       if ($('radioModePiRpc')) $('radioModePiRpc').checked = isPiRpc;
       if ($('radioModeDirect')) $('radioModeDirect').checked = !isPiRpc;
       if ($('piRpcPanel')) $('piRpcPanel').hidden = mode !== 'pi_rpc';
-      // Keep endpoint/model source fields visible in Pi mode so a fresh install
-      // can finish first-time configuration through the real UI.
-      if ($('directEndpointSection')) $('directEndpointSection').hidden = false;
+      // Keep legacy endpoint fields visible only when no multi-route routes are configured.
+      if ($('directEndpointSection')) $('directEndpointSection').hidden = isMultiRouteMode(routesState);
       const modelsBadge = $('piModelsConfigBadge');
       if (modelsBadge) {
-        modelsBadge.textContent = piModelsConfig === 'managed'
-          ? '模型配置：由本应用受管（设置变更时自动更新）'
-          : piModelsConfig === 'manual'
-            ? '模型配置：手工维护（保存设置时不会覆盖）'
-            : '模型配置：尚未建立（保存设置后自动创建）';
+        const pInfo = piModelsConfigStatusInfo(piModelsConfig, routesState?.piModelsNotice || '');
+        modelsBadge.textContent = pInfo.text;
       }
 
       const dot = $('piHealthDot');
@@ -4390,11 +5331,19 @@ import {
         const res = await api('pi/models');
         if (reqSeq !== settingsFetchSeq) return;
         piModels = Array.isArray(res.piModels) ? res.piModels : [];
+        routeCatalog = piModels;
         if (res.pi) piStatus = res.pi;
         if (res.piModelsConfig) piModelsConfig = res.piModelsConfig;
+        if (routesState) {
+          if (res.activeSelection) routesState.activeSelection = res.activeSelection;
+          if (res.configVersion) routesState.configVersion = res.configVersion;
+          if (res.piModelsConfig) routesState.piModelsConfig = res.piModelsConfig;
+        }
         const savedModel = settings?.defaultModel || '';
         const pref = savedModel || res.activeModel || '';
         populateModelSelects(res.models, pref, piModels, false, target);
+        renderComposerRouteControls();
+        renderRoutesWorkbench();
         syncPiRuntimeUI();
         if (!silent && $('settingsStatusText')) {
           $('settingsStatusText').textContent = `已从本机 Pi 同步 ${piModels.length} 个分组模型`;
@@ -4572,14 +5521,25 @@ import {
     }
     async function loadSettings(startup = false) {
       const reqSeq = ++settingsFetchSeq;
-      const [res, pres, pRes, wbRes] = await Promise.all([
+      const [res, pres, pRes, wbRes, routesRes] = await Promise.all([
         api(startup ? 'settings?startup=1' : 'settings'),
         api('presets').catch(() => ({ presets: [] })),
         api('personas').catch(() => ({ personas: [] })),
-        api('worldbooks').catch(() => ({ worldbooks: [] }))
+        api('worldbooks').catch(() => ({ worldbooks: [] })),
+        api('routes').catch(() => null)
       ]);
       if (reqSeq !== settingsFetchSeq) return;
       settings = res.settings || {};
+      if (routesRes) {
+        routesState = {
+          configVersion: Number(routesRes.configVersion) || 1,
+          schemaVersion: Number(routesRes.schemaVersion) || 1,
+          activeSelection: routesRes.activeSelection || routesState.activeSelection,
+          routes: Array.isArray(routesRes.routes) ? routesRes.routes : [],
+          piModelsConfig: routesRes.piModelsConfig || res.piModelsConfig || piModelsConfig,
+          piModelsNotice: routesRes.piModelsNotice || ''
+        };
+      }
       personas = pRes.personas || [];
       worldbooks = wbRes.worldbooks || [];
       if (!active) {
@@ -4598,9 +5558,18 @@ import {
       if (res.piModelsConfig) piModelsConfig = res.piModelsConfig;
       presets = pres.presets || [];
       populateModelSelects(settings.models, settings.defaultModel);
+      renderComposerRouteControls();
+      renderRoutesWorkbench();
       syncPiRuntimeUI();
       if (effectiveRuntimeMode === 'pi_rpc' && !piModels.length) {
         syncPiModelsNow(true, 'both', reqSeq);
+      } else if (routesState.routes.length > 0 && !startup) {
+        api('pi/models').then(catRes => {
+          if (reqSeq !== settingsFetchSeq || !catRes) return;
+          routeCatalog = Array.isArray(catRes.piModels) ? catRes.piModels : [];
+          renderComposerRouteControls();
+          renderRoutesWorkbench();
+        }).catch(() => {});
       }
       renderPresetSelect(settings.activePresetName || '');
       if ($('cfgRuntimeSource')) $('cfgRuntimeSource').value = settings.runtimeSource || (settings.runtimePolicyVersion ? 'auto' : 'external');
@@ -4637,6 +5606,11 @@ import {
     function restoreChatEffectiveUI() {
       selectedRuntimeMode = effectiveRuntimeMode || '';
       syncPiRuntimeUI();
+      if (routesState?.routes?.length > 0) {
+        renderComposerRouteControls();
+        chatSelectSnapshot = null;
+        return;
+      }
       const sel = $('modelSelect');
       if (sel && chatSelectSnapshot) {
         sel.replaceChildren(...chatSelectSnapshot.options.map(child => child.cloneNode(true)));
@@ -4661,6 +5635,8 @@ import {
       run(loadSettings);
     }
     function closeSettings() {
+      closeRouteCredPanel();
+      closeRouteEditor();
       settingsDialog.close();
     }
     async function fetchUpstreamModels() {
@@ -4677,11 +5653,11 @@ import {
       $('settingsStatusText').textContent = '正在拉取模型列表…';
       let res = null;
       try {
-        res = await api('settings/models', payload);
+        res = await trustedRouteApi('settings/models', payload, 'POST');
       } catch (err) {
         if (reqSeq !== settingsFetchSeq) return;
         // Keep the failure explicit and never fall back to cached Pi lists or saved models.
-        $('settingsStatusText').textContent = `拉取模型列表失败：${err.message || err}`;
+        $('settingsStatusText').textContent = `拉取模型列表失败：${formatRouteApiError(err, err.message || '请求失败')}`;
         return;
       }
       if (reqSeq !== settingsFetchSeq) return;
@@ -4698,23 +5674,26 @@ import {
     }
     async function saveSettingsForm() {
       const saveSeq = ++settingsFetchSeq;
+      const multiRoute = isMultiRouteMode(routesState);
       const currentModels = [...$('cfgDefaultModel').options].map(o => o.value);
-      const nextProviderType = $('cfgProviderType').value;
-      const nextBaseUrl = $('cfgBaseUrl').value.trim();
-      const nextDefaultModel = $('cfgDefaultModel').value;
-      const modelOrEndpointChanged = nextProviderType !== (settings?.providerType || 'openai') ||
+      const nextProviderType = multiRoute ? (settings?.providerType || 'openai') : $('cfgProviderType').value;
+      const nextBaseUrl = multiRoute ? (settings?.baseUrl || '') : $('cfgBaseUrl').value.trim();
+      const nextDefaultModel = multiRoute ? (settings?.defaultModel || '') : $('cfgDefaultModel').value;
+      const modelOrEndpointChanged = !multiRoute && (
+        nextProviderType !== (settings?.providerType || 'openai') ||
         nextBaseUrl !== (settings?.baseUrl || '') ||
-        nextDefaultModel !== (settings?.defaultModel || '');
+        nextDefaultModel !== (settings?.defaultModel || '')
+      );
       const payload = {
         runtimeMode: selectedRuntimeMode || effectiveRuntimeMode || 'direct',
         runtimeSource: $('cfgRuntimeSource')?.value || 'auto',
         runtimePolicyVersion: 1,
         providerType: nextProviderType,
         baseUrl: nextBaseUrl,
-        apiKey: $('cfgApiKey').value.trim(),
+        apiKey: multiRoute ? '' : $('cfgApiKey').value.trim(),
         defaultModel: nextDefaultModel,
-        models: currentModels,
-        modelsSource: settingsDraftModelsSource,
+        models: multiRoute ? (settings?.models || []) : currentModels,
+        modelsSource: multiRoute ? (settings?.modelsSource || '') : settingsDraftModelsSource,
         temperature: Number($('cfgTemperature').value) || 0.85,
         userName: $('cfgUserName').value.trim() || 'Player',
         thinkingLevel: $('cfgThinkingLevel')?.value || '',
@@ -4755,7 +5734,11 @@ import {
         if (saveSeq !== settingsFetchSeq) return;
         if (res.piModelsConfig) piModelsConfig = res.piModelsConfig;
       }
-      populateModelSelects(settings.models, settings.defaultModel);
+      await loadRoutesState(saveSeq);
+      if (saveSeq !== settingsFetchSeq) return;
+      if (!routesState.routes.length) {
+        populateModelSelects(settings.models, settings.defaultModel);
+      }
       syncPiRuntimeUI();
       refreshActiveTurnRegexRendering();
       if (res.piModelsNotice) {
@@ -4864,7 +5847,14 @@ import {
       const dismissBtn = node('button', 'btn-stream-dismiss', '关闭');
       dismissBtn.type = 'button';
       dismissBtn.addEventListener('click', () => clearStreamErrorNotice());
-      actions.append(retryBtn, dismissBtn);
+      actions.append(retryBtn);
+      if (['stale_selection', 'capability_unsupported', 'credential_missing', 'credential_revoked', 'no_active_route', 'route_not_found', 'model_not_found', 'projection_sync_pending'].includes(errState.code)) {
+        const cfgBtn = node('button', 'btn-stream-dismiss', '打开线路设置');
+        cfgBtn.type = 'button';
+        cfgBtn.addEventListener('click', () => openSettings());
+        actions.append(cfgBtn);
+      }
+      actions.append(dismissBtn);
       card.append(meta, body, actions);
       box.append(card);
       box.hidden = false;
@@ -5071,6 +6061,12 @@ import {
               ? []
               : attachedImages.map(im => ({ dataUrl: im.dataUrl, mimeType: im.mimeType, name: im.name }))
         };
+        if (routesState?.activeSelection?.routeId) {
+          body.routeId = routesState.activeSelection.routeId;
+          if (routesState.configVersion > 0) body.configVersion = routesState.configVersion;
+        }
+        lastTurnCompatNote = '';
+        renderComposerRouteMeta();
         if (effectiveReuseTurnId > 0) {
           body.reuseTurnId = effectiveReuseTurnId;
           if (effectiveReuseTurnVersion) body.reuseTurnVersion = effectiveReuseTurnVersion;
@@ -5111,6 +6107,10 @@ import {
             if (ev.type === 'run_started') {
               runId = typeof ev.runId === 'string' ? ev.runId : '';
               if (runId) pendingReceipts.set(id, {runId, owner:controller});
+              if (ev.turnRoute) {
+                lastTurnRoute = ev.turnRoute;
+                renderComposerRouteMeta();
+              }
             } else if (ev.type === 'user_turn' && ev.turn) {
               userTurnState = 'persisted';
               persistedUserTurn = {
@@ -5200,6 +6200,10 @@ import {
             } else if (ev.type === 'tool_trace' || ev.type === 'context_budget') {
               ensureAssistantRow();
               appendTraceEntry(traceSlot, ev.toolTitle || ev.toolName, ev.toolDetail || '');
+              if (ev.toolName === 'protocol_param_compat') {
+                lastTurnCompatNote = String(ev.toolDetail || ev.toolTitle || '部分预设参数已映射或忽略').slice(0, 140);
+                renderComposerRouteMeta();
+              }
               messageVirtual.scheduleExtentUpdate({ stickToBottom: true });
             } else if (ev.type === 'vars_updated' && ev.varsJson) {
               active.varsJson = ev.varsJson;
@@ -5237,10 +6241,18 @@ import {
             } else if (ev.type === 'done' && !ev.turn) {
               // Pi synchronous commands have no assistant row.
               completed = true;
+              if (ev.turnRoute) {
+                lastTurnRoute = ev.turnRoute;
+                renderComposerRouteMeta();
+              }
               markPanelsDirty({ memory: false, usage: true, diff: false });
               refreshVisibleDirtyPanels();
               reportStatus('命令已完成');
             } else if (ev.type === 'done' && ev.turn) {
+              if (ev.turnRoute) {
+                lastTurnRoute = ev.turnRoute;
+                renderComposerRouteMeta();
+              }
               if (flushTimer) clearTimeout(flushTimer);
               if (rafPending) cancelAnimationFrame(rafPending);
               rafPending = flushTimer = 0;
@@ -5312,12 +6324,18 @@ import {
           if ($('cacheStatusBadge').textContent.startsWith('思考')) {
             $('cacheStatusBadge').textContent = active?.ephemeral ? '临时无痕 · 已就绪' : '已就绪';
           }
-          reportError(err);
+          const errCode = err instanceof ApiError ? err.code : '';
+          const friendlyMsg = errCode ? formatRouteApiError(err, err.message || '请求失败') : (err.message || '请求失败');
+          if (errCode === 'stale_selection') {
+            loadRoutesState().catch(() => {});
+          }
+          reportError(errCode ? new ApiError(friendlyMsg, { status: err.status, route: err.route, code: errCode, data: err.data }) : err);
           const isStaleTurnConflict = err instanceof ApiError && err.status === 409 && err.code === 'retry_turn_stale';
           if (!streamedRaw && !completed && !isStaleTurnConflict) {
             ephemeralStreamError = {
               sessionId: id,
-              message: err.message || '请求失败',
+              code: errCode,
+              message: friendlyMsg,
               retry: buildRetrySnapshot({
                 sessionId: id,
                 content: effectiveReuseTurnId > 0 ? (retrySnap?.content || '') : text,
@@ -5906,6 +6924,67 @@ import {
     on('cfgProviderType', 'change', markCredentialScopeChanged);
     on('btnFetchModels', 'click', fetchUpstreamModels);
     on('btnSaveSettings', 'click', saveSettingsForm);
+    on('routeSelect', 'change', () => {
+      const rid = $('routeSelect')?.value || '';
+      if (!rid) return;
+      const rt = (routesState?.routes || []).find(r => r.routeId === rid);
+      const nextModel = preferredModelForRoute(rt, routeCatalog, routesState);
+      if (!nextModel) {
+        showToast(`线路「${rt?.displayName || rid}」尚未配置模型，请前往设置添加`, { tone: 'warn' });
+        renderComposerRouteControls();
+        return;
+      }
+      run(() => selectActiveRouteModel(rid, nextModel));
+    });
+    on('modelSelect', 'change', () => {
+      const activeRid = routesState?.activeSelection?.routeId || '';
+      const mid = $('modelSelect')?.value || '';
+      if (activeRid && mid && mid !== routesState?.activeSelection?.modelId) {
+        run(() => selectActiveRouteModel(activeRid, mid));
+      } else {
+        renderComposerRouteMeta();
+      }
+    });
+    on('btnAddNativeRoute', 'click', () => openRouteEditor('native'));
+    on('btnAddCustomRoute', 'click', () => openRouteEditor('custom'));
+    on('btnRefreshRoutes', 'click', () => run(() => loadRoutesState()));
+    on('btnCloseRouteCred', 'click', closeRouteCredPanel);
+    on('btnSaveRouteCred', 'click', () => run(saveRouteCredential));
+    on('btnRevokeRouteCred', 'click', () => run(revokeRouteCredential));
+    on('btnCloseRouteEditor', 'click', closeRouteEditor);
+    on('btnCancelRouteEditor', 'click', closeRouteEditor);
+    on('btnSubmitRouteEditor', 'click', () => run(submitRouteEditor));
+    on('btnRouteDraftProbe', 'click', () => run(probeDraftRoute));
+    on('btnAddCustomModelRow', 'click', () => appendCustomModelRow({}));
+    on('routeEdNativeProvider', 'change', () => {
+      const suggested = suggestApiForNativeProvider($('routeEdNativeProvider')?.value || '');
+      if (suggested && $('routeEdApi')) $('routeEdApi').value = suggested;
+    });
+    on('routeEdAuthMode', 'change', () => {
+      const isNone = $('routeEdAuthMode')?.value === 'none';
+      const keyIn = $('routeEdApiKey');
+      if (keyIn) {
+        keyIn.disabled = isNone;
+        if (isNone) keyIn.value = '';
+      }
+    });
+    on('cfgSummaryMode', 'change', () => {
+      const isExplicit = $('cfgSummaryMode')?.value === 'explicit';
+      if ($('cfgSummaryRoute')) $('cfgSummaryRoute').hidden = !isExplicit;
+      if ($('cfgSummaryModel')) $('cfgSummaryModel').hidden = !isExplicit;
+      if (isExplicit && $('cfgSummaryRoute')?.value) {
+        populateSummaryModelOptions($('cfgSummaryRoute').value, routesState?.activeSelection?.summaryModelId || '');
+      }
+    });
+    on('cfgSummaryRoute', 'change', () => {
+      populateSummaryModelOptions($('cfgSummaryRoute')?.value || '');
+    });
+    on('btnApplySummaryRoute', 'click', () => {
+      const mode = $('cfgSummaryMode')?.value === 'explicit' ? 'explicit' : 'follow_active';
+      const sRid = mode === 'explicit' ? ($('cfgSummaryRoute')?.value || '') : '';
+      const sMid = mode === 'explicit' ? ($('cfgSummaryModel')?.value || '') : '';
+      run(() => applySummaryModeDirect(mode, sRid, sMid));
+    });
     on('btnImportPreset', 'click', () => $('presetFileInput').click());
     onFiles('presetFileInput', async files => {
       $('settingsStatusText').textContent = '正在导入预设…';

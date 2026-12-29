@@ -11,10 +11,12 @@ Usage:
       --runtime dist/runtime/windows-x64/pi-1.3.0-node-22.21.0
 """
 import argparse
+import base64
 import http.server
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -64,12 +66,12 @@ class Upstream(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         size = int(self.headers.get('Content-Length', '0'))
         payload = self.rfile.read(size)
-        endpoint = 'a' if self.path.startswith('/a/') else ('b' if self.path.startswith('/b/') else '')
+        endpoint = 'p4a' if self.path.startswith('/p4a/') else ('p4b' if self.path.startswith('/p4b/') else ('a' if self.path.startswith('/a/') else ('b' if self.path.startswith('/b/') else '')))
         auth = self.headers.get('Authorization', '')
         with self.lock:
             Upstream.records.setdefault(endpoint + '_chat', []).append(auth)
         if self.path.endswith('/chat/completions'):
-            reply = 'A_REPLY_OK' if endpoint == 'a' else 'B_REPLY_OK'
+            reply = 'A_REPLY_OK' if endpoint in ('a', 'p4a') else 'B_REPLY_OK'
             try:
                 request_json = json.loads(payload or b'{}')
             except json.JSONDecodeError:
@@ -103,12 +105,15 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         self._json(200, {'choices': [{'message': {'role': 'assistant', 'content': 'fixture'}, 'finish_reason': 'stop'}]})
 
     def do_GET(self):
-        endpoint = 'a' if self.path.startswith('/a/') else ('b' if self.path.startswith('/b/') else '')
+        endpoint = 'p4a' if self.path.startswith('/p4a/') else ('p4b' if self.path.startswith('/p4b/') else ('a' if self.path.startswith('/a/') else ('b' if self.path.startswith('/b/') else '')))
         auth = self.headers.get('Authorization', '')
         if self.path.endswith('/models'):
             with self.lock:
                 Upstream.records.setdefault(endpoint + '_models', []).append(auth)
-            models = ['team-qa/model-a', 'z-other/ns/model-b'] if endpoint == 'a' else ['model-b']
+            if endpoint in ('p4a', 'p4b'):
+                models = ['shared/model-x', 'team-qa/model-a'] if endpoint == 'p4a' else ['shared/model-x', 'model-b']
+            else:
+                models = ['team-qa/model-a', 'z-other/ns/model-b'] if endpoint == 'a' else ['model-b']
             self._json(200, {'object': 'list', 'data': [{'id': m, 'object': 'model'} for m in models]})
             return
         self._json(404, {'error': 'not found'})
@@ -151,7 +156,7 @@ class App:
         full_env = os.environ.copy()
         full_env.update(self.env)
         self.proc = subprocess.Popen(
-            [str(self.binary), '--web', f'127.0.0.1:{self.ui_port}', '--data-dir', str(self.root / 'data')],
+            [str(self.binary), '--web', f'127.0.0.1:{self.ui_port}', '--data-dir', str(self.root / 'data'), '--allow-loopback-upstream'],
             stdout=self.log, stderr=self.log, env=full_env)
         wait(self.health, 'server health', 60)
 
@@ -248,18 +253,39 @@ def remove_delivery_gate(browser, identifier):
         browser.call('Page.removeScriptToEvaluateOnNewDocument', identifier=identifier)
 
 
-def launch_browser(edge, profile):
+def default_browser_path():
+    if os.name == 'nt':
+        return Path(os.environ.get('ProgramFiles(x86)', 'C:/Program Files (x86)')) / 'Microsoft/Edge/Application/msedge.exe'
+    for candidate in ('google-chrome', 'chromium', 'chromium-browser', 'microsoft-edge'):
+        found = shutil.which(candidate)
+        if found:
+            return Path(found)
+    return Path('/usr/bin/google-chrome')
+
+
+def launch_browser(browser_path, profile):
     cdp = free_port()
-    proc = subprocess.Popen([str(edge), '--headless=new', '--disable-gpu', '--no-first-run',
-                             '--no-default-browser-check', f'--remote-debugging-port={cdp}',
-                             f'--user-data-dir={profile}', 'about:blank'],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    cmd = [str(browser_path), '--headless=new', '--disable-gpu', '--no-first-run',
+           '--no-default-browser-check', f'--remote-debugging-port={cdp}',
+           f'--user-data-dir={profile}', 'about:blank']
+    if os.name != 'nt':
+        cmd.insert(1, '--no-sandbox')
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     def target():
         with urllib.request.urlopen(f'http://127.0.0.1:{cdp}/json', timeout=2) as r:
             return next((x['webSocketDebuggerUrl'] for x in json.load(r) if x['type'] == 'page'), None)
-    browser = Browser(wait(target, 'Edge CDP'))
+    browser = Browser(wait(target, 'Browser CDP'))
     browser.call('Page.enable')
     return proc, browser
+
+
+def capture_screenshot(browser, screenshot_dir, filename):
+    if not screenshot_dir:
+        return
+    screenshot_dir.mkdir(parents=True, exist_ok=True)
+    res = browser.call('Page.captureScreenshot', format='png')
+    data = base64.b64decode(res['data'])
+    (screenshot_dir / filename).write_bytes(data)
 
 
 def check_thinking(app, browser):
@@ -286,12 +312,15 @@ def check_thinking(app, browser):
 
 def run_direct(app, browser, upstream_url):
     app.api('sessions', {'cardId': '__scratch__', 'title': 'Credential Scope', 'ephemeral': False})
-    gate_id = install_delivery_gate(browser, '/api/pi/models')
+    has_pi = app.api('settings').get('effectiveRuntimeMode') == 'pi_rpc'
+    gate_id = install_delivery_gate(browser, '/api/pi/models') if has_pi else None
     browser.call('Page.navigate', url=app.base)
-    browser.until("document.querySelector('#messageList') && document.querySelector('#composerInput')", 'direct UI ready')
-    browser.until("window.__deliveryGate && __deliveryGate.pending('/api/pi/models') >= 1", 'startup Pi models request held at delivery')
+    browser.until("document.querySelector('#messageList') && document.querySelector('#composerInput') && document.querySelector('#settingsModal')?.hidden === true && !document.querySelector('#composerInput').disabled", 'direct UI ready')
+    if has_pi:
+        browser.until("window.__deliveryGate && __deliveryGate.pending('/api/pi/models') >= 1", 'startup Pi models request held at delivery')
     open_settings(browser)
-    browser.until("__deliveryGate.pending('/api/pi/models') >= 2", 'open-settings Pi models request held at delivery')
+    if has_pi:
+        browser.until("__deliveryGate.pending('/api/pi/models') >= 2", 'open-settings Pi models request held at delivery')
     browser.js("document.querySelector('#btnModeDirect').click()")
     set_value(browser, '#cfgProviderType', 'openai', 'change')
     set_value(browser, '#cfgBaseUrl', upstream_url + '/a/v1')
@@ -300,13 +329,14 @@ def run_direct(app, browser, upstream_url):
     browser.until("document.querySelector('#settingsStatusText').textContent.includes('已拉取 2 个模型')", 'A fetched')
     assert options(browser, '#cfgDefaultModel') == ['team-qa/model-a', 'z-other/ns/model-b'], options(browser, '#cfgDefaultModel')
     assert Upstream.records['a_models'][-1] == 'Bearer SYNTH-A', Upstream.records
-    released = browser.js("__deliveryGate.release()")
-    assert len(released) >= 2 and all('/api/pi/models' in url for url in released), released
-    time.sleep(.2)
-    assert browser.js("document.querySelector('#cfgBaseUrl').value") == upstream_url + '/a/v1', 'late Pi sync reset draft endpoint'
-    assert browser.js("document.querySelector('#cfgApiKey').value") == 'SYNTH-A', 'late Pi sync reset draft key'
-    assert options(browser, '#cfgDefaultModel') == ['team-qa/model-a', 'z-other/ns/model-b'], f'late Pi sync overwrote draft models: {options(browser, "#cfgDefaultModel")}'
-    assert browser.js("document.querySelector('#modelSelect').value") == 'gemini-4-carbon', 'late Pi sync polluted active chat model'
+    if has_pi:
+        released = browser.js("__deliveryGate.release()")
+        assert len(released) >= 2 and all('/api/pi/models' in url for url in released), released
+        time.sleep(.2)
+        assert browser.js("document.querySelector('#cfgBaseUrl').value") == upstream_url + '/a/v1', 'late Pi sync reset draft endpoint'
+        assert browser.js("document.querySelector('#cfgApiKey').value") == 'SYNTH-A', 'late Pi sync reset draft key'
+        assert options(browser, '#cfgDefaultModel') == ['team-qa/model-a', 'z-other/ns/model-b'], f'late Pi sync overwrote draft models: {options(browser, "#cfgDefaultModel")}'
+        assert browser.js("document.querySelector('#modelSelect').value") == 'gemini-4-carbon', 'late Pi sync polluted active chat model'
     save_settings(browser)
     send_message(browser, 'direct A', 'A_REPLY_OK')
     assert Upstream.records['a_chat'][-1] == 'Bearer SYNTH-A'
@@ -328,7 +358,7 @@ def run_direct(app, browser, upstream_url):
     restarted = App(app.binary, app.root, app.env)
     try:
         browser.call('Page.navigate', url=restarted.base)
-        browser.until("document.querySelector('#messageList') && document.querySelector('#composerInput')", 'restarted UI ready')
+        browser.until("document.querySelector('#messageList') && document.querySelector('#composerInput') && document.querySelector('#settingsModal')?.hidden === true && !document.querySelector('#composerInput').disabled", 'restarted UI ready')
         send_message(browser, 'direct B after restart', 'B_REPLY_OK')
         assert Upstream.records['b_chat'][-1] == 'Bearer SYNTH-B'
         assert Upstream.records['b_chat_models'][-1] == 'model-b', Upstream.records['b_chat_models']
@@ -464,17 +494,217 @@ def run_pi(app, browser, upstream_url):
         restarted.close()
 
 
+def run_p4_multi_route(app, browser, upstream_url, screenshot_dir=None):
+    sess = app.api('sessions', {'cardId': '__scratch__', 'title': 'P4 Multi-Route', 'ephemeral': False})['session']
+    session_id = sess['id']
+    browser.call('Page.navigate', url=app.base)
+    browser.until("document.querySelector('#messageList') && document.querySelector('#composerInput') && document.querySelector('#settingsModal')?.hidden === true && !document.querySelector('#composerInput').disabled", 'p4 UI ready')
+
+    # Open settings and switch to direct mode so local loopback receiver works without Pi runtime.
+    open_settings(browser)
+    browser.js("document.querySelector('#btnModeDirect').click()")
+    # 1. Create Route A (custom openai-completions) with draft probe first.
+    browser.js("document.querySelector('#btnAddCustomRoute').click()")
+    browser.until("!document.querySelector('#routeEditorPanel').hidden", 'route editor open for A')
+    set_value(browser, '#routeEdDisplayName', 'Route Alpha')
+    set_value(browser, '#routeEdApi', 'openai-completions', 'change')
+    set_value(browser, '#routeEdBaseUrl', upstream_url + '/p4a/v1')
+    set_value(browser, '#routeEdApiKey', 'SYNTH-P4-A')
+    a_models_before = len(Upstream.records.get('p4a_models', []))
+    browser.js("document.querySelector('#btnRouteDraftProbe').click()")
+    browser.until("document.querySelector('#routesActionStatus').textContent.includes('草稿探活成功')", 'draft probe A succeeded')
+    assert Upstream.records.get('p4a_models', [])[a_models_before:] == ['Bearer SYNTH-P4-A'], Upstream.records
+    set_value(browser, '#routeEdDefaultModel', 'shared/model-x')
+    browser.js("document.querySelector('#btnSubmitRouteEditor').click()")
+    browser.until("document.querySelector('#routeEditorPanel').hidden && document.querySelector('#routesList').textContent.includes('Route Alpha')", 'Route Alpha created')
+
+    # Activate Route A via its card button.
+    browser.js("""(() => {
+      const card = [...document.querySelectorAll('.route-card')].find(c => c.textContent.includes('Route Alpha'));
+      const btn = card.querySelector('[data-route-action="select"]');
+      if (!btn) throw new Error('missing activate button for Alpha');
+      btn.click();
+    })()""")
+    browser.until("document.querySelector('#routesActionStatus').textContent.includes('已切换当前线路：Route Alpha')", 'Route Alpha activated')
+
+    # Close settings and send a message on A with shared/model-x.
+    browser.js("document.querySelector('#settingsCloseBtn').click()")
+    browser.until("document.querySelector('#settingsModal').hidden", 'settings closed after A')
+    a_chat_before = len(Upstream.records.get('p4a_chat', []))
+    b_chat_before = len(Upstream.records.get('p4b_chat', []))
+    send_message(browser, 'p4 route A message', 'A_REPLY_OK')
+    browser.until("document.querySelector('#btnSend').textContent.includes('发送') && !document.querySelector('#btnSend').disabled", 'turn A finished', 30)
+    assert Upstream.records.get('p4a_chat', [])[a_chat_before:] == ['Bearer SYNTH-P4-A'], Upstream.records
+    assert Upstream.records.get('p4a_chat_models', [])[-1] == 'shared/model-x', Upstream.records
+    assert len(Upstream.records.get('p4b_chat', [])) == b_chat_before, 'Route B should not receive traffic during Route A turn'
+    db_after_a = app.api(f'sessions/detail?id={session_id}')
+    assert any('A_REPLY_OK' in (t.get('content') or '') for t in db_after_a.get('turns', [])), db_after_a
+
+    # 2. Create Route B with the EXACT SAME model name `shared/model-x` on receiver B.
+    open_settings(browser)
+    browser.js("document.querySelector('#btnAddCustomRoute').click()")
+    browser.until("!document.querySelector('#routeEditorPanel').hidden", 'route editor open for B')
+    set_value(browser, '#routeEdDisplayName', 'Route Beta')
+    set_value(browser, '#routeEdApi', 'openai-completions', 'change')
+    set_value(browser, '#routeEdBaseUrl', upstream_url + '/p4b/v1')
+    set_value(browser, '#routeEdApiKey', 'SYNTH-P4-B')
+    browser.js("document.querySelector('#btnAddCustomModelRow').click()")
+    browser.js("""(() => {
+      const rows = [...document.querySelectorAll('.route-model-row')];
+      const r = rows[rows.length - 1];
+      r.querySelector('.rm-id').value = 'shared/model-x';
+      r.querySelector('.rm-name').value = 'Shared Model X (Beta)';
+      r.querySelector('.rm-window').value = '65536';
+      r.querySelector('.rm-maxout').value = '8192';
+    })()""")
+    set_value(browser, '#routeEdDefaultModel', 'shared/model-x')
+    browser.js("document.querySelector('#btnSubmitRouteEditor').click()")
+    browser.until("document.querySelector('#routeEditorPanel').hidden && document.querySelector('#routesList').textContent.includes('Route Beta')", 'Route Beta created')
+
+    # Verify stored probe on Route Beta hits receiver B with stored Bearer SYNTH-P4-B.
+    b_models_before = len(Upstream.records.get('p4b_models', []))
+    browser.js("""(() => {
+      const card = [...document.querySelectorAll('.route-card')].find(c => c.textContent.includes('Route Beta'));
+      card.querySelector('[data-route-action="probe"]').click();
+    })()""")
+    browser.until("document.querySelector('#routesActionStatus').textContent.includes('探活成功')", 'stored probe B succeeded')
+    assert Upstream.records.get('p4b_models', [])[b_models_before:] == ['Bearer SYNTH-P4-B'], Upstream.records
+
+    # Verify failed draft preserves user inputs (does not wipe form).
+    browser.js("document.querySelector('#btnAddCustomRoute').click()")
+    browser.until("!document.querySelector('#routeEditorPanel').hidden", 'route editor open for failed draft')
+    set_value(browser, '#routeEdDisplayName', 'Broken Draft Route')
+    set_value(browser, '#routeEdBaseUrl', 'http://127.0.0.1:1/unreachable/v1')
+    browser.js("document.querySelector('#btnRouteDraftProbe').click()")
+    browser.until("!document.querySelector('#routeEdError').hidden", 'failed draft error shown')
+    assert browser.js("document.querySelector('#routeEdDisplayName').value") == 'Broken Draft Route', 'failed draft wiped name'
+    assert browser.js("document.querySelector('#routeEdBaseUrl').value") == 'http://127.0.0.1:1/unreachable/v1', 'failed draft wiped url'
+    browser.js("document.querySelector('#btnCloseRouteEditor').click()")
+    browser.until("document.querySelector('#routeEditorPanel').hidden", 'closed failed draft editor')
+
+    # Verify credential rotate on Route Alpha.
+    browser.js("""(() => {
+      const card = [...document.querySelectorAll('.route-card')].find(c => c.textContent.includes('Route Alpha'));
+      card.querySelector('[data-route-action="cred"]').click();
+    })()""")
+    browser.until("!document.querySelector('#routeCredentialPanel').hidden", 'cred panel open for Alpha')
+    set_value(browser, '#routeCredApiKey', 'SYNTH-P4-A2')
+    browser.js("document.querySelector('#btnSaveRouteCred').click()")
+    browser.until("document.querySelector('#routeCredentialPanel').hidden && document.querySelector('#routesActionStatus').textContent.includes('凭证')", 'Alpha key rotated')
+    a_models_before2 = len(Upstream.records.get('p4a_models', []))
+    browser.js("""(() => {
+      const card = [...document.querySelectorAll('.route-card')].find(c => c.textContent.includes('Route Alpha'));
+      card.querySelector('[data-route-action="probe"]').click();
+    })()""")
+    browser.until("document.querySelector('#routesActionStatus').textContent.includes('探活成功')", 'stored probe Alpha after rotate')
+    assert Upstream.records.get('p4a_models', [])[a_models_before2:] == ['Bearer SYNTH-P4-A2'], Upstream.records
+
+    # Capture dark-mode settings workbench screenshot with both routes visible.
+    capture_screenshot(browser, screenshot_dir, 'p4-settings-routes-dark.png')
+
+    # Verify mobile narrow viewport (390x844) has no horizontal overflow and capture screenshot.
+    browser.call('Emulation.setDeviceMetricsOverride', width=390, height=844, deviceScaleFactor=2, mobile=True)
+    time.sleep(0.2)
+    overflow_px = browser.js("document.documentElement.scrollWidth - window.innerWidth")
+    assert overflow_px <= 2, f'mobile viewport horizontal overflow: {overflow_px}px'
+    capture_screenshot(browser, screenshot_dir, 'p4-settings-mobile.png')
+    browser.call('Emulation.setDeviceMetricsOverride', width=1440, height=900, deviceScaleFactor=1, mobile=False)
+    time.sleep(0.15)
+
+    # Verify all 5 themes render without error while workbench is open.
+    for theme in ('light', 'cassette', 'crimson', 'sky', 'dark'):
+        browser.js(f"document.documentElement.dataset.theme = {json.dumps(theme)};")
+        assert browser.js("!document.querySelector('#routesWorkbench').hidden"), f'workbench hidden in theme {theme}'
+
+    # Close settings and switch from A -> B via composer #routeSelect (same model name shared/model-x).
+    browser.js("document.querySelector('#settingsCloseBtn').click()")
+    browser.until("document.querySelector('#settingsModal').hidden", 'settings closed before switching to B')
+    beta_id = browser.js("""(() => {
+      const opt = [...document.querySelector('#routeSelect').options].find(o => o.textContent.includes('Route Beta'));
+      if (!opt) throw new Error('Route Beta missing in #routeSelect');
+      return opt.value;
+    })()""")
+    set_value(browser, '#routeSelect', beta_id, 'change')
+    browser.until("document.querySelector('#composerRouteMeta').textContent.includes('Route Beta')", 'composer switched to Route Beta')
+    a_chat_before2 = len(Upstream.records.get('p4a_chat', []))
+    b_chat_before2 = len(Upstream.records.get('p4b_chat', []))
+    send_message(browser, 'p4 route B message', 'B_REPLY_OK')
+    browser.until("document.querySelector('#btnSend').textContent.includes('发送') && !document.querySelector('#btnSend').disabled", 'turn B finished', 30)
+    assert Upstream.records.get('p4b_chat', [])[b_chat_before2:] == ['Bearer SYNTH-P4-B'], Upstream.records
+    assert Upstream.records.get('p4b_chat_models', [])[-1] == 'shared/model-x', Upstream.records
+    assert len(Upstream.records.get('p4a_chat', [])) == a_chat_before2, 'Route A should not receive traffic during Route B turn'
+    capture_screenshot(browser, screenshot_dir, 'p4-composer-route-bar.png')
+
+    # 3. Restart server and verify Route B + shared/model-x survives restart cleanly.
+    app.close()
+    restarted = App(app.binary, app.root, app.env)
+    try:
+        browser.call('Page.navigate', url=restarted.base)
+        browser.until("document.querySelector('#messageList') && document.querySelector('#composerInput') && document.querySelector('#settingsModal')?.hidden === true && !document.querySelector('#composerInput').disabled", 'p4 restarted UI ready')
+        browser.until("document.querySelector('#composerRouteMeta').textContent.includes('Route Beta')", 'Route Beta restored after restart')
+        b_chat_before3 = len(Upstream.records.get('p4b_chat', []))
+        send_message(browser, 'p4 route B after restart', 'B_REPLY_OK')
+        browser.until("document.querySelector('#btnSend').textContent.includes('发送') && !document.querySelector('#btnSend').disabled", 'turn B after restart finished', 30)
+        assert Upstream.records.get('p4b_chat', [])[b_chat_before3:] == ['Bearer SYNTH-P4-B'], Upstream.records
+        assert Upstream.records.get('p4b_chat_models', [])[-1] == 'shared/model-x', Upstream.records
+
+        # 4. Delete active Route B -> confirm no silent fallback to A.
+        open_settings(browser)
+        browser.js("""(() => {
+          const card = [...document.querySelectorAll('.route-card')].find(c => c.textContent.includes('Route Beta'));
+          card.querySelector('[data-route-action="delete"]').click();
+        })()""")
+        browser.until("!document.querySelector('#appPromptDialog').hidden", 'confirm delete dialog open')
+        browser.js("document.querySelector('#appPromptDialog .prompt-btn-confirm').click()")
+        browser.until("!document.querySelector('#routesList').textContent.includes('Route Beta')", 'Route Beta deleted')
+        routes_after_del = restarted.api('routes')
+        assert routes_after_del['activeSelection']['routeId'] == '', f"deleting active B silently fell back: {routes_after_del['activeSelection']}"
+
+        # 5. Recreate Route B with new key SYNTH-P4-B2 and same model shared/model-x, activate, and send.
+        browser.js("document.querySelector('#btnAddCustomRoute').click()")
+        browser.until("!document.querySelector('#routeEditorPanel').hidden", 'route editor open for recreated B')
+        set_value(browser, '#routeEdDisplayName', 'Route Beta Reborn')
+        set_value(browser, '#routeEdApi', 'openai-completions', 'change')
+        set_value(browser, '#routeEdBaseUrl', upstream_url + '/p4b/v1')
+        set_value(browser, '#routeEdApiKey', 'SYNTH-P4-B2')
+        browser.js("document.querySelector('#btnAddCustomModelRow').click()")
+        browser.js("""(() => {
+          const rows = [...document.querySelectorAll('.route-model-row')];
+          const r = rows[rows.length - 1];
+          r.querySelector('.rm-id').value = 'shared/model-x';
+          r.querySelector('.rm-name').value = 'Shared Model X (Reborn)';
+        })()""")
+        set_value(browser, '#routeEdDefaultModel', 'shared/model-x')
+        browser.js("document.querySelector('#btnSubmitRouteEditor').click()")
+        browser.until("document.querySelector('#routeEditorPanel').hidden && document.querySelector('#routesList').textContent.includes('Route Beta Reborn')", 'Route Beta Reborn created')
+        browser.js("""(() => {
+          const card = [...document.querySelectorAll('.route-card')].find(c => c.textContent.includes('Route Beta Reborn'));
+          card.querySelector('[data-route-action="select"]').click();
+        })()""")
+        browser.until("document.querySelector('#routesActionStatus').textContent.includes('已切换当前线路：Route Beta Reborn')", 'Route Beta Reborn activated')
+        browser.js("document.querySelector('#settingsCloseBtn').click()")
+        browser.until("document.querySelector('#settingsModal').hidden", 'settings closed after recreate B')
+        b_chat_before4 = len(Upstream.records.get('p4b_chat', []))
+        send_message(browser, 'p4 route B reborn', 'B_REPLY_OK')
+        browser.until("document.querySelector('#btnSend').textContent.includes('发送') && !document.querySelector('#btnSend').disabled", 'turn B reborn finished', 30)
+        assert Upstream.records.get('p4b_chat', [])[b_chat_before4:] == ['Bearer SYNTH-P4-B2'], Upstream.records
+        assert Upstream.records.get('p4b_chat_models', [])[-1] == 'shared/model-x', Upstream.records
+    finally:
+        restarted.close()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--binary', required=True, type=Path)
     parser.add_argument('--runtime', type=Path, default=Path(os.environ['PI_TAVERN_PI_RUNTIME']) if os.environ.get('PI_TAVERN_PI_RUNTIME') else None)
-    parser.add_argument('--browser', type=Path, default=Path(os.environ.get('ProgramFiles(x86)', 'C:/Program Files (x86)')) / 'Microsoft/Edge/Application/msedge.exe')
+    parser.add_argument('--browser', type=Path, default=default_browser_path())
+    parser.add_argument('--screenshots-dir', type=Path, default=None)
     args = parser.parse_args()
     upstream = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Upstream)
     threading.Thread(target=upstream.serve_forever, daemon=True).start()
     upstream_url = f'http://127.0.0.1:{upstream.server_port}'
     root = Path(tempfile.mkdtemp(prefix='pi-tavern-settings-regression-'))
-    browser_proc, browser = launch_browser(args.browser, root / 'edge')
+    browser_proc, browser = launch_browser(args.browser, root / 'browser-profile')
     browser.call('Emulation.setDeviceMetricsOverride', width=1440, height=900, deviceScaleFactor=1, mobile=False)
     try:
         direct = App(args.binary, root / 'direct')
@@ -483,6 +713,12 @@ def main():
         finally:
             direct.close()
         print('PASS direct endpoint credential/model scope + restart send')
+        p4_app = App(args.binary, root / 'p4-multi-route')
+        try:
+            run_p4_multi_route(p4_app, browser, upstream_url, screenshot_dir=args.screenshots_dir)
+        finally:
+            p4_app.close()
+        print('PASS P4 multi-route A->B(same model)->restart->delete B->recreate B + probes + credentials + responsive')
         late_load = App(args.binary, root / 'late-load')
         try:
             run_slow_start(late_load, browser)

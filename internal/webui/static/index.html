@@ -538,12 +538,14 @@
           </button>
         </div>
         <div id="composerImagesStrip" class="composer-images-strip" role="group" aria-label="待发送图片附件" hidden></div>
+        <div id="composerRouteMeta" class="composer-route-meta" role="region" aria-label="当前线路与模型状态" hidden></div>
         <textarea id="composerInput" name="content" rows="2" placeholder="输入消息（支持直接 Ctrl+V 粘贴截图/立绘，或点下方 🖼️ 附图演戏）" aria-label="消息内容"></textarea>
         <div class="composer-toolbar" id="composerToolbar">
           <button type="button" id="btnAttachImage" class="composer-icon-btn" title="上传参考图 / 角色立绘 / 截图（也支持直接在输入框 Ctrl+V 粘贴）" aria-label="添加图片附件">
             <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-image"/></svg>
           </button>
           <button type="button" id="piRuntimeBadge" class="pi-runtime-badge" title="点击打开推理内核设置（原装本机 Pi / 内置直连）"><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-bolt"/></svg> 原装 Pi</button>
+          <select id="routeSelect" class="route-quick-select" aria-label="选择模型线路" title="快速切换已保存的模型线路" hidden></select>
           <select id="modelSelect" aria-label="选择模型">
             <option value="gemini-4-carbon">gemini-4-carbon</option>
             <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
@@ -718,6 +720,7 @@
                 </span>
               </label>
               <p class="mem-cfg-wide mem-cfg-note">窗口 0 表示容量未知；请按当前模型实际容量填写。预估用量不等于计费量，图片误差可能较大。若内置 Pi 的默认回复上限不小于窗口，则改用窗口的四分之一；预设指定的回复上限不变。输入上限按「窗口 − 回复预留 − 工具续轮预留 − 估算余量」估算，仍放不下会明确失败。开启重试只在明确超窗时复用同一用户楼缩减再请求一次，不重复提交用户楼。更换模型、模型列表来源、接口地址、协议、运行模式或运行时来源后，窗口与重试授权会清空，请重新设置。</p>
+              <div id="memSummaryRouteNotice" class="mem-cfg-wide mem-summary-route-notice" role="status" hidden></div>
               <label class="mem-cfg-wide">
                 <span>归档专用副模型（留空则跟随当前对话模型）</span>
                 <input id="memSummaryModelInput" type="text" placeholder="留空跟随当前模型，如 gemini-4-carbon">
@@ -923,6 +926,115 @@
           </select>
           <button type="button" id="btnSyncPiModels" class="btn-mini">🔄 同步 Pi 模型库</button>
         </div>
+        <section id="routesWorkbench" class="routes-workbench" aria-labelledby="routesWorkbenchHeading">
+          <div class="routes-workbench-head">
+            <div class="routes-workbench-title-group">
+              <h3 id="routesWorkbenchHeading">模型线路与凭证</h3>
+              <span id="routesConfigVerBadge" class="route-pill route-pill-muted">v1</span>
+            </div>
+            <div class="routes-workbench-actions">
+              <button type="button" id="btnAddNativeRoute" class="btn-mini">+ 原生供应商</button>
+              <button type="button" id="btnAddCustomRoute" class="btn-mini">+ 自定义中转</button>
+              <button type="button" id="btnRefreshRoutes" class="btn-mini">刷新</button>
+            </div>
+          </div>
+          <div id="routesRecoveryBanner" class="routes-recovery-banner" role="alert" hidden></div>
+          <div id="routesActionStatus" class="routes-action-status" role="status" aria-live="polite" hidden></div>
+          <div id="routesList" class="routes-list" role="list" aria-label="已保存的模型线路"></div>
+          <div id="routeCredentialPanel" class="route-subpanel" role="region" aria-labelledby="routeCredTitle" hidden>
+            <div class="route-subpanel-head">
+              <strong id="routeCredTitle">管理线路凭证</strong>
+              <button type="button" id="btnCloseRouteCred" class="btn-mini">取消</button>
+            </div>
+            <p id="routeCredMeta" class="drop-hint"></p>
+            <div class="inline-field-row">
+              <label class="sr-only" for="routeCredApiKey">新 API 密钥</label>
+              <input id="routeCredApiKey" type="password" placeholder="输入新 API 密钥（只进不出，永不回显）" autocomplete="off">
+              <button type="button" id="btnSaveRouteCred" class="btn-primary-action">保存 / 轮换密钥</button>
+              <button type="button" id="btnRevokeRouteCred" class="btn-mini btn-danger">撤销密钥</button>
+            </div>
+            <p id="routeCredError" class="route-inline-error" role="alert" hidden></p>
+          </div>
+          <div id="routeEditorPanel" class="route-subpanel" role="region" aria-labelledby="routeEditorTitle" hidden>
+            <div class="route-subpanel-head">
+              <strong id="routeEditorTitle">添加线路</strong>
+              <button type="button" id="btnCloseRouteEditor" class="btn-mini">取消</button>
+            </div>
+            <div class="route-editor-grid">
+              <label class="field-item">
+                <span>线路显示名（别名）</span>
+                <input id="routeEdDisplayName" type="text" maxlength="64" placeholder="如：官方 Anthropic / 账号 B">
+              </label>
+              <label class="field-item" id="routeEdNativeProviderWrap" hidden>
+                <span>原生供应商 ID（Pi 目录）</span>
+                <input id="routeEdNativeProvider" type="text" list="nativeProviderSuggestions" placeholder="如：anthropic / openai / deepseek" spellcheck="false">
+                <datalist id="nativeProviderSuggestions"></datalist>
+              </label>
+              <label class="field-item" id="routeEdBrandWrap">
+                <span>品牌标签（可选，仅展示）</span>
+                <input id="routeEdBrand" type="text" maxlength="64" placeholder="可选，不参与协议猜测">
+              </label>
+              <label class="field-item">
+                <span>实际协议 (API)</span>
+                <select id="routeEdApi"></select>
+              </label>
+              <label class="field-item" id="routeEdAuthModeWrap">
+                <span>认证模式</span>
+                <select id="routeEdAuthMode">
+                  <option value="required">需要密钥（默认）</option>
+                  <option value="none">本地回环免认证（仅直连 custom）</option>
+                </select>
+              </label>
+              <div class="field-item field-wide">
+                <label for="routeEdBaseUrl" id="routeEdBaseUrlLabel">接口地址 (Base URL)</label>
+                <div class="inline-field-row">
+                  <input id="routeEdBaseUrl" type="url" placeholder="https://api.example.com/v1 或 http://127.0.0.1:8790/v1" spellcheck="false">
+                  <button type="button" id="btnRouteDraftProbe" class="btn-mini">草稿探活拉取模型</button>
+                </div>
+              </div>
+              <label class="field-item field-wide" id="routeEdApiKeyWrap">
+                <span>初始 API 密钥（可选，写后不回显；草稿探活仅用此处输入的密钥）</span>
+                <input id="routeEdApiKey" type="password" placeholder="sk-...（留空则创建为缺失密钥态，不借用其他线路密钥）" autocomplete="off">
+              </label>
+              <p id="routeEdEditCredNote" class="field-wide drop-hint" hidden>编辑模式不会回显或覆盖密钥；若修改接口地址或协议，旧凭证将自动解绑，请在保存后通过「凭证」重新配置。</p>
+              <label class="field-item field-wide">
+                <span>默认模型 ID（不透明字符串，不按 / 拆分）</span>
+                <input id="routeEdDefaultModel" type="text" placeholder="如：claude-sonnet-4-5 或 org/model-a" spellcheck="false">
+              </label>
+              <div class="field-item field-wide" id="routeEdModelsWrap">
+                <div class="route-models-head">
+                  <span>自定义模型清单（结构化白名单）</span>
+                  <button type="button" id="btnAddCustomModelRow" class="btn-mini">+ 添加模型</button>
+                </div>
+                <div id="routeEdModelsList" class="route-models-list"></div>
+              </div>
+              <details id="routeEdCompatDetails" class="field-wide route-compat-details">
+                <summary>高级协议兼容开关（仅白名单项）</summary>
+                <div id="routeEdCompatGrid" class="route-compat-grid"></div>
+              </details>
+            </div>
+            <p id="routeEdError" class="route-inline-error" role="alert" hidden></p>
+            <div class="route-subpanel-foot">
+              <button type="button" id="btnCancelRouteEditor" class="btn-mini">取消</button>
+              <button type="button" id="btnSubmitRouteEditor" class="btn-primary-action">保存线路</button>
+            </div>
+          </div>
+          <div id="summaryRouteSection" class="summary-route-section" hidden>
+            <div class="summary-route-head">
+              <strong>摘要 / 归档线路</strong>
+              <span id="summaryRouteBadge" class="route-pill route-pill-muted">跟随主线路</span>
+            </div>
+            <div class="summary-route-controls">
+              <select id="cfgSummaryMode" aria-label="摘要线路模式">
+                <option value="follow_active">跟随当前主线路</option>
+                <option value="explicit">指定独立摘要线路</option>
+              </select>
+              <select id="cfgSummaryRoute" aria-label="摘要线路" hidden></select>
+              <select id="cfgSummaryModel" aria-label="摘要模型" hidden></select>
+              <button type="button" id="btnApplySummaryRoute" class="btn-mini">应用摘要设置</button>
+            </div>
+          </div>
+        </section>
         <div id="directEndpointSection">
           <div class="settings-presets" role="group" aria-label="快速填入预设接口">
             <span class="drop-hint">一键预设：</span>
