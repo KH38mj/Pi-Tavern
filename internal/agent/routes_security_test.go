@@ -1416,3 +1416,234 @@ func TestPiRPCManualAuthJsonRotationBlocksStaleCredential(t *testing.T) {
 		})
 	}
 }
+
+func TestEmptySelectionBlocksOldWindowModelOverrideAcrossPaths(t *testing.T) {
+	ctx := context.Background()
+
+	writeManagedV2 := func(t *testing.T, dataDir string, cfgVer int64, routes []store.ProviderRouteView, secrets map[string]string) {
+		t.Helper()
+		piDir := filepath.Join(dataDir, "pi")
+		if err := os.MkdirAll(piDir, 0o700); err != nil {
+			t.Fatalf("mkdir pi: %v", err)
+		}
+		providers := map[string]any{}
+		authDoc := map[string]any{}
+		for _, r := range routes {
+			pKey := "pt-rt-" + r.RouteID
+			sec := secrets[r.RouteID]
+			providers[pKey] = map[string]any{
+				"api":     r.API,
+				"baseUrl": r.BaseURL,
+				"apiKey":  sec,
+				"models":  []map[string]any{{"id": r.DefaultModel}},
+			}
+			authDoc[pKey] = map[string]any{"type": "api_key", "key": sec}
+		}
+		modelsRaw, _ := json.Marshal(map[string]any{"providers": providers})
+		authRaw, _ := json.Marshal(authDoc)
+		if err := os.WriteFile(filepath.Join(piDir, "models.json"), modelsRaw, 0o600); err != nil {
+			t.Fatalf("write models.json: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(piDir, "auth.json"), authRaw, 0o600); err != nil {
+			t.Fatalf("write auth.json: %v", err)
+		}
+		mSum := sha256.Sum256(modelsRaw)
+		aSum := sha256.Sum256(authRaw)
+		markerRaw := []byte(fmt.Sprintf(`{"version":2,"managed":true,"configVersion":%d,"sha256":"%x","modelsSha256":"%x","credentialProjectionSha256":"%x"}`,
+			cfgVer, mSum, mSum, aSum))
+		if err := os.WriteFile(filepath.Join(dataDir, "pi-models-managed.json"), markerRaw, 0o600); err != nil {
+			t.Fatalf("write marker: %v", err)
+		}
+	}
+
+	for _, runtimeMode := range []string{"direct", "pi_rpc"} {
+		t.Run(runtimeMode, func(t *testing.T) {
+			var packetsA, packetsB atomic.Int32
+			var lastAuthA atomic.Value
+			srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				packetsA.Add(1)
+				lastAuthA.Store(r.Header.Get("Authorization"))
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"reply-from-A\"}}]}\n\ndata: [DONE]\n\n")
+			}))
+			defer srvA.Close()
+			srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				packetsB.Add(1)
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"reply-from-B\"}}]}\n\ndata: [DONE]\n\n")
+			}))
+			defer srvB.Close()
+
+			st, eng, sess := newAgentRouteTestEnv(t)
+			dataDir := t.TempDir()
+			eng.SetDataDir(dataDir)
+
+			// Seed enough turns so both manual and idle RollupSessionChapter reach ResolveSummaryTarget.
+			for i := 0; i < 12; i++ {
+				role := "user"
+				if i%2 == 1 {
+					role = "assistant"
+				}
+				if _, err := st.AppendTurn(ctx, sess.ID, role, fmt.Sprintf("turn-%d archive content", i), "{}"); err != nil {
+					t.Fatalf("AppendTurn: %v", err)
+				}
+			}
+
+			rs0, _ := st.GetRoutesState(ctx)
+			rA, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+				ConfigVersion: rs0.ConfigVersion,
+				DisplayName:   "EmptySel A",
+				Kind:          "custom",
+				API:           "openai-completions",
+				BaseURL:       srvA.URL + "/v1",
+				AuthMode:      store.AuthModeRequired,
+				DefaultModel:  "same-model",
+				APIKey:        "sk-empty-sel-a",
+			})
+			if err != nil {
+				t.Fatalf("CreateRoute A: %v", err)
+			}
+			rB, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+				ConfigVersion: cfgVer,
+				DisplayName:   "EmptySel B",
+				Kind:          "custom",
+				API:           "openai-completions",
+				BaseURL:       srvB.URL + "/v1",
+				AuthMode:      store.AuthModeRequired,
+				DefaultModel:  "same-model",
+				APIKey:        "sk-empty-sel-b",
+			})
+			if err != nil {
+				t.Fatalf("CreateRoute B: %v", err)
+			}
+			// Select A first (retaining old-window full model ID), then select B, then delete B.
+			selA, err := st.SelectRoute(ctx, store.SelectRouteInput{
+				ConfigVersion: cfgVer,
+				RouteID:       rA.RouteID,
+				ModelID:       "same-model",
+			})
+			if err != nil {
+				t.Fatalf("SelectRoute A: %v", err)
+			}
+			oldWindowModelA := "pt-rt-" + rA.RouteID + "/same-model"
+
+			selB, err := st.SelectRoute(ctx, store.SelectRouteInput{
+				ConfigVersion: selA.ConfigVersion,
+				RouteID:       rB.RouteID,
+				ModelID:       "same-model",
+			})
+			if err != nil {
+				t.Fatalf("SelectRoute B: %v", err)
+			}
+			delB, err := st.DeleteRoute(ctx, rB.RouteID, rB.Version)
+			if err != nil {
+				t.Fatalf("DeleteRoute B: %v", err)
+			}
+			if delB.ActiveSelection.RouteID != "" || delB.ActiveSelection.ModelID != "" {
+				t.Fatalf("expected empty active selection after deleting B, got %+v", delB.ActiveSelection)
+			}
+			_ = selB
+
+			cfg := store.DefaultAppSettings()
+			cfg.RuntimeMode = runtimeMode
+			cfg.DefaultModel = "same-model"
+			cfg.BaseURL = srvA.URL + "/v1"
+			cfg.APIKey = "sk-legacy-unused"
+			cfg.MagicContextEnabled = true
+			cfg.IdleRollupEnabled = true
+			cfg.HotWindowTurns = 6
+			cfg.RollupChunkTurns = 4
+			cfg.ContextWindow = 32768
+			if _, err := st.SaveSettings(ctx, cfg); err != nil {
+				t.Fatalf("SaveSettings: %v", err)
+			}
+
+			var piPackets atomic.Int32
+			if runtimeMode == "pi_rpc" {
+				writeManagedV2(t, dataDir, delB.ConfigVersion, []store.ProviderRouteView{rA}, map[string]string{rA.RouteID: "sk-empty-sel-a"})
+				fake := pirpc.NewFakeRuntime()
+				fake.RunTurnFn = func(runCtx context.Context, req pirpc.TurnRequest) (pirpc.TurnResult, error) {
+					if req.Callbacks.PreSendBudget != nil {
+						if err := req.Callbacks.PreSendBudget(pirpc.PreSendBudgetInfo{Turn: 1, Attempt: 1, Bytes: 64, Reply: 32}); err != nil {
+							return pirpc.TurnResult{}, err
+						}
+					}
+					piPackets.Add(1)
+					return pirpc.TurnResult{FinalText: "pi-reply-from-A", ActiveModel: req.Model}, nil
+				}
+				eng.SetRuntime(fake)
+			}
+
+			beforeTurns, _ := st.ListTurns(ctx, sess.ID)
+
+			// 1. RunTurn without model override -> ErrNoActiveRoute, 0 packets, 0 commits.
+			if err := eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {}); !errors.Is(err, store.ErrNoActiveRoute) {
+				t.Fatalf("RunTurn(empty model) err = %v, want ErrNoActiveRoute", err)
+			}
+			// 2. RunTurn WITH old-window full model ID -> MUST ALSO fail closed with ErrNoActiveRoute!
+			if err := eng.RunTurn(ctx, sess.ID, oldWindowModelA, false, func(StreamEvent) {}); !errors.Is(err, store.ErrNoActiveRoute) {
+				t.Fatalf("RunTurn(oldWindowModelA) err = %v, want ErrNoActiveRoute", err)
+			}
+			// 3. GenerateRaw WITH old-window full model ID -> MUST fail closed with ErrNoActiveRoute!
+			if _, err := eng.GenerateRaw(ctx, GenerateRawRequest{
+				SessionID: sess.ID,
+				Model:     oldWindowModelA,
+				UserInput: "sidecar test",
+			}); !errors.Is(err, store.ErrNoActiveRoute) {
+				t.Fatalf("GenerateRaw(oldWindowModelA) err = %v, want ErrNoActiveRoute", err)
+			}
+			// 4. Manual & idle RollupSessionChapter -> MUST fail closed with ErrNoActiveRoute!
+			if _, err := eng.RollupSessionChapter(ctx, sess.ID, true); !errors.Is(err, store.ErrNoActiveRoute) {
+				t.Fatalf("RollupSessionChapter(manual) err = %v, want ErrNoActiveRoute", err)
+			}
+			if _, err := eng.rollupSessionChapterLimited(ctx, sess.ID, false, len(beforeTurns), true); !errors.Is(err, store.ErrNoActiveRoute) {
+				t.Fatalf("rollupSessionChapterLimited(idle) err = %v, want ErrNoActiveRoute", err)
+			}
+			// 5. CatchupScope -> MUST be empty under empty active selection!
+			if _, _, scope := eng.CatchupScope(ctx, sess.ID); scope != "" {
+				t.Fatalf("CatchupScope under empty selection = %q, want empty", scope)
+			}
+
+			afterBlockedTurns, _ := st.ListTurns(ctx, sess.ID)
+			if len(afterBlockedTurns) != len(beforeTurns) {
+				t.Fatalf("turns mutated under empty selection: before=%d after=%d", len(beforeTurns), len(afterBlockedTurns))
+			}
+			if packetsA.Load() != 0 || packetsB.Load() != 0 || piPackets.Load() != 0 {
+				t.Fatalf("unexpected outbound packets under empty selection: A=%d B=%d pi=%d", packetsA.Load(), packetsB.Load(), piPackets.Load())
+			}
+
+			// 6. Operator explicitly re-selects A -> outbound send succeeds (1 pkt to A, +1 commit).
+			selA2, err := st.SelectRoute(ctx, store.SelectRouteInput{
+				ConfigVersion: delB.ConfigVersion,
+				RouteID:       rA.RouteID,
+				ModelID:       "same-model",
+			})
+			if err != nil {
+				t.Fatalf("re-select A: %v", err)
+			}
+			if runtimeMode == "pi_rpc" {
+				writeManagedV2(t, dataDir, selA2.ConfigVersion, []store.ProviderRouteView{rA}, map[string]string{rA.RouteID: "sk-empty-sel-a"})
+			}
+			if err := eng.RunTurn(ctx, sess.ID, oldWindowModelA, false, func(StreamEvent) {}); err != nil {
+				t.Fatalf("RunTurn after re-selecting A failed: %v", err)
+			}
+			afterRecoverTurns, _ := st.ListTurns(ctx, sess.ID)
+			if len(afterRecoverTurns) != len(beforeTurns)+1 {
+				t.Fatalf("turns after re-select A = %d, want %d", len(afterRecoverTurns), len(beforeTurns)+1)
+			}
+			if runtimeMode == "direct" {
+				if packetsA.Load() != 1 || packetsB.Load() != 0 {
+					t.Fatalf("direct recovery packets A=%d B=%d, want 1/0", packetsA.Load(), packetsB.Load())
+				}
+				if got, _ := lastAuthA.Load().(string); got != "Bearer sk-empty-sel-a" {
+					t.Fatalf("direct recovery auth = %q, want Bearer sk-empty-sel-a", got)
+				}
+			} else {
+				if piPackets.Load() != 1 || packetsB.Load() != 0 {
+					t.Fatalf("pi_rpc recovery packets pi=%d B=%d, want 1/0", piPackets.Load(), packetsB.Load())
+				}
+			}
+		})
+	}
+}
+

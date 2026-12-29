@@ -294,6 +294,14 @@ func (e *Engine) resolveTurnOutboundRoute(
 		return nil, nil, resolveRequestedModel(*cfg, modelOverride, usePi), nil
 	}
 
+	// Step 0: If the archive is enrolled in route management (hasRouteState),
+	// verify there is a non-empty active selection BEFORE processing any model
+	// override. A stale window's full model ID ("pt-rt-<routeId>/<model>") must
+	// NEVER act as an implicit re-selection when activeSelection is empty (§2.2.1).
+	if hasRouteState && (strings.TrimSpace(state.ActiveSelection.RouteID) == "" || strings.TrimSpace(state.ActiveSelection.ModelID) == "") {
+		return nil, nil, "", store.ErrNoActiveRoute
+	}
+
 	// Step 1: Resolve final (targetRouteID, targetModelID) FIRST before building any
 	// snapshot or binding endpoint/protocol/credential so cross-route model overrides
 	// (e.g. an old window sending "pt-rt-<routeA>/<model>" after global selection moved

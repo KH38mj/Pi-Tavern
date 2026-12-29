@@ -437,10 +437,16 @@ func (e *Engine) rollupSessionChapterLimited(ctx context.Context, sessionID stri
 		startFloor, endFloor, userName, charName, stateInstruction, transcript.String(),
 	)
 
-	// Branch C pre-dispatch summary gate: unresolved summary targets fail closed
-	// with 0 outbound calls and 0 catchup consumption, leaving main chat unaffected.
-	if _, sumErr := e.store.ResolveSummaryTarget(ctx); errors.Is(sumErr, store.ErrSummaryRouteUnresolved) {
-		return nil, sumErr
+	// Branch C pre-dispatch summary gate: unresolved summary targets (and empty
+	// active selection under route management) fail closed with 0 outbound calls
+	// and 0 catchup consumption, leaving main chat unaffected.
+	if _, sumErr := e.store.ResolveSummaryTarget(ctx); sumErr != nil {
+		if errors.Is(sumErr, store.ErrSummaryRouteUnresolved) {
+			return nil, sumErr
+		}
+		if rs, rErr := e.store.GetRoutesState(ctx); rErr == nil && (rs.ConfigVersion > 1 || len(rs.Routes) > 0) {
+			return nil, sumErr
+		}
 	}
 	sumModel := strings.TrimSpace(cfg.SummaryModel)
 	if sumModel == "" {

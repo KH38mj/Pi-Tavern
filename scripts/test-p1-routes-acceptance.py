@@ -2395,6 +2395,16 @@ def run_all(binary: str, runtime_dir: str = "") -> list[CaseReport]:
             srv_cr = TavernInstance(binary, dcr)
             srv_cr.start()
             try:
+                _, st_set = srv_cr.request("GET", "/api/settings")
+                cfg_cr = dict(st_set["settings"])
+                cfg_cr["runtimeMode"] = "direct"
+                c_mode, _ = srv_cr.request("POST", "/api/settings", cfg_cr)
+                assert c_mode == 200, f"set runtimeMode=direct failed: {c_mode}"
+                _, st_verify = srv_cr.request("GET", "/api/settings")
+                assert st_verify["settings"].get("runtimeMode") == "direct", (
+                    f"expected runtimeMode=direct in srv_cr, got {st_verify['settings'].get('runtimeMode')!r}"
+                )
+
                 sess_id = seed_card_and_session(dcr)
                 _, st0 = srv_cr.request("GET", "/api/routes")
                 cv = st0["configVersion"]
@@ -2567,6 +2577,177 @@ def run_all(binary: str, runtime_dir: str = "") -> list[CaseReport]:
                 ))
             finally:
                 srv_cr.stop()
+
+        # =====================================================================
+        # ROUND 4 REGRESSION (Direct path, always-run formal HTTP):
+        #   Empty selection (select A -> retain full model ID -> select B ->
+        #   delete B -> activeSelection.routeId=="") MUST fail closed with
+        #   no_active_route, 0 packets, 0 commits whether model is omitted OR
+        #   carries old-window A's full model ID (also covering generate-raw &
+        #   summary rollup). Explicit re-select A recovers (1 pkt A, +1 commit).
+        # =====================================================================
+        with tempfile.TemporaryDirectory(prefix="p1-empty-sel-direct-") as tmp:
+            des = Path(tmp)
+            srv_es = TavernInstance(binary, des)
+            srv_es.start()
+            try:
+                _, st_set = srv_es.request("GET", "/api/settings")
+                cfg_es = dict(st_set["settings"])
+                cfg_es["runtimeMode"] = "direct"
+                c_mode, _ = srv_es.request("POST", "/api/settings", cfg_es)
+                assert c_mode == 200
+                _, st_ver = srv_es.request("GET", "/api/settings")
+                assert st_ver["settings"].get("runtimeMode") == "direct"
+
+                sess_id = seed_card_and_session(des, extra_turns=6)
+                _, st0 = srv_es.request("GET", "/api/routes")
+                cv = st0["configVersion"]
+                _, ra_resp = srv_es.request("POST", "/api/routes", {
+                    "configVersion": cv,
+                    "displayName": "EmptySel Direct A",
+                    "kind": "custom",
+                    "api": "openai-completions",
+                    "baseUrl": up_a.base_url,
+                    "authMode": "required",
+                    "defaultModel": "same-model",
+                    "apiKey": "sk-p1-fake-es-dir-a",
+                })
+                ra_id = ra_resp["route"]["routeId"]
+                cv = ra_resp["configVersion"]
+
+                _, rb_resp = srv_es.request("POST", "/api/routes", {
+                    "configVersion": cv,
+                    "displayName": "EmptySel Direct B",
+                    "kind": "custom",
+                    "api": "openai-completions",
+                    "baseUrl": up_b.base_url,
+                    "authMode": "required",
+                    "defaultModel": "same-model",
+                    "apiKey": "sk-p1-fake-es-dir-b",
+                })
+                rb_id = rb_resp["route"]["routeId"]
+                rb_ver = rb_resp["route"]["version"]
+                cv = rb_resp["configVersion"]
+
+                # Select A & retain old-window full model ID, then select B, then delete B.
+                _, sel_a = srv_es.request("POST", "/api/routes/select", {
+                    "configVersion": cv,
+                    "routeId": ra_id,
+                    "modelId": "same-model",
+                })
+                cv = sel_a["configVersion"]
+                old_a_full_id = f"pt-rt-{ra_id}/same-model"
+
+                _, sel_b = srv_es.request("POST", "/api/routes/select", {
+                    "configVersion": cv,
+                    "routeId": rb_id,
+                    "modelId": "same-model",
+                })
+                cv = sel_b["configVersion"]
+
+                c_del, del_b = srv_es.request("DELETE", f"/api/routes?routeId={rb_id}&version={rb_ver}")
+                assert c_del == 200
+                cv = del_b["configVersion"]
+                _, st_empty = srv_es.request("GET", "/api/routes")
+                sel_is_empty = (
+                    st_empty["activeSelection"]["routeId"] == ""
+                    and st_empty["activeSelection"]["modelId"] == ""
+                )
+
+                # 1) No model override under empty selection -> no_active_route, 0 pkts, 0 commits.
+                up_a.reset("simple")
+                up_b.reset("simple")
+                before = count_assistant_turns(des, sess_id)
+                sc0, evs0, raw0 = srv_es.chat_stream(sess_id, "Direct empty selection no model")
+                after = count_assistant_turns(des, sess_id)
+                pa0, pb0 = up_a.snapshot(), up_b.snapshot()
+                err0 = extract_sse_error(evs0, raw0)
+                ok_es0 = (
+                    sel_is_empty
+                    and len(pa0) == 0 and len(pb0) == 0
+                    and (after - before) == 0
+                    and ("no_active_route" in err0 or "model_not_selected" in err0)
+                )
+                reports.append(CaseReport(
+                    case_id="G1-EmptySelection-Direct-NoModel",
+                    group="G1",
+                    run_path="direct/http delete active B -> POST /api/chat/stream (no model)",
+                    expected_a=0, actual_a=len(pa0),
+                    expected_b=0, actual_b=len(pb0),
+                    auth_matched=True,
+                    target_error=err0,
+                    assistant_commit_delta=after - before,
+                    passed=ok_es0,
+                    detail="Empty activeSelection with no model -> SSE no_active_route, 0 pkts, 0 commits",
+                ))
+
+                # 2) Old-window A full model ID under empty selection (+ generate-raw + summary rollup)
+                #    -> MUST fail closed with no_active_route, 0 pkts, 0 commits.
+                up_a.reset("simple")
+                up_b.reset("simple")
+                before = count_assistant_turns(des, sess_id)
+                sc1, evs1, raw1 = srv_es.chat_stream(sess_id, "Direct empty selection old window A", model=old_a_full_id)
+                after = count_assistant_turns(des, sess_id)
+                c_raw, b_raw = srv_es.request("POST", "/api/agent/generate-raw", {
+                    "sessionId": sess_id,
+                    "model": old_a_full_id,
+                    "userInput": "sidecar under empty selection",
+                })
+                c_roll, b_roll = srv_es.request("POST", "/api/sessions/chapters/rollup", {"sessionId": sess_id})
+                pa1, pb1 = up_a.snapshot(), up_b.snapshot()
+                err1 = extract_sse_error(evs1, raw1)
+                raw_err = str(b_raw.get("error", "")) if isinstance(b_raw, dict) else str(b_raw)
+                roll_err = str(b_roll.get("error", "")) if isinstance(b_roll, dict) else str(b_roll)
+                ok_es1 = (
+                    sel_is_empty
+                    and len(pa1) == 0 and len(pb1) == 0
+                    and (after - before) == 0
+                    and ("no_active_route" in err1 or "model_not_selected" in err1)
+                    and c_raw != 200 and ("no_active_route" in raw_err or "model_not_selected" in raw_err)
+                    and c_roll == 400 and ("no_active_route" in roll_err or "model_not_selected" in roll_err)
+                )
+                reports.append(CaseReport(
+                    case_id="G1-EmptySelection-Direct-OldWindowID-And-Aux",
+                    group="G1",
+                    run_path="direct/http empty selection -> chat(pt-rt-A) + generate-raw + rollup",
+                    expected_a=0, actual_a=len(pa1),
+                    expected_b=0, actual_b=len(pb1),
+                    auth_matched=True,
+                    target_error=err1 or raw_err or roll_err,
+                    assistant_commit_delta=after - before,
+                    passed=ok_es1,
+                    detail="Empty activeSelection rejects old-window A ID on chat/generate-raw/rollup: 0 pkts, 0 commits",
+                ))
+
+                # 3) Explicit operator re-selection of A -> recovers normally (1 pkt A, +1 commit).
+                c_re, sel_re = srv_es.request("POST", "/api/routes/select", {
+                    "configVersion": cv,
+                    "routeId": ra_id,
+                    "modelId": "same-model",
+                })
+                assert c_re == 200
+                up_a.reset("simple")
+                up_b.reset("simple")
+                before = count_assistant_turns(des, sess_id)
+                sc2, evs2, raw2 = srv_es.chat_stream(sess_id, "Direct after re-selecting A", model=old_a_full_id)
+                after = count_assistant_turns(des, sess_id)
+                pa2, pb2 = up_a.snapshot(), up_b.snapshot()
+                auth_ok2 = len(pa2) == 1 and pa2[0].auth_header == "Bearer sk-p1-fake-es-dir-a"
+                ok_es2 = sc2 == 200 and len(pa2) == 1 and len(pb2) == 0 and auth_ok2 and (after - before) == 1
+                reports.append(CaseReport(
+                    case_id="G1-EmptySelection-Direct-ReselectA-Recovers",
+                    group="G1",
+                    run_path="direct/http POST /api/routes/select(A) -> POST /api/chat/stream",
+                    expected_a=1, actual_a=len(pa2),
+                    expected_b=0, actual_b=len(pb2),
+                    auth_matched=auth_ok2,
+                    target_error=extract_sse_error(evs2, raw2),
+                    assistant_commit_delta=after - before,
+                    passed=ok_es2,
+                    detail="After explicit re-select A: 1 pkt to A with A key, 0 to B, +1 commit",
+                ))
+            finally:
+                srv_es.stop()
 
         # Manual pi/auth.json (re-indent & unrelated record) -> rotate A -> fail-closed before send & after restart.
         for variant_id, edit_kind in [
@@ -2974,6 +3155,159 @@ def run_all(binary: str, runtime_dir: str = "") -> list[CaseReport]:
                     ))
                 finally:
                     srv_pcr.stop()
+
+            # Bundled Pi: Round 4 empty-selection regression (select A -> retain full model ID ->
+            # select B -> delete B -> activeSelection.routeId=="" -> no model & old-window A ID
+            # & generate-raw & rollup ALL fail closed -> explicit re-select A recovers).
+            with tempfile.TemporaryDirectory(prefix="p1-pi-empty-sel-") as tmp:
+                dpes = Path(tmp)
+                create_legacy_db(dpes, {
+                    "runtimeMode": "pi_rpc",
+                    "providerType": "openai",
+                    "baseUrl": up_a.base_url,
+                    "apiKey": "sk-p1-fake-es-pi-a",
+                    "defaultModel": "same-model",
+                    "modelsSource": "",
+                })
+                srv_pes = TavernInstance(binary, dpes, runtime_dir=runtime_dir)
+                srv_pes.start()
+                try:
+                    _, st_ver = srv_pes.request("GET", "/api/settings")
+                    assert st_ver["settings"].get("runtimeMode") == "pi_rpc"
+
+                    sess_id = seed_card_and_session(dpes, extra_turns=6)
+                    _, rs0 = srv_pes.request("GET", "/api/routes")
+                    ra_id = rs0["routes"][0]["routeId"]
+                    cv = rs0["configVersion"]
+                    _, rb_resp = srv_pes.request("POST", "/api/routes", {
+                        "configVersion": cv,
+                        "displayName": "EmptySel Pi B",
+                        "kind": "custom",
+                        "api": "openai-completions",
+                        "baseUrl": up_b.base_url,
+                        "authMode": "required",
+                        "defaultModel": "same-model",
+                        "apiKey": "sk-p1-fake-es-pi-b",
+                    })
+                    rb_id = rb_resp["route"]["routeId"]
+                    rb_ver = rb_resp["route"]["version"]
+                    cv = rb_resp["configVersion"]
+
+                    # Retain A's full model ID from /api/pi/models while A is selected.
+                    mc, mbody = srv_pes.request("GET", "/api/pi/models")
+                    old_a_full_id = f"pt-rt-{ra_id}/same-model"
+                    has_a_model = mc == 200 and old_a_full_id in mbody.get("models", [])
+
+                    # Switch to B, then delete B -> activeSelection becomes empty.
+                    _, sel_b = srv_pes.request("POST", "/api/routes/select", {
+                        "configVersion": cv,
+                        "routeId": rb_id,
+                        "modelId": "same-model",
+                    })
+                    cv = sel_b["configVersion"]
+                    c_del, del_b = srv_pes.request("DELETE", f"/api/routes?routeId={rb_id}&version={rb_ver}")
+                    assert c_del == 200
+                    cv = del_b["configVersion"]
+                    _, st_empty = srv_pes.request("GET", "/api/routes")
+                    sel_is_empty = (
+                        st_empty["activeSelection"]["routeId"] == ""
+                        and st_empty["activeSelection"]["modelId"] == ""
+                    )
+
+                    # 1) No model override under empty selection -> no_active_route, 0 pkts, 0 commits.
+                    up_a.reset("simple")
+                    up_b.reset("simple")
+                    before = count_assistant_turns(dpes, sess_id)
+                    sc0, evs0, raw0 = srv_pes.chat_stream(sess_id, "Bundled Pi empty selection no model")
+                    after = count_assistant_turns(dpes, sess_id)
+                    pa0, pb0 = up_a.snapshot(), up_b.snapshot()
+                    err0 = extract_sse_error(evs0, raw0)
+                    ok_pes0 = (
+                        has_a_model and sel_is_empty
+                        and len(pa0) == 0 and len(pb0) == 0
+                        and (after - before) == 0
+                        and ("no_active_route" in err0 or "model_not_selected" in err0)
+                    )
+                    reports.append(CaseReport(
+                        case_id="G1-Pi-EmptySelection-NoModel",
+                        group="G1",
+                        run_path="pi_rpc/http delete active B -> POST /api/chat/stream (no model)",
+                        expected_a=0, actual_a=len(pa0),
+                        expected_b=0, actual_b=len(pb0),
+                        auth_matched=True,
+                        target_error=err0,
+                        assistant_commit_delta=after - before,
+                        passed=ok_pes0,
+                        detail="Bundled Pi empty activeSelection with no model -> SSE no_active_route, 0 pkts, 0 commits",
+                    ))
+
+                    # 2) Old-window A full model ID under empty selection (+ generate-raw + summary rollup)
+                    #    -> MUST fail closed with no_active_route, 0 pkts, 0 commits.
+                    up_a.reset("simple")
+                    up_b.reset("simple")
+                    before = count_assistant_turns(dpes, sess_id)
+                    sc1, evs1, raw1 = srv_pes.chat_stream(sess_id, "Bundled Pi empty selection old window A", model=old_a_full_id)
+                    after = count_assistant_turns(dpes, sess_id)
+                    c_raw, b_raw = srv_pes.request("POST", "/api/agent/generate-raw", {
+                        "sessionId": sess_id,
+                        "model": old_a_full_id,
+                        "userInput": "sidecar under empty selection",
+                    })
+                    c_roll, b_roll = srv_pes.request("POST", "/api/sessions/chapters/rollup", {"sessionId": sess_id})
+                    pa1, pb1 = up_a.snapshot(), up_b.snapshot()
+                    err1 = extract_sse_error(evs1, raw1)
+                    raw_err = str(b_raw.get("error", "")) if isinstance(b_raw, dict) else str(b_raw)
+                    roll_err = str(b_roll.get("error", "")) if isinstance(b_roll, dict) else str(b_roll)
+                    ok_pes1 = (
+                        sel_is_empty
+                        and len(pa1) == 0 and len(pb1) == 0
+                        and (after - before) == 0
+                        and ("no_active_route" in err1 or "model_not_selected" in err1)
+                        and c_raw != 200 and ("no_active_route" in raw_err or "model_not_selected" in raw_err)
+                        and c_roll == 400 and ("no_active_route" in roll_err or "model_not_selected" in roll_err)
+                    )
+                    reports.append(CaseReport(
+                        case_id="G1-Pi-EmptySelection-OldWindowID-And-Aux",
+                        group="G1",
+                        run_path="pi_rpc/http empty selection -> chat(pt-rt-A) + generate-raw + rollup",
+                        expected_a=0, actual_a=len(pa1),
+                        expected_b=0, actual_b=len(pb1),
+                        auth_matched=True,
+                        target_error=err1 or raw_err or roll_err,
+                        assistant_commit_delta=after - before,
+                        passed=ok_pes1,
+                        detail="Bundled Pi empty activeSelection rejects old-window A ID on chat/generate-raw/rollup: 0 pkts, 0 commits",
+                    ))
+
+                    # 3) Explicit operator re-selection of A -> recovers normally (1 pkt A, +1 commit).
+                    c_re, _ = srv_pes.request("POST", "/api/routes/select", {
+                        "configVersion": cv,
+                        "routeId": ra_id,
+                        "modelId": "same-model",
+                    })
+                    assert c_re == 200
+                    up_a.reset("simple")
+                    up_b.reset("simple")
+                    before = count_assistant_turns(dpes, sess_id)
+                    sc2, evs2, raw2 = srv_pes.chat_stream(sess_id, "Bundled Pi after re-selecting A", model=old_a_full_id)
+                    after = count_assistant_turns(dpes, sess_id)
+                    pa2, pb2 = up_a.snapshot(), up_b.snapshot()
+                    auth_ok2 = len(pa2) == 1 and pa2[0].auth_header == "Bearer sk-p1-fake-es-pi-a"
+                    ok_pes2 = sc2 == 200 and len(pa2) == 1 and len(pb2) == 0 and auth_ok2 and (after - before) == 1
+                    reports.append(CaseReport(
+                        case_id="G1-Pi-EmptySelection-ReselectA-Recovers",
+                        group="G1",
+                        run_path="pi_rpc/http POST /api/routes/select(A) -> POST /api/chat/stream",
+                        expected_a=1, actual_a=len(pa2),
+                        expected_b=0, actual_b=len(pb2),
+                        auth_matched=auth_ok2,
+                        target_error=extract_sse_error(evs2, raw2),
+                        assistant_commit_delta=after - before,
+                        passed=ok_pes2,
+                        detail="Bundled Pi after explicit re-select A: 1 pkt to A with A key, 0 to B, +1 commit",
+                    ))
+                finally:
+                    srv_pes.stop()
 
             # Bundled Pi: Unedited managed control for auth.json rotation + restart (uses ONLY new key v2)
             with tempfile.TemporaryDirectory(prefix="p1-pi-managed-rotctrl-") as tmp:

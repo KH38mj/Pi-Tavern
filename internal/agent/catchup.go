@@ -51,6 +51,10 @@ func (e *Engine) CatchupScope(ctx context.Context, sid string) (store.AppSetting
 	routeID, routeAPI, credRef := "", "", ""
 	var credVer int64
 	if rs, rErr := e.store.GetRoutesState(ctx); rErr == nil {
+		hasRouteState := rs.ConfigVersion > 1 || len(rs.Routes) > 0
+		if hasRouteState && (strings.TrimSpace(rs.ActiveSelection.RouteID) == "" || strings.TrimSpace(rs.ActiveSelection.ModelID) == "") {
+			return cfg, "", ""
+		}
 		if rs.ActiveSelection.SummaryStatus == store.SummaryStatusUnresolved {
 			return cfg, "", ""
 		}
