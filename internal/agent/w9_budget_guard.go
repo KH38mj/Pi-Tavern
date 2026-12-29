@@ -168,6 +168,9 @@ func (b W9RequestUpperBound) costUpperBreakdown(p W9SyntheticPriceTable) (w9Cost
 	if p.CacheWritePerMillionUSD != nil && !validNonNegFloat(p.CacheWritePerMillionUSD) {
 		return w9CostUpperBreakdown{}, fmt.Errorf("%w: %w: cache write unit price is invalid", ErrW9BudgetExceeded, ErrW9UnknownPriceOrBound)
 	}
+	if p.ThinkingPerMillionUSD != nil && !validNonNegFloat(p.ThinkingPerMillionUSD) {
+		return w9CostUpperBreakdown{}, fmt.Errorf("%w: %w: thinking unit price is invalid", ErrW9BudgetExceeded, ErrW9UnknownPriceOrBound)
+	}
 	if b.MaxPrefixTokens > 0 && !validNonNegFloat(p.CacheWritePerMillionUSD) {
 		return w9CostUpperBreakdown{}, fmt.Errorf("%w: %w: cache write unit price is unknown for non-zero prefix bound", ErrW9BudgetExceeded, ErrW9UnknownPriceOrBound)
 	}
@@ -182,9 +185,22 @@ func (b W9RequestUpperBound) costUpperBreakdown(p W9SyntheticPriceTable) (w9Cost
 	if *p.CacheReadPerMillionUSD > inRate {
 		inRate = *p.CacheReadPerMillionUSD
 	}
+	outRate := *p.OutputPerMillionUSD
+	thinkRate := outRate
+	if p.ThinkingPerMillionUSD != nil {
+		thinkRate = *p.ThinkingPerMillionUSD
+	}
+	maxOutRate := outRate
+	if thinkRate > maxOutRate {
+		maxOutRate = thinkRate
+	}
+	outputUSD := (float64(b.MaxOutputTokens) / 1e6) * maxOutRate
+	if b.FrozenProtocol == "google-generative-ai" {
+		outputUSD += (float64(b.MaxThinkingTokens) / 1e6) * thinkRate
+	}
 	bd := w9CostUpperBreakdown{
 		inputUSD:     (float64(b.MaxInputTokens) / 1e6) * inRate,
-		outputUSD:    (float64(b.MaxOutputTokens) / 1e6) * (*p.OutputPerMillionUSD),
+		outputUSD:    outputUSD,
 		surchargeUSD: *p.SurchargeMaxUSD,
 	}
 	if b.MaxPrefixTokens > 0 {

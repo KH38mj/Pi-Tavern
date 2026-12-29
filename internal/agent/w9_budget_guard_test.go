@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -835,6 +836,108 @@ func TestW9BudgetFrozenProtocolP6(t *testing.T) {
 		}
 		if snap := q.Snapshot(); snap.SenderReservedHTTP != 0 || snap.InterceptedBeforeSend != 4 {
 			t.Fatalf("expected 0 reserved and 4 intercepted, got %+v", snap)
+		}
+	})
+}
+
+func TestW9BudgetThinkingCostUpperBoundParity(t *testing.T) {
+	t.Run("invalid_thinking_price_fails_closed", func(t *testing.T) {
+		bound := W9RequestUpperBound{
+			MaxInputTokens:    1000,
+			MaxOutputTokens:   500,
+			MaxThinkingTokens: 250,
+			FrozenProtocol:    "google-generative-ai",
+		}
+		for _, tc := range []struct {
+			name string
+			val  float64
+		}{
+			{name: "negative", val: -1.5},
+			{name: "nan", val: math.NaN()},
+			{name: "pos_inf", val: math.Inf(1)},
+			{name: "neg_inf", val: math.Inf(-1)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				prices := w9SyntheticPrices()
+				prices.ThinkingPerMillionUSD = w9FloatPtr(tc.val)
+				_, err := bound.CostUpperUSD(prices)
+				if !errors.Is(err, ErrW9BudgetExceeded) || !errors.Is(err, ErrW9UnknownPriceOrBound) {
+					t.Fatalf("%s: expected ErrW9BudgetExceeded+ErrW9UnknownPriceOrBound, got %v", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("google_generative_ai_adds_separate_thinking_tokens", func(t *testing.T) {
+		// input: 1000 / 1e6 * 2.0 = 0.002
+		// output: 500 / 1e6 * max(8.0, 12.0) = 0.006
+		// thinking: 2000 / 1e6 * 12.0 = 0.024
+		// total = 0.032
+		prices := w9SyntheticPrices()
+		prices.ThinkingPerMillionUSD = w9FloatPtr(12.0)
+		bound := W9RequestUpperBound{
+			MaxInputTokens:    1000,
+			MaxOutputTokens:   500,
+			MaxThinkingTokens: 2000,
+			FrozenProtocol:    "google-generative-ai",
+		}
+		got, err := bound.CostUpperUSD(prices)
+		if err != nil {
+			t.Fatalf("CostUpperUSD failed: %v", err)
+		}
+		want := 0.032
+		if math.Abs(got-want) > 1e-12 {
+			t.Fatalf("google-generative-ai custom thinking rate: got %.12f want %.12f", got, want)
+		}
+
+		// When ThinkingPerMillionUSD < OutputPerMillionUSD (e.g. 5.0 < 8.0):
+		// output: 500 / 1e6 * max(8.0, 5.0) = 0.004
+		// thinking: 2000 / 1e6 * 5.0 = 0.010
+		// input: 0.002 -> total = 0.016
+		prices.ThinkingPerMillionUSD = w9FloatPtr(5.0)
+		got2, err := bound.CostUpperUSD(prices)
+		if err != nil {
+			t.Fatalf("CostUpperUSD failed: %v", err)
+		}
+		want2 := 0.016
+		if math.Abs(got2-want2) > 1e-12 {
+			t.Fatalf("google-generative-ai lower thinking rate: got %.12f want %.12f", got2, want2)
+		}
+
+		// When ThinkingPerMillionUSD is nil, falls back to OutputPerMillionUSD (8.0):
+		// input: 0.002, output: 500/1e6*8 = 0.004, thinking: 2000/1e6*8 = 0.016 -> total = 0.022
+		prices.ThinkingPerMillionUSD = nil
+		got3, err := bound.CostUpperUSD(prices)
+		if err != nil {
+			t.Fatalf("CostUpperUSD failed: %v", err)
+		}
+		want3 := 0.022
+		if math.Abs(got3-want3) > 1e-12 {
+			t.Fatalf("google-generative-ai nil thinking rate: got %.12f want %.12f", got3, want3)
+		}
+	})
+
+	t.Run("thinking_included_protocol_uses_max_output_or_thinking_rate", func(t *testing.T) {
+		prices := w9SyntheticPrices()
+		prices.ThinkingPerMillionUSD = w9FloatPtr(20.0) // > OutputPerMillionUSD (8.0)
+		for _, proto := range []string{"openai-completions", "openai-responses", "anthropic-messages", ""} {
+			bound := W9RequestUpperBound{
+				MaxInputTokens:    1000,
+				MaxOutputTokens:   500,
+				MaxThinkingTokens: 2000, // included in MaxOutputTokens for these protocols
+				FrozenProtocol:    proto,
+			}
+			got, err := bound.CostUpperUSD(prices)
+			if err != nil {
+				t.Fatalf("protocol=%q CostUpperUSD failed: %v", proto, err)
+			}
+			// input: 1000/1e6*2.0 = 0.002
+			// output: 500/1e6*max(8.0, 20.0) = 0.010
+			// total = 0.012
+			want := 0.012
+			if math.Abs(got-want) > 1e-12 {
+				t.Fatalf("protocol=%q: got %.12f want %.12f", proto, got, want)
+			}
 		}
 	})
 }
