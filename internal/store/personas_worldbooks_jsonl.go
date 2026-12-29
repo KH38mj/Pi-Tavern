@@ -280,12 +280,12 @@ func (s *Store) UpsertPersona(ctx context.Context, p Persona) (*Persona, error) 
 		return nil, err
 	}
 	// Keep legacy AppSettings.UserName / UserPersona synchronized when updating default persona
+	// without touching route credentials or legacy APIKey authorization.
 	if p.IsDefault {
-		if cfg, cErr := s.GetSettings(ctx, true); cErr == nil {
+		_, _ = s.UpdateSettingsPreferences(ctx, func(cfg *AppSettings) {
 			cfg.UserName = p.Name
 			cfg.UserPersona = p.Description
-			_, _ = s.SaveSettings(ctx, cfg)
-		}
+		})
 	}
 	return s.GetPersona(ctx, p.ID)
 }

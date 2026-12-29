@@ -72,10 +72,16 @@ func operatorLoopback(remote string) bool {
 // Allows reports whether r is a top-level same-origin desktop write carrying
 // exactly one valid operator credential. Nil and zero receivers always deny.
 func (o *DesktopOperator) Allows(r *http.Request) bool {
+	return o.AllowsMethod(r, http.MethodPost, true)
+}
+
+// AllowsMethod checks the same top-level same-origin desktop operator guarantees
+// for a specific HTTP method (POST, PUT, DELETE).
+func (o *DesktopOperator) AllowsMethod(r *http.Request, method string, requireJSON bool) bool {
 	if o == nil || r == nil || o.origin == "" || o.token == "" {
 		return false
 	}
-	if r.Method != http.MethodPost || r.URL == nil {
+	if r.Method != method || r.URL == nil {
 		return false
 	}
 	hostport := strings.TrimPrefix(o.origin, "http://")
@@ -93,13 +99,15 @@ func (o *DesktopOperator) Allows(r *http.Request) bool {
 	if !operatorLoopback(r.RemoteAddr) {
 		return false
 	}
-	ctypes := r.Header.Values("Content-Type")
-	if len(ctypes) != 1 {
-		return false
-	}
-	mediaType, _, err := mime.ParseMediaType(ctypes[0])
-	if err != nil || mediaType != "application/json" {
-		return false
+	if requireJSON {
+		ctypes := r.Header.Values("Content-Type")
+		if len(ctypes) != 1 {
+			return false
+		}
+		mediaType, _, err := mime.ParseMediaType(ctypes[0])
+		if err != nil || mediaType != "application/json" {
+			return false
+		}
 	}
 	creds := r.Header.Values(operatorCredentialHeader)
 	if len(creds) != 1 || creds[0] == "" {

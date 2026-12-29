@@ -48,7 +48,31 @@ func (e *Engine) CatchupScope(ctx context.Context, sid string) (store.AppSetting
 	} else if strings.EqualFold(cfg.ProviderType, "gemini") {
 		proto = "gemini"
 	}
-	raw, _ := json.Marshal([]any{"player-v1", sid, s.CardID, cfg.RuntimeMode, cfg.RuntimeSource, cfg.ModelsSource, cfg.DefaultModel, cfg.ProviderType, cfg.BaseURL, cfg.SummaryModel, cfg.ContextWindow, cfg.HotWindowTurns, cfg.RollupChunkTurns, proto})
+	routeID, routeAPI, credRef := "", "", ""
+	var credVer int64
+	if rs, rErr := e.store.GetRoutesState(ctx); rErr == nil {
+		hasRouteState := rs.ConfigVersion > 1 || len(rs.Routes) > 0
+		if hasRouteState && (strings.TrimSpace(rs.ActiveSelection.RouteID) == "" || strings.TrimSpace(rs.ActiveSelection.ModelID) == "") {
+			return cfg, "", ""
+		}
+		if rs.ActiveSelection.SummaryStatus == store.SummaryStatusUnresolved {
+			return cfg, "", ""
+		}
+		if rs.ActiveSelection.SummaryStatus == store.SummaryStatusExplicit &&
+			(rs.ActiveSelection.SummaryRouteID != rs.ActiveSelection.RouteID || rs.ActiveSelection.SummaryModelID != rs.ActiveSelection.ModelID) {
+			return cfg, "", ""
+		}
+		routeID = rs.ActiveSelection.RouteID
+		for _, r := range rs.Routes {
+			if r.RouteID == routeID {
+				routeAPI = r.API
+				credRef = r.CredentialRef
+				credVer = r.CredentialVersion
+				break
+			}
+		}
+	}
+	raw, _ := json.Marshal([]any{"player-v1", sid, s.CardID, cfg.RuntimeMode, cfg.RuntimeSource, cfg.ModelsSource, cfg.DefaultModel, cfg.ProviderType, cfg.BaseURL, cfg.SummaryModel, cfg.ContextWindow, cfg.HotWindowTurns, cfg.RollupChunkTurns, proto, routeID, routeAPI, credRef, credVer})
 	return cfg, proto, fmt.Sprintf("%x", sha256.Sum256(raw))
 }
 

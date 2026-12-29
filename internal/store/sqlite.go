@@ -72,15 +72,19 @@ func Open(dbPath string) (*Store, error) {
 			return nil, err
 		}
 	}
-	dsn := dbPath
+	dsn := "file::memory:?_pragma=foreign_keys(1)"
 	if dbPath != ":memory:" {
-		dsn = fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)", filepath.ToSlash(dbPath))
+		dsn = fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)", filepath.ToSlash(dbPath))
 	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`PRAGMA foreign_keys = ON`); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 
 	dataDir := ""
 	if dbPath != ":memory:" {
@@ -340,6 +344,12 @@ func (s *Store) migrate() error {
 		return err
 	}
 	if err := s.installWorld(); err != nil {
+		return err
+	}
+	if err := s.migrateRoutesSchema(); err != nil {
+		return err
+	}
+	if err := s.migrateLegacyRoutes(); err != nil {
 		return err
 	}
 	return s.recoverStagedTurns(context.Background())
@@ -883,7 +893,7 @@ func NormalizeCredentialProtocol(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", "openai", "openai-compatible", "openai-completions":
 		return "openai"
-	case "gemini", "google", "google-gemini":
+	case "gemini", "google", "google-gemini", "google-generative-ai":
 		return "gemini"
 	default:
 		return strings.ToLower(strings.TrimSpace(raw))
@@ -900,13 +910,46 @@ func CredentialScopeMatches(storedEndpoint, storedProtocol, targetEndpoint, targ
 		NormalizeCredentialProtocol(storedProtocol) == NormalizeCredentialProtocol(targetProtocol)
 }
 
+// UpdateSettingsPreferences updates non-credential preference fields in app_settings['main']
+// without ever triggering legacy credential mutations, revocations, or route synchronization.
+// Internal callers (presets, default persona, etc.) MUST use this instead of GetSettings(true)+SaveSettings.
+func (s *Store) UpdateSettingsPreferences(ctx context.Context, mutate func(cfg *AppSettings)) (AppSettings, error) {
+	curr, err := s.GetSettings(ctx, true)
+	if err != nil {
+		return curr, err
+	}
+	next := curr
+	if mutate != nil {
+		mutate(&next)
+	}
+	// Preserve legacy provider/credential fields verbatim for downgrade compatibility.
+	next.ProviderType = curr.ProviderType
+	next.BaseURL = curr.BaseURL
+	next.APIKey = curr.APIKey
+	next.DefaultModel = curr.DefaultModel
+	next.Models = curr.Models
+	next.ModelsSource = curr.ModelsSource
+	next.SummaryModel = curr.SummaryModel
+	return s.saveSettingsInternal(ctx, curr, next, false)
+}
+
 func (s *Store) SaveSettings(ctx context.Context, next AppSettings) (AppSettings, error) {
 	curr, _ := s.GetSettings(ctx, true)
-	if next.APIKey == "__CLEAR__" {
+	return s.saveSettingsInternal(ctx, curr, next, true)
+}
+
+func (s *Store) saveSettingsInternal(ctx context.Context, curr, next AppSettings, allowCredentialSync bool) (AppSettings, error) {
+	explicitClear := allowCredentialSync && next.APIKey == "__CLEAR__"
+	rawKeyProvided := !explicitClear && strings.TrimSpace(next.APIKey) != ""
+	sameScope := CredentialScopeMatches(curr.BaseURL, curr.ProviderType, next.BaseURL, next.ProviderType)
+	// An echoed curr.APIKey from an internal GetSettings(true) read on the same scope
+	// does NOT represent explicit user authorization of a new credential.
+	explicitNewKey := allowCredentialSync && rawKeyProvided && (next.APIKey != curr.APIKey || !sameScope)
+	if explicitClear {
 		next.APIKey = ""
-	} else if strings.TrimSpace(next.APIKey) == "" {
+	} else if !rawKeyProvided {
 		// Never carry an existing credential over to a different endpoint or protocol.
-		if CredentialScopeMatches(curr.BaseURL, curr.ProviderType, next.BaseURL, next.ProviderType) {
+		if sameScope {
 			next.APIKey = curr.APIKey
 		} else {
 			next.APIKey = ""
@@ -979,6 +1022,9 @@ func (s *Store) SaveSettings(ctx context.Context, next AppSettings) (AppSettings
 	`, string(b))
 	if err != nil {
 		return next, err
+	}
+	if allowCredentialSync {
+		_ = s.syncLegacyRouteFromSettings(ctx, curr, next, explicitNewKey, explicitClear)
 	}
 	return s.GetSettings(ctx, false)
 }

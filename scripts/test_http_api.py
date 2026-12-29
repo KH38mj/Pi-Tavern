@@ -31,7 +31,7 @@ class HttpApiCheckerTests(unittest.TestCase):
 
     def test_real_spec_and_doc_pass(self):
         self.assertEqual(self.parse_issues, [])
-        self.assertEqual(len(self.go_routes), 76)
+        self.assertEqual(len(self.go_routes), 83)
         self.assertEqual(checker.validate_spec(self.spec, self.go_routes, self.doc), [])
 
     def _message_state_route(self):
@@ -378,6 +378,140 @@ class HttpApiCheckerTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("漏项", proc.stderr)
         self.assertIn("/api/health", proc.stderr)
+
+    def test_routes_and_credentials_contract(self):
+        expected_routes = [
+            ("GET", "/api/routes"),
+            ("POST", "/api/routes"),
+            ("PUT", "/api/routes"),
+            ("DELETE", "/api/routes"),
+            ("POST", "/api/routes/select"),
+            ("POST", "/api/routes/credentials"),
+            ("POST", "/api/routes/probe"),
+        ]
+        for method, path in expected_routes:
+            route = self._find_route(method, path)
+            self.assertEqual(route["group"], "Pi 与设置")
+            self.assertIn(f"`{method} {path}`", self.doc)
+
+        # Read routes must never expose plaintext apiKey or secret fields
+        get_routes = self._find_route("GET", "/api/routes")
+        self.assertFalse(get_routes["mutating"])
+        self.assertEqual(
+            set(get_routes["success"]["fields"]),
+            {"configVersion", "schemaVersion", "activeSelection", "routes", "piModelsConfig", "piModelsNotice"},
+        )
+        read_fields = {f.lower() for f in get_routes["success"]["fields"]}
+        self.assertNotIn("apikey", read_fields)
+        self.assertNotIn("secret", read_fields)
+        self.assertNotIn("secretvalue", read_fields)
+
+        # POST /api/routes
+        post_routes = self._find_route("POST", "/api/routes")
+        self.assertTrue(post_routes["mutating"])
+        self.assertEqual(
+            {p["name"] for p in post_routes["params"] if p["in"] == "body"},
+            {
+                "configVersion", "displayName", "kind", "nativeProvider", "providerBrand",
+                "api", "baseUrl", "authMode", "defaultModel", "models", "compat", "apiKey",
+            },
+        )
+        self.assertEqual(
+            set(post_routes["success"]["fields"]),
+            {"configVersion", "route", "piModelsConfig", "piModelsUpdated", "piModelsNotice"},
+        )
+
+        # PUT /api/routes
+        put_routes = self._find_route("PUT", "/api/routes")
+        self.assertTrue(put_routes["mutating"])
+        self.assertEqual(
+            {p["name"] for p in put_routes["params"] if p["in"] == "body"},
+            {
+                "routeId", "version", "displayName", "providerBrand",
+                "api", "baseUrl", "authMode", "defaultModel", "models", "compat",
+            },
+        )
+        self.assertEqual(
+            set(put_routes["success"]["fields"]),
+            {
+                "configVersion", "route", "credentialDetached", "budgetCleared",
+                "piModelsConfig", "piModelsUpdated", "piModelsNotice",
+            },
+        )
+
+        # DELETE /api/routes
+        del_routes = self._find_route("DELETE", "/api/routes")
+        self.assertTrue(del_routes["mutating"])
+        self.assertEqual(
+            {p["name"] for p in del_routes["params"] if p["in"] in ("query", "body")},
+            {"routeId", "version"},
+        )
+        self.assertEqual(
+            set(del_routes["success"]["fields"]),
+            {"ok", "configVersion", "activeSelection", "piModelsConfig", "piModelsUpdated", "piModelsNotice"},
+        )
+
+        # POST /api/routes/select
+        select_route = self._find_route("POST", "/api/routes/select")
+        self.assertTrue(select_route["mutating"])
+        self.assertEqual(
+            {p["name"] for p in select_route["params"] if p["in"] == "body"},
+            {"configVersion", "routeId", "modelId", "summaryMode", "summaryRouteId", "summaryModelId"},
+        )
+        self.assertEqual(
+            set(select_route["success"]["fields"]),
+            {"configVersion", "activeSelection", "budgetCleared", "catchupRevoked"},
+        )
+
+        # Credential write route contract
+        creds = self._find_route("POST", "/api/routes/credentials")
+        self.assertTrue(creds["mutating"])
+        self.assertEqual(
+            {p["name"] for p in creds["params"] if p["in"] == "body"},
+            {"routeId", "version", "action", "apiKey"},
+        )
+        self.assertEqual(
+            set(creds["success"]["fields"]),
+            {
+                "ok", "configVersion", "routeId", "authMode", "credentialRef",
+                "credentialStatus", "credentialVersion", "piModelsConfig",
+                "piModelsUpdated", "piModelsNotice",
+            },
+        )
+        cred_errors = {(e["status"], e["error"]) for e in creds["errors"]}
+        for required_err in (
+            (403, "denied"),
+            (400, "invalid_credential_syntax"),
+            (409, "revision_conflict"),
+        ):
+            self.assertIn(required_err, cred_errors)
+
+        # Probe route contract
+        probe = self._find_route("POST", "/api/routes/probe")
+        self.assertFalse(probe["mutating"])
+        self.assertEqual(
+            set(probe["success"]["fields"]),
+            {"models", "api", "routeId"},
+        )
+        probe_errors = {(e["status"], e["error"]) for e in probe["errors"]}
+        for required_err in (
+            (403, "denied"),
+            (400, "credential_scope_mismatch"),
+            (400, "credential_required"),
+            (400, "unsupported_protocol"),
+        ):
+            self.assertIn(required_err, probe_errors)
+
+        # Key security markers in HTTP_API.md
+        for marker in (
+            "X-PT-Operator",
+            "invalid_credential_syntax",
+            "credential_scope_mismatch",
+            "summary_status=unresolved",
+            "unsupported_protocol",
+            "Origin: null",
+        ):
+            self.assertIn(marker, self.doc)
 
 
 if __name__ == "__main__":
