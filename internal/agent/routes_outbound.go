@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -37,6 +38,10 @@ func (e *Engine) checkProjectionGate(ctx context.Context) error {
 }
 
 func (e *Engine) isManagedPiV2Active() bool {
+	return e.isManagedPiV2ActiveForVersion(0)
+}
+
+func (e *Engine) isManagedPiV2ActiveForVersion(expectedConfigVersion int64) bool {
 	if e == nil || strings.TrimSpace(e.dataDir) == "" {
 		return false
 	}
@@ -47,11 +52,15 @@ func (e *Engine) isManagedPiV2Active() bool {
 	var marker struct {
 		Version                    int    `json:"version"`
 		Managed                    bool   `json:"managed"`
+		ConfigVersion              int64  `json:"configVersion"`
 		SHA256                     string `json:"sha256"`
 		ModelsSHA256               string `json:"modelsSha256"`
 		CredentialProjectionSHA256 string `json:"credentialProjectionSha256"`
 	}
 	if json.Unmarshal(raw, &marker) != nil || !marker.Managed || marker.Version < 2 {
+		return false
+	}
+	if expectedConfigVersion > 0 && marker.ConfigVersion != expectedConfigVersion {
 		return false
 	}
 	expectedModelsSHA := marker.ModelsSHA256
@@ -75,6 +84,138 @@ func (e *Engine) isManagedPiV2Active() bool {
 	}
 	authSum := sha256.Sum256(authRaw)
 	return hex.EncodeToString(authSum[:]) == marker.CredentialProjectionSHA256
+}
+
+func constantTimeStringEqual(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+// parseManagedPiRouteModel parses a managed Pi model string "pt-rt-<routeId>/<modelId>".
+// It splits on the first '/' after "pt-rt-" so opaque model IDs containing '/' (e.g. "org/model")
+// are preserved verbatim.
+func parseManagedPiRouteModel(raw string) (routeID, modelID string, isManagedPrefix bool, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "pt-rt-") {
+		return "", "", false, false
+	}
+	rest := strings.TrimPrefix(trimmed, "pt-rt-")
+	slash := strings.IndexByte(rest, '/')
+	if slash <= 0 || slash >= len(rest)-1 {
+		return "", "", true, false
+	}
+	routeID = strings.TrimSpace(rest[:slash])
+	modelID = strings.TrimSpace(rest[slash+1:])
+	if routeID == "" || modelID == "" {
+		return "", "", true, false
+	}
+	return routeID, modelID, true, true
+}
+
+// verifyEffectivePiOutboundConfig proves that Pi's on-disk configuration (pi/models.json and
+// pi/auth.json) matches the verified SQLite route identity (API, BaseURL, and current valid
+// credential) without ever modifying user files.
+// - Fast path: if the v2 managed marker matches verified.ConfigVersion and BOTH models.json and
+//   auth.json SHA-256 digests match the marker, the projection is cryptographically proven current.
+// - Manual / non-v2 path: inspects the effective provider entry in models.json and auth.json for
+//   the resolved outbound model and rejects (ErrManualPiConfigOutOfSync) unless the effective
+//   protocol, endpoint, and credential strictly match the current verified SQLite route.
+func (e *Engine) verifyEffectivePiOutboundConfig(verified *store.VerifiedOutboundRoute, model string) error {
+	if e == nil || verified == nil || strings.TrimSpace(e.dataDir) == "" {
+		return nil
+	}
+	if e.isManagedPiV2ActiveForVersion(verified.ConfigVersion) {
+		return nil
+	}
+
+	var provKey string
+	if rID, _, isManaged, ok := parseManagedPiRouteModel(model); isManaged {
+		if !ok || rID != verified.RouteID {
+			return store.ErrManualPiConfigOutOfSync
+		}
+		provKey = "pt-rt-" + verified.RouteID
+	} else {
+		slash := strings.IndexByte(strings.TrimSpace(model), '/')
+		if slash <= 0 {
+			return store.ErrManualPiConfigOutOfSync
+		}
+		provKey = strings.TrimSpace(model[:slash])
+	}
+
+	modelsRaw, err := os.ReadFile(filepath.Join(e.dataDir, "pi", "models.json"))
+	if err != nil {
+		return store.ErrManualPiConfigOutOfSync
+	}
+	var modelsDoc struct {
+		Providers map[string]struct {
+			API     string `json:"api"`
+			BaseURL string `json:"baseUrl"`
+			APIKey  string `json:"apiKey"`
+		} `json:"providers"`
+	}
+	if err := json.Unmarshal(modelsRaw, &modelsDoc); err != nil {
+		return store.ErrManualPiConfigOutOfSync
+	}
+	pDef, exists := modelsDoc.Providers[provKey]
+	if !exists {
+		return store.ErrManualPiConfigOutOfSync
+	}
+	if strings.TrimSpace(pDef.API) != strings.TrimSpace(verified.API) {
+		return store.ErrManualPiConfigOutOfSync
+	}
+	if strings.TrimRight(strings.TrimSpace(pDef.BaseURL), "/") != strings.TrimRight(strings.TrimSpace(verified.BaseURL), "/") {
+		return store.ErrManualPiConfigOutOfSync
+	}
+
+	type authEntryDoc struct {
+		Type string `json:"type"`
+		Key  string `json:"key"`
+	}
+	authMap := map[string]authEntryDoc{}
+	authRaw, aErr := os.ReadFile(filepath.Join(e.dataDir, "pi", "auth.json"))
+	if aErr == nil {
+		if err := json.Unmarshal(authRaw, &authMap); err != nil {
+			return store.ErrManualPiConfigOutOfSync
+		}
+	} else if !os.IsNotExist(aErr) {
+		return store.ErrManualPiConfigOutOfSync
+	}
+	authEntry, hasAuth := authMap[provKey]
+	modelsKey := strings.TrimSpace(pDef.APIKey)
+
+	switch verified.AuthMode {
+	case store.AuthModeRequired:
+		expectedKey := verified.Secret
+		if expectedKey == "" {
+			return store.ErrCredentialMissing
+		}
+		authMatched := false
+		if hasAuth {
+			if authEntry.Type != "api_key" || !constantTimeStringEqual(authEntry.Key, expectedKey) {
+				return store.ErrManualPiConfigOutOfSync
+			}
+			authMatched = true
+		}
+		modelsMatched := false
+		if modelsKey != "" {
+			if !constantTimeStringEqual(modelsKey, expectedKey) {
+				return store.ErrManualPiConfigOutOfSync
+			}
+			modelsMatched = true
+		}
+		if !authMatched && !modelsMatched {
+			return store.ErrManualPiConfigOutOfSync
+		}
+	case store.AuthModeNone:
+		if hasAuth || modelsKey != "" {
+			return store.ErrManualPiConfigOutOfSync
+		}
+	default:
+		return store.ErrInvalidRouteShape
+	}
+	return nil
 }
 
 // resolveDirectAPI resolves the canonical direct HTTP protocol from a verified route
@@ -121,6 +262,11 @@ func (e *Engine) resolveTurnOutboundRoute(
 			if sErr != nil {
 				return nil, nil, "", sErr
 			}
+			if rv, rErr := e.store.GetRouteView(ctx, target.RouteID); rErr == nil {
+				if urlErr := e.validateRuntimeOutboundURL(rv.BaseURL, usePi); urlErr != nil {
+					return nil, nil, "", urlErr
+				}
+			}
 			verified, vErr := e.store.VerifyRouteForOutbound(ctx, target.RouteID, nil, e.AllowLoopbackUpstream(), !usePi)
 			if vErr != nil {
 				return nil, nil, "", vErr
@@ -138,18 +284,45 @@ func (e *Engine) resolveTurnOutboundRoute(
 			} else if usePi {
 				model = resolveRequestedModel(*cfg, model, true)
 			}
+			if usePi {
+				if pErr := e.verifyEffectivePiOutboundConfig(verified, model); pErr != nil {
+					return nil, nil, "", pErr
+				}
+			}
 			return verified, snap, model, nil
 		}
 		return nil, nil, resolveRequestedModel(*cfg, modelOverride, usePi), nil
 	}
 
-	if state.ActiveSelection.RouteID != "" {
-		if rv, rErr := e.store.GetRouteView(ctx, state.ActiveSelection.RouteID); rErr == nil {
+	// Step 1: Resolve final (targetRouteID, targetModelID) FIRST before building any
+	// snapshot or binding endpoint/protocol/credential so cross-route model overrides
+	// (e.g. an old window sending "pt-rt-<routeA>/<model>" after global selection moved
+	// to routeB) are ALWAYS verified and guarded under the actual outbound route identity.
+	override := strings.TrimSpace(modelOverride)
+	if override == "default" {
+		override = ""
+	}
+	targetRouteID := state.ActiveSelection.RouteID
+	targetModelID := override
+	explicitRouteOverride := false
+	if hasRouteState {
+		if parsedRouteID, parsedModelID, isManaged, ok := parseManagedPiRouteModel(override); isManaged {
+			if !ok {
+				return nil, nil, "", store.ErrInvalidRouteShape
+			}
+			targetRouteID = parsedRouteID
+			targetModelID = parsedModelID
+			explicitRouteOverride = true
+		}
+	}
+
+	if targetRouteID != "" {
+		if rv, rErr := e.store.GetRouteView(ctx, targetRouteID); rErr == nil {
 			if urlErr := e.validateRuntimeOutboundURL(rv.BaseURL, usePi); urlErr != nil {
 				return nil, nil, "", urlErr
 			}
 		}
-		verified, vErr := e.store.VerifyRouteForOutbound(ctx, state.ActiveSelection.RouteID, nil, e.AllowLoopbackUpstream(), !usePi)
+		verified, vErr := e.store.VerifyRouteForOutbound(ctx, targetRouteID, nil, e.AllowLoopbackUpstream(), !usePi)
 		if vErr != nil {
 			return nil, nil, "", vErr
 		}
@@ -161,23 +334,24 @@ func (e *Engine) resolveTurnOutboundRoute(
 		}
 		applyVerifiedRouteToSettings(cfg, verified)
 
-		override := strings.TrimSpace(modelOverride)
-		if override == "default" {
-			override = ""
-		}
 		var model string
-		if verified.RouteID == store.LegacyRouteID && !e.isManagedPiV2Active() {
+		if verified.RouteID == store.LegacyRouteID && !e.isManagedPiV2Active() && !explicitRouteOverride {
 			model = resolveRequestedModel(*cfg, modelOverride, usePi)
 		} else {
-			model = override
-			if model == "" {
+			model = targetModelID
+			if model == "" && targetRouteID == state.ActiveSelection.RouteID {
 				model = strings.TrimSpace(state.ActiveSelection.ModelID)
 			}
 			if model == "" {
 				model = strings.TrimSpace(verified.DefaultModel)
 			}
-			if usePi && model != "" && !strings.HasPrefix(model, "pt-rt-") {
+			if usePi && model != "" {
 				model = formatManagedPiRouteModel(verified.RouteID, model)
+			}
+		}
+		if usePi {
+			if pErr := e.verifyEffectivePiOutboundConfig(verified, model); pErr != nil {
+				return nil, nil, "", pErr
 			}
 		}
 		return verified, snap, model, nil
@@ -219,32 +393,33 @@ func (e *Engine) verifyOutboundBeforeAttempt(
 	snap *store.OutboundRouteSnapshot,
 	cfg *store.AppSettings,
 	directMode bool,
-) error {
+) (*store.VerifiedOutboundRoute, error) {
 	if snap == nil {
-		return nil
+		return nil, nil
 	}
 	verified, err := e.store.VerifyRouteForOutbound(ctx, snap.RouteID, snap, e.AllowLoopbackUpstream(), directMode)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	applyVerifiedRouteToSettings(cfg, verified)
-	return nil
+	return verified, nil
 }
 
-// turnOutboundGuard binds a single turn to its initial route/credential snapshot
-// and re-verifies SQLite before every outbound send (including Pi RPC tool
-// continuations and retries) and before committing the turn. Once invalidated,
-// the failure is latched for the lifetime of the turn so subsequent
+// turnOutboundGuard binds a single turn to its initial resolved route/credential/model
+// identity and re-verifies SQLite (and effective Pi config for Pi RPC) before every
+// outbound send (initial packet, tool continuation, retry) and before committing the turn.
+// Once invalidated, the failure is latched for the lifetime of the turn so subsequent
 // re-authorization can never resurrect an old in-flight turn.
 type turnOutboundGuard struct {
 	mu         sync.Mutex
 	engine     *Engine
 	snap       *store.OutboundRouteSnapshot
+	model      string
 	directMode bool
 	stickyErr  error
 }
 
-func newTurnOutboundGuard(e *Engine, snap *store.OutboundRouteSnapshot, directMode bool) *turnOutboundGuard {
+func newTurnOutboundGuard(e *Engine, snap *store.OutboundRouteSnapshot, model string, directMode bool) *turnOutboundGuard {
 	if e == nil || snap == nil {
 		return nil
 	}
@@ -252,6 +427,7 @@ func newTurnOutboundGuard(e *Engine, snap *store.OutboundRouteSnapshot, directMo
 	return &turnOutboundGuard{
 		engine:     e,
 		snap:       &snapCopy,
+		model:      model,
 		directMode: directMode,
 	}
 }
@@ -274,9 +450,16 @@ func (g *turnOutboundGuard) Verify(ctx context.Context, cfg *store.AppSettings) 
 			return err
 		}
 	}
-	if err := g.engine.verifyOutboundBeforeAttempt(ctx, g.snap, cfg, g.directMode); err != nil {
+	verified, err := g.engine.verifyOutboundBeforeAttempt(ctx, g.snap, cfg, g.directMode)
+	if err != nil {
 		g.latch(err)
 		return err
+	}
+	if !g.directMode && verified != nil {
+		if err := g.engine.verifyEffectivePiOutboundConfig(verified, g.model); err != nil {
+			g.latch(err)
+			return err
+		}
 	}
 	return nil
 }

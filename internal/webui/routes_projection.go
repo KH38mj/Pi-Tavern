@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	manualPiModelsNotice = "检测到手工维护的 Pi models.json 或 auth.json，已保留原文件未自动覆盖；如需让设置生效请手动更新其中的模型地址或密钥。"
+	manualPiModelsNotice = "检测到手工维护的 Pi models.json 或 auth.json，已保留原文件未自动覆盖；当前线路或凭证变更在 Pi 模式下尚未生效，请手动更新其中的模型地址或密钥。"
 )
 
 // piManagedMarkerV2 is the v2 structure of <data-dir>/pi-models-managed.json.

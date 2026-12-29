@@ -1242,3 +1242,145 @@ func TestManualPiAuthJSONPreservedAcrossStartupSaveRestartAndBP(t *testing.T) {
 		}
 	})
 }
+
+func TestRoutesCredentialsManualAuthReportsNotEffective(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name     string
+		editMode string // "reindent", "add_unrelated", "unedited"
+	}{
+		{name: "reindent_auth_json", editMode: "reindent"},
+		{name: "add_unrelated_auth_record", editMode: "add_unrelated"},
+		{name: "unedited_managed_control", editMode: "unedited"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			st, err := store.Open(filepath.Join(dir, "tavern.db"))
+			if err != nil {
+				t.Fatalf("open db: %v", err)
+			}
+			defer st.Close()
+
+			cfg := store.DefaultAppSettings()
+			cfg.RuntimeMode = "pi_rpc"
+			cfg.BaseURL = "http://127.0.0.1:19895/v1"
+			cfg.APIKey = "sk-route-cred-a-v1"
+			cfg.DefaultModel = "same-model"
+			if _, err := st.SaveSettings(ctx, cfg); err != nil {
+				t.Fatalf("SaveSettings: %v", err)
+			}
+			rs0, _ := st.GetRoutesState(ctx)
+			rA, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+				ConfigVersion: rs0.ConfigVersion,
+				DisplayName:   "ManualCred A",
+				Kind:          "custom",
+				API:           "openai-completions",
+				BaseURL:       "http://127.0.0.1:19895/v1",
+				AuthMode:      store.AuthModeRequired,
+				DefaultModel:  "same-model",
+				APIKey:        "sk-route-cred-a-v1",
+			})
+			if err != nil {
+				t.Fatalf("CreateRoute A: %v", err)
+			}
+			if _, err := st.SelectRoute(ctx, store.SelectRouteInput{
+				ConfigVersion: cfgVer,
+				RouteID:       rA.RouteID,
+				ModelID:       "same-model",
+			}); err != nil {
+				t.Fatalf("SelectRoute A: %v", err)
+			}
+
+			// First boot creates managed v2 projection.
+			h1 := NewHandlerWithOptions(st, Options{DataDir: dir, AllowLoopbackUpstream: true})
+			if c, ok := h1.(io.Closer); ok {
+				_ = c.Close()
+			}
+			origAuth, err := os.ReadFile(piAuthFilePath(dir))
+			if err != nil {
+				t.Fatalf("read initial auth.json: %v", err)
+			}
+
+			var editedAuth []byte
+			switch tc.editMode {
+			case "reindent":
+				var parsed map[string]any
+				if err := json.Unmarshal(origAuth, &parsed); err != nil {
+					t.Fatalf("unmarshal origAuth: %v", err)
+				}
+				b, err := json.MarshalIndent(parsed, "", "  ")
+				if err != nil {
+					t.Fatalf("marshal indent: %v", err)
+				}
+				editedAuth = append(b, '\n')
+				if err := os.WriteFile(piAuthFilePath(dir), editedAuth, 0o600); err != nil {
+					t.Fatalf("write reindented auth.json: %v", err)
+				}
+			case "add_unrelated":
+				var parsed map[string]any
+				if err := json.Unmarshal(origAuth, &parsed); err != nil {
+					t.Fatalf("unmarshal origAuth: %v", err)
+				}
+				parsed["unrelated-synth-prov"] = map[string]any{"type": "api_key", "key": "sk-synth-unrelated"}
+				b, err := json.Marshal(parsed)
+				if err != nil {
+					t.Fatalf("marshal unrelated: %v", err)
+				}
+				editedAuth = append(b, '\n')
+				if err := os.WriteFile(piAuthFilePath(dir), editedAuth, 0o600); err != nil {
+					t.Fatalf("write unrelated auth.json: %v", err)
+				}
+			}
+
+			// Restart handler and rotate A via POST /api/routes/credentials.
+			h2 := NewHandlerWithOptions(st, Options{DataDir: dir, AllowLoopbackUpstream: true})
+			defer func() {
+				if c, ok := h2.(io.Closer); ok {
+					_ = c.Close()
+				}
+			}()
+
+			payload := fmt.Sprintf(`{"routeId":%q,"version":%d,"action":"set","apiKey":"sk-route-cred-a-v2"}`, rA.RouteID, rA.Version)
+			req := httptest.NewRequest(http.MethodPost, "/api/routes/credentials", strings.NewReader(payload))
+			req.RemoteAddr = "127.0.0.1:45123"
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h2.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("POST /api/routes/credentials status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			var resp struct {
+				CredentialStatus string `json:"credentialStatus"`
+				PiModelsConfig   string `json:"piModelsConfig"`
+				PiModelsUpdated  bool   `json:"piModelsUpdated"`
+				PiModelsNotice   string `json:"piModelsNotice"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+			if resp.CredentialStatus != store.CredentialStatusConfigured {
+				t.Fatalf("credentialStatus = %q, want configured", resp.CredentialStatus)
+			}
+			if tc.editMode == "unedited" {
+				if resp.PiModelsConfig != "managed" || !resp.PiModelsUpdated {
+					t.Fatalf("unedited control: got config=%q updated=%v, want managed/true", resp.PiModelsConfig, resp.PiModelsUpdated)
+				}
+				afterAuth, _ := os.ReadFile(piAuthFilePath(dir))
+				if !strings.Contains(string(afterAuth), "sk-route-cred-a-v2") {
+					t.Fatalf("unedited control: auth.json was not updated to v2")
+				}
+			} else {
+				if resp.PiModelsConfig != "manual" || resp.PiModelsUpdated || !strings.Contains(resp.PiModelsNotice, "尚未生效") {
+					t.Fatalf("manual %s: got config=%q updated=%v notice=%q, want manual/false/尚未生效",
+						tc.editMode, resp.PiModelsConfig, resp.PiModelsUpdated, resp.PiModelsNotice)
+				}
+				afterAuth, _ := os.ReadFile(piAuthFilePath(dir))
+				if !bytes.Equal(afterAuth, editedAuth) {
+					t.Fatalf("manual %s: auth.json bytes were overwritten!", tc.editMode)
+				}
+			}
+		})
+	}
+}

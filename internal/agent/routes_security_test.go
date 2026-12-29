@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -849,12 +850,6 @@ func TestPiRPCMidTurnRevokeAndRotateBlocksContinuationAndRollsBack(t *testing.T)
 				if err := os.MkdirAll(piDir, 0o755); err != nil {
 					t.Fatalf("mkdir pi: %v", err)
 				}
-				manualPath := filepath.Join(piDir, "models.json")
-				manualBytes := []byte(`{"providers":{"custom-hand":{"api":"openai-completions","baseUrl":"http://127.0.0.1:19211/v1","apiKey":"sk-manual-legacy-v1","models":[{"id":"hand-1"}]}}}` + "\n")
-				if err := os.WriteFile(manualPath, manualBytes, 0o600); err != nil {
-					t.Fatalf("write manual models.json: %v", err)
-				}
-
 				rs0, err := st.GetRoutesState(ctx)
 				if err != nil {
 					t.Fatalf("GetRoutesState: %v", err)
@@ -871,6 +866,11 @@ func TestPiRPCMidTurnRevokeAndRotateBlocksContinuationAndRollsBack(t *testing.T)
 				})
 				if err != nil {
 					t.Fatalf("CreateRoute: %v", err)
+				}
+				manualPath := filepath.Join(piDir, "models.json")
+				manualBytes := []byte(fmt.Sprintf(`{"providers":{"pt-rt-%s":{"api":"openai-completions","baseUrl":"http://127.0.0.1:19211/v1","apiKey":"sk-manual-legacy-v1","models":[{"id":"hand-1"}]}}}`+"\n", rMan.RouteID))
+				if err := os.WriteFile(manualPath, manualBytes, 0o600); err != nil {
+					t.Fatalf("write manual models.json: %v", err)
 				}
 				if _, err := st.SelectRoute(ctx, store.SelectRouteInput{
 					ConfigVersion: cfgVer,
@@ -991,4 +991,428 @@ func TestPiRPCMidTurnRevokeAndRotateBlocksContinuationAndRollsBack(t *testing.T)
 			t.Fatalf("pre-commit revoke committed turn: before=%d after=%d", len(beforeTurns), len(afterTurns))
 		}
 	})
+}
+
+func TestPiRPCCrossRouteOverrideOutboundIdentityBinding(t *testing.T) {
+	ctx := context.Background()
+
+	type caseSpec struct {
+		name           string
+		activeRoute    string // "A" or "B"
+		overrideRoute  string // "A", "B", "malformed", "deleted"
+		preRevoke      string // "", "A", "B"
+		midAction      string // "", "revoke_A", "rotate_A", "revoke_B", "rotate_B"
+		wantErr        error
+		wantPacketsA   int32
+		wantPacketsB   int32
+		wantCommitDiff int
+	}
+
+	cases := []caseSpec{
+		{
+			name:           "active_B_override_A_midturn_revoke_A_blocks_continuation",
+			activeRoute:    "B",
+			overrideRoute:  "A",
+			midAction:      "revoke_A",
+			wantErr:        store.ErrCredentialRevoked,
+			wantPacketsA:   1,
+			wantPacketsB:   0,
+			wantCommitDiff: 0,
+		},
+		{
+			name:           "active_B_override_A_midturn_rotate_A_blocks_continuation",
+			activeRoute:    "B",
+			overrideRoute:  "A",
+			midAction:      "rotate_A",
+			wantErr:        store.ErrCredentialScopeMismatch,
+			wantPacketsA:   1,
+			wantPacketsB:   0,
+			wantCommitDiff: 0,
+		},
+		{
+			name:           "active_B_override_A_midturn_revoke_B_does_not_hurt_A",
+			activeRoute:    "B",
+			overrideRoute:  "A",
+			midAction:      "revoke_B",
+			wantErr:        nil,
+			wantPacketsA:   2,
+			wantPacketsB:   0,
+			wantCommitDiff: 1,
+		},
+		{
+			name:           "bidirectional_active_A_override_B_midturn_revoke_B_blocks",
+			activeRoute:    "A",
+			overrideRoute:  "B",
+			midAction:      "revoke_B",
+			wantErr:        store.ErrCredentialRevoked,
+			wantPacketsA:   0,
+			wantPacketsB:   1,
+			wantCommitDiff: 0,
+		},
+		{
+			name:           "bidirectional_active_A_override_B_midturn_revoke_A_does_not_hurt_B",
+			activeRoute:    "A",
+			overrideRoute:  "B",
+			midAction:      "revoke_A",
+			wantErr:        nil,
+			wantPacketsA:   0,
+			wantPacketsB:   2,
+			wantCommitDiff: 1,
+		},
+		{
+			name:           "control_active_A_override_A_midturn_revoke_A",
+			activeRoute:    "A",
+			overrideRoute:  "A",
+			midAction:      "revoke_A",
+			wantErr:        store.ErrCredentialRevoked,
+			wantPacketsA:   1,
+			wantPacketsB:   0,
+			wantCommitDiff: 0,
+		},
+		{
+			name:           "control_active_B_override_B_midturn_revoke_A",
+			activeRoute:    "B",
+			overrideRoute:  "B",
+			midAction:      "revoke_A",
+			wantErr:        nil,
+			wantPacketsA:   0,
+			wantPacketsB:   2,
+			wantCommitDiff: 1,
+		},
+		{
+			name:           "prerevoked_A_override_under_active_B_zero_packets",
+			activeRoute:    "B",
+			overrideRoute:  "A",
+			preRevoke:      "A",
+			wantErr:        store.ErrCredentialRevoked,
+			wantPacketsA:   0,
+			wantPacketsB:   0,
+			wantCommitDiff: 0,
+		},
+		{
+			name:           "malformed_pt_rt_override_zero_packets",
+			activeRoute:    "B",
+			overrideRoute:  "malformed",
+			wantErr:        store.ErrInvalidRouteShape,
+			wantPacketsA:   0,
+			wantPacketsB:   0,
+			wantCommitDiff: 0,
+		},
+		{
+			name:           "deleted_pt_rt_override_zero_packets",
+			activeRoute:    "B",
+			overrideRoute:  "deleted",
+			wantErr:        store.ErrRouteNotFound,
+			wantPacketsA:   0,
+			wantPacketsB:   0,
+			wantCommitDiff: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st, eng, sess := newAgentRouteTestEnv(t)
+			rs0, err := st.GetRoutesState(ctx)
+			if err != nil {
+				t.Fatalf("GetRoutesState: %v", err)
+			}
+			rA, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+				ConfigVersion: rs0.ConfigVersion,
+				DisplayName:   "Route A SameModel",
+				Kind:          "custom",
+				API:           "openai-completions",
+				BaseURL:       "http://127.0.0.1:19301/v1",
+				AuthMode:      store.AuthModeRequired,
+				DefaultModel:  "shared-model",
+				APIKey:        "sk-cross-a-v1",
+			})
+			if err != nil {
+				t.Fatalf("CreateRoute A: %v", err)
+			}
+			rB, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+				ConfigVersion: cfgVer,
+				DisplayName:   "Route B SameModel",
+				Kind:          "custom",
+				API:           "openai-completions",
+				BaseURL:       "http://127.0.0.1:19302/v1",
+				AuthMode:      store.AuthModeRequired,
+				DefaultModel:  "shared-model",
+				APIKey:        "sk-cross-b-v1",
+			})
+			if err != nil {
+				t.Fatalf("CreateRoute B: %v", err)
+			}
+			activeID := rA.RouteID
+			if tc.activeRoute == "B" {
+				activeID = rB.RouteID
+			}
+			if _, err := st.SelectRoute(ctx, store.SelectRouteInput{
+				ConfigVersion: cfgVer,
+				RouteID:       activeID,
+				ModelID:       "shared-model",
+			}); err != nil {
+				t.Fatalf("SelectRoute: %v", err)
+			}
+			cfg := store.DefaultAppSettings()
+			cfg.RuntimeMode = "pi_rpc"
+			cfg.BaseURL = "http://127.0.0.1:19302/v1"
+			cfg.APIKey = "sk-cross-b-v1"
+			cfg.DefaultModel = "shared-model"
+			if _, err := st.SaveSettings(ctx, cfg); err != nil {
+				t.Fatalf("SaveSettings: %v", err)
+			}
+
+			if tc.preRevoke == "A" {
+				if _, err := st.RevokeRouteCredential(ctx, rA.RouteID, rA.Version); err != nil {
+					t.Fatalf("preRevoke A: %v", err)
+				}
+			} else if tc.preRevoke == "B" {
+				if _, err := st.RevokeRouteCredential(ctx, rB.RouteID, rB.Version); err != nil {
+					t.Fatalf("preRevoke B: %v", err)
+				}
+			}
+
+			var packetsA, packetsB atomic.Int32
+			fake := pirpc.NewFakeRuntime()
+			fake.RunTurnFn = func(runCtx context.Context, req pirpc.TurnRequest) (pirpc.TurnResult, error) {
+				target := ""
+				switch req.Model {
+				case "pt-rt-" + rA.RouteID + "/shared-model":
+					target = "A"
+				case "pt-rt-" + rB.RouteID + "/shared-model":
+					target = "B"
+				default:
+					return pirpc.TurnResult{}, fmt.Errorf("unexpected pi model: %s", req.Model)
+				}
+				if err := req.Callbacks.PreSendBudget(pirpc.PreSendBudgetInfo{Turn: 1, Attempt: 1, Bytes: 120, Reply: 64}); err != nil {
+					return pirpc.TurnResult{}, err
+				}
+				if target == "A" {
+					packetsA.Add(1)
+				} else {
+					packetsB.Add(1)
+				}
+				switch tc.midAction {
+				case "revoke_A":
+					if _, err := st.RevokeRouteCredential(ctx, rA.RouteID, rA.Version); err != nil {
+						return pirpc.TurnResult{}, err
+					}
+				case "rotate_A":
+					if _, err := st.SetRouteCredential(ctx, rA.RouteID, rA.Version, "sk-cross-a-v2"); err != nil {
+						return pirpc.TurnResult{}, err
+					}
+				case "revoke_B":
+					if _, err := st.RevokeRouteCredential(ctx, rB.RouteID, rB.Version); err != nil {
+						return pirpc.TurnResult{}, err
+					}
+				case "rotate_B":
+					if _, err := st.SetRouteCredential(ctx, rB.RouteID, rB.Version, "sk-cross-b-v2"); err != nil {
+						return pirpc.TurnResult{}, err
+					}
+				}
+				if err := req.Callbacks.PreSendBudget(pirpc.PreSendBudgetInfo{Turn: 1, Attempt: 2, Bytes: 240, Reply: 64, Tools: true}); err != nil {
+					return pirpc.TurnResult{}, err
+				}
+				if target == "A" {
+					packetsA.Add(1)
+				} else {
+					packetsB.Add(1)
+				}
+				return pirpc.TurnResult{FinalText: "ok-" + target, ActiveModel: req.Model}, nil
+			}
+			eng.SetRuntime(fake)
+
+			override := ""
+			switch tc.overrideRoute {
+			case "A":
+				override = "pt-rt-" + rA.RouteID + "/shared-model"
+			case "B":
+				override = "pt-rt-" + rB.RouteID + "/shared-model"
+			case "malformed":
+				override = "pt-rt-missing-slash"
+			case "deleted":
+				override = "pt-rt-rt_nonexistent_999/shared-model"
+			}
+
+			beforeTurns, _ := st.ListTurns(ctx, sess.ID)
+			err = eng.RunTurn(ctx, sess.ID, override, false, func(StreamEvent) {})
+			afterTurns, _ := st.ListTurns(ctx, sess.ID)
+
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("err = %v, want %v", err, tc.wantErr)
+				}
+			} else if err != nil {
+				t.Fatalf("unexpected err = %v", err)
+			}
+			if packetsA.Load() != tc.wantPacketsA || packetsB.Load() != tc.wantPacketsB {
+				t.Fatalf("packets A/B = %d/%d, want %d/%d", packetsA.Load(), packetsB.Load(), tc.wantPacketsA, tc.wantPacketsB)
+			}
+			if gotDiff := len(afterTurns) - len(beforeTurns); gotDiff != tc.wantCommitDiff {
+				t.Fatalf("turn diff = %d, want %d", gotDiff, tc.wantCommitDiff)
+			}
+		})
+	}
+}
+
+func TestPiRPCManualAuthJsonRotationBlocksStaleCredential(t *testing.T) {
+	ctx := context.Background()
+
+	writeManagedV2 := func(t *testing.T, dataDir string, cfgVer int64, rA, rB store.ProviderRouteView, keyA, keyB string) (string, string) {
+		t.Helper()
+		piDir := filepath.Join(dataDir, "pi")
+		if err := os.MkdirAll(piDir, 0o755); err != nil {
+			t.Fatalf("mkdir pi: %v", err)
+		}
+		modelsRaw := []byte(fmt.Sprintf(`{"providers":{"pt-rt-%s":{"api":"openai-completions","baseUrl":"%s","apiKey":"%s","models":[{"id":"same-model"}]},"pt-rt-%s":{"api":"openai-completions","baseUrl":"%s","apiKey":"%s","models":[{"id":"same-model"}]}}}`,
+			rA.RouteID, rA.BaseURL, keyA, rB.RouteID, rB.BaseURL, keyB))
+		authRaw := []byte(fmt.Sprintf(`{"pt-rt-%s":{"type":"api_key","key":"%s"},"pt-rt-%s":{"type":"api_key","key":"%s"}}`,
+			rA.RouteID, keyA, rB.RouteID, keyB))
+		modelsPath := filepath.Join(piDir, "models.json")
+		authPath := filepath.Join(piDir, "auth.json")
+		if err := os.WriteFile(modelsPath, modelsRaw, 0o600); err != nil {
+			t.Fatalf("write models.json: %v", err)
+		}
+		if err := os.WriteFile(authPath, authRaw, 0o600); err != nil {
+			t.Fatalf("write auth.json: %v", err)
+		}
+		mSum := sha256.Sum256(modelsRaw)
+		aSum := sha256.Sum256(authRaw)
+		markerRaw := []byte(fmt.Sprintf(`{"version":2,"managed":true,"configVersion":%d,"sha256":"%x","modelsSha256":"%x","credentialProjectionSha256":"%x"}`,
+			cfgVer, mSum, mSum, aSum))
+		if err := os.WriteFile(filepath.Join(dataDir, "pi-models-managed.json"), markerRaw, 0o600); err != nil {
+			t.Fatalf("write marker: %v", err)
+		}
+		return modelsPath, authPath
+	}
+
+	variants := []struct {
+		name      string
+		editMode  string // "reindent", "add_unrelated", "unedited_control"
+		wantBlock bool
+	}{
+		{name: "reindent_auth_json_then_rotate_blocks_before_send", editMode: "reindent", wantBlock: true},
+		{name: "unrelated_entry_auth_json_then_rotate_blocks_before_send", editMode: "add_unrelated", wantBlock: true},
+		{name: "unedited_managed_control_uses_new_credential", editMode: "unedited_control", wantBlock: false},
+	}
+
+	for _, tc := range variants {
+		t.Run(tc.name, func(t *testing.T) {
+			st, eng, sess := newAgentRouteTestEnv(t)
+			dataDir := t.TempDir()
+			eng.SetDataDir(dataDir)
+
+			rs0, _ := st.GetRoutesState(ctx)
+			rA, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+				ConfigVersion: rs0.ConfigVersion,
+				DisplayName:   "ManualAuth A",
+				Kind:          "custom",
+				API:           "openai-completions",
+				BaseURL:       "http://127.0.0.1:19401/v1",
+				AuthMode:      store.AuthModeRequired,
+				DefaultModel:  "same-model",
+				APIKey:        "sk-manual-auth-a-v1",
+			})
+			if err != nil {
+				t.Fatalf("CreateRoute A: %v", err)
+			}
+			rB, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+				ConfigVersion: cfgVer,
+				DisplayName:   "ManualAuth B",
+				Kind:          "custom",
+				API:           "openai-completions",
+				BaseURL:       "http://127.0.0.1:19402/v1",
+				AuthMode:      store.AuthModeRequired,
+				DefaultModel:  "same-model",
+				APIKey:        "sk-manual-auth-b-v1",
+			})
+			if err != nil {
+				t.Fatalf("CreateRoute B: %v", err)
+			}
+			selRes, err := st.SelectRoute(ctx, store.SelectRouteInput{
+				ConfigVersion: cfgVer,
+				RouteID:       rA.RouteID,
+				ModelID:       "same-model",
+			})
+			if err != nil {
+				t.Fatalf("SelectRoute A: %v", err)
+			}
+			cfg := store.DefaultAppSettings()
+			cfg.RuntimeMode = "pi_rpc"
+			cfg.BaseURL = rA.BaseURL
+			cfg.APIKey = "sk-manual-auth-a-v1"
+			cfg.DefaultModel = "same-model"
+			if _, err := st.SaveSettings(ctx, cfg); err != nil {
+				t.Fatalf("SaveSettings: %v", err)
+			}
+
+			_, authPath := writeManagedV2(t, dataDir, selRes.ConfigVersion, rA, rB, "sk-manual-auth-a-v1", "sk-manual-auth-b-v1")
+
+			var expectedAuthBytes []byte
+			switch tc.editMode {
+			case "reindent":
+				// Same JSON semantics, different whitespace/indentation.
+				expectedAuthBytes = []byte(fmt.Sprintf("{\n  \"pt-rt-%s\": {\n    \"type\": \"api_key\",\n    \"key\": \"sk-manual-auth-a-v1\"\n  },\n  \"pt-rt-%s\": {\n    \"type\": \"api_key\",\n    \"key\": \"sk-manual-auth-b-v1\"\n  }\n}\n", rA.RouteID, rB.RouteID))
+				if err := os.WriteFile(authPath, expectedAuthBytes, 0o600); err != nil {
+					t.Fatalf("write reindented auth.json: %v", err)
+				}
+			case "add_unrelated":
+				expectedAuthBytes = []byte(fmt.Sprintf(`{"pt-rt-%s":{"type":"api_key","key":"sk-manual-auth-a-v1"},"pt-rt-%s":{"type":"api_key","key":"sk-manual-auth-b-v1"},"unrelated-synth":{"type":"api_key","key":"sk-synth-unrelated"}}`+"\n", rA.RouteID, rB.RouteID))
+				if err := os.WriteFile(authPath, expectedAuthBytes, 0o600); err != nil {
+					t.Fatalf("write unrelated auth.json: %v", err)
+				}
+			}
+
+			// Rotate A to v2 in SQLite.
+			rotRes, err := st.SetRouteCredential(ctx, rA.RouteID, rA.Version, "sk-manual-auth-a-v2")
+			if err != nil {
+				t.Fatalf("SetRouteCredential A v2: %v", err)
+			}
+			if tc.editMode == "unedited_control" {
+				// Simulate managed projection update after rotation.
+				writeManagedV2(t, dataDir, rotRes.ConfigVersion, rA, rB, "sk-manual-auth-a-v2", "sk-manual-auth-b-v1")
+			}
+
+			var packetsSent atomic.Int32
+			fake := pirpc.NewFakeRuntime()
+			fake.RunTurnFn = func(runCtx context.Context, req pirpc.TurnRequest) (pirpc.TurnResult, error) {
+				if err := req.Callbacks.PreSendBudget(pirpc.PreSendBudgetInfo{Turn: 1, Attempt: 1, Bytes: 100, Reply: 64}); err != nil {
+					return pirpc.TurnResult{}, err
+				}
+				packetsSent.Add(1)
+				return pirpc.TurnResult{FinalText: "ok-v2", ActiveModel: req.Model}, nil
+			}
+			eng.SetRuntime(fake)
+
+			beforeTurns, _ := st.ListTurns(ctx, sess.ID)
+			err = eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {})
+			afterTurns, _ := st.ListTurns(ctx, sess.ID)
+
+			if tc.wantBlock {
+				if !errors.Is(err, store.ErrManualPiConfigOutOfSync) {
+					t.Fatalf("err = %v, want ErrManualPiConfigOutOfSync", err)
+				}
+				if packetsSent.Load() != 0 {
+					t.Fatalf("packetsSent = %d, want 0", packetsSent.Load())
+				}
+				if len(afterTurns) != len(beforeTurns) {
+					t.Fatalf("committed turn on blocked manual config: before=%d after=%d", len(beforeTurns), len(afterTurns))
+				}
+				afterAuthBytes, rErr := os.ReadFile(authPath)
+				if rErr != nil || string(afterAuthBytes) != string(expectedAuthBytes) {
+					t.Fatalf("manual auth.json bytes were altered or unreadable: err=%v", rErr)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("unedited control err = %v", err)
+				}
+				if packetsSent.Load() != 1 {
+					t.Fatalf("unedited control packetsSent = %d, want 1", packetsSent.Load())
+				}
+				if len(afterTurns) != len(beforeTurns)+1 {
+					t.Fatalf("unedited control turns = %d, want %d", len(afterTurns), len(beforeTurns)+1)
+				}
+			}
+		})
+	}
 }

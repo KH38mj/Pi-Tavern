@@ -533,7 +533,7 @@ func (rc *routesAPIContext) handleDeleteRoutes(w http.ResponseWriter, r *http.Re
 		return
 	}
 	rc.catchups.revokeAll(r.Context(), rc.st)
-	piKind, piUpdated, _ := rc.syncProjectionAfterMutation(r.Context())
+	piKind, piUpdated, piNotice := rc.syncProjectionAfterMutation(r.Context())
 	if rc.piCli != nil {
 		rc.piCli.RetireAllWorkers()
 	}
@@ -543,6 +543,7 @@ func (rc *routesAPIContext) handleDeleteRoutes(w http.ResponseWriter, r *http.Re
 		"activeSelection": res.ActiveSelection,
 		"piModelsConfig":  piKind,
 		"piModelsUpdated": piUpdated,
+		"piModelsNotice":  piNotice,
 	})
 }
 
@@ -670,7 +671,7 @@ func (rc *routesAPIContext) handlePostRoutesCredentials(w http.ResponseWriter, r
 		return
 	}
 	rc.catchups.revokeAll(r.Context(), rc.st)
-	_, piUpdated, _ := rc.syncProjectionAfterMutation(r.Context())
+	piKind, piUpdated, piNotice := rc.syncProjectionAfterMutation(r.Context())
 	if rc.piCli != nil {
 		rc.piCli.RetireAllWorkers()
 	}
@@ -682,7 +683,9 @@ func (rc *routesAPIContext) handlePostRoutesCredentials(w http.ResponseWriter, r
 		"credentialRef":     res.CredentialRef,
 		"credentialStatus":  res.CredentialStatus,
 		"credentialVersion": res.CredentialVersion,
+		"piModelsConfig":    piKind,
 		"piModelsUpdated":   piUpdated,
+		"piModelsNotice":    piNotice,
 	})
 }
 

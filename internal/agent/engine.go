@@ -1320,7 +1320,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: title, ToolDetail: tr.Detail})
 		return true
 	}
-	outboundGuard := newTurnOutboundGuard(e, routeSnap, !usePi)
+	outboundGuard := newTurnOutboundGuard(e, routeSnap, model, !usePi)
 	if usePi {
 		run := func(kind w9AttemptKind) (bool, error) {
 			if outboundGuard != nil {
@@ -2366,7 +2366,7 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 		if userText == "" {
 			userText = "请按指令直接输出结果。"
 		}
-		rawGuard := newTurnOutboundGuard(e, routeSnap, false)
+		rawGuard := newTurnOutboundGuard(e, routeSnap, model, false)
 		piReq := pirpc.TurnRequest{
 			OnEstimate: account(ctx).setEstimate,
 			Callbacks: pirpc.StreamCallbacks{
@@ -2411,7 +2411,7 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 	}
 
 	var callErr error
-	if err := e.verifyOutboundBeforeAttempt(ctx, routeSnap, &cfg, true); err != nil {
+	if _, err := e.verifyOutboundBeforeAttempt(ctx, routeSnap, &cfg, true); err != nil {
 		return "", err
 	}
 	directAPI, protoErr := resolveDirectAPI(verifiedRoute, cfg)

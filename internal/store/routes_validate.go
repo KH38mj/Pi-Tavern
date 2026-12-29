@@ -27,6 +27,7 @@ var (
 	ErrCredentialScopeMismatch = errors.New("credential_scope_mismatch")
 	ErrSummaryRouteUnresolved  = errors.New("summary_route_unresolved")
 	ErrProjectionSyncPending   = errors.New("projection_sync_pending")
+	ErrManualPiConfigOutOfSync = errors.New("manual_pi_config_out_of_sync")
 )
 
 const (

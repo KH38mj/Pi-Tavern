@@ -1624,7 +1624,8 @@
           "configVersion",
           "activeSelection",
           "piModelsConfig",
-          "piModelsUpdated"
+          "piModelsUpdated",
+          "piModelsNotice"
         ]
       },
       "errors": [
@@ -1818,7 +1819,9 @@
           "credentialRef",
           "credentialStatus",
           "credentialVersion",
-          "piModelsUpdated"
+          "piModelsConfig",
+          "piModelsUpdated",
+          "piModelsNotice"
         ]
       },
       "errors": [

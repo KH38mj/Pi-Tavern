@@ -455,9 +455,13 @@ class TavernInstance:
         content: str,
         headers: dict[str, str] | None = None,
         timeout: float = 30.0,
+        model: str = "",
     ) -> tuple[int, list[dict[str, Any]], str]:
         url = self.base_url + "/api/chat/stream"
-        data = json.dumps({"sessionId": session_id, "content": content}).encode("utf-8")
+        payload: dict[str, Any] = {"sessionId": session_id, "content": content}
+        if model:
+            payload["model"] = model
+        data = json.dumps(payload).encode("utf-8")
         hdrs = {"Content-Type": "application/json", "Accept": "text/event-stream"}
         if headers:
             hdrs.update(headers)
@@ -2375,9 +2379,322 @@ def run_all(binary: str, runtime_dir: str = "") -> list[CaseReport]:
                 srv_reup.stop()
 
         # =====================================================================
+        # ROUND 3 REGRESSIONS (always-run formal HTTP, 0 external requests):
+        #   1) Cross-route model override ("pt-rt-<routeId>/<model>") identity
+        #      binding: active B + override A mid-turn revoke A -> 1 pkt A, 0 B,
+        #      0 commit; mid-turn revoke B -> A unaffected (2 pkts, 1 commit);
+        #      bidirectional active A + override B; same-route controls.
+        #   2) Manual pi/auth.json (re-indent OR add unrelated synthetic entry)
+        #      preserved byte-for-byte after restart + rotation, explicitly
+        #      reports piModelsConfig=manual/piModelsUpdated=false/尚未生效,
+        #      and refuses send before packet 1 (manual_pi_config_out_of_sync,
+        #      0 old-key packets, 0 commits) both before and after restart.
+        # =====================================================================
+        with tempfile.TemporaryDirectory(prefix="p1-cross-route-") as tmp:
+            dcr = Path(tmp)
+            srv_cr = TavernInstance(binary, dcr)
+            srv_cr.start()
+            try:
+                sess_id = seed_card_and_session(dcr)
+                _, st0 = srv_cr.request("GET", "/api/routes")
+                cv = st0["configVersion"]
+                _, ra_resp = srv_cr.request("POST", "/api/routes", {
+                    "configVersion": cv,
+                    "displayName": "CrossRoute A",
+                    "kind": "custom",
+                    "api": "openai-completions",
+                    "baseUrl": up_a.base_url,
+                    "authMode": "required",
+                    "defaultModel": "same-model",
+                    "apiKey": "sk-p1-fake-cr-a-v1",
+                })
+                ra_id = ra_resp["route"]["routeId"]
+                ra_ver = ra_resp["route"]["version"]
+                cv = ra_resp["configVersion"]
+
+                _, rb_resp = srv_cr.request("POST", "/api/routes", {
+                    "configVersion": cv,
+                    "displayName": "CrossRoute B",
+                    "kind": "custom",
+                    "api": "openai-completions",
+                    "baseUrl": up_b.base_url,
+                    "authMode": "required",
+                    "defaultModel": "same-model",
+                    "apiKey": "sk-p1-fake-cr-b-v1",
+                })
+                rb_id = rb_resp["route"]["routeId"]
+                rb_ver = rb_resp["route"]["version"]
+                cv = rb_resp["configVersion"]
+
+                # Select B globally, then send old-window override targeting A; revoke A before continuation.
+                _, sel_b = srv_cr.request("POST", "/api/routes/select", {
+                    "configVersion": cv,
+                    "routeId": rb_id,
+                    "modelId": "same-model",
+                })
+                cv = sel_b["configVersion"]
+
+                cr_rev_res: dict[str, Any] = {}
+
+                def cr_revoke_a_hook() -> None:
+                    rc, rb = srv_cr.request("POST", "/api/routes/credentials", {
+                        "routeId": ra_id,
+                        "version": ra_ver,
+                        "action": "revoke",
+                    })
+                    cr_rev_res["code"] = rc
+                    cr_rev_res["body"] = rb
+
+                up_a.reset("recall_then_reply", hook=cr_revoke_a_hook)
+                up_b.reset("simple")
+                before = count_assistant_turns(dcr, sess_id)
+                sc, evs, raw = srv_cr.chat_stream(
+                    sess_id,
+                    "Cross-route old window A while global B",
+                    model=f"pt-rt-{ra_id}/same-model",
+                )
+                after = count_assistant_turns(dcr, sess_id)
+                pa, pb = up_a.snapshot(), up_b.snapshot()
+                err_msg = extract_sse_error(evs, raw)
+                auth_ok = len(pa) == 1 and pa[0].auth_header == "Bearer sk-p1-fake-cr-a-v1"
+                ok_cr1 = (
+                    cr_rev_res.get("code") == 200
+                    and cr_rev_res.get("body", {}).get("credentialStatus") == "revoked"
+                    and len(pa) == 1 and len(pb) == 0
+                    and auth_ok
+                    and (after - before) == 0
+                    and "credential_revoked" in err_msg
+                )
+                reports.append(CaseReport(
+                    case_id="G1-CrossRoute-ActiveB-OverrideA-RevokeA",
+                    group="G1",
+                    run_path="direct/http active=B override=pt-rt-A + credentials(revoke A)",
+                    expected_a=1, actual_a=len(pa),
+                    expected_b=0, actual_b=len(pb),
+                    auth_matched=auth_ok,
+                    target_error=err_msg,
+                    assistant_commit_delta=after - before,
+                    passed=ok_cr1,
+                    detail="Active B + override A, mid-turn revoke A: A 1 pkt (v1), B 0, 0 commits",
+                ))
+
+                # Control: Active B + override B while A is revoked -> B completes 2 pkts, 1 commit.
+                up_a.reset("simple")
+                up_b.reset("recall_then_reply")
+                before = count_assistant_turns(dcr, sess_id)
+                sc, evs, raw = srv_cr.chat_stream(
+                    sess_id,
+                    "Control active B + override B while A revoked",
+                    model=f"pt-rt-{rb_id}/same-model",
+                )
+                after = count_assistant_turns(dcr, sess_id)
+                pa, pb = up_a.snapshot(), up_b.snapshot()
+                auth_ok = len(pb) == 2 and all(p.auth_header == "Bearer sk-p1-fake-cr-b-v1" for p in pb)
+                ok_cr_ctrl = sc == 200 and len(pa) == 0 and len(pb) == 2 and auth_ok and (after - before) == 1
+                reports.append(CaseReport(
+                    case_id="G1-CrossRoute-Control-ActiveB-OverrideB-WhileARevoked",
+                    group="G1",
+                    run_path="direct/http active=B override=pt-rt-B (A revoked)",
+                    expected_a=0, actual_a=len(pa),
+                    expected_b=2, actual_b=len(pb),
+                    auth_matched=auth_ok,
+                    target_error=extract_sse_error(evs, raw),
+                    assistant_commit_delta=after - before,
+                    passed=ok_cr_ctrl,
+                    detail="Control active B + override B while A revoked: B 2 pkts, 1 commit",
+                ))
+
+                # Re-authorize A (v2), switch global selection to A, then send override B and mid-turn revoke B.
+                _, st_mid = srv_cr.request("GET", "/api/routes")
+                ra_ver = next(r["version"] for r in st_mid["routes"] if r["routeId"] == ra_id)
+                rb_ver = next(r["version"] for r in st_mid["routes"] if r["routeId"] == rb_id)
+                _, set_a = srv_cr.request("POST", "/api/routes/credentials", {
+                    "routeId": ra_id,
+                    "version": ra_ver,
+                    "action": "set",
+                    "apiKey": "sk-p1-fake-cr-a-v2",
+                })
+                cv = set_a["configVersion"]
+                _, sel_a = srv_cr.request("POST", "/api/routes/select", {
+                    "configVersion": cv,
+                    "routeId": ra_id,
+                    "modelId": "same-model",
+                })
+                cv = sel_a["configVersion"]
+
+                cr_rev_b_res: dict[str, Any] = {}
+
+                def cr_revoke_b_hook() -> None:
+                    rc, rb = srv_cr.request("POST", "/api/routes/credentials", {
+                        "routeId": rb_id,
+                        "version": rb_ver,
+                        "action": "revoke",
+                    })
+                    cr_rev_b_res["code"] = rc
+                    cr_rev_b_res["body"] = rb
+
+                up_a.reset("simple")
+                up_b.reset("recall_then_reply", hook=cr_revoke_b_hook)
+                before = count_assistant_turns(dcr, sess_id)
+                sc, evs, raw = srv_cr.chat_stream(
+                    sess_id,
+                    "Bidirectional active A + override B, revoke B",
+                    model=f"pt-rt-{rb_id}/same-model",
+                )
+                after = count_assistant_turns(dcr, sess_id)
+                pa, pb = up_a.snapshot(), up_b.snapshot()
+                err_msg = extract_sse_error(evs, raw)
+                auth_ok = len(pb) == 1 and pb[0].auth_header == "Bearer sk-p1-fake-cr-b-v1"
+                ok_cr_bi = (
+                    cr_rev_b_res.get("code") == 200
+                    and cr_rev_b_res.get("body", {}).get("credentialStatus") == "revoked"
+                    and len(pa) == 0 and len(pb) == 1
+                    and auth_ok
+                    and (after - before) == 0
+                    and "credential_revoked" in err_msg
+                )
+                reports.append(CaseReport(
+                    case_id="G1-CrossRoute-Bidirectional-ActiveA-OverrideB-RevokeB",
+                    group="G1",
+                    run_path="direct/http active=A override=pt-rt-B + credentials(revoke B)",
+                    expected_a=0, actual_a=len(pa),
+                    expected_b=1, actual_b=len(pb),
+                    auth_matched=auth_ok,
+                    target_error=err_msg,
+                    assistant_commit_delta=after - before,
+                    passed=ok_cr_bi,
+                    detail="Bidirectional active A + override B, mid-turn revoke B: B 1 pkt, A 0, 0 commits",
+                ))
+            finally:
+                srv_cr.stop()
+
+        # Manual pi/auth.json (re-indent & unrelated record) -> rotate A -> fail-closed before send & after restart.
+        for variant_id, edit_kind in [
+            ("G4-ManualAuth-Reindent-Rotate-FailClosed", "reindent"),
+            ("G4-ManualAuth-UnrelatedRecord-Rotate-FailClosed", "unrelated"),
+        ]:
+            with tempfile.TemporaryDirectory(prefix=f"p1-manauth-{edit_kind}-") as tmp:
+                dma = Path(tmp)
+                create_legacy_db(dma, {
+                    "runtimeMode": "pi_rpc",
+                    "providerType": "openai",
+                    "baseUrl": up_a.base_url,
+                    "apiKey": "sk-p1-fake-ma-a-v1",
+                    "defaultModel": "same-model",
+                    "modelsSource": "",
+                })
+                srv_ma1 = TavernInstance(binary, dma, runtime_dir=runtime_dir)
+                srv_ma1.start()
+                try:
+                    sess_id = seed_card_and_session(dma)
+                    _, rs0 = srv_ma1.request("GET", "/api/routes")
+                    ra_id = rs0["routes"][0]["routeId"]
+                    ra_ver = rs0["routes"][0]["version"]
+                    cv = rs0["configVersion"]
+                    _, rb_resp = srv_ma1.request("POST", "/api/routes", {
+                        "configVersion": cv,
+                        "displayName": "ManualAuth B",
+                        "kind": "custom",
+                        "api": "openai-completions",
+                        "baseUrl": up_b.base_url,
+                        "authMode": "required",
+                        "defaultModel": "same-model",
+                        "apiKey": "sk-p1-fake-ma-b-v1",
+                    })
+                    cv = rb_resp["configVersion"]
+                    srv_ma1.request("POST", "/api/routes/select", {
+                        "configVersion": cv,
+                        "routeId": ra_id,
+                        "modelId": "same-model",
+                    })
+                finally:
+                    srv_ma1.stop()
+
+                auth_file = dma / "pi" / "auth.json"
+                orig_auth_obj = json.loads(auth_file.read_text(encoding="utf-8"))
+                if edit_kind == "reindent":
+                    edited_bytes = (json.dumps(orig_auth_obj, indent=2) + "\n").encode("utf-8")
+                else:
+                    orig_auth_obj["unrelated-synth-prov"] = {"type": "api_key", "key": "sk-p1-fake-unrelated"}
+                    edited_bytes = (json.dumps(orig_auth_obj) + "\n").encode("utf-8")
+                auth_file.write_bytes(edited_bytes)
+                before_sha = sha256_bytes(edited_bytes)
+
+                # Restart -> manual -> rotate A -> chat (no override) -> must fail-closed with 0 pkts.
+                srv_ma2 = TavernInstance(binary, dma, runtime_dir=runtime_dir)
+                srv_ma2.start()
+                try:
+                    _, rs1 = srv_ma2.request("GET", "/api/routes")
+                    manual_before_rot = rs1.get("piModelsConfig") == "manual"
+                    ra_row = next(r for r in rs1["routes"] if r["routeId"] == ra_id)
+                    rot_code, rot_body = srv_ma2.request("POST", "/api/routes/credentials", {
+                        "routeId": ra_id,
+                        "version": ra_row["version"],
+                        "action": "set",
+                        "apiKey": "sk-p1-fake-ma-a-v2",
+                    })
+                    up_a.reset("simple")
+                    up_b.reset("simple")
+                    before1 = count_assistant_turns(dma, sess_id)
+                    _, evs1, raw1 = srv_ma2.chat_stream(sess_id, "Manual auth rotated A before restart")
+                    after1 = count_assistant_turns(dma, sess_id)
+                    pa1, pb1 = up_a.snapshot(), up_b.snapshot()
+                    err1 = extract_sse_error(evs1, raw1)
+                    sha_after1 = sha256_bytes(auth_file.read_bytes())
+                finally:
+                    srv_ma2.stop()
+
+                # Second restart -> chat (no override) -> must STILL fail-closed with 0 pkts.
+                srv_ma3 = TavernInstance(binary, dma, runtime_dir=runtime_dir)
+                srv_ma3.start()
+                try:
+                    _, rs2 = srv_ma3.request("GET", "/api/routes")
+                    manual_after_restart = rs2.get("piModelsConfig") == "manual"
+                    up_a.reset("simple")
+                    up_b.reset("simple")
+                    before2 = count_assistant_turns(dma, sess_id)
+                    _, evs2, raw2 = srv_ma3.chat_stream(sess_id, "Manual auth rotated A after restart")
+                    after2 = count_assistant_turns(dma, sess_id)
+                    pa2, pb2 = up_a.snapshot(), up_b.snapshot()
+                    err2 = extract_sse_error(evs2, raw2)
+                    sha_after2 = sha256_bytes(auth_file.read_bytes())
+                finally:
+                    srv_ma3.stop()
+
+                ok_ma = (
+                    manual_before_rot
+                    and manual_after_restart
+                    and rot_code == 200
+                    and rot_body.get("credentialStatus") == "configured"
+                    and rot_body.get("piModelsConfig") == "manual"
+                    and rot_body.get("piModelsUpdated") is False
+                    and "尚未生效" in str(rot_body.get("piModelsNotice", ""))
+                    and len(pa1) == 0 and len(pb1) == 0 and (after1 - before1) == 0
+                    and "manual_pi_config_out_of_sync" in err1
+                    and len(pa2) == 0 and len(pb2) == 0 and (after2 - before2) == 0
+                    and "manual_pi_config_out_of_sync" in err2
+                    and before_sha == sha_after1 == sha_after2
+                )
+                reports.append(CaseReport(
+                    case_id=variant_id,
+                    group="G4",
+                    run_path=f"pi_rpc/http manual auth.json ({edit_kind}) + rotate A + restart",
+                    expected_a=0, actual_a=len(pa1) + len(pa2),
+                    expected_b=0, actual_b=len(pb1) + len(pb2),
+                    auth_matched=(len(pa1) + len(pa2) == 0),
+                    target_error=err1 or err2,
+                    assistant_commit_delta=(after1 - before1) + (after2 - before2),
+                    passed=ok_ma,
+                    detail=f"Manual auth.json ({edit_kind}) preserved byte-for-byte; rotate reports manual/not-effective; 0 old-key pkts & 0 commits before and after restart",
+                ))
+
+        # =====================================================================
         # BUNDLED PI RUNTIME CASES (executed when --runtime <dir> is provided):
         #   - Dual same-model routes selectable via GET /api/pi/models (auth.json "key")
         #   - Managed Pi mid-turn revoke before tool continuation (0 continuation, 0 commit)
+        #   - Cross-route old-window override (active B + override A -> mid-turn revoke A,
+        #     bidirectional active A + override B -> mid-turn revoke B, controls)
+        #   - Unedited managed auth.json rotation control (uses new key v2, 0 old key, across restart)
         #   - Manual models.json Pi mid-turn revoke before tool continuation (0 continuation, 0 commit, manual untouched)
         # =====================================================================
         if runtime_dir:
@@ -2487,6 +2804,272 @@ def run_all(binary: str, runtime_dir: str = "") -> list[CaseReport]:
                     ))
                 finally:
                     srv_pi.stop()
+
+            # Bundled Pi: Cross-route old-window model override + bidirectional + controls
+            with tempfile.TemporaryDirectory(prefix="p1-pi-crossroute-") as tmp:
+                dpcr = Path(tmp)
+                create_legacy_db(dpcr, {
+                    "runtimeMode": "pi_rpc",
+                    "providerType": "openai",
+                    "baseUrl": up_a.base_url,
+                    "apiKey": "sk-p1-fake-picr-a-v1",
+                    "defaultModel": "same-model",
+                    "modelsSource": "",
+                })
+                srv_pcr = TavernInstance(binary, dpcr, runtime_dir=runtime_dir)
+                srv_pcr.start()
+                try:
+                    sess_id = seed_card_and_session(dpcr)
+                    _, rs0 = srv_pcr.request("GET", "/api/routes")
+                    ra_id = rs0["routes"][0]["routeId"]
+                    ra_ver = rs0["routes"][0]["version"]
+                    cv = rs0["configVersion"]
+                    _, rb_resp = srv_pcr.request("POST", "/api/routes", {
+                        "configVersion": cv,
+                        "displayName": "PiCross B",
+                        "kind": "custom",
+                        "api": "openai-completions",
+                        "baseUrl": up_b.base_url,
+                        "authMode": "required",
+                        "defaultModel": "same-model",
+                        "apiKey": "sk-p1-fake-picr-b-v1",
+                    })
+                    rb_id = rb_resp["route"]["routeId"]
+                    rb_ver = rb_resp["route"]["version"]
+                    cv = rb_resp["configVersion"]
+
+                    # Fetch A & B full model IDs from /api/pi/models.
+                    mc, mbody = srv_pcr.request("GET", "/api/pi/models")
+                    a_full_id = f"pt-rt-{ra_id}/same-model"
+                    b_full_id = f"pt-rt-{rb_id}/same-model"
+                    models_valid = mc == 200 and a_full_id in mbody.get("models", []) and b_full_id in mbody.get("models", [])
+
+                    # Switch global selection to B, send old-window override A, mid-turn revoke A.
+                    _, sel_b = srv_pcr.request("POST", "/api/routes/select", {
+                        "configVersion": cv,
+                        "routeId": rb_id,
+                        "modelId": "same-model",
+                    })
+                    cv = sel_b["configVersion"]
+
+                    pcr_rev_a: dict[str, Any] = {}
+
+                    def pcr_revoke_a_hook() -> None:
+                        rc, rb = srv_pcr.request("POST", "/api/routes/credentials", {
+                            "routeId": ra_id,
+                            "version": ra_ver,
+                            "action": "revoke",
+                        })
+                        pcr_rev_a["code"] = rc
+                        pcr_rev_a["body"] = rb
+
+                    up_a.reset("recall_then_reply", hook=pcr_revoke_a_hook)
+                    up_b.reset("simple")
+                    before = count_assistant_turns(dpcr, sess_id)
+                    sc, evs, raw = srv_pcr.chat_stream(sess_id, "Bundled Pi active B + override A revoke A", model=a_full_id)
+                    after = count_assistant_turns(dpcr, sess_id)
+                    pa, pb = up_a.snapshot(), up_b.snapshot()
+                    err_msg = extract_sse_error(evs, raw)
+                    auth_ok = len(pa) == 1 and pa[0].auth_header == "Bearer sk-p1-fake-picr-a-v1"
+                    ok_pcr1 = (
+                        models_valid
+                        and pcr_rev_a.get("code") == 200
+                        and pcr_rev_a.get("body", {}).get("credentialStatus") == "revoked"
+                        and len(pa) == 1 and len(pb) == 0
+                        and auth_ok
+                        and (after - before) == 0
+                        and err_msg != ""
+                    )
+                    reports.append(CaseReport(
+                        case_id="G1-Pi-CrossRoute-ActiveB-OverrideA-RevokeA",
+                        group="G1",
+                        run_path="pi_rpc/http active=B override=pt-rt-A + credentials(revoke A)",
+                        expected_a=1, actual_a=len(pa),
+                        expected_b=0, actual_b=len(pb),
+                        auth_matched=auth_ok,
+                        target_error=err_msg,
+                        assistant_commit_delta=after - before,
+                        passed=ok_pcr1,
+                        detail="Bundled Pi active B + old-window override A, mid-turn revoke A: A 1 pkt, B 0, 0 commits",
+                    ))
+
+                    # Control: active B + override B while A is revoked -> B 2 pkts, 1 commit.
+                    up_a.reset("simple")
+                    up_b.reset("recall_then_reply")
+                    before = count_assistant_turns(dpcr, sess_id)
+                    sc, evs, raw = srv_pcr.chat_stream(sess_id, "Bundled Pi control active B + override B", model=b_full_id)
+                    after = count_assistant_turns(dpcr, sess_id)
+                    pa, pb = up_a.snapshot(), up_b.snapshot()
+                    auth_ok = len(pb) == 2 and all(p.auth_header == "Bearer sk-p1-fake-picr-b-v1" for p in pb)
+                    ok_pcr_ctrl = sc == 200 and len(pa) == 0 and len(pb) == 2 and auth_ok and (after - before) == 1
+                    reports.append(CaseReport(
+                        case_id="G1-Pi-CrossRoute-Control-ActiveB-OverrideB",
+                        group="G1",
+                        run_path="pi_rpc/http active=B override=pt-rt-B (A revoked)",
+                        expected_a=0, actual_a=len(pa),
+                        expected_b=2, actual_b=len(pb),
+                        auth_matched=auth_ok,
+                        target_error=extract_sse_error(evs, raw),
+                        assistant_commit_delta=after - before,
+                        passed=ok_pcr_ctrl,
+                        detail="Bundled Pi control active B + override B while A revoked: B 2 pkts, 1 commit",
+                    ))
+
+                    # Bidirectional: re-authorize A (v2), switch global selection to A, send override B, mid-turn revoke B.
+                    _, rs_mid = srv_pcr.request("GET", "/api/routes")
+                    ra_ver = next(r["version"] for r in rs_mid["routes"] if r["routeId"] == ra_id)
+                    rb_ver = next(r["version"] for r in rs_mid["routes"] if r["routeId"] == rb_id)
+                    _, set_a = srv_pcr.request("POST", "/api/routes/credentials", {
+                        "routeId": ra_id,
+                        "version": ra_ver,
+                        "action": "set",
+                        "apiKey": "sk-p1-fake-picr-a-v2",
+                    })
+                    cv = set_a["configVersion"]
+                    _, sel_a = srv_pcr.request("POST", "/api/routes/select", {
+                        "configVersion": cv,
+                        "routeId": ra_id,
+                        "modelId": "same-model",
+                    })
+                    cv = sel_a["configVersion"]
+
+                    pcr_rev_b: dict[str, Any] = {}
+
+                    def pcr_revoke_b_hook() -> None:
+                        rc, rb = srv_pcr.request("POST", "/api/routes/credentials", {
+                            "routeId": rb_id,
+                            "version": rb_ver,
+                            "action": "revoke",
+                        })
+                        pcr_rev_b["code"] = rc
+                        pcr_rev_b["body"] = rb
+
+                    up_a.reset("simple")
+                    up_b.reset("recall_then_reply", hook=pcr_revoke_b_hook)
+                    before = count_assistant_turns(dpcr, sess_id)
+                    sc, evs, raw = srv_pcr.chat_stream(sess_id, "Bundled Pi active A + override B revoke B", model=b_full_id)
+                    after = count_assistant_turns(dpcr, sess_id)
+                    pa, pb = up_a.snapshot(), up_b.snapshot()
+                    err_msg = extract_sse_error(evs, raw)
+                    auth_ok = len(pb) == 1 and pb[0].auth_header == "Bearer sk-p1-fake-picr-b-v1"
+                    ok_pcr_bi = (
+                        pcr_rev_b.get("code") == 200
+                        and pcr_rev_b.get("body", {}).get("credentialStatus") == "revoked"
+                        and len(pa) == 0 and len(pb) == 1
+                        and auth_ok
+                        and (after - before) == 0
+                        and err_msg != ""
+                    )
+                    reports.append(CaseReport(
+                        case_id="G1-Pi-CrossRoute-Bidirectional-ActiveA-OverrideB-RevokeB",
+                        group="G1",
+                        run_path="pi_rpc/http active=A override=pt-rt-B + credentials(revoke B)",
+                        expected_a=0, actual_a=len(pa),
+                        expected_b=1, actual_b=len(pb),
+                        auth_matched=auth_ok,
+                        target_error=err_msg,
+                        assistant_commit_delta=after - before,
+                        passed=ok_pcr_bi,
+                        detail="Bundled Pi bidirectional active A + override B, mid-turn revoke B: B 1 pkt, A 0, 0 commits",
+                    ))
+                finally:
+                    srv_pcr.stop()
+
+            # Bundled Pi: Unedited managed control for auth.json rotation + restart (uses ONLY new key v2)
+            with tempfile.TemporaryDirectory(prefix="p1-pi-managed-rotctrl-") as tmp:
+                dmc = Path(tmp)
+                create_legacy_db(dmc, {
+                    "runtimeMode": "pi_rpc",
+                    "providerType": "openai",
+                    "baseUrl": up_a.base_url,
+                    "apiKey": "sk-p1-fake-mc-a-v1",
+                    "defaultModel": "same-model",
+                    "modelsSource": "",
+                })
+                srv_mc1 = TavernInstance(binary, dmc, runtime_dir=runtime_dir)
+                srv_mc1.start()
+                try:
+                    sess_id = seed_card_and_session(dmc)
+                    _, rs0 = srv_mc1.request("GET", "/api/routes")
+                    ra_id = rs0["routes"][0]["routeId"]
+                    cv = rs0["configVersion"]
+                    _, rb_resp = srv_mc1.request("POST", "/api/routes", {
+                        "configVersion": cv,
+                        "displayName": "ManagedCtrl B",
+                        "kind": "custom",
+                        "api": "openai-completions",
+                        "baseUrl": up_b.base_url,
+                        "authMode": "required",
+                        "defaultModel": "same-model",
+                        "apiKey": "sk-p1-fake-mc-b-v1",
+                    })
+                    cv = rb_resp["configVersion"]
+                    srv_mc1.request("POST", "/api/routes/select", {
+                        "configVersion": cv,
+                        "routeId": ra_id,
+                        "modelId": "same-model",
+                    })
+                finally:
+                    srv_mc1.stop()
+
+                # Restart without editing auth.json -> managed -> rotate A -> chat uses ONLY v2.
+                srv_mc2 = TavernInstance(binary, dmc, runtime_dir=runtime_dir)
+                srv_mc2.start()
+                try:
+                    _, rs1 = srv_mc2.request("GET", "/api/routes")
+                    ra_row = next(r for r in rs1["routes"] if r["routeId"] == ra_id)
+                    rot_code, rot_body = srv_mc2.request("POST", "/api/routes/credentials", {
+                        "routeId": ra_id,
+                        "version": ra_row["version"],
+                        "action": "set",
+                        "apiKey": "sk-p1-fake-mc-a-v2",
+                    })
+                    up_a.reset("simple")
+                    up_b.reset("simple")
+                    before1 = count_assistant_turns(dmc, sess_id)
+                    sc1, evs1, raw1 = srv_mc2.chat_stream(sess_id, "Managed control rotated A before restart")
+                    after1 = count_assistant_turns(dmc, sess_id)
+                    pa1, pb1 = up_a.snapshot(), up_b.snapshot()
+                finally:
+                    srv_mc2.stop()
+
+                # Restart again -> chat STILL uses ONLY v2.
+                srv_mc3 = TavernInstance(binary, dmc, runtime_dir=runtime_dir)
+                srv_mc3.start()
+                try:
+                    up_a.reset("simple")
+                    up_b.reset("simple")
+                    before2 = count_assistant_turns(dmc, sess_id)
+                    sc2, evs2, raw2 = srv_mc3.chat_stream(sess_id, "Managed control rotated A after restart")
+                    after2 = count_assistant_turns(dmc, sess_id)
+                    pa2, pb2 = up_a.snapshot(), up_b.snapshot()
+                finally:
+                    srv_mc3.stop()
+
+                all_pa = pa1 + pa2
+                auth_v2_only = len(all_pa) == 2 and all(p.auth_header == "Bearer sk-p1-fake-mc-a-v2" for p in all_pa)
+                ok_mc = (
+                    rs1.get("piModelsConfig") == "managed"
+                    and rot_code == 200
+                    and rot_body.get("piModelsConfig") == "managed"
+                    and rot_body.get("piModelsUpdated") is True
+                    and sc1 == 200 and sc2 == 200
+                    and len(pa1) == 1 and len(pa2) == 1 and len(pb1) == 0 and len(pb2) == 0
+                    and auth_v2_only
+                    and (after1 - before1) == 1 and (after2 - before2) == 1
+                )
+                reports.append(CaseReport(
+                    case_id="G4-Pi-ManagedAuth-UneditedControl-Rotate-And-Restart",
+                    group="G4",
+                    run_path="pi_rpc/http unedited managed auth.json + rotate A + restart",
+                    expected_a=2, actual_a=len(all_pa),
+                    expected_b=0, actual_b=len(pb1) + len(pb2),
+                    auth_matched=auth_v2_only,
+                    target_error="",
+                    assistant_commit_delta=(after1 - before1) + (after2 - before2),
+                    passed=ok_mc,
+                    detail="Bundled Pi unedited managed control: rotate A uses ONLY new v2 key before & after restart (0 old-key pkts)",
+                ))
 
             with tempfile.TemporaryDirectory(prefix="p1-pi-manual-") as tmp:
                 dpm = Path(tmp)

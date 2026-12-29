@@ -448,7 +448,7 @@ class HttpApiCheckerTests(unittest.TestCase):
         )
         self.assertEqual(
             set(del_routes["success"]["fields"]),
-            {"ok", "configVersion", "activeSelection", "piModelsConfig", "piModelsUpdated"},
+            {"ok", "configVersion", "activeSelection", "piModelsConfig", "piModelsUpdated", "piModelsNotice"},
         )
 
         # POST /api/routes/select
@@ -474,7 +474,8 @@ class HttpApiCheckerTests(unittest.TestCase):
             set(creds["success"]["fields"]),
             {
                 "ok", "configVersion", "routeId", "authMode", "credentialRef",
-                "credentialStatus", "credentialVersion", "piModelsUpdated",
+                "credentialStatus", "credentialVersion", "piModelsConfig",
+                "piModelsUpdated", "piModelsNotice",
             },
         )
         cred_errors = {(e["status"], e["error"]) for e in creds["errors"]}

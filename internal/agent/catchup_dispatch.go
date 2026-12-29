@@ -54,7 +54,7 @@ func (e *Engine) dispatchArchive(ctx context.Context, c store.CatchupCharge, sys
 	if err := e.validateRuntimeOutboundURL(cfg.BaseURL, usePi); err != nil {
 		return "", err
 	}
-	outboundGuard := newTurnOutboundGuard(e, routeSnap, !usePi)
+	outboundGuard := newTurnOutboundGuard(e, routeSnap, model, !usePi)
 	if err := outboundGuard.Verify(ctx, &cfg); err != nil {
 		return "", err
 	}
