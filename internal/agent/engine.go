@@ -31,6 +31,56 @@ import (
 	"github.com/pi-tavern/pi-tavern/internal/worldinfo"
 )
 
+// TurnRouteMeta reports the actual invoked route, model, protocol, and runtime
+// for the current turn (sanitized, zero secrets).
+type TurnRouteMeta struct {
+	RouteID       string `json:"routeId,omitempty"`
+	RouteName     string `json:"routeName,omitempty"`
+	ModelID       string `json:"modelId,omitempty"`
+	ConfiguredAPI string `json:"configuredApi,omitempty"`
+	API           string `json:"api,omitempty"`
+	FallbackUsed  bool   `json:"fallbackUsed,omitempty"`
+	RuntimeMode   string `json:"runtimeMode,omitempty"`
+	ThinkingLevel string `json:"thinkingLevel,omitempty"`
+}
+
+func cloneTurnRouteMeta(m *TurnRouteMeta) *TurnRouteMeta {
+	if m == nil {
+		return nil
+	}
+	cp := *m
+	return &cp
+}
+
+// enforceModelImagePolicy checks the current user message against the resolved
+// model's vision capability (failing closed with ErrCapabilityUnsupported) and
+// strips historical image attachments from earlier turns in memory so text-only
+// routes never receive image payloads while preserving the SQLite archive intact.
+func enforceModelImagePolicy(msgs []chatMsg, caps effectiveModelCaps) error {
+	if !caps.VisionDeclared || caps.SupportsVision {
+		return nil
+	}
+	lastUserIdx := -1
+	for i := len(msgs) - 1; i >= 1; i-- {
+		if msgs[i].Role == "user" {
+			lastUserIdx = i
+			break
+		}
+	}
+	if lastUserIdx >= 1 && len(msgs[lastUserIdx].Images) > 0 {
+		return fmt.Errorf("%w: 当前所选模型不支持图像输入", store.ErrCapabilityUnsupported)
+	}
+	for i := 1; i < len(msgs); i++ {
+		if len(msgs[i].Images) > 0 {
+			msgs[i].Images = nil
+			if strings.TrimSpace(msgs[i].Content) == "" {
+				msgs[i].Content = "（历史消息含图片，当前纯文本模型已跳过图片附件）"
+			}
+		}
+	}
+	return nil
+}
+
 // StreamEvent represents an incremental SSE packet emitted to the workbench UI.
 type StreamEvent struct {
 	RunID       string                    `json:"runId,omitempty"`
@@ -42,6 +92,7 @@ type StreamEvent struct {
 	VarsJSON    string                    `json:"varsJson,omitempty"`   // updated session vars JSON
 	Chapter     *store.SessionChapter     `json:"chapter,omitempty"`    // newly frozen chapter card
 	Turn        *store.Turn               `json:"turn,omitempty"`       // persisted assistant turn on "done"
+	TurnRoute   *TurnRouteMeta            `json:"turnRoute,omitempty"`  // actual invoked route/model/api metadata
 	PromptToks  int                       `json:"promptTokens,omitempty"`
 	CachedToks  int                       `json:"cachedTokens,omitempty"`
 	CacheRatio  float64                   `json:"cacheRatio,omitempty"`
@@ -131,6 +182,7 @@ func (e *Engine) effectiveDataDir() string {
 	}
 	return ""
 }
+
 // SetRuntime injects a Runtime adapter (used by tests and future SDK backend).
 func (e *Engine) SetRuntime(r pirpc.Runtime) {
 	e.piClient = r
@@ -581,7 +633,48 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	if routeErr != nil {
 		return routeErr
 	}
-	scopeBudget(&cfg, model, usePi)
+	var turnRouteMeta *TurnRouteMeta
+	bareModel := model
+	if _, parsedModel, isManaged, ok := parseManagedPiRouteModel(model); isManaged && ok {
+		bareModel = parsedModel
+	}
+	modelCaps := resolveEffectiveModelCapabilities(verifiedRoute, bareModel)
+	if verifiedRoute != nil {
+		rtMode := "direct"
+		if usePi {
+			rtMode = "pi_rpc"
+		}
+		turnRouteMeta = &TurnRouteMeta{
+			RouteID:       verifiedRoute.RouteID,
+			RouteName:     verifiedRoute.DisplayName,
+			ModelID:       bareModel,
+			ConfiguredAPI: verifiedRoute.API,
+			API:           verifiedRoute.API,
+			RuntimeMode:   rtMode,
+			ThinkingLevel: strings.TrimSpace(cfg.ThinkingLevel),
+		}
+	}
+	scopeBudgetForRoute(&cfg, verifiedRoute, bareModel, model, usePi, modelCaps.ContextWindow)
+	var directMaxOutputClampTrace *TraceRecord
+	if !usePi && modelCaps.MaxOutput > 0 && cfg.Sampling != nil && cfg.Sampling.MaxTokens != nil && *cfg.Sampling.MaxTokens > modelCaps.MaxOutput {
+		origMax := *cfg.Sampling.MaxTokens
+		samplingCopy := *cfg.Sampling
+		clamped := modelCaps.MaxOutput
+		samplingCopy.MaxTokens = &clamped
+		cfg.Sampling = &samplingCopy
+		apiLabel := ""
+		if verifiedRoute != nil {
+			apiLabel = verifiedRoute.API
+		}
+		if apiLabel == "" {
+			apiLabel = cfg.ProviderType
+		}
+		directMaxOutputClampTrace = &TraceRecord{
+			ToolName: "protocol_param_compat",
+			Title:    "协议参数兼容提示 · 1 项已调整",
+			Detail:   fmt.Sprintf("[%s] max_tokens clamped: max_tokens=%d 超过模型硬上限 %d，已截断为 %d", apiLabel, origMax, clamped, clamped),
+		}
+	}
 	if !usePi && strings.TrimSpace(cfg.BaseURL) == "" {
 		return errors.New("尚未配置模型接口地址，请点击左下角「设置」选择预设或填入接口")
 	}
@@ -846,10 +939,22 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		}
 	}
 	if !isScratch && !store.IsEphemeralSession(sessionID) {
-		emit(StreamEvent{Type: "run_started", RunID: turnTx.RunID})
+		emit(StreamEvent{Type: "run_started", RunID: turnTx.RunID, TurnRoute: cloneTurnRouteMeta(turnRouteMeta)})
+	}
+	if directMaxOutputClampTrace != nil {
+		traces = append(traces, *directMaxOutputClampTrace)
+		emit(StreamEvent{
+			Type:       "tool_trace",
+			ToolName:   directMaxOutputClampTrace.ToolName,
+			ToolTitle:  directMaxOutputClampTrace.Title,
+			ToolDetail: directMaxOutputClampTrace.Detail,
+		})
 	}
 	txCtx := store.WithTurnTransaction(ctx, turnTx)
 	txCtx = withTurnContextWindow(txCtx, cfg.ContextWindow)
+	if !usePi && modelCaps.MaxOutput > 0 {
+		txCtx = withTurnModelMaxOutput(txCtx, modelCaps.MaxOutput)
+	}
 	if strictView == nil && wsState.Active {
 		txCtx = withTurnWorkspaceState(txCtx, wsState)
 	}
@@ -1320,7 +1425,15 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: title, ToolDetail: tr.Detail})
 		return true
 	}
+	if verifiedRoute != nil {
+		if err := enforceModelImagePolicy(msgs, modelCaps); err != nil {
+			return err
+		}
+	}
 	outboundGuard := newTurnOutboundGuard(e, routeSnap, model, !usePi)
+	if outboundGuard != nil && verifiedRoute != nil {
+		outboundGuard.expectedAPI = verifiedRoute.API
+	}
 	if usePi {
 		run := func(kind w9AttemptKind) (bool, error) {
 			if outboundGuard != nil {
@@ -1343,12 +1456,23 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		if err != nil {
 			return err
 		}
+		if turnRouteMeta != nil && outboundGuard != nil {
+			if actualAPI, actualThinking := outboundGuard.ActualResultMeta(); actualAPI != "" || actualThinking != "" {
+				if actualAPI != "" {
+					turnRouteMeta.API = actualAPI
+					turnRouteMeta.FallbackUsed = turnRouteMeta.ConfiguredAPI != "" && actualAPI != turnRouteMeta.ConfiguredAPI
+				}
+				if actualThinking != "" {
+					turnRouteMeta.ThinkingLevel = actualThinking
+				}
+			}
+		}
 		if handled {
 			// Synchronous Pi commands (for example /switch) did not start an
 			// agent run: finish without synthesizing an assistant reply.
 			_ = e.store.RevokeTurnTransaction(context.Background(), turnTx.RunID, "synchronous command")
 			txActive = false
-			emit(StreamEvent{Type: "done"})
+			emit(StreamEvent{Type: "done", TurnRoute: cloneTurnRouteMeta(turnRouteMeta)})
 			return nil
 		}
 	} else {
@@ -1367,6 +1491,11 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 					hookRes.dropOptionalAppliedRules()
 				}
 				msgs = nextMsgs
+				if verifiedRoute != nil {
+					if err := enforceModelImagePolicy(msgs, modelCaps); err != nil {
+						return err
+					}
+				}
 				if cfg.Sampling == nil {
 					samplingCopy := card.PresetSampling{}
 					cfg.Sampling = &samplingCopy
@@ -1521,6 +1650,16 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 				turnProto.responses = true
 				turnProto.baseURL = cfg.BaseURL
 				turnProto.model = model
+			}
+			if turnRouteMeta != nil {
+				actualAPI := "openai-completions"
+				if isGemini {
+					actualAPI = "google-generative-ai"
+				} else if usingResponses {
+					actualAPI = "openai-responses"
+				}
+				turnRouteMeta.API = actualAPI
+				turnRouteMeta.FallbackUsed = turnRouteMeta.ConfiguredAPI != "" && actualAPI != turnRouteMeta.ConfiguredAPI
 			}
 			if strictView != nil && len(strictView.allowedTools) == 0 && len(calls) > 0 {
 				return errors.New("严格视角模式禁止工具调用")
@@ -1748,7 +1887,7 @@ skipMVUSettle:
 	if commitVars != "" {
 		emit(StreamEvent{Type: "vars_updated", VarsJSON: currVarsJSON})
 	}
-	emit(StreamEvent{Type: "done", Turn: saved})
+	emit(StreamEvent{Type: "done", Turn: saved, TurnRoute: cloneTurnRouteMeta(turnRouteMeta)})
 	return nil
 }
 
@@ -2294,7 +2433,15 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 			ctx = context.WithValue(ctx, estimateKey{}, account(ctx).setEstimate)
 		}
 	}
-	scopeBudget(&cfg, model, usePi)
+	rawBareModel := model
+	if _, parsedModel, isManaged, ok := parseManagedPiRouteModel(model); isManaged && ok {
+		rawBareModel = parsedModel
+	}
+	rawCaps := resolveEffectiveModelCapabilities(verifiedRoute, rawBareModel)
+	scopeBudgetForRoute(&cfg, verifiedRoute, rawBareModel, model, usePi, rawCaps.ContextWindow)
+	if !usePi && rawCaps.MaxOutput > 0 {
+		ctx = withTurnModelMaxOutput(ctx, rawCaps.MaxOutput)
+	}
 	charge, hasCharge := ctx.Value(archiveChargeKey{}).(store.CatchupCharge)
 	if hasCharge {
 		outCap := charge.Output
@@ -2838,6 +2985,50 @@ func validateChatCompletionFinishReason(reason string) error {
 	}
 }
 
+// finalizeDirectPayloadMaxOutput ensures every Direct request (Chat Completions,
+// Responses / fallback, Gemini, and tool continuations) enforces an effective output
+// upper limit when the model declares maxOutput—even when no preset is active or the
+// preset omits max_tokens—while never raising a smaller explicit user preset.
+func finalizeDirectPayloadMaxOutput(
+	ctx context.Context,
+	cfg store.AppSettings,
+	payload map[string]any,
+	target map[string]any,
+	field string,
+	useTools bool,
+) ([]byte, int, error) {
+	maxOut := 0
+	explicitUserMax := cfg.Sampling != nil && cfg.Sampling.MaxTokens != nil && *cfg.Sampling.MaxTokens > 0
+	if explicitUserMax {
+		maxOut = *cfg.Sampling.MaxTokens
+		if modelCap := turnModelMaxOutputFromContext(ctx); modelCap > 0 && maxOut > modelCap {
+			maxOut = modelCap
+			target[field] = maxOut
+		}
+	} else if modelCap := turnModelMaxOutputFromContext(ctx); modelCap > 0 {
+		target[field] = modelCap
+		probeBody, err := json.Marshal(payload)
+		if err != nil {
+			return nil, 0, err
+		}
+		maxOut = resolveDefaultReplyLimit(cfg.ContextWindow, modelCap, len(probeBody), useTools)
+		if maxOut > 0 {
+			target[field] = maxOut
+		} else {
+			delete(target, field)
+		}
+	}
+	if enforcedMax := w9EnforcedMaxOutputTokens(ctx, maxOut); enforcedMax != maxOut && enforcedMax > 0 {
+		maxOut = enforcedMax
+		target[field] = maxOut
+	}
+	rawBody, err := json.Marshal(payload)
+	if err != nil {
+		return nil, 0, err
+	}
+	return rawBody, maxOut, nil
+}
+
 func (e *Engine) streamOpenAIOnce(
 	ctx context.Context,
 	cfg store.AppSettings,
@@ -2875,23 +3066,15 @@ func (e *Engine) streamOpenAIOnceWithState(
 		payload["tools"] = activeOpenAIToolDefs(ctx, extraTools)
 	}
 	applyPresetSamplingOpenAI(payload, cfg.Sampling, false)
-	maxOut := 0
-	if cfg.Sampling != nil && cfg.Sampling.MaxTokens != nil {
-		maxOut = *cfg.Sampling.MaxTokens
-	}
-	if enforcedMax := w9EnforcedMaxOutputTokens(ctx, maxOut); enforcedMax != maxOut && enforcedMax > 0 {
-		maxOut = enforcedMax
-		payload["max_tokens"] = maxOut
-	}
 	if effort := thinking.Effort(model, cfg.ThinkingLevel); effort != "" {
 		payload["reasoning_effort"] = effort
 	}
 
-	rawBody, marshalErr := json.Marshal(payload)
+	rawBody, maxOut, marshalErr := finalizeDirectPayloadMaxOutput(ctx, cfg, payload, payload, "max_tokens", useTools)
 	if marshalErr != nil {
 		return nil, stepContinuationState{}, 0, 0, marshalErr
 	}
-	if err := checkPayload(ctx, cfg, rawBody, useTools); err != nil {
+	if err := checkPayloadWithReply(ctx, cfg, rawBody, useTools, maxOut); err != nil {
 		return nil, stepContinuationState{}, 0, 0, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(rawBody))
@@ -3290,11 +3473,11 @@ func (e *Engine) streamGeminiOnceWithState(
 		payload["tools"] = []map[string]any{{"functionDeclarations": decls}}
 	}
 
-	rawBody, marshalErr := json.Marshal(payload)
+	rawBody, maxOut, marshalErr := finalizeDirectPayloadMaxOutput(ctx, cfg, payload, genCfg, "maxOutputTokens", useTools)
 	if marshalErr != nil {
 		return nil, stepContinuationState{}, 0, 0, marshalErr
 	}
-	if err := checkPayload(ctx, cfg, rawBody, useTools); err != nil {
+	if err := checkPayloadWithReply(ctx, cfg, rawBody, useTools, maxOut); err != nil {
 		return nil, stepContinuationState{}, 0, 0, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(rawBody))
@@ -3309,10 +3492,6 @@ func (e *Engine) streamGeminiOnceWithState(
 
 	if err := e.reserveArchive(ctx); err != nil {
 		return nil, stepContinuationState{}, 0, 0, err
-	}
-	maxOut := 0
-	if cfg.Sampling != nil && cfg.Sampling.MaxTokens != nil {
-		maxOut = *cfg.Sampling.MaxTokens
 	}
 	w9Resv, w9Err := w9ReserveBeforeSend(ctx, "gemini", model, rawBody, maxOut)
 	if w9Err != nil {
@@ -3560,22 +3739,14 @@ func (e *Engine) streamOpenAIResponsesOnce(
 	}
 
 	applyPresetSamplingOpenAI(payload, cfg.Sampling, true)
-	maxOut := 0
-	if cfg.Sampling != nil && cfg.Sampling.MaxTokens != nil {
-		maxOut = *cfg.Sampling.MaxTokens
-	}
-	if enforcedMax := w9EnforcedMaxOutputTokens(ctx, maxOut); enforcedMax != maxOut && enforcedMax > 0 {
-		maxOut = enforcedMax
-		payload["max_output_tokens"] = maxOut
-	}
 	if effort := thinking.Effort(model, cfg.ThinkingLevel); effort != "" {
 		payload["reasoning"] = map[string]any{"effort": effort}
 	}
-	rawBody, marshalErr := json.Marshal(payload)
+	rawBody, maxOut, marshalErr := finalizeDirectPayloadMaxOutput(ctx, cfg, payload, payload, "max_output_tokens", useTools)
 	if marshalErr != nil {
 		return nil, 0, 0, marshalErr
 	}
-	if err := checkPayload(ctx, cfg, rawBody, useTools); err != nil {
+	if err := checkPayloadWithReply(ctx, cfg, rawBody, useTools, maxOut); err != nil {
 		return nil, 0, 0, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(rawBody))

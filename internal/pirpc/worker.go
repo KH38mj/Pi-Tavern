@@ -519,7 +519,9 @@ func (w *rpcWorker) listModels(ctx context.Context, c *Client) ([]ModelInfo, str
 				Provider      string   `json:"provider"`
 				ID            string   `json:"id"`
 				Name          string   `json:"name"`
+				API           string   `json:"api"`
 				ContextWindow int      `json:"contextWindow"`
+				MaxTokens     int      `json:"maxTokens"`
 				Reasoning     bool     `json:"reasoning"`
 				Input         []string `json:"input"`
 			} `json:"models"`
@@ -527,13 +529,16 @@ func (w *rpcWorker) listModels(ctx context.Context, c *Client) ([]ModelInfo, str
 		if json.Unmarshal(resp.Data, &data) == nil {
 			for _, rm := range data.Models {
 				addModel(ModelInfo{
-					Provider:      rm.Provider,
-					ModelID:       rm.ID,
-					Name:          rm.Name,
-					ContextWindow: rm.ContextWindow,
-					Reasoning:     rm.Reasoning,
-					Input:         rm.Input,
-					Source:        "pi",
+					Provider:       rm.Provider,
+					ModelID:        rm.ID,
+					Name:           rm.Name,
+					API:            NormalizeAPI(rm.API),
+					ContextWindow:  rm.ContextWindow,
+					MaxOutput:      rm.MaxTokens,
+					Reasoning:      rm.Reasoning,
+					Input:          rm.Input,
+					Source:         "pi",
+					CatalogVisible: true,
 				})
 			}
 		}

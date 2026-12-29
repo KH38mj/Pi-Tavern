@@ -25,6 +25,7 @@ func (w *rpcWorker) inspectActiveModel(ctx context.Context) (TurnModelMeta, stri
 			Reasoning     bool           `json:"reasoning"`
 			MaxTokens     int            `json:"maxTokens"`
 			ContextWindow int            `json:"contextWindow"`
+			Input         []string       `json:"input"`
 			Compat        map[string]any `json:"compat"`
 		} `json:"model"`
 	}
@@ -38,6 +39,7 @@ func (w *rpcWorker) inspectActiveModel(ctx context.Context) (TurnModelMeta, stri
 		Reasoning:     state.Model.Reasoning,
 		MaxTokens:     state.Model.MaxTokens,
 		ContextWindow: state.Model.ContextWindow,
+		Input:         append([]string(nil), state.Model.Input...),
 		Compat:        cloneCompatMap(state.Model.Compat),
 	}
 	return meta, state.ThinkingLevel, nil

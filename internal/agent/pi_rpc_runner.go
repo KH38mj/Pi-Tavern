@@ -514,8 +514,14 @@ func (e *Engine) runTurnViaPiRPC(
 				report(est)
 			}
 		},
-		Model:            model,
-		ThinkingLevel:    cfg.ThinkingLevel,
+		Model: model,
+		ExpectedAPI: func() string {
+			if outboundGuard != nil {
+				return outboundGuard.expectedAPI
+			}
+			return ""
+		}(),
+		ThinkingLevel: cfg.ThinkingLevel,
 		UserMessage:      userPrompt,
 		UserImages:       userImages,
 		SystemPrompt:     sysForPi,
@@ -803,6 +809,9 @@ func (e *Engine) runTurnViaPiRPC(
 		}
 	}
 	res, err := e.piClient.RunTurn(ctx, piReq)
+	if err == nil && outboundGuard != nil {
+		outboundGuard.RecordActualResultMeta(res.TurnAPI, res.ThinkingLevel)
+	}
 
 	account(ctx).piFinish(ctx, err)
 	if w9Guard := w9BudgetGuardFromContext(ctx); w9Guard != nil {

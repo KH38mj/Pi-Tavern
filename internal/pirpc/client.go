@@ -180,27 +180,27 @@ func NewToolResultHistoryMsg(callID, toolName, text string, isError bool, tsMill
 }
 
 type TurnContext struct {
-	DefaultReplyLimit int    `json:"defaultReplyLimit,omitempty"`
-	BudgetTurn        uint64 `json:"budgetTurn,omitempty"`
-	window            int
-	Active            bool            `json:"active"`
-	SystemPrompt      string          `json:"systemPrompt"`
-	HistoryMessages   []HistoryMsg    `json:"historyMessages"`
-	TailContext       string          `json:"tailContext"`
-	HasCardLore       bool            `json:"hasCardLore"`
-	HasMVU            bool            `json:"hasMVU"`
-	HasRecall         bool            `json:"hasRecall"`
-	HasPresetTools    bool            `json:"hasPresetTools"`
-	ProviderParams    *ProviderParams `json:"providerParams,omitempty"`
-	SingleBatchInput   int      `json:"singleBatchInput,omitempty"`
-	StrictView         bool     `json:"strictView,omitempty"`
-	ViewID             string   `json:"viewId,omitempty"`
-	StrictAllowedTools []string       `json:"strictAllowedTools,omitempty"`
-	DisabledTools      []string       `json:"disabledTools,omitempty"`
-	PromptCacheKey     string         `json:"promptCacheKey,omitempty"`
-	TurnAPI            string         `json:"turnAPI,omitempty"`
-	ModelMaxTokens     int            `json:"modelMaxTokens,omitempty"`
-	ModelCompat        map[string]any `json:"modelCompat,omitempty"`
+	DefaultReplyLimit  int    `json:"defaultReplyLimit,omitempty"`
+	BudgetTurn         uint64 `json:"budgetTurn,omitempty"`
+	window             int
+	Active             bool            `json:"active"`
+	SystemPrompt       string          `json:"systemPrompt"`
+	HistoryMessages    []HistoryMsg    `json:"historyMessages"`
+	TailContext        string          `json:"tailContext"`
+	HasCardLore        bool            `json:"hasCardLore"`
+	HasMVU             bool            `json:"hasMVU"`
+	HasRecall          bool            `json:"hasRecall"`
+	HasPresetTools     bool            `json:"hasPresetTools"`
+	ProviderParams     *ProviderParams `json:"providerParams,omitempty"`
+	SingleBatchInput   int             `json:"singleBatchInput,omitempty"`
+	StrictView         bool            `json:"strictView,omitempty"`
+	ViewID             string          `json:"viewId,omitempty"`
+	StrictAllowedTools []string        `json:"strictAllowedTools,omitempty"`
+	DisabledTools      []string        `json:"disabledTools,omitempty"`
+	PromptCacheKey     string          `json:"promptCacheKey,omitempty"`
+	TurnAPI            string          `json:"turnAPI,omitempty"`
+	ModelMaxTokens     int             `json:"modelMaxTokens,omitempty"`
+	ModelCompat        map[string]any  `json:"modelCompat,omitempty"`
 }
 
 type ToolHandlers struct {
@@ -223,17 +223,25 @@ type ToolHandlers struct {
 }
 
 type ModelInfo struct {
-	ID               string   `json:"id"`            // "<provider>/<modelId>"
-	Provider         string   `json:"provider"`      // e.g. "ayori基米", "one"
-	ModelID          string   `json:"modelId"`       // raw model ID
-	Name             string   `json:"name"`          // display label
-	ContextWindow    int      `json:"contextWindow"` // declared context window
-	Reasoning        bool     `json:"reasoning"`
-	Input            []string `json:"input,omitempty"`
-	Source           string   `json:"source,omitempty"`           // "profile" (provider-profiles.json group) or "pi" (live Pi registry)
-	RouteID          string   `json:"routeId,omitempty"`          // P1 stable route identity when mapped from a route
-	API              string   `json:"api,omitempty"`              // P1 canonical protocol identifier
-	CredentialStatus string   `json:"credentialStatus,omitempty"` // P1 credential status ("not_required"|"missing"|"configured"|"revoked")
+	ID                 string   `json:"id"`            // "pt-rt-<routeId>/<modelId>" or "<provider>/<modelId>"
+	Provider           string   `json:"provider"`      // e.g. "pt-rt-<routeId>", "ayori基米", "one"
+	ModelID            string   `json:"modelId"`       // raw opaque model ID
+	Name               string   `json:"name"`          // display label
+	ContextWindow      int      `json:"contextWindow"` // declared context window
+	MaxOutput          int      `json:"maxOutput,omitempty"`
+	Reasoning          bool     `json:"reasoning"`
+	Input              []string `json:"input,omitempty"`
+	Source             string   `json:"source,omitempty"`             // "route" | "pi" | "profile"
+	RouteID            string   `json:"routeId,omitempty"`            // P1/P2 stable route identity when mapped from a route
+	RouteName          string   `json:"routeName,omitempty"`          // P2 route displayName
+	RouteKind          string   `json:"routeKind,omitempty"`          // "native" | "custom"
+	API                string   `json:"api,omitempty"`                // P1/P2 canonical protocol identifier
+	CredentialStatus   string   `json:"credentialStatus,omitempty"`   // "not_required"|"missing"|"configured"|"revoked"
+	CatalogVisible     bool     `json:"catalogVisible"`               // P2: visible in catalog without probing/inference
+	CredentialReady    bool     `json:"credentialReady"`              // P2: credential configured (or not_required when allowed)
+	Selectable         bool     `json:"selectable"`                   // P2: selectable & invocable in current runtime mode
+	UnselectableReason string   `json:"unselectableReason,omitempty"` // P2: machine-readable reason when !selectable
+	Active             bool     `json:"active,omitempty"`             // P2: matches activeSelection (routeId, modelId)
 }
 
 type RuntimeCapabilities struct {
@@ -367,20 +375,21 @@ type ExtensionUIResponse struct {
 }
 
 type TurnRequest struct {
-	ContextWindow    int
-	OnEstimate       func(contextbudget.Estimate)
-	Model            string
-	ThinkingLevel    string
-	UserMessage      string
-	UserImages       []ImageContent
-	SystemPrompt     string
-	HistoryMessages  []HistoryMsg
-	TailContext      string
-	HasCardLore      bool
-	HasMVU           bool
-	HasRecall        bool
-	HasPresetTools   bool
-	ProviderParams   *ProviderParams
+	ContextWindow      int
+	OnEstimate         func(contextbudget.Estimate)
+	Model              string
+	ExpectedAPI        string
+	ThinkingLevel      string
+	UserMessage        string
+	UserImages         []ImageContent
+	SystemPrompt       string
+	HistoryMessages    []HistoryMsg
+	TailContext        string
+	HasCardLore        bool
+	HasMVU             bool
+	HasRecall          bool
+	HasPresetTools     bool
+	ProviderParams     *ProviderParams
 	SingleBatchInput   int
 	StrictView         bool     `json:"strictView,omitempty"`
 	ViewID             string   `json:"viewId,omitempty"`
@@ -391,8 +400,8 @@ type TurnRequest struct {
 	CardVersion        string
 	SessionID          string
 	ResourceApproval   *ResourceApproval
-	Handlers         ToolHandlers
-	Callbacks        StreamCallbacks
+	Handlers           ToolHandlers
+	Callbacks          StreamCallbacks
 }
 
 type TurnResult struct {
@@ -403,6 +412,8 @@ type TurnResult struct {
 	CompletionTokens int
 	ActiveModel      string
 	TurnAPI          string
+	ThinkingLevel    string
+	ModelMeta        TurnModelMeta
 	CompatNotes      []ParamCompatNote
 	// Handled is true when Pi accepted the prompt as a synchronous command
 	// (response disposition "handled"). No agent run will settle afterwards.
@@ -1204,6 +1215,16 @@ func (c *Client) releaseWorker(w *rpcWorker, keep bool) {
 	c.poolMu.Unlock()
 }
 
+// PolicyEpoch returns the current worker retirement policy epoch.
+func (c *Client) PolicyEpoch() uint64 {
+	if c == nil {
+		return 0
+	}
+	c.poolMu.Lock()
+	defer c.poolMu.Unlock()
+	return c.policyEpoch
+}
+
 // RetireAllWorkers immediately terminates all idle Pi workers and marks busy
 // workers to retire at the end of their turn, ensuring revoked or rotated
 // credentials and updated projections can never be reused by stale processes.
@@ -1747,6 +1768,7 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 	activeModel := strings.TrimSpace(req.Model)
 	if activeModel != "" {
 		if resolved, mErr := w.selectModel(ctx, c, activeModel); mErr != nil {
+			workerHealthy = false
 			return TurnResult{}, mErr
 		} else if resolved != "" {
 			activeModel = resolved
@@ -1773,25 +1795,49 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 			}
 		}
 	}
-	// 3. Bind controls to this turn only. Never inject parameters into external Pi.
+	// 3. Bind controls to this turn only. Never inject parameters into unmanaged external Pi,
+	// but always enforce preset sampling & model caps on Pi-Tavern managed routes (pt-rt-*).
+	applyControls := src.Isolated || strings.HasPrefix(strings.TrimSpace(activeModel), "pt-rt-")
 	providerParams := req.ProviderParams
 	var modelMeta TurnModelMeta
+	var actualThinkingLevel string
 	var compatNotes []ParamCompatNote
 	if providerParams != nil || req.ThinkingLevel != "" {
-		if !src.Isolated {
+		if !applyControls {
 			providerParams = nil
 		}
-		providerParams, modelMeta, err = w.configureThinking(ctx, req.ThinkingLevel, src.Isolated, providerParams)
+		providerParams, modelMeta, err = w.configureThinking(ctx, req.ThinkingLevel, applyControls, providerParams)
 		if err != nil {
 			return TurnResult{}, err
 		}
-	}
-	if src.Isolated && modelMeta.API == "" {
-		if inspected, _, iErr := w.inspectActiveModel(ctx); iErr == nil {
-			modelMeta = inspected
+		if strings.TrimSpace(req.ThinkingLevel) != "" {
+			actualThinkingLevel = strings.ToLower(strings.TrimSpace(req.ThinkingLevel))
 		}
 	}
-	if src.Isolated && providerParams != nil && modelMeta.API != "" {
+	if modelMeta.ModelID == "" || (applyControls && modelMeta.API == "") {
+		if inspected, tLevel, iErr := w.inspectActiveModel(ctx); iErr == nil {
+			modelMeta = inspected
+			if actualThinkingLevel == "" {
+				actualThinkingLevel = strings.TrimSpace(tLevel)
+			}
+		}
+	}
+	if activeModel != "" && modelMeta.ModelID != "" {
+		wantProv, wantModel := splitProviderModel(activeModel)
+		if (wantProv != "" && modelMeta.Provider != "" && modelMeta.Provider != wantProv) ||
+			(wantModel != "" && modelMeta.ModelID != wantModel) {
+			workerHealthy = false
+			return TurnResult{}, fmt.Errorf("model_selection_mismatch: requested %s, got %s/%s", activeModel, modelMeta.Provider, modelMeta.ModelID)
+		}
+	}
+	if wantAPI := NormalizeAPI(req.ExpectedAPI); wantAPI != "" && modelMeta.API != "" && NormalizeAPI(modelMeta.API) != wantAPI {
+		workerHealthy = false
+		return TurnResult{}, fmt.Errorf("protocol_mismatch: expected %s, got %s", wantAPI, modelMeta.API)
+	}
+	if len(req.UserImages) > 0 && len(modelMeta.Input) > 0 && !modelSupportsInput(modelMeta.Input, "image") {
+		return TurnResult{}, errors.New("capability_unsupported: 当前所选模型不支持图像输入")
+	}
+	if applyControls && providerParams != nil && modelMeta.API != "" {
 		providerParams, compatNotes = ResolveProviderParamsForAPI(modelMeta.API, modelMeta, providerParams)
 	}
 	settledCh := make(chan struct{})
@@ -1807,10 +1853,23 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 			delete(w.uiPending, id)
 		}
 	}
-	activeTurn, activeApproval, activeTools := buildActiveTurn(req, src.Isolated, providerParams, turnGen)
+	activeTurn, activeApproval, activeTools := buildActiveTurn(req, applyControls, providerParams, turnGen)
 	activeTurn.TurnAPI = modelMeta.API
 	if modelMeta.MaxTokens > 0 {
 		activeTurn.ModelMaxTokens = modelMeta.MaxTokens
+	}
+	if applyControls && modelMeta.ContextWindow > 0 {
+		if activeTurn.window <= 0 || modelMeta.ContextWindow < activeTurn.window {
+			activeTurn.window = modelMeta.ContextWindow
+		}
+	}
+	if activeTurn.window > 0 {
+		if activeTurn.BudgetTurn == 0 {
+			activeTurn.BudgetTurn = turnGen
+		}
+		if applyControls && req.SingleBatchInput <= 0 && (providerParams == nil || providerParams.MaxTokens == nil) {
+			activeTurn.DefaultReplyLimit = activeTurn.window
+		}
 	}
 	if len(modelMeta.Compat) > 0 {
 		activeTurn.ModelCompat = cloneCompatMap(modelMeta.Compat)
@@ -1905,6 +1964,8 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 
 	result, failure := finalizeRunResult(st, activeModel)
 	result.TurnAPI = modelMeta.API
+	result.ModelMeta = modelMeta
+	result.ThinkingLevel = actualThinkingLevel
 	st.mu.Lock()
 	estimates := append([]contextbudget.Estimate(nil), st.estimates...)
 	blocked := st.overBudget
@@ -1956,6 +2017,16 @@ func finalizeRunResult(st *runStreamState, activeModel string) (TurnResult, erro
 		return res, errors.New(errMsg)
 	}
 	return res, nil
+}
+
+// modelSupportsInput reports whether inputs declares the given capability (e.g. "image").
+func modelSupportsInput(inputs []string, capability string) bool {
+	for _, in := range inputs {
+		if strings.EqualFold(strings.TrimSpace(in), capability) {
+			return true
+		}
+	}
+	return false
 }
 
 // Only the explicit provider diagnostic is eligible for a paid retry.

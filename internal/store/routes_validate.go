@@ -28,6 +28,8 @@ var (
 	ErrSummaryRouteUnresolved  = errors.New("summary_route_unresolved")
 	ErrProjectionSyncPending   = errors.New("projection_sync_pending")
 	ErrManualPiConfigOutOfSync = errors.New("manual_pi_config_out_of_sync")
+	ErrModelNotFound           = errors.New("model_not_found")
+	ErrCapabilityUnsupported   = errors.New("capability_unsupported")
 )
 
 const (

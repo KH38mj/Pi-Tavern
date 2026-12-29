@@ -71,6 +71,10 @@ func writeRouteStoreError(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "credential_scope_mismatch"})
 	case errors.Is(err, store.ErrCredentialMissing), errors.Is(err, store.ErrCredentialRevoked):
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "credential_required"})
+	case errors.Is(err, store.ErrModelNotFound):
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "model_not_found"})
+	case errors.Is(err, store.ErrCapabilityUnsupported):
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "capability_unsupported"})
 	case errors.Is(err, agent.ErrInvalidOutboundURL), errors.Is(err, agent.ErrOutboundBlocked):
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_outbound_url"})
 	default:
@@ -567,10 +571,10 @@ func (rc *routesAPIContext) handlePostRoutesSelect(w http.ResponseWriter, r *htt
 	}
 
 	var in store.SelectRouteInput
-	if v, ok, err := jsonInt64Field(obj, "configVersion"); err != nil {
-		writeRouteStoreError(w, err)
+	if v, ok, err := jsonInt64Field(obj, "configVersion"); err != nil || !ok || v < 1 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_shape"})
 		return
-	} else if ok {
+	} else {
 		in.ConfigVersion = v
 	}
 	if v, _, err := jsonStringField(obj, "routeId"); err != nil {
@@ -606,6 +610,11 @@ func (rc *routesAPIContext) handlePostRoutesSelect(w http.ResponseWriter, r *htt
 
 	if cfg, err := rc.st.GetSettings(r.Context(), false); err == nil {
 		in.DirectMode = !rc.eng.UsePiRPC(cfg)
+	}
+
+	if err := rc.validateNativeSelectionModel(r.Context(), in); err != nil {
+		writeRouteStoreError(w, err)
+		return
 	}
 
 	res, err := rc.st.SelectRoute(r.Context(), in)
