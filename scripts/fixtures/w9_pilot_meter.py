@@ -107,21 +107,380 @@ def _parse_iso_utc(raw: str | None) -> datetime.datetime | None:
         return None
 
 
-def allowed_paths_for_protocol(protocol: str) -> tuple[str, ...]:
+SUPPORTED_PROTOCOLS: tuple[str, ...] = (
+    "openai-completions",
+    "openai-responses",
+    "google-generative-ai",
+    "anthropic-messages",
+)
+
+SUPPORTED_PROTOCOL_RUNTIME_PAIRS: frozenset[tuple[str, str]] = frozenset({
+    ("openai-completions", "direct_http"),
+    ("openai-completions", "bundled_pi"),
+    ("openai-responses", "direct_http"),
+    ("openai-responses", "bundled_pi"),
+    ("google-generative-ai", "direct_http"),
+    ("google-generative-ai", "bundled_pi"),
+    ("anthropic-messages", "bundled_pi"),
+})
+
+PROTOCOL_USAGE_SEMANTICS: dict[str, dict[str, bool]] = {
+    "openai-completions": {
+        "cache_included_in_input": True,
+        "thinking_included_in_output": True,
+    },
+    "openai-responses": {
+        "cache_included_in_input": True,
+        "thinking_included_in_output": True,
+    },
+    "google-generative-ai": {
+        "cache_included_in_input": True,
+        "thinking_included_in_output": False,
+    },
+    "anthropic-messages": {
+        "cache_included_in_input": False,
+        "thinking_included_in_output": True,
+    },
+}
+
+
+def is_supported_protocol_runtime(protocol: str, runtime_path_kind: str) -> bool:
+    return (str(protocol or "").strip(), str(runtime_path_kind or "").strip()) in SUPPORTED_PROTOCOL_RUNTIME_PAIRS
+
+
+def _extract_gemini_model_from_path(path: str) -> str:
+    clean = str(path or "").split("?", 1)[0]
+    for prefix in ("/v1beta/models/", "/models/"):
+        if clean.startswith(prefix) and clean.endswith(":streamGenerateContent"):
+            encoded = clean[len(prefix) : -len(":streamGenerateContent")]
+            if encoded and "/" not in encoded:
+                return urllib.parse.unquote(encoded)
+    return ""
+
+
+def is_model_inference_path(path: str) -> bool:
+    clean = str(path or "").split("?", 1)[0]
+    if clean in ("/v1/chat/completions", "/v1/responses", "/v1/messages"):
+        return True
+    return bool(_extract_gemini_model_from_path(clean))
+
+
+def allowed_paths_for_protocol(protocol: str, model_version: str = "") -> tuple[str, ...]:
     if protocol == "openai-completions":
         return ("/v1/chat/completions",)
     if protocol == "openai-responses":
         return ("/v1/responses",)
+    if protocol == "anthropic-messages":
+        return ("/v1/messages",)
+    if protocol == "google-generative-ai":
+        mv = str(model_version or "").strip()
+        if not mv:
+            raise ValueError("google-generative-ai requires non-empty model_version for allowed paths")
+        esc = urllib.parse.quote(mv, safe="-._~:@")
+        paths = [
+            f"/v1beta/models/{esc}:streamGenerateContent",
+            f"/models/{esc}:streamGenerateContent",
+        ]
+        if esc != mv:
+            paths.extend([
+                f"/v1beta/models/{mv}:streamGenerateContent",
+                f"/models/{mv}:streamGenerateContent",
+            ])
+        return tuple(dict.fromkeys(paths))
     raise ValueError(f"unsupported frozen protocol: {protocol!r}")
 
 
-def compute_provable_per_packet_upper_bound(price: dict, bound: dict) -> tuple[float | None, list[str]]:
+def path_matches_protocol(protocol: str, path: str, model_version: str = "") -> bool:
+    clean = str(path or "").split("?", 1)[0]
+    if protocol == "google-generative-ai":
+        path_model = _extract_gemini_model_from_path(clean)
+        if not path_model:
+            return False
+        if model_version and path_model != model_version:
+            return False
+        return True
+    try:
+        return clean in allowed_paths_for_protocol(protocol, model_version=model_version)
+    except ValueError:
+        return False
+
+
+def _req_nonneg_int(val) -> tuple[int | None, bool]:
+    """Parse an optional non-negative integer; returns (int_or_None, is_valid)."""
+    if val is None:
+        return None, True
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        return None, False
+    return val, True
+
+
+def normalize_protocol_usage(protocol: str, raw_usage: dict | None) -> dict:
+    """Normalize raw provider usage strictly per protocol inclusion semantics.
+
+    Never double-bills cached or thinking tokens and never treats missing/invalid
+    usage as $0 free.
+    """
+    sem = PROTOCOL_USAGE_SEMANTICS.get(protocol)
+    if sem is None:
+        return {
+            "present": False,
+            "valid": False,
+            "error": f"unsupported_protocol:{protocol}",
+            "protocol": protocol,
+            "cache_included_in_input": None,
+            "thinking_included_in_output": None,
+            "uncached_input_tokens": None,
+            "cache_read_tokens": None,
+            "cache_write_tokens": None,
+            "total_input_tokens": None,
+            "output_tokens": None,
+            "thinking_tokens": None,
+            "billable_output_tokens": None,
+        }
+
+    base = {
+        "present": False,
+        "valid": False,
+        "error": None,
+        "protocol": protocol,
+        "cache_included_in_input": sem["cache_included_in_input"],
+        "thinking_included_in_output": sem["thinking_included_in_output"],
+        "uncached_input_tokens": None,
+        "cache_read_tokens": None,
+        "cache_write_tokens": None,
+        "total_input_tokens": None,
+        "output_tokens": None,
+        "thinking_tokens": None,
+        "billable_output_tokens": None,
+    }
+    if not isinstance(raw_usage, dict) or not raw_usage:
+        base["error"] = "missing_usage"
+        return base
+
+    if protocol == "openai-completions":
+        in_tok, ok_in = _req_nonneg_int(raw_usage.get("prompt_tokens"))
+        out_tok, ok_out = _req_nonneg_int(raw_usage.get("completion_tokens"))
+        p_det = raw_usage.get("prompt_tokens_details") if isinstance(raw_usage.get("prompt_tokens_details"), dict) else {}
+        c_det = raw_usage.get("completion_tokens_details") if isinstance(raw_usage.get("completion_tokens_details"), dict) else {}
+        c_read, ok_cr = _req_nonneg_int(p_det.get("cached_tokens", 0))
+        c_write, ok_cw = _req_nonneg_int(p_det.get("cache_creation_tokens", 0))
+        think, ok_th = _req_nonneg_int(c_det.get("reasoning_tokens", 0))
+        if not (ok_in and ok_out and ok_cr and ok_cw and ok_th) or in_tok is None or out_tok is None:
+            base["present"] = True
+            base["error"] = "invalid_or_incomplete_usage"
+            return base
+        assert c_read is not None and c_write is not None and think is not None
+        if c_read > in_tok:
+            base["present"] = True
+            base["error"] = "cache_read_exceeds_input"
+            return base
+        if think > out_tok:
+            base["present"] = True
+            base["error"] = "thinking_exceeds_output"
+            return base
+        base.update({
+            "present": True,
+            "valid": True,
+            "uncached_input_tokens": in_tok - c_read,
+            "cache_read_tokens": c_read,
+            "cache_write_tokens": c_write,
+            "total_input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "thinking_tokens": think,
+            "billable_output_tokens": out_tok,
+        })
+        return base
+
+    if protocol == "openai-responses":
+        in_tok, ok_in = _req_nonneg_int(raw_usage.get("input_tokens"))
+        out_tok, ok_out = _req_nonneg_int(raw_usage.get("output_tokens"))
+        i_det = raw_usage.get("input_tokens_details") if isinstance(raw_usage.get("input_tokens_details"), dict) else {}
+        o_det = raw_usage.get("output_tokens_details") if isinstance(raw_usage.get("output_tokens_details"), dict) else {}
+        c_read, ok_cr = _req_nonneg_int(i_det.get("cached_tokens", 0))
+        c_write, ok_cw = _req_nonneg_int(i_det.get("cache_creation_tokens", 0))
+        think, ok_th = _req_nonneg_int(o_det.get("reasoning_tokens", 0))
+        if not (ok_in and ok_out and ok_cr and ok_cw and ok_th) or in_tok is None or out_tok is None:
+            base["present"] = True
+            base["error"] = "invalid_or_incomplete_usage"
+            return base
+        assert c_read is not None and c_write is not None and think is not None
+        if c_read > in_tok:
+            base["present"] = True
+            base["error"] = "cache_read_exceeds_input"
+            return base
+        if think > out_tok:
+            base["present"] = True
+            base["error"] = "thinking_exceeds_output"
+            return base
+        base.update({
+            "present": True,
+            "valid": True,
+            "uncached_input_tokens": in_tok - c_read,
+            "cache_read_tokens": c_read,
+            "cache_write_tokens": c_write,
+            "total_input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "thinking_tokens": think,
+            "billable_output_tokens": out_tok,
+        })
+        return base
+
+    if protocol == "google-generative-ai":
+        in_tok, ok_in = _req_nonneg_int(raw_usage.get("promptTokenCount"))
+        cand_tok, ok_out = _req_nonneg_int(raw_usage.get("candidatesTokenCount"))
+        c_read, ok_cr = _req_nonneg_int(raw_usage.get("cachedContentTokenCount", 0))
+        think, ok_th = _req_nonneg_int(raw_usage.get("thoughtsTokenCount", 0))
+        if not (ok_in and ok_out and ok_cr and ok_th) or in_tok is None or cand_tok is None:
+            base["present"] = True
+            base["error"] = "invalid_or_incomplete_usage"
+            return base
+        assert c_read is not None and think is not None
+        if c_read > in_tok:
+            base["present"] = True
+            base["error"] = "cache_read_exceeds_input"
+            return base
+        base.update({
+            "present": True,
+            "valid": True,
+            "uncached_input_tokens": in_tok - c_read,
+            "cache_read_tokens": c_read,
+            "cache_write_tokens": 0,
+            "total_input_tokens": in_tok,
+            "output_tokens": cand_tok,
+            "thinking_tokens": think,
+            "billable_output_tokens": cand_tok + think,
+        })
+        return base
+
+    if protocol == "anthropic-messages":
+        uncached_in, ok_in = _req_nonneg_int(raw_usage.get("input_tokens"))
+        out_tok, ok_out = _req_nonneg_int(raw_usage.get("output_tokens"))
+        c_read, ok_cr = _req_nonneg_int(raw_usage.get("cache_read_input_tokens", 0))
+        c_write, ok_cw = _req_nonneg_int(raw_usage.get("cache_creation_input_tokens", 0))
+        think, ok_th = _req_nonneg_int(raw_usage.get("thinking_tokens", 0))
+        if not (ok_in and ok_out and ok_cr and ok_cw and ok_th) or uncached_in is None or out_tok is None:
+            base["present"] = True
+            base["error"] = "invalid_or_incomplete_usage"
+            return base
+        assert c_read is not None and c_write is not None and think is not None
+        if think > out_tok:
+            base["present"] = True
+            base["error"] = "thinking_exceeds_output"
+            return base
+        base.update({
+            "present": True,
+            "valid": True,
+            "uncached_input_tokens": uncached_in,
+            "cache_read_tokens": c_read,
+            "cache_write_tokens": c_write,
+            "total_input_tokens": uncached_in + c_read + c_write,
+            "output_tokens": out_tok,
+            "thinking_tokens": think,
+            "billable_output_tokens": out_tok,
+        })
+        return base
+
+    return base
+
+
+def compute_protocol_usage_cost(
+    protocol: str,
+    raw_usage: dict | None,
+    price: dict,
+    bound: dict,
+) -> dict:
+    """Compute exact per-packet cost using protocol inclusion semantics without double-billing.
+
+    Missing/invalid usage or unconfirmed media/surcharge items are NEVER treated as $0 free;
+    their provable upper bound is held in held_unknown_usd.
+    """
+    per_packet_upper, blockers = compute_provable_per_packet_upper_bound(price, bound, protocol=protocol)
+    norm = normalize_protocol_usage(protocol, raw_usage)
+    if per_packet_upper is None or blockers:
+        return {
+            "ok": False,
+            "blockers": blockers,
+            "normalized_usage": norm,
+            "settled_usd": 0.0,
+            "held_unknown_usd": None,
+            "has_unknown": True,
+        }
+    if not norm["present"] or not norm["valid"]:
+        return {
+            "ok": True,
+            "blockers": [],
+            "normalized_usage": norm,
+            "settled_usd": 0.0,
+            "held_unknown_usd": per_packet_upper,
+            "has_unknown": True,
+        }
+
+    p_in = float(price["input_per_million_usd"])
+    p_out = float(price["output_per_million_usd"])
+    p_read = float(price["cache_read_per_million_usd"])
+    p_write = float(price["cache_write_per_million_usd"])
+    p_think = float(price["thinking_per_million_usd"]) if price.get("thinking_per_million_usd") is not None else p_out
+    p_surcharge = float(price["surcharge_max_usd"])
+
+    uncached_in = int(norm["uncached_input_tokens"])
+    c_read = int(norm["cache_read_tokens"])
+    c_write = int(norm["cache_write_tokens"])
+    out_tok = int(norm["output_tokens"])
+    think_tok = int(norm["thinking_tokens"])
+
+    in_usd = (uncached_in / 1e6) * p_in + (c_read / 1e6) * p_read + (c_write / 1e6) * p_write
+    if norm["thinking_included_in_output"]:
+        visible_out = out_tok - think_tok
+        out_usd = (visible_out / 1e6) * p_out + (think_tok / 1e6) * p_think
+    else:
+        out_usd = (out_tok / 1e6) * p_out + (think_tok / 1e6) * p_think
+
+    settled = in_usd + out_usd
+    held_unknown = 0.0
+    has_unknown = False
+
+    if bool(bound.get("has_inline_media", False)):
+        media_fee = float(bound.get("media_surcharge_usd") or 0.0)
+        if media_fee > 0:
+            held_unknown += media_fee
+            has_unknown = True
+    if p_surcharge > 0:
+        held_unknown += p_surcharge
+        has_unknown = True
+
+    return {
+        "ok": True,
+        "blockers": [],
+        "normalized_usage": norm,
+        "settled_usd": round(settled, 10),
+        "held_unknown_usd": round(held_unknown, 10),
+        "has_unknown": has_unknown,
+    }
+
+
+def compute_provable_per_packet_upper_bound(
+    price: dict,
+    bound: dict,
+    *,
+    protocol: str | None = None,
+) -> tuple[float | None, list[str]]:
     """Compute provable per-packet billing upper bound per AGENTIC_RECALL_REVIEW.md §3.3.6."""
     blockers: list[str] = []
     if not isinstance(price, dict):
         return None, ["missing_pricing_table"]
     if not isinstance(bound, dict):
         return None, ["missing_request_upper_bound"]
+
+    # Metering coverage gate: any unverified coverage or unverified billing item blocks execution.
+    for container in (price, bound):
+        cov = container.get("metering_coverage")
+        if cov is not None and str(cov).strip() != "verified":
+            blockers.append("unverified_metering_coverage")
+        if container.get("metering_coverage_verified") is False:
+            blockers.append("unverified_metering_coverage")
+        unverified_items = container.get("unverified_billing_items")
+        if isinstance(unverified_items, list) and len(unverified_items) > 0:
+            blockers.append("unverified_billing_items")
 
     def _req_nonneg(d: dict, key: str) -> float | None:
         v = d.get(key)
@@ -137,12 +496,15 @@ def compute_provable_per_packet_upper_bound(price: dict, bound: dict) -> tuple[f
     max_in = bound.get("max_input_tokens")
     max_out = bound.get("max_output_tokens")
     max_prefix = bound.get("max_prefix_tokens", 0)
+    max_thinking = bound.get("max_thinking_tokens", 0)
     if not isinstance(max_in, int) or isinstance(max_in, bool) or max_in <= 0:
         blockers.append("invalid_max_input_tokens")
     if not isinstance(max_out, int) or isinstance(max_out, bool) or max_out <= 0:
         blockers.append("invalid_max_output_tokens")
     if not isinstance(max_prefix, int) or isinstance(max_prefix, bool) or max_prefix < 0:
         blockers.append("invalid_max_prefix_tokens")
+    if not isinstance(max_thinking, int) or isinstance(max_thinking, bool) or max_thinking < 0:
+        blockers.append("invalid_max_thinking_tokens")
 
     p_in = _req_nonneg(price, "input_per_million_usd")
     p_out = _req_nonneg(price, "output_per_million_usd")
@@ -152,6 +514,12 @@ def compute_provable_per_packet_upper_bound(price: dict, bound: dict) -> tuple[f
     if not str(price.get("version") or "").strip():
         blockers.append("missing_pricing_table_version")
 
+    p_think: float | None = p_out
+    if "thinking_per_million_usd" in price:
+        p_think = _req_nonneg(price, "thinking_per_million_usd")
+    elif max_thinking > 0 and p_out is None:
+        blockers.append("unknown_thinking_per_million_usd")
+
     has_media = bool(bound.get("has_inline_media", False))
     media_fee = 0.0
     if has_media:
@@ -160,13 +528,25 @@ def compute_provable_per_packet_upper_bound(price: dict, bound: dict) -> tuple[f
             media_fee = mf
 
     if blockers:
-        return None, blockers
+        return None, sorted(set(blockers))
 
     assert p_in is not None and p_out is not None and p_read is not None and p_write is not None and p_surcharge is not None
+    assert p_think is not None
     in_rate = max(p_in, p_read)
+    sem = PROTOCOL_USAGE_SEMANTICS.get(protocol or "", {})
+    thinking_included = sem.get("thinking_included_in_output", True)
+    if thinking_included:
+        out_rate = max(p_out, p_think)
+        out_cost = (float(max_out) / 1e6) * out_rate
+    else:
+        # Protocols where thinking/thoughts are reported separately from candidates
+        # (e.g. google-generative-ai): add max_thinking_tokens bound when declared,
+        # and use max(p_out, p_think) for max_out to remain provably conservative.
+        out_cost = (float(max_out) / 1e6) * max(p_out, p_think) + (float(max_thinking) / 1e6) * p_think
+
     upper = (
         (float(max_in) / 1e6) * in_rate
-        + (float(max_out) / 1e6) * p_out
+        + out_cost
         + (float(max_prefix) / 1e6) * p_write
         + p_surcharge
         + media_fee
@@ -216,8 +596,10 @@ def build_frozen_plan(
     blockers: list[str] = []
     if not str(model_version or "").strip():
         blockers.append("missing_model_version")
-    if protocol not in ("openai-completions", "openai-responses"):
+    if protocol not in SUPPORTED_PROTOCOLS:
         blockers.append("missing_or_unsupported_protocol")
+    elif not is_supported_protocol_runtime(protocol, runtime_path_kind):
+        blockers.append(f"unsupported_protocol_runtime_pair:{protocol}:{runtime_path_kind}")
     if not str(endpoint or "").strip():
         blockers.append("missing_endpoint")
     if not isinstance(context_window, int) or context_window <= 0:
@@ -227,7 +609,11 @@ def build_frozen_plan(
     if max_batch_http <= 0 or max_batch_http > PILOT_MAX_BATCH_HTTP:
         blockers.append("invalid_max_batch_http")
 
-    per_packet_upper, cost_blockers = compute_provable_per_packet_upper_bound(pricing_table or {}, upper_bound or {})
+    per_packet_upper, cost_blockers = compute_provable_per_packet_upper_bound(
+        pricing_table or {},
+        upper_bound or {},
+        protocol=protocol,
+    )
     blockers.extend(cost_blockers)
 
     if max_question_usd is None or not isinstance(max_question_usd, (int, float)) or max_question_usd < 0:
@@ -725,14 +1111,14 @@ class CrossProcessMeterServer:
                         b["denied_count"] += 1
                         return False, "plan_sha256_mismatch", None
                     want_proto = str(frozen_plan.get("protocol") or "")
-                    try:
-                        allowed = allowed_paths_for_protocol(want_proto)
-                    except ValueError:
-                        allowed = ()
-                    if path not in allowed:
+                    want_runtime = str(frozen_plan.get("runtime_path_kind") or "")
+                    want_model = str(frozen_plan.get("model_version") or "")
+                    if not is_supported_protocol_runtime(want_proto, want_runtime):
+                        b["denied_count"] += 1
+                        return False, f"unsupported_protocol_runtime_pair:{want_proto}:{want_runtime}", None
+                    if not path_matches_protocol(want_proto, path, model_version=want_model):
                         b["denied_count"] += 1
                         return False, f"disallowed_protocol_path:{path}", None
-                    want_model = str(frozen_plan.get("model_version") or "")
                     if want_model and model != want_model:
                         b["denied_count"] += 1
                         return False, f"frozen_model_mismatch:got={model},want={want_model}", None
@@ -1015,8 +1401,11 @@ class CrossProcessMeterServer:
             return 503, {"ok": False, "reason": f"ledger_error:{type(exc).__name__}"}
 
 
-def _extract_sse_text_delta(line: str) -> str:
-    """Return non-empty assistant text delta from a single SSE data line, or empty string."""
+def _extract_sse_text_delta(line: str, protocol: str | None = None) -> str:
+    """Return non-empty visible assistant text delta from a single SSE data line, or empty string.
+
+    Strictly ignores thinking/reasoning/tool-argument deltas across all 4 protocols.
+    """
     s = line.strip()
     if not s.startswith("data:"):
         return ""
@@ -1029,33 +1418,99 @@ def _extract_sse_text_delta(line: str) -> str:
         return ""
     if not isinstance(obj, dict):
         return ""
-    if obj.get("type") == "response.output_text.delta":
+    if protocol in (None, "openai-responses") and obj.get("type") == "response.output_text.delta":
         delta = obj.get("delta")
         if isinstance(delta, str) and delta:
             return delta
         return ""
-    for ch in obj.get("choices") or []:
-        if not isinstance(ch, dict):
-            continue
-        delta = ch.get("delta")
-        if isinstance(delta, dict):
-            content = delta.get("content")
-            if isinstance(content, str) and content:
-                return content
+    if protocol in (None, "anthropic-messages") and obj.get("type") == "content_block_delta":
+        delta = obj.get("delta")
+        if isinstance(delta, dict) and delta.get("type") == "text_delta":
+            txt = delta.get("text")
+            if isinstance(txt, str) and txt:
+                return txt
+        return ""
+    if protocol in (None, "google-generative-ai") and isinstance(obj.get("candidates"), list):
+        for cand in obj.get("candidates") or []:
+            if not isinstance(cand, dict):
+                continue
+            content = cand.get("content")
+            if not isinstance(content, dict):
+                continue
+            for part in content.get("parts") or []:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("thought") is True:
+                    continue
+                txt = part.get("text")
+                if isinstance(txt, str) and txt:
+                    return txt
+        if protocol == "google-generative-ai":
+            return ""
+    if protocol in (None, "openai-completions"):
+        for ch in obj.get("choices") or []:
+            if not isinstance(ch, dict):
+                continue
+            delta = ch.get("delta")
+            if isinstance(delta, dict):
+                content = delta.get("content")
+                if isinstance(content, str) and content:
+                    return content
+    return ""
+
+
+def _infer_protocol_from_path(path: str) -> str:
+    clean = str(path or "").split("?", 1)[0]
+    if clean == "/v1/chat/completions":
+        return "openai-completions"
+    if clean == "/v1/responses":
+        return "openai-responses"
+    if clean == "/v1/messages":
+        return "anthropic-messages"
+    if _extract_gemini_model_from_path(clean):
+        return "google-generative-ai"
+    return ""
+
+
+def _extract_request_model(path: str, req_json: dict) -> str:
+    gem_model = _extract_gemini_model_from_path(path)
+    if gem_model:
+        return gem_model
+    if isinstance(req_json, dict):
+        return str(req_json.get("model") or "")
     return ""
 
 
 def _extract_request_output_limit(path: str, req_json: dict) -> int | None:
     if not isinstance(req_json, dict):
         return None
-    if path == "/v1/responses":
+    clean = str(path or "").split("?", 1)[0]
+    if _extract_gemini_model_from_path(clean):
+        gen_cfg = req_json.get("generationConfig")
+        if isinstance(gen_cfg, dict):
+            v = gen_cfg.get("maxOutputTokens")
+            return v if isinstance(v, int) and not isinstance(v, bool) else None
+        return None
+    if clean == "/v1/responses":
         v = req_json.get("max_output_tokens")
+        return v if isinstance(v, int) and not isinstance(v, bool) else None
+    if clean == "/v1/messages":
+        v = req_json.get("max_tokens")
         return v if isinstance(v, int) and not isinstance(v, bool) else None
     for k in ("max_tokens", "max_completion_tokens"):
         v = req_json.get(k)
         if isinstance(v, int) and not isinstance(v, bool):
             return v
     return None
+
+
+def _sanitize_forward_query(raw_query: str) -> str:
+    """Preserve non-secret query parameters (such as alt=sse) while stripping any key=."""
+    if not raw_query:
+        return ""
+    pairs = urllib.parse.parse_qsl(raw_query, keep_blank_values=True)
+    kept = [(k, v) for k, v in pairs if k.lower() != "key"]
+    return urllib.parse.urlencode(kept)
 
 
 class PilotUpstreamGateway:
@@ -1151,7 +1606,9 @@ class PilotUpstreamGateway:
                 self._forward("POST")
 
             def _forward(self, method: str):
-                path = self.path.split("?", 1)[0]
+                parsed_in = urllib.parse.urlsplit(self.path)
+                path = parsed_in.path
+                safe_query = _sanitize_forward_query(parsed_in.query)
                 length = int(self.headers.get("Content-Length", "0") or "0")
                 raw_req = self.rfile.read(length) if length > 0 else b""
                 if path not in gw.allowed_paths:
@@ -1170,8 +1627,13 @@ class PilotUpstreamGateway:
                     req_json = {}
 
                 resv_hdr = str(self.headers.get(HEADER_RESERVATION_ID) or "").strip()
-                req_model = str(req_json.get("model") or "") if isinstance(req_json, dict) else ""
+                req_model = _extract_request_model(path, req_json)
                 req_max_out = _extract_request_output_limit(path, req_json)
+                active_protocol = (
+                    str(gw.frozen_plan.get("protocol") or "")
+                    if isinstance(gw.frozen_plan, dict)
+                    else _infer_protocol_from_path(path)
+                )
 
                 if gw.require_reservation:
                     ok_claim, claim_reason, claimed_resv_id = gw.meter.claim_forward_reservation(
@@ -1202,17 +1664,30 @@ class PilotUpstreamGateway:
                 conn_cls = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
                 port = target.port or (443 if target.scheme == "https" else 80)
                 base_path = target.path.rstrip("/")
-                if base_path.endswith("/v1") and path.startswith("/v1"):
+                if base_path.endswith("/v1beta") and path.startswith("/v1beta"):
+                    forward_path = base_path[:-7] + path
+                elif base_path.endswith("/v1") and path.startswith("/v1"):
                     forward_path = base_path[:-3] + path
                 else:
                     forward_path = base_path + path
+                if safe_query:
+                    forward_path = f"{forward_path}?{safe_query}"
 
                 # Never forward internal X-Pi-Tavern-W9-* headers to terminal upstream.
                 fwd_headers = {
                     "Content-Type": self.headers.get("Content-Type", "application/json"),
-                    "Authorization": f"Bearer {gw._api_key}",
                     "Accept": self.headers.get("Accept", "*/*"),
                 }
+                if active_protocol == "google-generative-ai":
+                    fwd_headers["x-goog-api-key"] = gw._api_key
+                elif active_protocol == "anthropic-messages":
+                    fwd_headers["x-api-key"] = gw._api_key
+                    fwd_headers["anthropic-version"] = self.headers.get("anthropic-version", "2023-06-01")
+                    anth_beta = self.headers.get("anthropic-beta")
+                    if anth_beta:
+                        fwd_headers["anthropic-beta"] = anth_beta
+                else:
+                    fwd_headers["Authorization"] = f"Bearer {gw._api_key}"
 
                 t0 = time.monotonic()
                 ttfb_ms: float | None = None
@@ -1256,13 +1731,13 @@ class PilotUpstreamGateway:
                             sse_line_buf += utf8_dec.decode(chunk, final=False)
                             while "\n" in sse_line_buf:
                                 line, sse_line_buf = sse_line_buf.split("\n", 1)
-                                if _extract_sse_text_delta(line):
+                                if _extract_sse_text_delta(line, protocol=active_protocol or None):
                                     first_text_delta_ms = now_ms
                                     break
                     if first_text_delta_ms is None:
                         tail = sse_line_buf + utf8_dec.decode(b"", final=True)
                         for line in tail.splitlines():
-                            if _extract_sse_text_delta(line):
+                            if _extract_sse_text_delta(line, protocol=active_protocol or None):
                                 first_text_delta_ms = round((time.monotonic() - t0) * 1000.0, 2)
                                 break
                 except Exception as exc:

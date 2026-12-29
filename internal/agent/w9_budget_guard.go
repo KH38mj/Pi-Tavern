@@ -41,10 +41,12 @@ const (
 type W9SyntheticPriceTable struct {
 	Version                 string   `json:"version"`
 	PricingMode             string   `json:"pricing_mode,omitempty"`
+	MeteringCoverage        string   `json:"metering_coverage,omitempty"`
 	InputPerMillionUSD      *float64 `json:"input_per_million_usd,omitempty"`
 	OutputPerMillionUSD     *float64 `json:"output_per_million_usd,omitempty"`
 	CacheReadPerMillionUSD  *float64 `json:"cache_read_per_million_usd,omitempty"`
 	CacheWritePerMillionUSD *float64 `json:"cache_write_per_million_usd,omitempty"`
+	ThinkingPerMillionUSD   *float64 `json:"thinking_per_million_usd,omitempty"`
 	SurchargeMaxUSD         *float64 `json:"surcharge_max_usd,omitempty"`
 	// RequireCostBound enforces fail-closed refusal whenever unit price or
 	// per-request cost upper bound is unknown before sending.
@@ -132,6 +134,7 @@ type W9RequestUpperBound struct {
 	MaxInputTokens       int64    `json:"max_input_tokens"`
 	MaxOutputTokens      int64    `json:"max_output_tokens"`
 	MaxPrefixTokens      int64    `json:"max_prefix_tokens,omitempty"`
+	MaxThinkingTokens    int64    `json:"max_thinking_tokens,omitempty"`
 	HasInlineMedia       bool     `json:"has_inline_media,omitempty"`
 	MediaSurcharge       *float64 `json:"media_surcharge_usd,omitempty"`
 	EnforcePayloadBounds bool     `json:"enforce_payload_bounds,omitempty"`
@@ -152,7 +155,10 @@ type w9CostUpperBreakdown struct {
 }
 
 func (b W9RequestUpperBound) costUpperBreakdown(p W9SyntheticPriceTable) (w9CostUpperBreakdown, error) {
-	if b.MaxInputTokens <= 0 || b.MaxOutputTokens <= 0 || b.MaxPrefixTokens < 0 {
+	if p.MeteringCoverage != "" && p.MeteringCoverage != "verified" {
+		return w9CostUpperBreakdown{}, fmt.Errorf("%w: %w: metering_coverage=%q is not verified", ErrW9BudgetExceeded, ErrW9UnknownPriceOrBound, p.MeteringCoverage)
+	}
+	if b.MaxInputTokens <= 0 || b.MaxOutputTokens <= 0 || b.MaxPrefixTokens < 0 || b.MaxThinkingTokens < 0 {
 		return w9CostUpperBreakdown{}, fmt.Errorf("%w: %w: verified max input/output tokens must be positive (heuristic TokensForBytes is not a bound)", ErrW9BudgetExceeded, ErrW9UnknownPriceOrBound)
 	}
 	if !validNonNegFloat(p.InputPerMillionUSD) || !validNonNegFloat(p.OutputPerMillionUSD) ||
@@ -644,6 +650,8 @@ func (q *W9QuestionBudget) Reserve(ctx context.Context, req W9SendRequest) (*W9R
 				wantProto = "chat"
 			case "openai-responses":
 				wantProto = "responses"
+			case "google-generative-ai":
+				wantProto = "gemini"
 			}
 			if wantProto == "" || req.Protocol != wantProto {
 				q.recordInterceptionLocked(W9InterceptionRecord{

@@ -3497,6 +3497,9 @@ func (e *Engine) streamGeminiOnceWithState(
 	if w9Err != nil {
 		return nil, stepContinuationState{}, 0, 0, w9Err
 	}
+	if resvID := w9Resv.ExternalReservationID(); resvID != "" {
+		req.Header.Set("X-Pi-Tavern-W9-Reservation-Id", resvID)
+	}
 	ledger := account(ctx)
 	defer ledger.direct(ctx, "gemini", &sendErr, &usedInput, &usedRead)()
 	defer func() {

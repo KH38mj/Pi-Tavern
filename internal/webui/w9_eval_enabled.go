@@ -38,11 +38,20 @@ var (
 	w9PiAPIOverride string
 )
 
+func isSupportedW9EvalProtocol(proto string) bool {
+	switch proto {
+	case "openai-completions", "openai-responses", "google-generative-ai", "anthropic-messages":
+		return true
+	default:
+		return false
+	}
+}
+
 func w9OverridePiAPI(defaultAPI string) string {
 	w9PiAPIMu.RLock()
 	ov := w9PiAPIOverride
 	w9PiAPIMu.RUnlock()
-	if ov == "openai-completions" || ov == "openai-responses" {
+	if isSupportedW9EvalProtocol(ov) {
 		return ov
 	}
 	return defaultAPI
@@ -105,7 +114,7 @@ func newW9EvalGate() w9EvalGate {
 	if piAPI != "" {
 		_ = os.Unsetenv(envW9PiAPI)
 	}
-	if piAPI == "openai-completions" || piAPI == "openai-responses" {
+	if isSupportedW9EvalProtocol(piAPI) {
 		w9PiAPIMu.Lock()
 		w9PiAPIOverride = piAPI
 		w9PiAPIMu.Unlock()
@@ -473,7 +482,7 @@ func validateW9EvalBudgetSpec(spec *w9EvalBudgetSpec) error {
 		if !validOptionalNonNegFloat(b.MediaSurcharge) {
 			return fmt.Errorf("w9_eval_budget_invalid: bound media_surcharge_usd must be finite and non-negative")
 		}
-		if b.FrozenProtocol != "" && b.FrozenProtocol != "openai-completions" && b.FrozenProtocol != "openai-responses" {
+		if b.FrozenProtocol != "" && !isSupportedW9EvalProtocol(b.FrozenProtocol) {
 			return fmt.Errorf("w9_eval_budget_invalid: unsupported bound frozen_protocol %q", b.FrozenProtocol)
 		}
 	}

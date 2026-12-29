@@ -120,3 +120,24 @@ func TestW9EvalGateBudgetAndNavigationCombined(t *testing.T) {
 		t.Fatalf("invalid budget JSON must fail closed with error, not silently degrade")
 	}
 }
+
+func TestW9EvalGateP6ProtocolAllowlist(t *testing.T) {
+	for _, proto := range []string{"openai-completions", "openai-responses", "google-generative-ai", "anthropic-messages"} {
+		if !isSupportedW9EvalProtocol(proto) {
+			t.Fatalf("expected P6 protocol %q to be supported", proto)
+		}
+		raw := `{"caps":{"max_question_http_attempts":4},"bound":{"max_input_tokens":1024,"max_output_tokens":256,"frozen_protocol":"` + proto + `"}}`
+		if _, err := parseW9EvalBudgetSpec(raw); err != nil {
+			t.Fatalf("expected frozen_protocol=%q to parse, got err=%v", proto, err)
+		}
+	}
+	for _, bad := range []string{"mistral-conversations", "unknown-api", "chat"} {
+		if isSupportedW9EvalProtocol(bad) {
+			t.Fatalf("expected unverified protocol %q to be rejected", bad)
+		}
+		raw := `{"caps":{"max_question_http_attempts":4},"bound":{"max_input_tokens":1024,"max_output_tokens":256,"frozen_protocol":"` + bad + `"}}`
+		if _, err := parseW9EvalBudgetSpec(raw); err == nil {
+			t.Fatalf("expected unsupported frozen_protocol=%q to fail closed", bad)
+		}
+	}
+}

@@ -761,3 +761,80 @@ func TestW9BudgetCancelRevocationAndNoUsageRollback(t *testing.T) {
 		})
 	}
 }
+
+// TestW9BudgetFrozenProtocolP6 verifies P6 frozen protocol enforcement:
+// - google-generative-ai maps to Direct HTTP "gemini" and blocks "chat"/"responses".
+// - anthropic-messages is Bundled Pi only and fails closed on Direct HTTP with 0 sends.
+func TestW9BudgetFrozenProtocolP6(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("google_generative_ai_allows_gemini_and_blocks_chat", func(t *testing.T) {
+		bound := &W9RequestUpperBound{
+			MaxInputTokens:       4096,
+			MaxOutputTokens:      512,
+			EnforcePayloadBounds: true,
+			FrozenProtocol:       "google-generative-ai",
+		}
+		q := NewW9QuestionBudget(nil, W9BudgetCaps{
+			MaxQuestionHTTPAttempts: 4,
+		}, W9SyntheticPriceTable{}, bound)
+
+		resv, err := q.Reserve(ctx, W9SendRequest{
+			Protocol:        "gemini",
+			Kind:            w9AttemptMain,
+			Step:            1,
+			RawPayloadBytes: 256,
+			DeclaredMaxOut:  128,
+		})
+		if err != nil {
+			t.Fatalf("expected google-generative-ai to allow gemini Direct HTTP, got %v", err)
+		}
+		resv.Settle(W9SendOutcome{})
+
+		if _, err := q.Reserve(ctx, W9SendRequest{
+			Protocol:        "chat",
+			Kind:            w9AttemptMain,
+			Step:            1,
+			RawPayloadBytes: 256,
+			DeclaredMaxOut:  128,
+		}); !errors.Is(err, ErrW9UnknownPriceOrBound) {
+			t.Fatalf("expected ErrW9UnknownPriceOrBound for chat under google-generative-ai, got %v", err)
+		}
+		if _, err := q.Reserve(ctx, W9SendRequest{
+			Protocol:        "responses",
+			Kind:            w9AttemptMain,
+			Step:            1,
+			RawPayloadBytes: 256,
+			DeclaredMaxOut:  128,
+		}); !errors.Is(err, ErrW9UnknownPriceOrBound) {
+			t.Fatalf("expected ErrW9UnknownPriceOrBound for responses under google-generative-ai, got %v", err)
+		}
+	})
+
+	t.Run("anthropic_messages_fails_closed_on_direct_http", func(t *testing.T) {
+		bound := &W9RequestUpperBound{
+			MaxInputTokens:       4096,
+			MaxOutputTokens:      512,
+			EnforcePayloadBounds: true,
+			FrozenProtocol:       "anthropic-messages",
+		}
+		q := NewW9QuestionBudget(nil, W9BudgetCaps{
+			MaxQuestionHTTPAttempts: 4,
+		}, W9SyntheticPriceTable{}, bound)
+
+		for _, proto := range []string{"chat", "responses", "gemini", "anthropic-messages"} {
+			if _, err := q.Reserve(ctx, W9SendRequest{
+				Protocol:        proto,
+				Kind:            w9AttemptMain,
+				Step:            1,
+				RawPayloadBytes: 256,
+				DeclaredMaxOut:  128,
+			}); !errors.Is(err, ErrW9UnknownPriceOrBound) {
+				t.Fatalf("expected ErrW9UnknownPriceOrBound for Direct HTTP protocol=%q under anthropic-messages, got %v", proto, err)
+			}
+		}
+		if snap := q.Snapshot(); snap.SenderReservedHTTP != 0 || snap.InterceptedBeforeSend != 4 {
+			t.Fatalf("expected 0 reserved and 4 intercepted, got %+v", snap)
+		}
+	})
+}

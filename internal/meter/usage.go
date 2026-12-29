@@ -258,8 +258,24 @@ func decodeGeminiUsage(obj object) (Usage, bool) {
 	if u.Read, valid = meta.count("cachedContentTokenCount"); !valid {
 		return Usage{}, false
 	}
-	if u.Output, valid = meta.count("candidatesTokenCount"); !valid {
+	candOut, valid := meta.count("candidatesTokenCount")
+	if !valid {
 		return Usage{}, false
+	}
+	thoughtsOut, valid := meta.count("thoughtsTokenCount")
+	if !valid {
+		return Usage{}, false
+	}
+	if candOut != nil && thoughtsOut != nil {
+		totalOut, ok := sumNonNegative(*candOut, thoughtsOut)
+		if !ok {
+			return Usage{}, false
+		}
+		u.Output = &totalOut
+	} else if candOut != nil {
+		u.Output = candOut
+	} else if thoughtsOut != nil {
+		u.Output = thoughtsOut
 	}
 	if !hasAny(u) {
 		return Usage{}, false

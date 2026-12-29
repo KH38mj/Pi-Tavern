@@ -1302,13 +1302,14 @@ def test_item5_responses_protocol_and_execution_failure_reporting(binary: Path, 
     facts = harbor.derive_seed_facts(harbor.DEFAULT_PILOT_SEED)
     questions = harbor.build_five_paired_questions(facts, "s-main", "s-ctrl")
 
-    # 5a. Unsupported protocol blocked in preflight.
-    bad_proto_plan = pmeter.build_frozen_plan(
+    # 5a. Unsupported protocol & unsupported protocol x runtime pair blocked in preflight.
+    bad_pair_plan = pmeter.build_frozen_plan(
         mode="preflight",
         seed=harbor.DEFAULT_PILOT_SEED,
         question_order=questions,
         model_version="w9-6-pilot-synth",
         protocol="anthropic-messages",
+        runtime_path_kind="direct_http",
         endpoint="http://127.0.0.1/loopback",
         context_window=harbor.CONFIGURED_CONTEXT_WINDOW,
         max_tool_steps=4,
@@ -1319,7 +1320,29 @@ def test_item5_responses_protocol_and_execution_failure_reporting(binary: Path, 
         max_question_usd=1.0,
         max_batch_usd=5.0,
     )
-    _assert(not bad_proto_plan["ready_for_execution"], "unsupported protocol must not be ready")
+    _assert(not bad_pair_plan["ready_for_execution"], "anthropic-messages + direct_http must not be ready")
+    _assert(
+        any("unsupported_protocol_runtime_pair" in b for b in bad_pair_plan["blockers"]),
+        f"expected unsupported_protocol_runtime_pair blocker: {bad_pair_plan['blockers']}",
+    )
+    bad_proto_plan = pmeter.build_frozen_plan(
+        mode="preflight",
+        seed=harbor.DEFAULT_PILOT_SEED,
+        question_order=questions,
+        model_version="w9-6-pilot-synth",
+        protocol="mistral-conversations",
+        runtime_path_kind="bundled_pi",
+        endpoint="http://127.0.0.1/loopback",
+        context_window=harbor.CONFIGURED_CONTEXT_WINDOW,
+        max_tool_steps=4,
+        max_question_http=4,
+        max_batch_http=60,
+        pricing_table=pilot.DEFAULT_SYNTHETIC_PRICE_TABLE,
+        upper_bound=pilot.DEFAULT_REQUEST_UPPER_BOUND,
+        max_question_usd=1.0,
+        max_batch_usd=5.0,
+    )
+    _assert(not bad_proto_plan["ready_for_execution"], "mistral-conversations must not be ready")
     _assert(any("unsupported_protocol" in b for b in bad_proto_plan["blockers"]), f"expected unsupported_protocol blocker: {bad_proto_plan['blockers']}")
 
     # 5b. Full 15-turn rehearsal on openai-responses: all 30 packets strictly to /v1/responses, max_output_tokens <= 1024.
@@ -2177,10 +2200,626 @@ def test_round4_item2_turn_level_monotonic_ttft_and_latency(binary: Path, tmp_ro
     }
 
 
-def main() -> int:
+def test_p6_protocol_runtime_matrix_and_fail_closed(binary: Path, tmp_root: Path) -> dict:
+    """P6-1: Verify the exact 7 supported protocol x runtime pairs and fail-closed rejection (0 packets) for all others."""
+    facts = harbor.derive_seed_facts(harbor.DEFAULT_PILOT_SEED)
+    questions = harbor.build_five_paired_questions(facts, "s-main", "s-ctrl")
+    live_price = {
+        "version": "p6-live-price-v1",
+        "pricing_mode": pmeter.PRICING_MODE_LIVE,
+        "metering_coverage": "verified",
+        "input_per_million_usd": 2.0,
+        "output_per_million_usd": 8.0,
+        "thinking_per_million_usd": 8.0,
+        "cache_read_per_million_usd": 0.25,
+        "cache_write_per_million_usd": 2.5,
+        "surcharge_max_usd": 0.0,
+        "require_cost_bound": True,
+    }
+    bound = copy.deepcopy(pilot.DEFAULT_REQUEST_UPPER_BOUND)
+
+    # All 7 supported combinations must be ready_for_execution in preflight.
+    supported = sorted(pmeter.SUPPORTED_PROTOCOL_RUNTIME_PAIRS)
+    _assert(len(supported) == 7, f"expected 7 supported combinations, got {len(supported)}: {supported}")
+    for proto, rt in supported:
+        plan = pmeter.build_frozen_plan(
+            mode="preflight",
+            seed=harbor.DEFAULT_PILOT_SEED,
+            question_order=questions,
+            model_version="p6-model-v1",
+            protocol=proto,
+            runtime_path_kind=rt,
+            endpoint="http://127.0.0.1/loopback",
+            context_window=harbor.CONFIGURED_CONTEXT_WINDOW,
+            max_tool_steps=4,
+            max_question_http=4,
+            max_batch_http=60,
+            pricing_table=live_price,
+            upper_bound=bound,
+            max_question_usd=1.0,
+            max_batch_usd=5.0,
+        )
+        _assert(plan["ready_for_execution"] is True, f"supported pair ({proto}, {rt}) must be ready: {plan['blockers']}")
+
+    # Rejected combinations: anthropic-messages + direct_http, mistral-conversations, unknown.
+    rejected = [
+        ("anthropic-messages", "direct_http"),
+        ("mistral-conversations", "direct_http"),
+        ("mistral-conversations", "bundled_pi"),
+        ("unknown-protocol", "direct_http"),
+        ("unknown-protocol", "bundled_pi"),
+    ]
+    for proto, rt in rejected:
+        plan = pmeter.build_frozen_plan(
+            mode="preflight",
+            seed=harbor.DEFAULT_PILOT_SEED,
+            question_order=questions,
+            model_version="p6-model-v1",
+            protocol=proto,
+            runtime_path_kind=rt,
+            endpoint="http://127.0.0.1/loopback",
+            context_window=harbor.CONFIGURED_CONTEXT_WINDOW,
+            max_tool_steps=4,
+            max_question_http=4,
+            max_batch_http=60,
+            pricing_table=live_price,
+            upper_bound=bound,
+            max_question_usd=1.0,
+            max_batch_usd=5.0,
+        )
+        _assert(plan["ready_for_execution"] is False, f"rejected pair ({proto}, {rt}) must NOT be ready")
+
+    # Direct HTTP anthropic-messages rehearsal via CLI must fail closed with 0 outbound packets.
+    with pilot.RehearsalMockUpstream() as receiver:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts" / "w9_gated_recall_pilot.py"),
+                "--mode", "rehearsal",
+                "--protocol", "anthropic-messages",
+                "--binary", str(binary),
+                "--endpoint", receiver.url,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        _assert(proc.returncode == 2, f"anthropic-messages direct_http must exit 2: rc={proc.returncode} out={proc.stdout}")
+        out_doc = json.loads(proc.stdout)
+        _assert(out_doc.get("outbound_requests") == 0 and out_doc.get("blocked_before_send") is True, f"expected 0 outbound: {out_doc}")
+        _assert(receiver.received_count == 0, f"receiver got packets on blocked anthropic direct_http: {receiver.received_count}")
+
+    return {"ok": True, "supported_pairs": len(supported), "rejected_pairs_verified": len(rejected)}
+
+
+def test_p6_google_generative_ai_direct_http_rehearsal_and_ttft(binary: Path, tmp_root: Path) -> dict:
+    """P6-2: Full 15-turn Direct HTTP google-generative-ai rehearsal + 750ms first-tool TTFT + thoughtSignature verification."""
+    facts = harbor.derive_seed_facts(harbor.DEFAULT_PILOT_SEED)
+    questions = harbor.build_five_paired_questions(facts, "s-main", "s-ctrl")
+    gem_plan = pmeter.build_frozen_plan(
+        mode="rehearsal",
+        seed=harbor.DEFAULT_PILOT_SEED,
+        question_order=questions,
+        model_version="w9-6-pilot-synth",
+        protocol="google-generative-ai",
+        runtime_path_kind="direct_http",
+        endpoint="http://127.0.0.1/loopback-rehearsal",
+        context_window=harbor.CONFIGURED_CONTEXT_WINDOW,
+        max_tool_steps=4,
+        max_question_http=4,
+        max_batch_http=60,
+        pricing_table=pilot.DEFAULT_SYNTHETIC_PRICE_TABLE,
+        upper_bound=pilot.DEFAULT_REQUEST_UPPER_BOUND,
+        max_question_usd=1.0,
+        max_batch_usd=5.0,
+    )
+
+    def _gem_script(question: dict, group: str, facts_obj: dict) -> list[dict]:
+        base = pilot.build_default_rehearsal_script(question, group, facts_obj)
+        # Attach Gemini thoughtSignature on tool calls and thoughtsTokenCount on usage.
+        for step in base:
+            if step.get("type") == "tool_calls":
+                for c in step.get("calls") or []:
+                    c["thought_signature"] = f"sig-{question['question_id']}-{group}-{c['name']}"
+            if isinstance(step.get("usage"), dict):
+                step["usage"] = {
+                    **step["usage"],
+                    "thoughtsTokenCount": 12,
+                    "cachedContentTokenCount": 100,
+                }
+        return base
+
+    with pilot.RehearsalMockUpstream() as mock_up:
+        res_gem = pilot.run_pilot_execution(
+            mode="rehearsal",
+            binary=binary,
+            seed=harbor.DEFAULT_PILOT_SEED,
+            output_dir=tmp_root / "p6_gemini_rehearsal_out",
+            frozen_plan=gem_plan,
+            target_upstream_url=mock_up.url,
+            api_key="sk-w9-6-gemini-synthetic",
+            rehearsal_upstream=mock_up,
+            script_provider=_gem_script,
+        )
+        req_paths = list(mock_up.received_paths)
+        req_queries = list(mock_up.received_queries)
+        req_headers = list(mock_up.received_headers)
+        req_out_limits = list(mock_up.received_max_output_tokens)
+
+    _assert(res_gem["ok"] is True, f"google-generative-ai 15-turn rehearsal failed: {res_gem['aborted_reason']} / {res_gem['batch_failures']}")
+    want_path = "/v1beta/models/w9-6-pilot-synth:streamGenerateContent"
+    _assert(len(req_paths) == 30 and all(p == want_path for p in req_paths), f"expected 30 Gemini packets to {want_path}, got {set(req_paths)} ({len(req_paths)})")
+    _assert(all("alt=sse" in q and "key=" not in q.lower() for q in req_queries), f"expected alt=sse and no key= in query: {set(req_queries)}")
+    _assert(all(h.get("x-goog-api-key") == "sk-w9-6-gemini-synthetic" for h in req_headers), "gateway must inject x-goog-api-key")
+    _assert(all(not any(k.startswith("x-pi-tavern-w9-") for k in h.keys()) for h in req_headers), "gateway must strip X-Pi-Tavern-W9-* headers")
+    _assert(all(isinstance(v, int) and 0 < v <= 1024 for v in req_out_limits), f"expected 0 < maxOutputTokens <= 1024, got {set(req_out_limits)}")
+
+    bm = res_gem["summary"]["batch_meter_summary"]
+    _assert(bm["reserved_http"] == 30 and bm["settled_count"] == 30, f"expected 30/30 reserves/settles: {bm}")
+    turns = res_gem["summary"]["turns"]
+    _assert(len(turns) == 15, f"expected 15 turns, got {len(turns)}")
+    commits = sum(int(t.get("commit_count") or 0) for t in turns)
+    _assert(commits == 15, f"expected 15 commits on Gemini, got {commits}")
+    for t in turns:
+        _assert(t["execution_status"] == "completed", f"turn failed: {t['question_id']}/{t['group']}: {t.get('failure_reason')}")
+        _assert(t["forbidden_hits_count"] == 0, f"forbidden leak in {t['question_id']}/{t['group']}")
+        sim_u = t["usage"]["simulated_usage"]
+        _assert(sim_u["thinking_included_in_output"] is False, f"Gemini thinking_included_in_output must be False: {sim_u}")
+        _assert(sim_u["thinking_tokens"] >= 12, f"Gemini thoughtsTokenCount must be reported: {sim_u}")
+        _assert(sim_u["billable_output_tokens"] == sim_u["visible_output_tokens"] + sim_u["thinking_tokens"], f"Gemini billable_output must equal candidates+thoughts: {sim_u}")
+        if t["question_id"] in ("Q2", "Q3", "Q4"):
+            if t["group"] in ("C", "D"):
+                _assert(t["attribution"] == "found_via_tool", f"expected found_via_tool for {t['question_id']}/{t['group']}, got {t['attribution']}")
+            else:
+                _assert(t["attribution"] in ("found_via_tool", "already_in_first_packet"), f"unexpected attribution for {t['question_id']}/{t['group']}: {t['attribution']}")
+            _assert(all(c.get("thought_signature_sha256") for c in t["aligned_calls"]), f"expected thought_signature_sha256 on Gemini tool calls: {t['aligned_calls']}")
+        elif t["question_id"] == "Q5":
+            _assert(t["attribution"] == "no_tool_capability_clean" and t["declared_tools_count"] == 0, f"Q5 strict view mismatch: {t}")
+
+    # Gemini 750ms first-tool wait turn-level TTFT check on Q2.
+    baseline = harbor.generate_old_harbor_baseline(
+        binary, tmp_root / "p6_gem_ttft_base", seed=harbor.DEFAULT_PILOT_SEED, context_window=harbor.CONFIGURED_CONTEXT_WINDOW
+    )
+    q2 = next(q for q in baseline["questions"] if q["question_id"] == "Q2")
+    q2_snap = Path(baseline["snapshots"]["Q2"])
+    eval_token = secrets.token_hex(16)
+    with pilot.RehearsalMockUpstream() as mock_ttft, pmeter.CrossProcessMeterServer() as meter:
+        bid = "p6-gem-ttft-batch"
+        meter.register_batch(batch_id=bid, pricing_mode=pmeter.PRICING_MODE_SYNTHETIC, max_batch_http=10, max_batch_usd=5.0)
+        q2_script = _gem_script(q2, "C", baseline["facts"])
+        q2_script[0]["delay_ms"] = 750
+        mock_ttft.set_script(q2_script)
+        with pmeter.PilotUpstreamGateway(
+            target_base_url=mock_ttft.url,
+            batch_id=bid,
+            meter=meter,
+            api_key="sk-w9-6-gemini-ttft",
+            allowed_paths=pilot._allowed_paths_for_protocol("google-generative-ai", "w9-6-pilot-synth"),
+            frozen_plan=gem_plan,
+            require_reservation=True,
+        ) as gw:
+            gw.set_active_turn("Q2:C")
+            run_dir = tmp_root / "p6_gem_ttft_run"
+            shutil.copytree(q2_snap, run_dir)
+            enforced_bound = {
+                **pilot.DEFAULT_REQUEST_UPPER_BOUND,
+                "enforce_payload_bounds": True,
+                "frozen_model": "w9-6-pilot-synth",
+                "frozen_protocol": "google-generative-ai",
+            }
+            budget_hdr = json.dumps({
+                "batch_id": bid,
+                "turn_id": "Q2:C",
+                "caps": {"max_logical_steps": 4, "max_question_http_attempts": 4, "max_batch_http_attempts": 10, "max_batch_synthetic_usd": 5.0},
+                "price": pilot.DEFAULT_SYNTHETIC_PRICE_TABLE,
+                "bound": enforced_bound,
+            })
+            extra_env = {
+                "PI_TAVERN_W9_EVAL_TOKEN": eval_token,
+                "PI_TAVERN_W9_METER_URL": meter.url,
+                "PI_TAVERN_W9_METER_TOKEN": meter.token,
+                "PI_TAVERN_W9_PI_API": "google-generative-ai",
+            }
+            with synth.IsolatedTavern(binary, run_dir, extra_env=extra_env) as app:
+                app.api("settings", {
+                    "runtimeMode": "direct",
+                    "providerType": "gemini",
+                    "baseUrl": f"{gw.url}/v1beta",
+                    "apiKey": "w9-gateway-managed",
+                    "defaultModel": "w9-6-pilot-synth",
+                    "models": ["w9-6-pilot-synth"],
+                    "idleRollupEnabled": False,
+                    "contextRetry": False,
+                    "cacheTtlSeconds": 86400,
+                    "contextWindow": harbor.CONFIGURED_CONTEXT_WINDOW,
+                    "magicContextEnabled": True,
+                    "hotWindowTurns": harbor.HOT_WINDOW_TURNS,
+                    "rollupChunkTurns": harbor.ROLLUP_CHUNK_TURNS,
+                })
+                mb = meter.snapshot(bid)
+                assert mb is not None
+                sres = pilot._post_chat_stream(
+                    app.origin,
+                    {"sessionId": q2["session_id"], "content": q2["prompt"], "model": "w9-6-pilot-synth"},
+                    headers={pilot.HEADER_EVAL_TOKEN: eval_token, pilot.HEADER_EVAL_GROUP: "C", pilot.HEADER_EVAL_BUDGET: budget_hdr},
+                )
+                ma = meter.snapshot(bid)
+                assert ma is not None
+            sc_ttft = pilot.score_turn_evidence(
+                question=q2,
+                group="C",
+                gateway_records=gw.snapshot_records(),
+                gateway_blocked_records=gw.snapshot_blocked_records(),
+                host_tool_returns=meter.tool_returns(bid, "Q2:C"),
+                stream_result=sres,
+                commit_delta=1,
+                zero_archive={"ok": True},
+                mode="rehearsal",
+                meter_before=mb,
+                meter_after=ma,
+                path_label="direct_http",
+                protocol="google-generative-ai",
+            )
+    _assert(sc_ttft["execution_status"] == "completed" and sc_ttft["attribution"] == "found_via_tool", f"Gemini 750ms TTFT turn failed: {sc_ttft}")
+    _assert(sc_ttft["ttft_ms"] is not None and sc_ttft["ttft_ms"] >= 700.0, f"Gemini turn ttft_ms must include 750ms tool wait: {sc_ttft['ttft_ms']}")
+    _assert(sc_ttft["ttft_ms"] <= sc_ttft["total_latency_ms"], f"Gemini ttft_ms must be <= total_latency_ms: {sc_ttft}")
+
+    # Counterexample: Gemini thoughtSignature dropped in continuation -> execution_failed.
+    fake_sig_records = [
+        {
+            "index": 0, "method": "POST", "path": want_path, "status": 200, "raw_req_bytes": 120,
+            "request_body": {"contents": [{"role": "user", "parts": [{"text": "Q2"}]}], "tools": [{"functionDeclarations": [{"name": "recall_history"}]}]},
+            "raw_resp_text": 'data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"g1","name":"recall_history","args":{"start_floor":119}},"thoughtSignature":"opaque-sig-abc"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":20}}\n\n',
+            "ttfb_ms": 5.0, "first_text_delta_ms": None, "ttft_ms": None, "total_ms": 10.0, "error": "",
+        },
+        {
+            "index": 1, "method": "POST", "path": want_path, "status": 200, "raw_req_bytes": 220,
+            "request_body": {
+                "contents": [
+                    {"role": "user", "parts": [{"text": "Q2"}]},
+                    {"role": "model", "parts": [{"functionCall": {"id": "g1", "name": "recall_history", "args": {"start_floor": 119}}}]},  # missing thoughtSignature!
+                    {"role": "user", "parts": [{"functionResponse": {"id": "g1", "name": "recall_history", "response": {"output": f"{baseline['facts']['q2']['exact_quote']} {baseline['facts']['q2']['emotion']}"}}}]},
+                ],
+            },
+            "raw_resp_text": f'data: {{"candidates":[{{"content":{{"role":"model","parts":[{{"text":"{baseline["facts"]["q2"]["exact_quote"]} {baseline["facts"]["q2"]["emotion"]}"}}]}},"finishReason":"STOP"}}],"usageMetadata":{{"promptTokenCount":150,"candidatesTokenCount":30}}}}\n\n',
+            "ttfb_ms": 5.0, "first_text_delta_ms": 6.0, "ttft_ms": 6.0, "total_ms": 12.0, "error": "",
+        },
+    ]
+    zero_m = {"settled_usd": 0.0, "held_unknown_usd": 0.0, "pending_reserved_usd": 0.0, "reserved_http": 0}
+    sc_bad_sig = pilot.score_turn_evidence(
+        question=q2, group="C", gateway_records=fake_sig_records,
+        host_tool_returns=[{"step": 1, "call_id": "g1", "tool_name": "recall_history", "output": f"{baseline['facts']['q2']['exact_quote']} {baseline['facts']['q2']['emotion']}"}],
+        stream_result={"has_done": True, "has_error": False, "final_text": f"{baseline['facts']['q2']['exact_quote']} {baseline['facts']['q2']['emotion']}", "ttft_ms": 20.0, "total_latency_ms": 25.0},
+        commit_delta=1, zero_archive={"ok": True}, mode="rehearsal", meter_before=zero_m, meter_after={**zero_m, "reserved_http": 2}, path_label="direct_http", protocol="google-generative-ai",
+    )
+    _assert(sc_bad_sig["execution_status"] == "failed", f"missing thoughtSignature must fail turn: {sc_bad_sig}")
+    _assert(any("thought_signature_not_preserved" in e for e in sc_bad_sig["protocol_errors"]), f"expected thought_signature_not_preserved: {sc_bad_sig['protocol_errors']}")
+
+    return {"ok": True, "gemini_packets": len(req_paths), "gemini_commits": commits, "gemini_750ms_ttft_ms": sc_ttft["ttft_ms"]}
+
+
+def test_p6_idless_gemini_unique_pairing_and_counterexamples() -> dict:
+    """P6-3: ID-less Gemini unique pairing (singleton + same-name parallel ordered) vs out-of-order/missing counterexamples."""
+    facts = harbor.derive_seed_facts(harbor.DEFAULT_PILOT_SEED)
+    questions = harbor.build_five_paired_questions(facts, "s-main", "s-ctrl")
+    q2 = next(q for q in questions if q["question_id"] == "Q2")
+    ev_a = facts["q2"]["exact_quote"]
+    ev_b = facts["q2"]["emotion"]
+    want_path = "/v1beta/models/gemini-test:streamGenerateContent"
+    zero_m = {"settled_usd": 0.0, "held_unknown_usd": 0.0, "pending_reserved_usd": 0.0, "reserved_http": 0}
+    sres_ok = {"has_done": True, "has_error": False, "final_text": f"原话：{ev_a}，神情：{ev_b}", "ttft_ms": 15.0, "total_latency_ms": 20.0}
+
+    def _run_case(calls_parts: list[dict], host_rets: list[dict], cont_resps: list[dict]) -> dict:
+        recs = [
+            {
+                "index": 0, "method": "POST", "path": want_path, "status": 200, "raw_req_bytes": 120,
+                "request_body": {"contents": [{"role": "user", "parts": [{"text": "Q2"}]}], "tools": [{"functionDeclarations": [{"name": "recall_history"}]}]},
+                "raw_resp_text": "data: " + json.dumps({"candidates": [{"content": {"role": "model", "parts": calls_parts}, "finishReason": "STOP"}], "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 20}}, ensure_ascii=False) + "\n\n",
+                "ttfb_ms": 4.0, "first_text_delta_ms": None, "ttft_ms": None, "total_ms": 8.0, "error": "",
+            },
+            {
+                "index": 1, "method": "POST", "path": want_path, "status": 200, "raw_req_bytes": 220,
+                "request_body": {
+                    "contents": [
+                        {"role": "user", "parts": [{"text": "Q2"}]},
+                        {"role": "model", "parts": calls_parts},
+                        {"role": "user", "parts": [{"functionResponse": r} for r in cont_resps]},
+                    ],
+                },
+                "raw_resp_text": "data: " + json.dumps({"candidates": [{"content": {"role": "model", "parts": [{"text": sres_ok["final_text"]}]}, "finishReason": "STOP"}], "usageMetadata": {"promptTokenCount": 140, "candidatesTokenCount": 30}}, ensure_ascii=False) + "\n\n",
+                "ttfb_ms": 4.0, "first_text_delta_ms": 5.0, "ttft_ms": 5.0, "total_ms": 9.0, "error": "",
+            },
+        ]
+        return pilot.score_turn_evidence(
+            question=q2, group="C", gateway_records=recs, host_tool_returns=host_rets,
+            stream_result=sres_ok, commit_delta=1, zero_archive={"ok": True}, mode="rehearsal",
+            meter_before=zero_m, meter_after={**zero_m, "reserved_http": 2}, path_label="direct_http", protocol="google-generative-ai",
+        )
+
+    # 1. Singleton ID-less call -> uniquely paired -> found_via_tool.
+    sc_single = _run_case(
+        [{"functionCall": {"name": "recall_history", "args": {"start_floor": 119}}}],
+        [{"step": 1, "call_id": "", "tool_name": "recall_history", "output": f"{ev_a} {ev_b}"}],
+        [{"name": "recall_history", "response": {"output": f"{ev_a} {ev_b}"}}],
+    )
+    _assert(sc_single["attribution"] == "found_via_tool", f"singleton ID-less Gemini must be found_via_tool: {sc_single}")
+    _assert(sc_single["aligned_calls"][0]["unique_pairing_verified"] is True, f"expected unique_pairing_verified: {sc_single['aligned_calls']}")
+
+    # 2. Same-name parallel ID-less calls in EXACT order -> uniquely paired -> found_via_tool.
+    sc_par_ok = _run_case(
+        [
+            {"functionCall": {"name": "recall_history", "args": {"start_floor": 119}}},
+            {"functionCall": {"name": "recall_history", "args": {"start_floor": 120}}},
+        ],
+        [
+            {"step": 1, "call_id": "", "tool_name": "recall_history", "output": f"floor119:{ev_a}"},
+            {"step": 1, "call_id": "", "tool_name": "recall_history", "output": f"floor120:{ev_b}"},
+        ],
+        [
+            {"name": "recall_history", "response": {"output": f"floor119:{ev_a}"}},
+            {"name": "recall_history", "response": {"output": f"floor120:{ev_b}"}},
+        ],
+    )
+    _assert(sc_par_ok["attribution"] == "found_via_tool", f"ordered parallel ID-less Gemini must be found_via_tool: {sc_par_ok}")
+
+    # 3. Same-name parallel ID-less calls OUT-OF-ORDER (swapped in continuation) -> REJECTED!
+    sc_par_swap = _run_case(
+        [
+            {"functionCall": {"name": "recall_history", "args": {"start_floor": 119}}},
+            {"functionCall": {"name": "recall_history", "args": {"start_floor": 120}}},
+        ],
+        [
+            {"step": 1, "call_id": "", "tool_name": "recall_history", "output": f"floor119:{ev_a}"},
+            {"step": 1, "call_id": "", "tool_name": "recall_history", "output": f"floor120:{ev_b}"},
+        ],
+        [
+            {"name": "recall_history", "response": {"output": f"floor120:{ev_b}"}},
+            {"name": "recall_history", "response": {"output": f"floor119:{ev_a}"}},
+        ],
+    )
+    _assert(sc_par_swap["attribution"] == "guessed_without_evidence", f"swapped same-name parallel ID-less must NOT credit found_via_tool: {sc_par_swap}")
+    _assert(all(c["unique_pairing_verified"] is False for c in sc_par_swap["aligned_calls"]), f"swapped calls must be rejected: {sc_par_swap['aligned_calls']}")
+
+    # 4. Missing host return -> REJECTED!
+    sc_missing_host = _run_case(
+        [{"functionCall": {"name": "recall_history", "args": {"start_floor": 119}}}],
+        [],
+        [{"name": "recall_history", "response": {"output": f"{ev_a} {ev_b}"}}],
+    )
+    _assert(sc_missing_host["attribution"] == "guessed_without_evidence", f"missing host return must NOT credit found_via_tool: {sc_missing_host}")
+
+    return {"ok": True, "singleton_ok": True, "parallel_ordered_ok": True, "parallel_swapped_rejected": True, "missing_host_rejected": True}
+
+
+def test_p6_anthropic_and_gemini_protocol_checks_and_gateway() -> dict:
+    """P6-4: Per-protocol SSE parsing (no Chat fallback), terminal/truncation/error checks, and Anthropic gateway forwarding."""
+    # 1. No Chat fallback when protocol is google-generative-ai or anthropic-messages.
+    chat_sse = 'data: {"choices":[{"delta":{"content":"hello"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+    p_gem_wrong = pilot._parse_upstream_sse_response(chat_sse, protocol="google-generative-ai")
+    p_anth_wrong = pilot._parse_upstream_sse_response(chat_sse, protocol="anthropic-messages")
+    _assert(p_gem_wrong["terminal_ok"] is False and p_gem_wrong["content"] == "", f"Gemini parser must not fall back to Chat: {p_gem_wrong}")
+    _assert(p_anth_wrong["terminal_ok"] is False and p_anth_wrong["content"] == "", f"Anthropic parser must not fall back to Chat: {p_anth_wrong}")
+
+    # 2. Anthropic tool_use + thinking ignored for visible content + merged usage.
+    anth_sse = "\n".join([
+        'event: message_start',
+        'data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","usage":{"input_tokens":200,"cache_read_input_tokens":50,"cache_creation_input_tokens":30,"output_tokens":0}}}',
+        '',
+        'event: content_block_start',
+        'data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}',
+        '',
+        'event: content_block_delta',
+        'data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hidden thoughts"}}',
+        '',
+        'event: content_block_stop',
+        'data: {"type":"content_block_stop","index":0}',
+        '',
+        'event: content_block_start',
+        'data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_01","name":"card_lore","input":{}}}',
+        '',
+        'event: content_block_delta',
+        'data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\\"query\\":\\"银色徽章\\"}"}}',
+        '',
+        'event: content_block_stop',
+        'data: {"type":"content_block_stop","index":1}',
+        '',
+        'event: message_delta',
+        'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":45}}',
+        '',
+        'event: message_stop',
+        'data: {"type":"message_stop"}',
+        '',
+    ])
+    p_anth = pilot._parse_upstream_sse_response(anth_sse, protocol="anthropic-messages")
+    _assert(p_anth["terminal_ok"] is True and p_anth["finish_reason"] == "tool_use", f"Anthropic tool_use parse failed: {p_anth}")
+    _assert(p_anth["content"] == "", f"Anthropic thinking must not leak into visible content: {p_anth}")
+    _assert(len(p_anth["tool_calls"]) == 1 and p_anth["tool_calls"][0]["call_id"] == "toolu_01" and p_anth["tool_calls"][0]["name"] == "card_lore", f"Anthropic tool_use mismatch: {p_anth['tool_calls']}")
+    _assert(p_anth["usage"]["input_tokens"] == 200 and p_anth["usage"]["output_tokens"] == 45 and p_anth["usage"]["cache_read_input_tokens"] == 50, f"Anthropic merged usage mismatch: {p_anth['usage']}")
+
+    # 3. Truncation & stream errors detected across protocols.
+    gem_trunc = pilot._parse_upstream_sse_response('data: {"candidates":[{"content":{"role":"model","parts":[{"text":"cut"}]},"finishReason":"MAX_TOKENS"}]}\n\n', protocol="google-generative-ai")
+    _assert(gem_trunc["truncated"] is True and gem_trunc["terminal_ok"] is False, f"Gemini MAX_TOKENS must be truncated: {gem_trunc}")
+    anth_trunc = pilot._parse_upstream_sse_response('event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"max_tokens"}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n', protocol="anthropic-messages")
+    _assert(anth_trunc["truncated"] is True and anth_trunc["terminal_ok"] is False, f"Anthropic max_tokens must be truncated: {anth_trunc}")
+    anth_err = pilot._parse_upstream_sse_response('event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}\n\n', protocol="anthropic-messages")
+    _assert(anth_err["stream_error"] is not None and anth_err["terminal_ok"] is False, f"Anthropic stream error must fail terminal_ok: {anth_err}")
+
+    # 4. Anthropic gateway forwarding: x-api-key + anthropic-version, ignores thinking_delta for TTFT, strips W9 headers.
+    facts = harbor.derive_seed_facts(harbor.DEFAULT_PILOT_SEED)
+    questions = harbor.build_five_paired_questions(facts, "s-main", "s-ctrl")
+    anth_plan = pmeter.build_frozen_plan(
+        mode="rehearsal",
+        seed=harbor.DEFAULT_PILOT_SEED,
+        question_order=questions,
+        model_version="claude-p6-synth",
+        protocol="anthropic-messages",
+        runtime_path_kind="bundled_pi",
+        endpoint="http://127.0.0.1/loopback",
+        context_window=harbor.CONFIGURED_CONTEXT_WINDOW,
+        max_tool_steps=4,
+        max_question_http=4,
+        max_batch_http=60,
+        pricing_table=pilot.DEFAULT_SYNTHETIC_PRICE_TABLE,
+        upper_bound=pilot.DEFAULT_REQUEST_UPPER_BOUND,
+        max_question_usd=1.0,
+        max_batch_usd=5.0,
+    )
+    with pilot.RehearsalMockUpstream() as mock_up, pmeter.CrossProcessMeterServer() as meter:
+        bid = "p6-anth-gw"
+        meter.register_batch(batch_id=bid, pricing_mode=pmeter.PRICING_MODE_SYNTHETIC, max_batch_http=5, max_batch_usd=5.0, plan_sha256=anth_plan["plan_sha256"])
+        rc, rresp = meter._handle_reserve({"batch_id": bid, "turn_id": "Q1:C", "pricing_mode": pmeter.PRICING_MODE_SYNTHETIC, "in_upper_tokens": 500, "out_upper_tokens": 200, "cost_upper_usd": 0.01, "has_cost": True})
+        _assert(rc == 200 and rresp["ok"], f"reserve failed: {rc} {rresp}")
+        mock_up.set_script([{"type": "text", "thinking": "internal chain", "content": "可见正文回复。", "usage": {"input_tokens": 120, "cache_read_input_tokens": 40, "cache_creation_input_tokens": 20, "output_tokens": 35}}])
+        with pmeter.PilotUpstreamGateway(
+            target_base_url=mock_up.url,
+            batch_id=bid,
+            meter=meter,
+            api_key="sk-ant-p6-synthetic",
+            allowed_paths=pilot._allowed_paths_for_protocol("anthropic-messages"),
+            frozen_plan=anth_plan,
+            require_reservation=True,
+        ) as gw:
+            gw.set_active_turn("Q1:C")
+            req = urllib.request.Request(
+                f"{gw.url}/v1/messages",
+                data=json.dumps({"model": "claude-p6-synth", "max_tokens": 256, "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8"),
+                headers={"Content-Type": "application/json", pmeter.HEADER_RESERVATION_ID: rresp["reservation_id"]},
+                method="POST",
+            )
+            with synth.OPENER.open(req, timeout=10) as resp:
+                body_txt = resp.read().decode("utf-8")
+                _assert(resp.status == 200, f"expected 200, got {resp.status}")
+            recs = gw.snapshot_records()
+            _assert(len(recs) == 1 and recs[0]["first_text_delta_ms"] is not None, f"expected Anthropic text delta TTFT: {recs}")
+            _assert(mock_up.received_headers[0].get("x-api-key") == "sk-ant-p6-synthetic", f"missing x-api-key: {mock_up.received_headers[0]}")
+            _assert(mock_up.received_headers[0].get("anthropic-version") == "2023-06-01", f"missing anthropic-version: {mock_up.received_headers[0]}")
+            _assert(not any(k.startswith("x-pi-tavern-w9-") for k in mock_up.received_headers[0].keys()), "leaked W9 header to Anthropic")
+            _assert("可见正文回复。" in body_txt, "missing Anthropic visible text")
+
+    return {"ok": True, "no_chat_fallback": True, "anthropic_gateway_verified": True}
+
+
+def test_p6_token_inclusion_and_billing_coverage_matrix() -> dict:
+    """P6-5: Verify token inclusion semantics across all 4 protocols, no double-billing, missing usage != $0, and unverified coverage blocks."""
+    price = {
+        "version": "p6-matrix-v1",
+        "pricing_mode": pmeter.PRICING_MODE_LIVE,
+        "metering_coverage": "verified",
+        "input_per_million_usd": 2.0,
+        "output_per_million_usd": 10.0,
+        "thinking_per_million_usd": 10.0,
+        "cache_read_per_million_usd": 0.5,
+        "cache_write_per_million_usd": 3.0,
+        "surcharge_max_usd": 0.0,
+    }
+    bound = {"max_input_tokens": 10000, "max_output_tokens": 1000, "max_prefix_tokens": 2000, "max_thinking_tokens": 500, "has_inline_media": False}
+
+    # 1. openai-completions: prompt_tokens (1000) INCLUDES cached_tokens (400); completion_tokens (300) INCLUDES reasoning_tokens (100).
+    # Expected cost = (600*2 + 400*0.5 + 300*10) / 1e6 = (1200 + 200 + 3000) / 1e6 = 0.0044
+    c_chat = pmeter.compute_protocol_usage_cost(
+        "openai-completions",
+        {"prompt_tokens": 1000, "prompt_tokens_details": {"cached_tokens": 400}, "completion_tokens": 300, "completion_tokens_details": {"reasoning_tokens": 100}},
+        price, bound,
+    )
+    _assert(c_chat["ok"] and abs(c_chat["settled_usd"] - 0.0044) < 1e-9 and c_chat["held_unknown_usd"] == 0.0, f"chat cost mismatch: {c_chat}")
+
+    # 2. openai-responses: input_tokens (1000) INCLUDES cached_tokens (400); output_tokens (300) INCLUDES reasoning_tokens (100).
+    c_resp = pmeter.compute_protocol_usage_cost(
+        "openai-responses",
+        {"input_tokens": 1000, "input_tokens_details": {"cached_tokens": 400}, "output_tokens": 300, "output_tokens_details": {"reasoning_tokens": 100}},
+        price, bound,
+    )
+    _assert(c_resp["ok"] and abs(c_resp["settled_usd"] - 0.0044) < 1e-9, f"responses cost mismatch: {c_resp}")
+
+    # 3. google-generative-ai: promptTokenCount (1000) INCLUDES cachedContentTokenCount (400);
+    #    candidatesTokenCount (200) EXCLUDES thoughtsTokenCount (100) -> billable output = 300!
+    c_gem = pmeter.compute_protocol_usage_cost(
+        "google-generative-ai",
+        {"promptTokenCount": 1000, "cachedContentTokenCount": 400, "candidatesTokenCount": 200, "thoughtsTokenCount": 100},
+        price, bound,
+    )
+    _assert(c_gem["ok"] and c_gem["normalized_usage"]["billable_output_tokens"] == 300 and abs(c_gem["settled_usd"] - 0.0044) < 1e-9, f"gemini cost mismatch: {c_gem}")
+
+    # 4. anthropic-messages: input_tokens (600) EXCLUDES cache_read (400) and cache_write (200) -> total_input = 1200;
+    #    output_tokens (300) INCLUDES thinking.
+    #    Expected cost = (600*2 + 400*0.5 + 200*3 + 300*10) / 1e6 = (1200 + 200 + 600 + 3000) / 1e6 = 0.0050
+    c_anth = pmeter.compute_protocol_usage_cost(
+        "anthropic-messages",
+        {"input_tokens": 600, "cache_read_input_tokens": 400, "cache_creation_input_tokens": 200, "output_tokens": 300},
+        price, bound,
+    )
+    _assert(c_anth["ok"] and c_anth["normalized_usage"]["total_input_tokens"] == 1200 and abs(c_anth["settled_usd"] - 0.0050) < 1e-9, f"anthropic cost mismatch: {c_anth}")
+
+    # 5. Missing usage NEVER free ($0): holds full per-packet upper bound.
+    for proto in pmeter.SUPPORTED_PROTOCOLS:
+        c_miss = pmeter.compute_protocol_usage_cost(proto, None, price, bound)
+        _assert(c_miss["settled_usd"] == 0.0 and c_miss["has_unknown"] is True and c_miss["held_unknown_usd"] > 0.0, f"{proto} missing usage must hold upper bound, not $0: {c_miss}")
+
+    # 6. Unverified metering coverage or unverified billing items block upper bound computation.
+    upper_unv, blockers_unv = pmeter.compute_provable_per_packet_upper_bound({**price, "metering_coverage": "unverified"}, bound, protocol="google-generative-ai")
+    _assert(upper_unv is None and "unverified_metering_coverage" in blockers_unv, f"expected unverified_metering_coverage blocker: {blockers_unv}")
+    upper_item, blockers_item = pmeter.compute_provable_per_packet_upper_bound({**price, "unverified_billing_items": ["web_search"]}, bound, protocol="anthropic-messages")
+    _assert(upper_item is None and "unverified_billing_items" in blockers_item, f"expected unverified_billing_items blocker: {blockers_item}")
+
+    return {"ok": True, "protocols_verified": 4, "missing_usage_held": True, "unverified_coverage_blocked": True}
+
+
+def test_p6_bundled_pi_4_protocols(binary: Path, tmp_root: Path, runtime: Path | None) -> dict:
+    """P6-6: Optional full 15-turn Bundled Pi rehearsals across all 4 protocols when --runtime is supplied."""
+    if runtime is None:
+        return {"ok": True, "status": "unverified", "reason": "no_--runtime_bundled_pi_provided"}
+    facts = harbor.derive_seed_facts(harbor.DEFAULT_PILOT_SEED)
+    questions = harbor.build_five_paired_questions(facts, "s-main", "s-ctrl")
+    out: dict[str, dict] = {}
+    for proto in pmeter.SUPPORTED_PROTOCOLS:
+        plan = pmeter.build_frozen_plan(
+            mode="rehearsal",
+            seed=harbor.DEFAULT_PILOT_SEED,
+            question_order=questions,
+            model_version="w9-6-pilot-synth",
+            protocol=proto,
+            runtime_path_kind="bundled_pi",
+            endpoint="http://127.0.0.1/loopback-rehearsal",
+            context_window=harbor.CONFIGURED_CONTEXT_WINDOW,
+            max_tool_steps=4,
+            max_question_http=4,
+            max_batch_http=60,
+            pricing_table=pilot.DEFAULT_SYNTHETIC_PRICE_TABLE,
+            upper_bound=pilot.DEFAULT_REQUEST_UPPER_BOUND,
+            max_question_usd=1.0,
+            max_batch_usd=5.0,
+        )
+        with pilot.RehearsalMockUpstream() as mock_up:
+            res = pilot.run_pilot_execution(
+                mode="rehearsal",
+                binary=binary,
+                seed=harbor.DEFAULT_PILOT_SEED,
+                output_dir=tmp_root / f"p6_bundled_pi_{proto}",
+                frozen_plan=plan,
+                target_upstream_url=mock_up.url,
+                api_key="sk-w9-6-bundled-pi-synthetic",
+                runtime=runtime,
+                rehearsal_upstream=mock_up,
+            )
+            _assert(res["ok"] is True, f"Bundled Pi {proto} rehearsal failed: {res['aborted_reason']} / {res['batch_failures']}")
+            out[proto] = {
+                "ok": True,
+                "packets": len(mock_up.received_paths),
+                "commits": sum(int(t.get("commit_count") or 0) for t in res["summary"]["turns"]),
+            }
+    return {"ok": True, "status": "verified", "protocols": out}
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+    parser = argparse.ArgumentParser(description="W9-6 & P6 Gated Recall Pilot self-test suite (0 external requests).")
+    parser.add_argument("--runtime", type=str, default="", help="Optional isolated bundled Pi runtime directory for 4-protocol Bundled Pi rehearsals.")
+    parser.add_argument("--binary", type=str, default="", help="Optional pre-built -tags w9eval pi-tavern binary.")
+    args = parser.parse_args(argv)
+    runtime_path = Path(args.runtime).resolve() if args.runtime else None
+
     tmp_root = Path(tempfile.mkdtemp(prefix="w9-6-test-suite-"))
     try:
-        binary = w9mat.build_temp_binary(ROOT, tmp_root, w9eval=True)
+        binary = Path(args.binary).resolve() if args.binary else w9mat.build_temp_binary(ROOT, tmp_root, w9eval=True)
         normal_binary = w9mat.build_temp_binary(ROOT, tmp_root / "normal_bin", w9eval=False)
         report = {
             "preflight_default": test_offline_preflight_default(),
@@ -2200,6 +2839,12 @@ def main() -> int:
             "round3_item4_gateway_unbuffered_streaming_ttft": test_round3_item4_gateway_unbuffered_streaming_ttft(),
             "round4_item1_responses_protocol_id_matching": test_round4_item1_responses_protocol_id_matching_and_counterexamples(),
             "round4_item2_turn_level_monotonic_ttft_and_latency": test_round4_item2_turn_level_monotonic_ttft_and_latency(binary, tmp_root),
+            "p6_protocol_runtime_matrix_and_fail_closed": test_p6_protocol_runtime_matrix_and_fail_closed(binary, tmp_root),
+            "p6_google_generative_ai_direct_http_rehearsal_and_ttft": test_p6_google_generative_ai_direct_http_rehearsal_and_ttft(binary, tmp_root),
+            "p6_idless_gemini_unique_pairing_and_counterexamples": test_p6_idless_gemini_unique_pairing_and_counterexamples(),
+            "p6_anthropic_and_gemini_protocol_checks_and_gateway": test_p6_anthropic_and_gemini_protocol_checks_and_gateway(),
+            "p6_token_inclusion_and_billing_coverage_matrix": test_p6_token_inclusion_and_billing_coverage_matrix(),
+            "p6_bundled_pi_4_protocols": test_p6_bundled_pi_4_protocols(binary, tmp_root, runtime_path),
         }
         print(json.dumps({"ok": True, "suite": "w9-6-gated-recall-pilot", "results": report}, ensure_ascii=False, indent=2))
         return 0
