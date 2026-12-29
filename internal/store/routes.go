@@ -163,6 +163,8 @@ type VerifiedOutboundRoute struct {
 	CredentialRef     string
 	CredentialVersion int64
 	ConfigVersion     int64
+	ActiveRouteID     string
+	ActiveModelID     string
 	Secret            string
 	DefaultModel      string
 	ModelOverrides    RouteModelOverrides
@@ -1129,10 +1131,23 @@ func (s *Store) VerifyRouteForOutbound(
 	if routeID == "" {
 		return nil, ErrNoActiveRoute
 	}
-	var configVer int64
-	if err := s.db.QueryRowContext(ctx, `SELECT config_version FROM route_selection WHERE id = 1`).Scan(&configVer); err != nil {
+	var (
+		configVer     int64
+		activeRouteID sql.NullString
+		activeModelID string
+	)
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT config_version, active_route_id, active_model_id
+		FROM route_selection
+		WHERE id = 1
+	`).Scan(&configVer, &activeRouteID, &activeModelID); err != nil {
 		return nil, err
 	}
+	activeRID := strings.TrimSpace(activeRouteID.String)
+	if !activeRouteID.Valid {
+		activeRID = ""
+	}
+	activeMID := strings.TrimSpace(activeModelID)
 
 	var (
 		rID            string
@@ -1196,6 +1211,9 @@ func (s *Store) VerifyRouteForOutbound(
 			if snapshot.RouteID != rID || snapshot.CredentialRef != "" || snapshot.CredentialVersion != 0 {
 				return nil, ErrCredentialScopeMismatch
 			}
+			if activeRID == "" || activeMID == "" {
+				return nil, ErrNoActiveRoute
+			}
 		}
 		return &VerifiedOutboundRoute{
 			RouteID:           rID,
@@ -1207,6 +1225,8 @@ func (s *Store) VerifyRouteForOutbound(
 			CredentialRef:     "",
 			CredentialVersion: 0,
 			ConfigVersion:     configVer,
+			ActiveRouteID:     activeRID,
+			ActiveModelID:     activeMID,
 			Secret:            "",
 			DefaultModel:      rDefaultModel,
 			ModelOverrides:    overrides,
@@ -1237,6 +1257,9 @@ func (s *Store) VerifyRouteForOutbound(
 			if snapshot.RouteID != rID || snapshot.CredentialRef != cCredRef.String || snapshot.CredentialVersion != cCredVer.Int64 {
 				return nil, ErrCredentialScopeMismatch
 			}
+			if activeRID == "" || activeMID == "" {
+				return nil, ErrNoActiveRoute
+			}
 		}
 		return &VerifiedOutboundRoute{
 			RouteID:           rID,
@@ -1248,6 +1271,8 @@ func (s *Store) VerifyRouteForOutbound(
 			CredentialRef:     cCredRef.String,
 			CredentialVersion: cCredVer.Int64,
 			ConfigVersion:     configVer,
+			ActiveRouteID:     activeRID,
+			ActiveModelID:     activeMID,
 			Secret:            cSecret.String,
 			DefaultModel:      rDefaultModel,
 			ModelOverrides:    overrides,

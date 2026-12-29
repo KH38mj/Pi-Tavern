@@ -3019,6 +3019,179 @@ def run_all(binary: str, runtime_dir: str = "") -> list[CaseReport]:
             finally:
                 srv_es_sum2.stop()
 
+        # Mid-turn empty primary selection during cross-route tool continuation (Direct, 4 cases):
+        # 1. Delete primary B mid-turn while old window targets A -> 1 pkt at delete, 0 tool continuation, no_active_route, +0 commit.
+        # 2. Control: no delete -> 2 pkts (pkt 2 has tool result), +1 commit.
+        # 3. Control: B primary, delete target A mid-turn -> 1 pkt at delete, 0 tool continuation, route_not_found, +0 commit.
+        # 4. Control: A primary, call A, delete unrelated B mid-turn -> 1 pkt at delete, 2 pkts total (pkt 2 has tool result), +1 commit.
+        for mt_case_suffix, mt_mode in [
+            ("DeletePrimaryBBlocksA", "delete_primary_b"),
+            ("ControlNoDelete", "no_delete"),
+            ("ControlDeleteTargetA", "delete_target_a"),
+            ("ControlDeleteUnrelatedB", "delete_unrelated_b"),
+        ]:
+            with tempfile.TemporaryDirectory(prefix=f"p1-midturn-direct-{mt_mode}-") as tmp:
+                dmt = Path(tmp)
+                create_legacy_db(dmt, {
+                    "runtimeMode": "direct",
+                    "providerType": "openai",
+                    "baseUrl": up_a.base_url,
+                    "apiKey": "sk-p1-fake-mt-direct-a",
+                    "defaultModel": "same-model",
+                    "modelsSource": "",
+                })
+                srv_mt = TavernInstance(binary, dmt)
+                srv_mt.start()
+                try:
+                    c_sg, cur_s = srv_mt.request("GET", "/api/settings")
+                    assert c_sg == 200 and isinstance(cur_s, dict) and isinstance(cur_s.get("settings"), dict)
+                    cfg_mt = dict(cur_s["settings"])
+                    cfg_mt["runtimeMode"] = "direct"
+                    c_sp, _ = srv_mt.request("POST", "/api/settings", cfg_mt)
+                    assert c_sp == 200
+                    _, chk_s = srv_mt.request("GET", "/api/settings")
+                    assert chk_s["settings"].get("runtimeMode") == "direct", (
+                        f"expected direct, got {chk_s['settings'].get('runtimeMode')!r}"
+                    )
+
+                    sess_id = seed_card_and_session(dmt)
+                    _, rs0 = srv_mt.request("GET", "/api/routes")
+                    ra_id = rs0["routes"][0]["routeId"]
+                    ra_ver = rs0["routes"][0]["version"]
+                    cv = rs0["configVersion"]
+                    c_rb, rb_resp = srv_mt.request("POST", "/api/routes", {
+                        "configVersion": cv,
+                        "displayName": "MidTurnDirect B",
+                        "kind": "custom",
+                        "api": "openai-completions",
+                        "baseUrl": up_b.base_url,
+                        "authMode": "required",
+                        "defaultModel": "same-model",
+                        "apiKey": "sk-p1-fake-mt-direct-b",
+                    })
+                    assert c_rb in (200, 201)
+                    rb_id = rb_resp["route"]["routeId"]
+                    rb_ver = rb_resp["route"]["version"]
+                    cv = rb_resp["configVersion"]
+
+                    # Select A first (retaining old window's full model ID for A), then switch to B unless unrelated-B control.
+                    c_sa, sa_resp = srv_mt.request("POST", "/api/routes/select", {
+                        "configVersion": cv,
+                        "routeId": ra_id,
+                        "modelId": "same-model",
+                    })
+                    assert c_sa == 200
+                    cv = sa_resp["configVersion"]
+                    old_window_model_a = f"pt-rt-{ra_id}/same-model"
+                    if mt_mode != "delete_unrelated_b":
+                        c_sb, sb_resp = srv_mt.request("POST", "/api/routes/select", {
+                            "configVersion": cv,
+                            "routeId": rb_id,
+                            "modelId": "same-model",
+                        })
+                        assert c_sb == 200
+                        cv = sb_resp["configVersion"]
+
+                    hook_info: dict[str, Any] = {
+                        "del_code": None,
+                        "active_after_del": None,
+                        "pkts_at_delete": 0,
+                    }
+
+                    def _mt_direct_hook() -> None:
+                        if mt_mode == "no_delete":
+                            hook_info["pkts_at_delete"] = len(up_a.snapshot())
+                            return
+                        target_del_id = rb_id if mt_mode in ("delete_primary_b", "delete_unrelated_b") else ra_id
+                        target_del_ver = rb_ver if mt_mode in ("delete_primary_b", "delete_unrelated_b") else ra_ver
+                        dc, _ = srv_mt.request("DELETE", f"/api/routes?routeId={urllib.parse.quote(target_del_id)}&version={target_del_ver}")
+                        hook_info["del_code"] = dc
+                        _, rs_after = srv_mt.request("GET", "/api/routes")
+                        hook_info["active_after_del"] = rs_after.get("activeSelection", {}).get("routeId", "")
+                        hook_info["pkts_at_delete"] = len(up_a.snapshot())
+
+                    up_a.reset("recall_then_reply", hook=_mt_direct_hook)
+                    up_b.reset("simple")
+                    before = count_assistant_turns(dmt, sess_id)
+                    sc, evs, raw = srv_mt.chat_stream(
+                        sess_id,
+                        f"Mid-turn empty primary direct test ({mt_mode})",
+                        model=old_window_model_a,
+                    )
+                    after = count_assistant_turns(dmt, sess_id)
+                    pa, pb = up_a.snapshot(), up_b.snapshot()
+                    err_msg = extract_sse_error(evs, raw)
+                    tool_cont_pkts = sum(1 for p in pa if p.has_tool_result)
+                    auth_ok = len(pa) >= 1 and all(p.auth_header == "Bearer sk-p1-fake-mt-direct-a" for p in pa)
+
+                    if mt_mode == "delete_primary_b":
+                        ok_mt = (
+                            hook_info["del_code"] == 200
+                            and hook_info["active_after_del"] == ""
+                            and hook_info["pkts_at_delete"] == 1
+                            and len(pa) == 1 and len(pb) == 0
+                            and tool_cont_pkts == 0
+                            and auth_ok
+                            and (after - before) == 0
+                            and ("no_active_route" in err_msg or "model_not_selected" in err_msg)
+                        )
+                        exp_a = 1
+                    elif mt_mode == "delete_target_a":
+                        ok_mt = (
+                            hook_info["del_code"] == 200
+                            and hook_info["active_after_del"] == rb_id
+                            and hook_info["pkts_at_delete"] == 1
+                            and len(pa) == 1 and len(pb) == 0
+                            and tool_cont_pkts == 0
+                            and auth_ok
+                            and (after - before) == 0
+                            and ("route_not_found" in err_msg)
+                        )
+                        exp_a = 1
+                    elif mt_mode == "delete_unrelated_b":
+                        ok_mt = (
+                            sc == 200
+                            and hook_info["del_code"] == 200
+                            and hook_info["active_after_del"] == ra_id
+                            and hook_info["pkts_at_delete"] == 1
+                            and len(pa) == 2 and len(pb) == 0
+                            and tool_cont_pkts == 1
+                            and auth_ok
+                            and (after - before) == 1
+                            and err_msg == ""
+                        )
+                        exp_a = 2
+                    else:  # no_delete
+                        ok_mt = (
+                            sc == 200
+                            and hook_info["pkts_at_delete"] == 1
+                            and len(pa) == 2 and len(pb) == 0
+                            and tool_cont_pkts == 1
+                            and auth_ok
+                            and (after - before) == 1
+                            and err_msg == ""
+                        )
+                        exp_a = 2
+
+                    reports.append(CaseReport(
+                        case_id=f"G1-MidTurnEmptyPrimary-Direct-{mt_case_suffix}",
+                        group="G1",
+                        run_path=f"direct/http POST /api/chat/stream(model=A) + mid-turn({mt_mode})",
+                        expected_a=exp_a, actual_a=len(pa),
+                        expected_b=0, actual_b=len(pb),
+                        auth_matched=auth_ok,
+                        target_error=err_msg,
+                        assistant_commit_delta=after - before,
+                        passed=ok_mt,
+                        detail=(
+                            f"Direct mid-turn {mt_mode}: at_delete_pkts={hook_info['pkts_at_delete']}, "
+                            f"tool_continuation_pkts={tool_cont_pkts}, active_after_del={hook_info['active_after_del']!r}, "
+                            f"err={err_msg!r}, commit_delta={after - before}"
+                        ),
+                    ))
+                finally:
+                    srv_mt.stop()
+
         # Manual pi/auth.json (re-indent & unrelated record) -> rotate A -> fail-closed before send & after restart.
         for variant_id, edit_kind in [
             ("G4-ManualAuth-Reindent-Rotate-FailClosed", "reindent"),
@@ -3831,6 +4004,163 @@ def run_all(binary: str, runtime_dir: str = "") -> list[CaseReport]:
                     ))
                 finally:
                     srv_pes_sum2.stop()
+
+            # Bundled Pi: Mid-turn empty primary selection during cross-route tool continuation (4 cases)
+            for mt_case_suffix, mt_mode in [
+                ("DeletePrimaryBBlocksA", "delete_primary_b"),
+                ("ControlNoDelete", "no_delete"),
+                ("ControlDeleteTargetA", "delete_target_a"),
+                ("ControlDeleteUnrelatedB", "delete_unrelated_b"),
+            ]:
+                with tempfile.TemporaryDirectory(prefix=f"p1-midturn-pi-{mt_mode}-") as tmp:
+                    dpmt = Path(tmp)
+                    create_legacy_db(dpmt, {
+                        "runtimeMode": "pi_rpc",
+                        "providerType": "openai",
+                        "baseUrl": up_a.base_url,
+                        "apiKey": "sk-p1-fake-mt-pi-a",
+                        "defaultModel": "same-model",
+                        "modelsSource": "",
+                    })
+                    srv_pmt = TavernInstance(binary, dpmt, runtime_dir=runtime_dir)
+                    srv_pmt.start()
+                    try:
+                        sess_id = seed_card_and_session(dpmt)
+                        _, rs0 = srv_pmt.request("GET", "/api/routes")
+                        ra_id = rs0["routes"][0]["routeId"]
+                        ra_ver = rs0["routes"][0]["version"]
+                        cv = rs0["configVersion"]
+                        c_rb, rb_resp = srv_pmt.request("POST", "/api/routes", {
+                            "configVersion": cv,
+                            "displayName": "MidTurnPi B",
+                            "kind": "custom",
+                            "api": "openai-completions",
+                            "baseUrl": up_b.base_url,
+                            "authMode": "required",
+                            "defaultModel": "same-model",
+                            "apiKey": "sk-p1-fake-mt-pi-b",
+                        })
+                        assert c_rb in (200, 201)
+                        rb_id = rb_resp["route"]["routeId"]
+                        rb_ver = rb_resp["route"]["version"]
+                        cv = rb_resp["configVersion"]
+
+                        c_sa, sa_resp = srv_pmt.request("POST", "/api/routes/select", {
+                            "configVersion": cv,
+                            "routeId": ra_id,
+                            "modelId": "same-model",
+                        })
+                        assert c_sa == 200
+                        cv = sa_resp["configVersion"]
+                        old_window_model_a = f"pt-rt-{ra_id}/same-model"
+                        if mt_mode != "delete_unrelated_b":
+                            c_sb, sb_resp = srv_pmt.request("POST", "/api/routes/select", {
+                                "configVersion": cv,
+                                "routeId": rb_id,
+                                "modelId": "same-model",
+                            })
+                            assert c_sb == 200
+                            cv = sb_resp["configVersion"]
+
+                        hook_info_pi: dict[str, Any] = {
+                            "del_code": None,
+                            "active_after_del": None,
+                            "pkts_at_delete": 0,
+                        }
+
+                        def _mt_pi_hook() -> None:
+                            if mt_mode == "no_delete":
+                                hook_info_pi["pkts_at_delete"] = len(up_a.snapshot())
+                                return
+                            target_del_id = rb_id if mt_mode in ("delete_primary_b", "delete_unrelated_b") else ra_id
+                            target_del_ver = rb_ver if mt_mode in ("delete_primary_b", "delete_unrelated_b") else ra_ver
+                            dc, _ = srv_pmt.request("DELETE", f"/api/routes?routeId={urllib.parse.quote(target_del_id)}&version={target_del_ver}")
+                            hook_info_pi["del_code"] = dc
+                            _, rs_after = srv_pmt.request("GET", "/api/routes")
+                            hook_info_pi["active_after_del"] = rs_after.get("activeSelection", {}).get("routeId", "")
+                            hook_info_pi["pkts_at_delete"] = len(up_a.snapshot())
+
+                        up_a.reset("recall_then_reply", hook=_mt_pi_hook)
+                        up_b.reset("simple")
+                        before = count_assistant_turns(dpmt, sess_id)
+                        sc, evs, raw = srv_pmt.chat_stream(
+                            sess_id,
+                            f"Mid-turn empty primary bundled Pi test ({mt_mode})",
+                            model=old_window_model_a,
+                        )
+                        after = count_assistant_turns(dpmt, sess_id)
+                        pa, pb = up_a.snapshot(), up_b.snapshot()
+                        err_msg = extract_sse_error(evs, raw)
+                        tool_cont_pkts = sum(1 for p in pa if p.has_tool_result)
+                        auth_ok = len(pa) >= 1 and all(p.auth_header == "Bearer sk-p1-fake-mt-pi-a" for p in pa)
+
+                        if mt_mode == "delete_primary_b":
+                            ok_mt = (
+                                hook_info_pi["del_code"] == 200
+                                and hook_info_pi["active_after_del"] == ""
+                                and hook_info_pi["pkts_at_delete"] == 1
+                                and len(pa) == 1 and len(pb) == 0
+                                and tool_cont_pkts == 0
+                                and auth_ok
+                                and (after - before) == 0
+                                and ("no_active_route" in err_msg or "model_not_selected" in err_msg)
+                            )
+                            exp_a = 1
+                        elif mt_mode == "delete_target_a":
+                            ok_mt = (
+                                hook_info_pi["del_code"] == 200
+                                and hook_info_pi["active_after_del"] == rb_id
+                                and hook_info_pi["pkts_at_delete"] == 1
+                                and len(pa) == 1 and len(pb) == 0
+                                and tool_cont_pkts == 0
+                                and auth_ok
+                                and (after - before) == 0
+                                and ("route_not_found" in err_msg)
+                            )
+                            exp_a = 1
+                        elif mt_mode == "delete_unrelated_b":
+                            ok_mt = (
+                                sc == 200
+                                and hook_info_pi["del_code"] == 200
+                                and hook_info_pi["active_after_del"] == ra_id
+                                and hook_info_pi["pkts_at_delete"] == 1
+                                and len(pa) == 2 and len(pb) == 0
+                                and tool_cont_pkts == 1
+                                and auth_ok
+                                and (after - before) == 1
+                                and err_msg == ""
+                            )
+                            exp_a = 2
+                        else:  # no_delete
+                            ok_mt = (
+                                sc == 200
+                                and hook_info_pi["pkts_at_delete"] == 1
+                                and len(pa) == 2 and len(pb) == 0
+                                and tool_cont_pkts == 1
+                                and auth_ok
+                                and (after - before) == 1
+                                and err_msg == ""
+                            )
+                            exp_a = 2
+
+                        reports.append(CaseReport(
+                            case_id=f"G1-Pi-MidTurnEmptyPrimary-{mt_case_suffix}",
+                            group="G1",
+                            run_path=f"pi_rpc/http POST /api/chat/stream(model=A) + mid-turn({mt_mode})",
+                            expected_a=exp_a, actual_a=len(pa),
+                            expected_b=0, actual_b=len(pb),
+                            auth_matched=auth_ok,
+                            target_error=err_msg,
+                            assistant_commit_delta=after - before,
+                            passed=ok_mt,
+                            detail=(
+                                f"Bundled Pi mid-turn {mt_mode}: at_delete_pkts={hook_info_pi['pkts_at_delete']}, "
+                                f"tool_continuation_pkts={tool_cont_pkts}, active_after_del={hook_info_pi['active_after_del']!r}, "
+                                f"err={err_msg!r}, commit_delta={after - before}"
+                            ),
+                        ))
+                    finally:
+                        srv_pmt.stop()
 
             # Bundled Pi: Unedited managed control for auth.json rotation + restart (uses ONLY new key v2)
             with tempfile.TemporaryDirectory(prefix="p1-pi-managed-rotctrl-") as tmp:

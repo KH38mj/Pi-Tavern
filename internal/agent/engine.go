@@ -1574,6 +1574,11 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 				ToolCalls:     calls,
 			})
 			for _, tc := range calls {
+				if outboundGuard != nil {
+					if err := outboundGuard.Verify(txCtx, &cfg); err != nil {
+						return err
+					}
+				}
 				if err := checkTurnApproval(txCtx); err != nil {
 					return fmt.Errorf("运行时资源批准已撤销: %w", err)
 				}
@@ -2371,6 +2376,13 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 			OnEstimate: account(ctx).setEstimate,
 			Callbacks: pirpc.StreamCallbacks{
 				OnMeter: account(ctx).piEvent,
+				OnBeforeRequest: func() error {
+					if rawGuard == nil {
+						return nil
+					}
+					cfgCopy := cfg
+					return rawGuard.Verify(ctx, &cfgCopy)
+				},
 				PreSendBudget: func(pirpc.PreSendBudgetInfo) error {
 					if rawGuard == nil {
 						return nil

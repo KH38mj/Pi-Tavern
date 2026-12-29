@@ -905,3 +905,117 @@ func TestNonCredentialOperationsPreserveRevokedAndRotatedLegacyRoute(t *testing.
 		t.Fatalf("non-cred ops reverted rotated key: secret=%q ver=%d, want sk-legacy-key-B / 3", verified.Secret, verified.CredentialVersion)
 	}
 }
+
+func TestVerifyRouteForOutboundSnapshotRequiresNonEmptyActiveSelection(t *testing.T) {
+	ctx := context.Background()
+	st := openTestRouteStore(t)
+
+	rs0, err := st.GetRoutesState(ctx)
+	if err != nil {
+		t.Fatalf("GetRoutesState: %v", err)
+	}
+	rA, cfgVer, err := st.CreateRoute(ctx, CreateRouteInput{
+		ConfigVersion: rs0.ConfigVersion,
+		DisplayName:   "Route A",
+		Kind:          "custom",
+		API:           "openai-completions",
+		BaseURL:       "http://127.0.0.1:19501/v1",
+		AuthMode:      AuthModeRequired,
+		DefaultModel:  "shared-model",
+		APIKey:        "sk-snap-a",
+	})
+	if err != nil {
+		t.Fatalf("CreateRoute A: %v", err)
+	}
+	rB, cfgVer, err := st.CreateRoute(ctx, CreateRouteInput{
+		ConfigVersion: cfgVer,
+		DisplayName:   "Route B",
+		Kind:          "custom",
+		API:           "openai-completions",
+		BaseURL:       "http://127.0.0.1:19502/v1",
+		AuthMode:      AuthModeRequired,
+		DefaultModel:  "shared-model",
+		APIKey:        "sk-snap-b",
+	})
+	if err != nil {
+		t.Fatalf("CreateRoute B: %v", err)
+	}
+	// Select B as primary while verifying a cross-route snapshot for A.
+	selB, err := st.SelectRoute(ctx, SelectRouteInput{
+		ConfigVersion: cfgVer,
+		RouteID:       rB.RouteID,
+		ModelID:       "shared-model",
+	})
+	if err != nil {
+		t.Fatalf("SelectRoute B: %v", err)
+	}
+	snapA := &OutboundRouteSnapshot{
+		RouteID:           rA.RouteID,
+		CredentialRef:     rA.CredentialRef,
+		CredentialVersion: rA.CredentialVersion,
+		ConfigVersion:     selB.ConfigVersion,
+	}
+
+	// 1. With B active, cross-route snapshot for A is valid and reports ActiveRouteID=B.
+	vA, err := st.VerifyRouteForOutbound(ctx, rA.RouteID, snapA, true, true)
+	if err != nil {
+		t.Fatalf("VerifyRouteForOutbound(A with active B): %v", err)
+	}
+	if vA.RouteID != rA.RouteID || vA.ActiveRouteID != rB.RouteID || vA.ActiveModelID != "shared-model" {
+		t.Fatalf("unexpected verified route: %+v", vA)
+	}
+
+	// 2. Delete active B -> active selection becomes empty -> snapshot A MUST fail with ErrNoActiveRoute.
+	delB, err := st.DeleteRoute(ctx, rB.RouteID, rB.Version)
+	if err != nil {
+		t.Fatalf("DeleteRoute B: %v", err)
+	}
+	if delB.ActiveSelection.RouteID != "" {
+		t.Fatalf("expected empty active selection after deleting B, got %+v", delB.ActiveSelection)
+	}
+	if _, err := st.VerifyRouteForOutbound(ctx, rA.RouteID, snapA, true, true); !errors.Is(err, ErrNoActiveRoute) {
+		t.Fatalf("VerifyRouteForOutbound(snapA after deleting active B) = %v, want ErrNoActiveRoute", err)
+	}
+	// Standalone stored probe (snapshot == nil) on A still succeeds under empty selection.
+	if vProbe, err := st.VerifyRouteForOutbound(ctx, rA.RouteID, nil, true, false); err != nil || vProbe.ActiveRouteID != "" {
+		t.Fatalf("VerifyRouteForOutbound(probe A, nil snapshot) = (%+v, %v), want ok with empty ActiveRouteID", vProbe, err)
+	}
+
+	// 3. Re-select A and create unrelated C; deleting unrelated C MUST NOT invalidate snapshot A.
+	selA, err := st.SelectRoute(ctx, SelectRouteInput{
+		ConfigVersion: delB.ConfigVersion,
+		RouteID:       rA.RouteID,
+		ModelID:       "shared-model",
+	})
+	if err != nil {
+		t.Fatalf("SelectRoute A: %v", err)
+	}
+	rC, _, err := st.CreateRoute(ctx, CreateRouteInput{
+		ConfigVersion: selA.ConfigVersion,
+		DisplayName:   "Route C",
+		Kind:          "custom",
+		API:           "openai-completions",
+		BaseURL:       "http://127.0.0.1:19503/v1",
+		AuthMode:      AuthModeRequired,
+		DefaultModel:  "shared-model",
+		APIKey:        "sk-snap-c",
+	})
+	if err != nil {
+		t.Fatalf("CreateRoute C: %v", err)
+	}
+	if _, err := st.DeleteRoute(ctx, rC.RouteID, rC.Version); err != nil {
+		t.Fatalf("DeleteRoute C: %v", err)
+	}
+	if _, err := st.VerifyRouteForOutbound(ctx, rA.RouteID, snapA, true, true); err != nil {
+		t.Fatalf("VerifyRouteForOutbound(snapA after deleting unrelated C) = %v, want nil", err)
+	}
+
+	// 4. Deleting target A itself MUST return ErrRouteNotFound.
+	if _, err := st.DeleteRoute(ctx, rA.RouteID, rA.Version); err != nil {
+		t.Fatalf("DeleteRoute A: %v", err)
+	}
+	if _, err := st.VerifyRouteForOutbound(ctx, rA.RouteID, snapA, true, true); !errors.Is(err, ErrRouteNotFound) {
+		t.Fatalf("VerifyRouteForOutbound(snapA after deleting A) = %v, want ErrRouteNotFound", err)
+	}
+}
+

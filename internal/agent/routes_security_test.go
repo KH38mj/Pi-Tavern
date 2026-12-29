@@ -1980,3 +1980,378 @@ func TestEmptySelectionBlocksExplicitSummaryAcrossPaths(t *testing.T) {
 	}
 }
 
+// TestMidTurnEmptyPrimarySelectionBlocksCrossRouteContinuationAcrossPaths verifies the
+// §2.2.1 + §4.3 per-packet shared outbound gate across BOTH Direct and Pi RPC:
+//   1. delete_primary_b: B active, old window calls A -> A receives pkt 1 -> DELETE B
+//      clears activeSelection -> release tool call -> 0 continuation pkts (A=1, B=0),
+//      ErrNoActiveRoute, +0 assistant turns, uncommitted state rolled back, and
+//      re-selecting A does NOT resurrect the invalidated turn.
+//   2. control_no_delete: B active, old window calls A -> no delete -> A=2 (pkt 2 has
+//      tool result), B=0, +1 assistant turn (cross-route target stays A, not forced to B).
+//   3. control_delete_target_a: B active, old window calls A -> DELETE A mid-turn ->
+//      A=1, B=0, +0 assistant turns, ErrRouteNotFound.
+//   4. control_delete_unrelated_b: A active, call A -> DELETE unrelated B mid-turn ->
+//      A=2, B=0, +1 assistant turn.
+//   5. direct_protocol_retry: B active, old window calls A -> pkt 1 returns /v1/responses
+//      hint while DELETE B clears activeSelection -> protocol retry blocked with
+//      ErrNoActiveRoute, A=1, B=0, +0 assistant turns.
+func TestMidTurnEmptyPrimarySelectionBlocksCrossRouteContinuationAcrossPaths(t *testing.T) {
+	ctx := context.Background()
+
+	scenarios := []string{
+		"delete_primary_b",
+		"control_no_delete",
+		"control_delete_target_a",
+		"control_delete_unrelated_b",
+	}
+
+	for _, runtimeMode := range []string{"direct", "pi_rpc"} {
+		for _, scenario := range scenarios {
+			t.Run(runtimeMode+"/"+scenario, func(t *testing.T) {
+				st, eng, sess := newAgentRouteTestEnv(t)
+
+				var packetsA, packetsB atomic.Int32
+				var pkt2HasToolResult atomic.Bool
+				var pktsAtDelete atomic.Int32
+				var midTurnHook func()
+
+				srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					n := packetsA.Add(1)
+					if r.Header.Get("Authorization") != "Bearer sk-midturn-empty-a" {
+						http.Error(w, "wrong key on A", http.StatusUnauthorized)
+						return
+					}
+					var body map[string]any
+					_ = json.NewDecoder(r.Body).Decode(&body)
+					hasTool := false
+					if rawMsgs, ok := body["messages"].([]any); ok {
+						for _, m := range rawMsgs {
+							if mm, ok := m.(map[string]any); ok && mm["role"] == "tool" {
+								hasTool = true
+								break
+							}
+						}
+					}
+					if n >= 2 && hasTool {
+						pkt2HasToolResult.Store(true)
+					}
+					w.Header().Set("Content-Type", "text/event-stream")
+					if n == 1 {
+						if midTurnHook != nil {
+							midTurnHook()
+						}
+						fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_mid_1\",\"type\":\"function\",\"function\":{\"name\":\"update_vars\",\"arguments\":\"{\\\"ops\\\":[{\\\"op\\\":\\\"set\\\",\\\"path\\\":\\\"hp\\\",\\\"value\\\":99}]}\"}}]},\"finish_reason\":null}]}\n\n")
+						fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n")
+						fmt.Fprint(w, "data: [DONE]\n\n")
+						return
+					}
+					fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"route A final reply\"},\"finish_reason\":null}]}\n\n")
+					fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+					fmt.Fprint(w, "data: [DONE]\n\n")
+				}))
+				defer srvA.Close()
+
+				srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					packetsB.Add(1)
+					w.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"route B reply\"},\"finish_reason\":null}]}\n\n")
+					fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+					fmt.Fprint(w, "data: [DONE]\n\n")
+				}))
+				defer srvB.Close()
+
+				rs0, err := st.GetRoutesState(ctx)
+				if err != nil {
+					t.Fatalf("GetRoutesState: %v", err)
+				}
+				rA, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+					ConfigVersion: rs0.ConfigVersion,
+					DisplayName:   "SameModel A",
+					Kind:          "custom",
+					API:           "openai-completions",
+					BaseURL:       srvA.URL + "/v1",
+					AuthMode:      store.AuthModeRequired,
+					DefaultModel:  "shared-model",
+					APIKey:        "sk-midturn-empty-a",
+				})
+				if err != nil {
+					t.Fatalf("CreateRoute A: %v", err)
+				}
+				rB, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+					ConfigVersion: cfgVer,
+					DisplayName:   "SameModel B",
+					Kind:          "custom",
+					API:           "openai-completions",
+					BaseURL:       srvB.URL + "/v1",
+					AuthMode:      store.AuthModeRequired,
+					DefaultModel:  "shared-model",
+					APIKey:        "sk-midturn-empty-b",
+				})
+				if err != nil {
+					t.Fatalf("CreateRoute B: %v", err)
+				}
+
+				primaryRouteID := rB.RouteID
+				if scenario == "control_delete_unrelated_b" {
+					primaryRouteID = rA.RouteID
+				}
+				selRes, err := st.SelectRoute(ctx, store.SelectRouteInput{
+					ConfigVersion: cfgVer,
+					RouteID:       primaryRouteID,
+					ModelID:       "shared-model",
+				})
+				if err != nil {
+					t.Fatalf("SelectRoute: %v", err)
+				}
+				_ = selRes
+
+				cfg := store.DefaultAppSettings()
+				cfg.RuntimeMode = runtimeMode
+				cfg.BaseURL = srvB.URL + "/v1"
+				cfg.APIKey = "sk-midturn-empty-b"
+				cfg.DefaultModel = "shared-model"
+				if _, err := st.SaveSettings(ctx, cfg); err != nil {
+					t.Fatalf("SaveSettings: %v", err)
+				}
+
+				oldWindowModelA := formatManagedPiRouteModel(rA.RouteID, "shared-model")
+
+				midTurnHook = func() {
+					switch scenario {
+					case "delete_primary_b":
+						del, dErr := st.DeleteRoute(ctx, rB.RouteID, rB.Version)
+						if dErr != nil {
+							t.Errorf("DeleteRoute B: %v", dErr)
+							return
+						}
+						if del.ActiveSelection.RouteID != "" {
+							t.Errorf("expected empty activeSelection after deleting B, got %+v", del.ActiveSelection)
+						}
+						pktsAtDelete.Store(packetsA.Load())
+					case "control_delete_target_a":
+						if _, dErr := st.DeleteRoute(ctx, rA.RouteID, rA.Version); dErr != nil {
+							t.Errorf("DeleteRoute A: %v", dErr)
+							return
+						}
+						pktsAtDelete.Store(packetsA.Load())
+					case "control_delete_unrelated_b":
+						if _, dErr := st.DeleteRoute(ctx, rB.RouteID, rB.Version); dErr != nil {
+							t.Errorf("DeleteRoute unrelated B: %v", dErr)
+							return
+						}
+						pktsAtDelete.Store(packetsA.Load())
+					}
+				}
+
+				if runtimeMode == "pi_rpc" {
+					fake := pirpc.NewFakeRuntime()
+					fake.RunTurnFn = func(runCtx context.Context, req pirpc.TurnRequest) (pirpc.TurnResult, error) {
+						if req.Model != oldWindowModelA {
+							return pirpc.TurnResult{}, fmt.Errorf("unexpected Pi model %q, want %q", req.Model, oldWindowModelA)
+						}
+						if req.Callbacks.PreSendBudget == nil {
+							return pirpc.TurnResult{}, errors.New("expected PreSendBudget gate")
+						}
+						// Packet 1
+						if err := req.Callbacks.PreSendBudget(pirpc.PreSendBudgetInfo{Turn: 1, Attempt: 1, Bytes: 120, Reply: 64}); err != nil {
+							return pirpc.TurnResult{}, err
+						}
+						packetsA.Add(1)
+						// Perform mid-turn delete BEFORE returning tool call
+						if midTurnHook != nil {
+							midTurnHook()
+						}
+						// Tool continuation Packet 2 MUST re-verify via PreSendBudget
+						if err := req.Callbacks.PreSendBudget(pirpc.PreSendBudgetInfo{Turn: 1, Attempt: 2, Bytes: 240, Reply: 64, Tools: true}); err != nil {
+							if scenario == "delete_primary_b" {
+								// Re-selecting A MUST NOT resurrect the invalidated old turn!
+								rsNow, _ := st.GetRoutesState(ctx)
+								_, _ = st.SelectRoute(ctx, store.SelectRouteInput{
+									ConfigVersion: rsNow.ConfigVersion,
+									RouteID:       rA.RouteID,
+									ModelID:       "shared-model",
+								})
+								if retryErr := req.Callbacks.PreSendBudget(pirpc.PreSendBudgetInfo{Turn: 1, Attempt: 3, Bytes: 260, Reply: 64}); !errors.Is(retryErr, store.ErrNoActiveRoute) {
+									return pirpc.TurnResult{}, fmt.Errorf("old turn resurrected after re-selecting A: retryErr=%v", retryErr)
+								}
+							}
+							return pirpc.TurnResult{}, err
+						}
+						packetsA.Add(1)
+						pkt2HasToolResult.Store(true)
+						if req.Callbacks.OnTextDelta != nil {
+							req.Callbacks.OnTextDelta("pi route A final reply")
+						}
+						return pirpc.TurnResult{FinalText: "pi route A final reply", ActiveModel: req.Model}, nil
+					}
+					eng.SetRuntime(fake)
+				}
+
+				beforeTurns, _ := st.ListTurns(ctx, sess.ID)
+				beforeSess, _ := st.GetSession(ctx, sess.ID)
+				runErr := eng.RunTurn(ctx, sess.ID, oldWindowModelA, false, func(StreamEvent) {})
+				afterTurns, _ := st.ListTurns(ctx, sess.ID)
+				afterSess, _ := st.GetSession(ctx, sess.ID)
+
+				switch scenario {
+				case "delete_primary_b":
+					if !errors.Is(runErr, store.ErrNoActiveRoute) {
+						t.Fatalf("delete_primary_b err = %v, want ErrNoActiveRoute", runErr)
+					}
+					if pktsAtDelete.Load() != 1 || packetsA.Load() != 1 || packetsB.Load() != 0 {
+						t.Fatalf("delete_primary_b packets: atDelete=%d A=%d B=%d, want 1/1/0", pktsAtDelete.Load(), packetsA.Load(), packetsB.Load())
+					}
+					if pkt2HasToolResult.Load() {
+						t.Fatalf("delete_primary_b unexpectedly sent packet 2 with tool result")
+					}
+					if len(afterTurns) != len(beforeTurns) {
+						t.Fatalf("delete_primary_b committed assistant turn: before=%d after=%d", len(beforeTurns), len(afterTurns))
+					}
+					if afterSess.VarsJSON != beforeSess.VarsJSON {
+						t.Fatalf("delete_primary_b leaked uncommitted vars: before=%s after=%s", beforeSess.VarsJSON, afterSess.VarsJSON)
+					}
+					// For Direct mode, verify sticky turnOutboundGuard cannot be resurrected by re-selecting A.
+					if runtimeMode == "direct" {
+						snapA := &store.OutboundRouteSnapshot{
+							RouteID:           rA.RouteID,
+							CredentialRef:     rA.CredentialRef,
+							CredentialVersion: rA.CredentialVersion,
+						}
+						g := newTurnOutboundGuard(eng, snapA, oldWindowModelA, true)
+						if gErr := g.Verify(ctx, &cfg); !errors.Is(gErr, store.ErrNoActiveRoute) {
+							t.Fatalf("guard under empty selection = %v, want ErrNoActiveRoute", gErr)
+						}
+						rsNow, _ := st.GetRoutesState(ctx)
+						if _, sErr := st.SelectRoute(ctx, store.SelectRouteInput{
+							ConfigVersion: rsNow.ConfigVersion,
+							RouteID:       rA.RouteID,
+							ModelID:       "shared-model",
+						}); sErr != nil {
+							t.Fatalf("re-select A: %v", sErr)
+						}
+						if gErr2 := g.Verify(ctx, &cfg); !errors.Is(gErr2, store.ErrNoActiveRoute) {
+							t.Fatalf("latched guard resurrected after re-selecting A: err=%v, want ErrNoActiveRoute", gErr2)
+						}
+					}
+				case "control_no_delete":
+					if runErr != nil {
+						t.Fatalf("control_no_delete err = %v, want nil", runErr)
+					}
+					if packetsA.Load() != 2 || packetsB.Load() != 0 || !pkt2HasToolResult.Load() {
+						t.Fatalf("control_no_delete packets A=%d B=%d toolResult=%v, want 2/0/true", packetsA.Load(), packetsB.Load(), pkt2HasToolResult.Load())
+					}
+					if len(afterTurns)-len(beforeTurns) != 1 {
+						t.Fatalf("control_no_delete assistant delta = %d, want 1", len(afterTurns)-len(beforeTurns))
+					}
+				case "control_delete_target_a":
+					if !errors.Is(runErr, store.ErrRouteNotFound) {
+						t.Fatalf("control_delete_target_a err = %v, want ErrRouteNotFound", runErr)
+					}
+					if pktsAtDelete.Load() != 1 || packetsA.Load() != 1 || packetsB.Load() != 0 {
+						t.Fatalf("control_delete_target_a packets: atDelete=%d A=%d B=%d, want 1/1/0", pktsAtDelete.Load(), packetsA.Load(), packetsB.Load())
+					}
+					if len(afterTurns) != len(beforeTurns) {
+						t.Fatalf("control_delete_target_a committed assistant turn: before=%d after=%d", len(beforeTurns), len(afterTurns))
+					}
+				case "control_delete_unrelated_b":
+					if runErr != nil {
+						t.Fatalf("control_delete_unrelated_b err = %v, want nil", runErr)
+					}
+					if pktsAtDelete.Load() != 1 || packetsA.Load() != 2 || packetsB.Load() != 0 {
+						t.Fatalf("control_delete_unrelated_b packets: atDelete=%d A=%d B=%d, want 1/2/0", pktsAtDelete.Load(), packetsA.Load(), packetsB.Load())
+					}
+					if len(afterTurns)-len(beforeTurns) != 1 {
+						t.Fatalf("control_delete_unrelated_b assistant delta = %d, want 1", len(afterTurns)-len(beforeTurns))
+					}
+				}
+			})
+		}
+	}
+
+	// Extra Direct protocol retry regression: packet 1 triggers /v1/responses fallback while
+	// active route B is deleted -> fallback retry MUST fail closed with ErrNoActiveRoute and 0 extra packets.
+	t.Run("direct/protocol_retry_blocked_after_empty_selection", func(t *testing.T) {
+		st, eng, sess := newAgentRouteTestEnv(t)
+		var packetsA, packetsB atomic.Int32
+		var deleteB func()
+		srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := packetsA.Add(1)
+			if n == 1 {
+				if deleteB != nil {
+					deleteB()
+				}
+				http.Error(w, `{"error":{"message":"please use /v1/responses endpoint"}}`, http.StatusBadRequest)
+				return
+			}
+			http.Error(w, "protocol retry must never be sent after empty selection", http.StatusInternalServerError)
+		}))
+		defer srvA.Close()
+		srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			packetsB.Add(1)
+			http.Error(w, "unexpected B", http.StatusInternalServerError)
+		}))
+		defer srvB.Close()
+
+		rs0, _ := st.GetRoutesState(ctx)
+		rA, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+			ConfigVersion: rs0.ConfigVersion,
+			DisplayName:   "Retry A",
+			Kind:          "custom",
+			API:           "openai-completions",
+			BaseURL:       srvA.URL + "/v1",
+			AuthMode:      store.AuthModeRequired,
+			DefaultModel:  "shared-model",
+			APIKey:        "sk-retry-a",
+		})
+		if err != nil {
+			t.Fatalf("CreateRoute A: %v", err)
+		}
+		rB, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+			ConfigVersion: cfgVer,
+			DisplayName:   "Retry B",
+			Kind:          "custom",
+			API:           "openai-completions",
+			BaseURL:       srvB.URL + "/v1",
+			AuthMode:      store.AuthModeRequired,
+			DefaultModel:  "shared-model",
+			APIKey:        "sk-retry-b",
+		})
+		if err != nil {
+			t.Fatalf("CreateRoute B: %v", err)
+		}
+		if _, err := st.SelectRoute(ctx, store.SelectRouteInput{
+			ConfigVersion: cfgVer,
+			RouteID:       rB.RouteID,
+			ModelID:       "shared-model",
+		}); err != nil {
+			t.Fatalf("SelectRoute B: %v", err)
+		}
+		cfg := store.DefaultAppSettings()
+		cfg.RuntimeMode = "direct"
+		cfg.BaseURL = srvB.URL + "/v1"
+		cfg.APIKey = "sk-retry-b"
+		cfg.DefaultModel = "shared-model"
+		if _, err := st.SaveSettings(ctx, cfg); err != nil {
+			t.Fatalf("SaveSettings: %v", err)
+		}
+		deleteB = func() {
+			if _, dErr := st.DeleteRoute(ctx, rB.RouteID, rB.Version); dErr != nil {
+				t.Errorf("DeleteRoute B: %v", dErr)
+			}
+		}
+		beforeTurns, _ := st.ListTurns(ctx, sess.ID)
+		runErr := eng.RunTurn(ctx, sess.ID, formatManagedPiRouteModel(rA.RouteID, "shared-model"), false, func(StreamEvent) {})
+		afterTurns, _ := st.ListTurns(ctx, sess.ID)
+		if !errors.Is(runErr, store.ErrNoActiveRoute) {
+			t.Fatalf("protocol retry err = %v, want ErrNoActiveRoute", runErr)
+		}
+		if packetsA.Load() != 1 || packetsB.Load() != 0 {
+			t.Fatalf("protocol retry packets A=%d B=%d, want 1/0", packetsA.Load(), packetsB.Load())
+		}
+		if len(afterTurns) != len(beforeTurns) {
+			t.Fatalf("protocol retry committed assistant turn: before=%d after=%d", len(beforeTurns), len(afterTurns))
+		}
+	})
+}
+
+

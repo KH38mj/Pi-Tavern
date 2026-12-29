@@ -281,6 +281,9 @@ func (e *Engine) resolveTurnOutboundRoute(
 			if vErr != nil {
 				return nil, nil, "", vErr
 			}
+			if strings.TrimSpace(verified.ActiveRouteID) == "" || strings.TrimSpace(verified.ActiveModelID) == "" {
+				return nil, nil, "", store.ErrNoActiveRoute
+			}
 			snap := &store.OutboundRouteSnapshot{
 				RouteID:           verified.RouteID,
 				CredentialRef:     verified.CredentialRef,
@@ -335,6 +338,9 @@ func (e *Engine) resolveTurnOutboundRoute(
 		verified, vErr := e.store.VerifyRouteForOutbound(ctx, targetRouteID, nil, e.AllowLoopbackUpstream(), !usePi)
 		if vErr != nil {
 			return nil, nil, "", vErr
+		}
+		if hasRouteState && (strings.TrimSpace(verified.ActiveRouteID) == "" || strings.TrimSpace(verified.ActiveModelID) == "") {
+			return nil, nil, "", store.ErrNoActiveRoute
 		}
 		snap := &store.OutboundRouteSnapshot{
 			RouteID:           verified.RouteID,
@@ -397,7 +403,8 @@ func formatManagedPiRouteModel(routeID, modelID string) string {
 }
 
 // verifyOutboundBeforeAttempt re-reads SQLite before EVERY outbound attempt
-// (initial packet, retry, tool continuation) to enforce rotation/revocation/deletion/tampering.
+// (initial packet, retry, tool continuation, sub-request) to enforce empty active
+// selection (§2.2.1) and route/credential lifecycle invariants (§4.3).
 func (e *Engine) verifyOutboundBeforeAttempt(
 	ctx context.Context,
 	snap *store.OutboundRouteSnapshot,
@@ -410,6 +417,9 @@ func (e *Engine) verifyOutboundBeforeAttempt(
 	verified, err := e.store.VerifyRouteForOutbound(ctx, snap.RouteID, snap, e.AllowLoopbackUpstream(), directMode)
 	if err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(verified.ActiveRouteID) == "" || strings.TrimSpace(verified.ActiveModelID) == "" {
+		return nil, store.ErrNoActiveRoute
 	}
 	applyVerifiedRouteToSettings(cfg, verified)
 	return verified, nil
