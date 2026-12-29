@@ -838,4 +838,157 @@ func TestPiRPCMidTurnRevokeAndRotateBlocksContinuationAndRollsBack(t *testing.T)
 	t.Run("revoke_blocks_continuation_and_other_route_works", func(t *testing.T) { runScenario(t, "revoke") })
 	t.Run("rotate_blocks_continuation_and_rolls_back", func(t *testing.T) { runScenario(t, "rotate") })
 	t.Run("normal_continuation_succeeds", func(t *testing.T) { runScenario(t, "normal") })
+
+	t.Run("manual_models_json_midturn_revoke_and_rotate", func(t *testing.T) {
+		for _, action := range []string{"revoke", "rotate"} {
+			t.Run(action, func(t *testing.T) {
+				st, eng, sess := newAgentRouteTestEnv(t)
+				dataDir := t.TempDir()
+				eng.SetDataDir(dataDir)
+				piDir := filepath.Join(dataDir, "pi")
+				if err := os.MkdirAll(piDir, 0o755); err != nil {
+					t.Fatalf("mkdir pi: %v", err)
+				}
+				manualPath := filepath.Join(piDir, "models.json")
+				manualBytes := []byte(`{"providers":{"custom-hand":{"api":"openai-completions","baseUrl":"http://127.0.0.1:19211/v1","apiKey":"sk-manual-legacy-v1","models":[{"id":"hand-1"}]}}}` + "\n")
+				if err := os.WriteFile(manualPath, manualBytes, 0o600); err != nil {
+					t.Fatalf("write manual models.json: %v", err)
+				}
+
+				rs0, err := st.GetRoutesState(ctx)
+				if err != nil {
+					t.Fatalf("GetRoutesState: %v", err)
+				}
+				rMan, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+					ConfigVersion: rs0.ConfigVersion,
+					DisplayName:   "Manual Mirror Route",
+					Kind:          "custom",
+					API:           "openai-completions",
+					BaseURL:       "http://127.0.0.1:19211/v1",
+					AuthMode:      store.AuthModeRequired,
+					DefaultModel:  "hand-1",
+					APIKey:        "sk-manual-legacy-v1",
+				})
+				if err != nil {
+					t.Fatalf("CreateRoute: %v", err)
+				}
+				if _, err := st.SelectRoute(ctx, store.SelectRouteInput{
+					ConfigVersion: cfgVer,
+					RouteID:       rMan.RouteID,
+					ModelID:       "hand-1",
+				}); err != nil {
+					t.Fatalf("SelectRoute: %v", err)
+				}
+				cfg := store.DefaultAppSettings()
+				cfg.RuntimeMode = "pi_rpc"
+				cfg.BaseURL = "http://127.0.0.1:19211/v1"
+				cfg.APIKey = "sk-manual-legacy-v1"
+				cfg.DefaultModel = "hand-1"
+				if _, err := st.SaveSettings(ctx, cfg); err != nil {
+					t.Fatalf("SaveSettings: %v", err)
+				}
+
+				var packetsSent atomic.Int32
+				fake := pirpc.NewFakeRuntime()
+				fake.RunTurnFn = func(runCtx context.Context, req pirpc.TurnRequest) (pirpc.TurnResult, error) {
+					if err := req.Callbacks.PreSendBudget(pirpc.PreSendBudgetInfo{Turn: 1, Attempt: 1, Bytes: 120, Reply: 64}); err != nil {
+						return pirpc.TurnResult{}, err
+					}
+					packetsSent.Add(1)
+					if action == "revoke" {
+						if _, err := st.RevokeRouteCredential(ctx, rMan.RouteID, rMan.Version); err != nil {
+							return pirpc.TurnResult{}, err
+						}
+					} else {
+						if _, err := st.SetRouteCredential(ctx, rMan.RouteID, rMan.Version, "sk-manual-legacy-v2"); err != nil {
+							return pirpc.TurnResult{}, err
+						}
+					}
+					if err := req.Callbacks.PreSendBudget(pirpc.PreSendBudgetInfo{Turn: 1, Attempt: 2, Bytes: 240, Reply: 64, Tools: true}); err != nil {
+						return pirpc.TurnResult{}, err
+					}
+					packetsSent.Add(1)
+					return pirpc.TurnResult{FinalText: "must not send", ActiveModel: req.Model}, nil
+				}
+				eng.SetRuntime(fake)
+
+				beforeTurns, _ := st.ListTurns(ctx, sess.ID)
+				err = eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {})
+				afterTurns, _ := st.ListTurns(ctx, sess.ID)
+
+				if action == "revoke" && !errors.Is(err, store.ErrCredentialRevoked) {
+					t.Fatalf("manual revoke err = %v, want ErrCredentialRevoked", err)
+				}
+				if action == "rotate" && !errors.Is(err, store.ErrCredentialScopeMismatch) {
+					t.Fatalf("manual rotate err = %v, want ErrCredentialScopeMismatch", err)
+				}
+				if packetsSent.Load() != 1 {
+					t.Fatalf("manual %s packets = %d, want 1", action, packetsSent.Load())
+				}
+				if len(afterTurns) != len(beforeTurns) {
+					t.Fatalf("manual %s committed turn: before=%d after=%d", action, len(beforeTurns), len(afterTurns))
+				}
+				afterManualBytes, err := os.ReadFile(manualPath)
+				if err != nil || string(afterManualBytes) != string(manualBytes) {
+					t.Fatalf("manual models.json was modified or unreadable: err=%v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("revoke_before_commit_blocks_commit_and_rolls_back", func(t *testing.T) {
+		st, eng, sess := newAgentRouteTestEnv(t)
+		rs0, _ := st.GetRoutesState(ctx)
+		rA, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+			ConfigVersion: rs0.ConfigVersion,
+			DisplayName:   "PreCommit Route",
+			Kind:          "custom",
+			API:           "openai-completions",
+			BaseURL:       "http://127.0.0.1:19212/v1",
+			AuthMode:      store.AuthModeRequired,
+			DefaultModel:  "m-precommit",
+			APIKey:        "sk-precommit-v1",
+		})
+		if err != nil {
+			t.Fatalf("CreateRoute: %v", err)
+		}
+		if _, err := st.SelectRoute(ctx, store.SelectRouteInput{
+			ConfigVersion: cfgVer,
+			RouteID:       rA.RouteID,
+			ModelID:       "m-precommit",
+		}); err != nil {
+			t.Fatalf("SelectRoute: %v", err)
+		}
+		cfg := store.DefaultAppSettings()
+		cfg.RuntimeMode = "pi_rpc"
+		cfg.BaseURL = "http://127.0.0.1:19212/v1"
+		cfg.APIKey = "sk-precommit-v1"
+		cfg.DefaultModel = "m-precommit"
+		if _, err := st.SaveSettings(ctx, cfg); err != nil {
+			t.Fatalf("SaveSettings: %v", err)
+		}
+
+		fake := pirpc.NewFakeRuntime()
+		fake.RunTurnFn = func(runCtx context.Context, req pirpc.TurnRequest) (pirpc.TurnResult, error) {
+			if err := req.Callbacks.PreSendBudget(pirpc.PreSendBudgetInfo{Turn: 1, Attempt: 1, Bytes: 100, Reply: 64}); err != nil {
+				return pirpc.TurnResult{}, err
+			}
+			// Revoke right AFTER generation completes, right before CommitTurnTransaction.
+			if _, err := st.RevokeRouteCredential(ctx, rA.RouteID, rA.Version); err != nil {
+				return pirpc.TurnResult{}, err
+			}
+			return pirpc.TurnResult{FinalText: "generated before revoke", ActiveModel: req.Model}, nil
+		}
+		eng.SetRuntime(fake)
+
+		beforeTurns, _ := st.ListTurns(ctx, sess.ID)
+		err = eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {})
+		afterTurns, _ := st.ListTurns(ctx, sess.ID)
+		if !errors.Is(err, store.ErrCredentialRevoked) {
+			t.Fatalf("pre-commit revoke err = %v, want ErrCredentialRevoked", err)
+		}
+		if len(afterTurns) != len(beforeTurns) {
+			t.Fatalf("pre-commit revoke committed turn: before=%d after=%d", len(beforeTurns), len(afterTurns))
+		}
+	})
 }

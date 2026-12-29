@@ -569,6 +569,12 @@ func (e *Engine) runTurnViaPiRPC(
 				if err := ctx.Err(); err != nil {
 					return err
 				}
+				if outboundGuard != nil {
+					cfgCopy := cfg
+					if err := outboundGuard.Verify(ctx, &cfgCopy); err != nil {
+						return err
+					}
+				}
 				if strictView != nil {
 					return strictView.verify(ctx, e.store, sess.ID)
 				}
@@ -577,6 +583,12 @@ func (e *Engine) runTurnViaPiRPC(
 			OnBeforeTool: func(callID, name string, args map[string]any) error {
 				if err := ctx.Err(); err != nil {
 					return err
+				}
+				if outboundGuard != nil {
+					cfgCopy := cfg
+					if err := outboundGuard.Verify(ctx, &cfgCopy); err != nil {
+						return err
+					}
 				}
 				if w9Guard := w9BudgetGuardFromContext(ctx); w9Guard != nil {
 					if err := w9Guard.ToolOutputErr(); err != nil {

@@ -1346,6 +1346,80 @@ def run_all(binary: str, runtime_dir: str = "") -> list[CaseReport]:
             finally:
                 srv.stop()
 
+            # Review #1 negative control (restart + rotate + pref save + restart):
+            # 1) Restart after revoke+pref-save must stay revoked (0 pkts).
+            # 2) Explicit re-auth/rotate -> save cacheTtlSeconds=9000 (empty apiKey) -> restart
+            #    must keep the rotated key & credentialVersion (never revert to old key).
+            srv_re = TavernInstance(binary, d3a)
+            srv_re.start()
+            try:
+                _, rstate_re = srv_re.request("GET", "/api/routes")
+                r_re = rstate_re["routes"][0]
+                up_a.reset("simple")
+                before_re = count_assistant_turns(d3a, sess_id)
+                _, evs_re, raw_re = srv_re.chat_stream(sess_id, "After restart still revoked")
+                after_re = count_assistant_turns(d3a, sess_id)
+                pa_re = up_a.snapshot()
+                err_re = extract_sse_error(evs_re, raw_re)
+                stayed_revoked_after_restart = (
+                    r_re["credentialStatus"] == "revoked"
+                    and r_re["credentialVersion"] == rb2["credentialVersion"]
+                    and len(pa_re) == 0
+                    and (after_re - before_re) == 0
+                    and "credential_revoked" in err_re
+                )
+                # Explicit rotate / re-auth via POST /api/routes/credentials
+                c_rot, b_rot = srv_re.request("POST", "/api/routes/credentials", {
+                    "routeId": "rt_legacy_v1",
+                    "version": r_re["version"],
+                    "action": "set",
+                    "apiKey": "sk-p1-fake-legacy-rotated-v3",
+                })
+                assert c_rot == 200
+                # Save non-credential preference again with empty apiKey
+                _, st_get2 = srv_re.request("GET", "/api/settings")
+                pref_cfg2 = dict(st_get2["settings"])
+                pref_cfg2["cacheTtlSeconds"] = 9000
+                pref_cfg2["apiKey"] = ""
+                c_ps2, _ = srv_re.request("POST", "/api/settings", pref_cfg2)
+                assert c_ps2 == 200
+            finally:
+                srv_re.stop()
+
+            srv_rot = TavernInstance(binary, d3a)
+            srv_rot.start()
+            try:
+                _, rstate_rot = srv_rot.request("GET", "/api/routes")
+                r_rot = rstate_rot["routes"][0]
+                up_a.reset("simple")
+                before_rot = count_assistant_turns(d3a, sess_id)
+                sc_rot, evs_rot, raw_rot = srv_rot.chat_stream(sess_id, "After rotate + pref save + restart")
+                after_rot = count_assistant_turns(d3a, sess_id)
+                pa_rot = up_a.snapshot()
+                rot_auth_ok = len(pa_rot) == 1 and pa_rot[0].auth_header == "Bearer sk-p1-fake-legacy-rotated-v3"
+                rot_ok = (
+                    stayed_revoked_after_restart
+                    and r_rot["credentialStatus"] == "configured"
+                    and r_rot["credentialVersion"] == b_rot["credentialVersion"]
+                    and sc_rot == 200
+                    and rot_auth_ok
+                    and (after_rot - before_rot) == 1
+                )
+                reports.append(CaseReport(
+                    case_id="G3-3b-Rotated-PrefSave-Restart-NoRevert",
+                    group="G3",
+                    run_path="direct/http restart + credentials(set) + settings(cacheTtl=9000) + restart + chat",
+                    expected_a=1, actual_a=len(pa_rot),
+                    expected_b=0, actual_b=0,
+                    auth_matched=rot_auth_ok,
+                    target_error=extract_sse_error(evs_rot, raw_rot),
+                    assistant_commit_delta=after_rot - before_rot,
+                    passed=rot_ok,
+                    detail="Revoked survived restart; rotated key & credentialVersion survived pref save + restart",
+                ))
+            finally:
+                srv_rot.stop()
+
         # --- Case 3c-1: Legacy managed Pi modelsSource="" + unresolved summary + switch main model ---
         with tempfile.TemporaryDirectory(prefix="p1-g3-ms-empty-") as tmp:
             d3m = Path(tmp)
@@ -1863,6 +1937,195 @@ def run_all(binary: str, runtime_dir: str = "") -> list[CaseReport]:
                 ))
             finally:
                 srv_reup.stop()
+
+        # =====================================================================
+        # BUNDLED PI RUNTIME CASES (executed when --runtime <dir> is provided):
+        #   - Dual same-model routes selectable via GET /api/pi/models (auth.json "key")
+        #   - Managed Pi mid-turn revoke before tool continuation (0 continuation, 0 commit)
+        #   - Manual models.json Pi mid-turn revoke before tool continuation (0 continuation, 0 commit, manual untouched)
+        # =====================================================================
+        if runtime_dir:
+            with tempfile.TemporaryDirectory(prefix="p1-pi-managed-") as tmp:
+                dpi = Path(tmp)
+                srv_pi = TavernInstance(binary, dpi, runtime_dir=runtime_dir)
+                srv_pi.start()
+                try:
+                    sess_id = seed_card_and_session(dpi)
+                    _, rstate = srv_pi.request("GET", "/api/routes")
+                    cv = rstate["configVersion"]
+                    c_a, b_a = srv_pi.request("POST", "/api/routes", {
+                        "configVersion": cv,
+                        "displayName": "Pi Managed A",
+                        "kind": "custom",
+                        "api": "openai-completions",
+                        "baseUrl": up_a.base_url,
+                        "authMode": "required",
+                        "defaultModel": "shared-pi-model",
+                        "apiKey": "sk-p1-fake-pi-a",
+                    })
+                    assert c_a == 200
+                    pi_route_a = b_a["route"]["routeId"]
+                    pi_ver_a = b_a["route"]["version"]
+                    cv = b_a["configVersion"]
+                    c_b, b_b = srv_pi.request("POST", "/api/routes", {
+                        "configVersion": cv,
+                        "displayName": "Pi Managed B",
+                        "kind": "custom",
+                        "api": "openai-completions",
+                        "baseUrl": up_b.base_url,
+                        "authMode": "required",
+                        "defaultModel": "shared-pi-model",
+                        "apiKey": "sk-p1-fake-pi-b",
+                    })
+                    assert c_b == 200
+                    pi_route_b = b_b["route"]["routeId"]
+                    cv = b_b["configVersion"]
+                    c_sel, _ = srv_pi.request("POST", "/api/routes/select", {
+                        "configVersion": cv,
+                        "routeId": pi_route_a,
+                        "modelId": "shared-pi-model",
+                    })
+                    assert c_sel == 200
+
+                    # Verify GET /api/pi/models lists BOTH managed same-model routes
+                    c_m, b_m = srv_pi.request("GET", "/api/pi/models")
+                    pi_models = b_m.get("models", []) if isinstance(b_m, dict) else []
+                    model_providers = {(m.get("provider"), m.get("id")) for m in pi_models if isinstance(m, dict)}
+                    has_both = (
+                        c_m == 200
+                        and (f"pt-rt-{pi_route_a}", "shared-pi-model") in model_providers
+                        and (f"pt-rt-{pi_route_b}", "shared-pi-model") in model_providers
+                    )
+                    reports.append(CaseReport(
+                        case_id="G1-Pi-DualSameModel-ModelsAPI",
+                        group="G1",
+                        run_path="pi_rpc/http GET /api/pi/models (2 same-model routes)",
+                        expected_a=0, actual_a=0,
+                        expected_b=0, actual_b=0,
+                        auth_matched=True,
+                        target_error="" if has_both else f"models={len(pi_models)}",
+                        assistant_commit_delta=0,
+                        passed=has_both,
+                        detail=f"GET /api/pi/models returned {len(pi_models)} models including both managed routes",
+                    ))
+
+                    # Managed Pi mid-turn revoke before tool continuation
+                    pi_revoke_res: dict[str, Any] = {}
+
+                    def pi_revoke_hook() -> None:
+                        rc, rb = srv_pi.request("POST", "/api/routes/credentials", {
+                            "routeId": pi_route_a,
+                            "version": pi_ver_a,
+                            "action": "revoke",
+                        })
+                        pi_revoke_res["code"] = rc
+                        pi_revoke_res["body"] = rb
+
+                    up_a.reset("recall_then_reply", hook=pi_revoke_hook)
+                    up_b.reset("simple")
+                    before = count_assistant_turns(dpi, sess_id)
+                    sc, evs, raw = srv_pi.chat_stream(sess_id, "Bundled Pi managed mid-turn revoke test")
+                    after = count_assistant_turns(dpi, sess_id)
+                    pa, pb = up_a.snapshot(), up_b.snapshot()
+                    err_msg = extract_sse_error(evs, raw)
+                    auth_ok = len(pa) == 1 and pa[0].auth_header == "Bearer sk-p1-fake-pi-a"
+                    ok_pi_rev = (
+                        pi_revoke_res.get("code") == 200
+                        and len(pa) == 1 and len(pb) == 0
+                        and auth_ok
+                        and (after - before) == 0
+                        and err_msg != ""
+                    )
+                    reports.append(CaseReport(
+                        case_id="G1-Pi-Managed-MidTurn-Revoke-Before-Continuation",
+                        group="G1",
+                        run_path="pi_rpc/http POST /api/chat/stream + credentials(revoke)",
+                        expected_a=1, actual_a=len(pa),
+                        expected_b=0, actual_b=len(pb),
+                        auth_matched=auth_ok,
+                        target_error=err_msg,
+                        assistant_commit_delta=after - before,
+                        passed=ok_pi_rev,
+                        detail="Bundled Pi managed mid-turn revoke: 1 pkt, 0 continuation, 0 commit",
+                    ))
+                finally:
+                    srv_pi.stop()
+
+            with tempfile.TemporaryDirectory(prefix="p1-pi-manual-") as tmp:
+                dpm = Path(tmp)
+                create_legacy_db(dpm, {
+                    "runtimeMode": "pi_rpc",
+                    "providerType": "openai",
+                    "baseUrl": up_a.base_url,
+                    "apiKey": "sk-p1-fake-pi-manual-v1",
+                    "defaultModel": "custom-hand/hand-1",
+                    "modelsSource": "",
+                })
+                pi_dir = dpm / "pi"
+                pi_dir.mkdir(parents=True, exist_ok=True)
+                manual_cfg = {
+                    "providers": {
+                        "custom-hand": {
+                            "api": "openai-completions",
+                            "baseUrl": up_a.base_url,
+                            "apiKey": "sk-p1-fake-pi-manual-v1",
+                            "models": [{"id": "hand-1"}],
+                        }
+                    }
+                }
+                manual_bytes = (json.dumps(manual_cfg, indent=2) + "\n").encode("utf-8")
+                manual_file = pi_dir / "models.json"
+                manual_file.write_bytes(manual_bytes)
+                before_sha = sha256_bytes(manual_bytes)
+
+                srv_pm = TavernInstance(binary, dpm, runtime_dir=runtime_dir)
+                srv_pm.start()
+                try:
+                    sess_id = seed_card_and_session(dpm)
+                    _, rstate = srv_pm.request("GET", "/api/routes")
+                    r_leg = rstate["routes"][0]
+                    man_revoke_res: dict[str, Any] = {}
+
+                    def man_revoke_hook() -> None:
+                        rc, rb = srv_pm.request("POST", "/api/routes/credentials", {
+                            "routeId": r_leg["routeId"],
+                            "version": r_leg["version"],
+                            "action": "revoke",
+                        })
+                        man_revoke_res["code"] = rc
+                        man_revoke_res["body"] = rb
+
+                    up_a.reset("recall_then_reply", hook=man_revoke_hook)
+                    up_b.reset("simple")
+                    before = count_assistant_turns(dpm, sess_id)
+                    sc, evs, raw = srv_pm.chat_stream(sess_id, "Bundled Pi manual mid-turn revoke test")
+                    after = count_assistant_turns(dpm, sess_id)
+                    pa, pb = up_a.snapshot(), up_b.snapshot()
+                    err_msg = extract_sse_error(evs, raw)
+                    after_sha = sha256_bytes(manual_file.read_bytes())
+                    auth_ok = len(pa) == 1 and pa[0].auth_header == "Bearer sk-p1-fake-pi-manual-v1"
+                    ok_pm = (
+                        man_revoke_res.get("code") == 200
+                        and len(pa) == 1 and len(pb) == 0
+                        and auth_ok
+                        and (after - before) == 0
+                        and err_msg != ""
+                        and before_sha == after_sha
+                    )
+                    reports.append(CaseReport(
+                        case_id="G1-Pi-Manual-MidTurn-Revoke-Before-Continuation",
+                        group="G1",
+                        run_path="pi_rpc/http manual models.json chat/stream + credentials(revoke)",
+                        expected_a=1, actual_a=len(pa),
+                        expected_b=0, actual_b=len(pb),
+                        auth_matched=auth_ok,
+                        target_error=err_msg,
+                        assistant_commit_delta=after - before,
+                        passed=ok_pm,
+                        detail="Bundled Pi manual models.json mid-turn revoke: 1 pkt, 0 continuation, 0 commit, manual SHA unchanged",
+                    ))
+                finally:
+                    srv_pm.stop()
 
     finally:
         up_a.close()
