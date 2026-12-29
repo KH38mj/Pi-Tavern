@@ -2,7 +2,7 @@
 
 Pi-Tavern 是一个用 Go 编写的本地 AI 角色扮演客户端，支持浏览器和 Windows 桌面窗口。你可以导入 SillyTavern 角色卡和聊天记录，接着玩原来的故事。模型能翻查旧对话、更新角色状态；你可以从任意一楼分支，试试另一种选择，原来的存档照常保留。
 
-[Windows 源码启动](#windows-快速开始) · [第一次玩](docs/QUICKSTART.md) · [界面与配色](#界面与配色) · [开发与调试](#开发与调试) · [反馈问题](https://github.com/KH38mj/Pi-Tavern/issues/new/choose)
+[产品愿景](docs/VISION.md) · [Windows 源码启动](#windows-快速开始) · [第一次玩](docs/QUICKSTART.md) · [界面与配色](#界面与配色) · [开发与调试](#开发与调试) · [反馈问题](https://github.com/KH38mj/Pi-Tavern/issues/new/choose)
 
 ![经典界面：左侧切换存档，中间与守灯人林岚对话，右侧查看归潮岛航线、潮汐和随身物品](docs/workbench.svg)
 

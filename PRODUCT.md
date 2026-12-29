@@ -19,6 +19,8 @@ The [approved runtime direction](docs/DECISIONS.md) keeps the lightweight direct
 
 ## Product Purpose
 
+See [产品愿景 · Product vision](docs/VISION.md) for the player experience, authoring goals, and limits on Agent autonomy that guide product decisions.
+
 Deliver an instant-launch, Agent-native Tavern that imports any era of SillyTavern character cards and worldbooks while keeping conversations, SQLite storage, and long-term memories 100% physically isolated in its own data directory. The UI aims for smooth long-form reading; 120Hz performance is a target to benchmark, not a currently verified guarantee.
 
 ## Positioning
