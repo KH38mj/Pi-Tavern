@@ -513,6 +513,54 @@ class HttpApiCheckerTests(unittest.TestCase):
         ):
             self.assertIn(marker, self.doc)
 
+    def test_p2_catalog_and_selection_contract(self):
+        """P2 catalog 4-state metadata, strict selection errors, and stale_selection stream contract."""
+        pi_models = self._find_route("GET", "/api/pi/models")
+        self.assertFalse(pi_models["mutating"])
+        for field in (
+            "piModels",
+            "models",
+            "activeModel",
+            "pi",
+            "piModelsConfig",
+            "configVersion",
+            "activeSelection",
+            "effectiveRuntimeMode",
+        ):
+            self.assertIn(field, pi_models["success"]["fields"])
+        for marker in (
+            "catalogVisible",
+            "credentialReady",
+            "selectable",
+            "unselectableReason",
+            "active",
+        ):
+            self.assertIn(marker, pi_models["notes"])
+
+        select_route = self._find_route("POST", "/api/routes/select")
+        select_errors = {(e["status"], e["error"]) for e in select_route["errors"]}
+        self.assertIn((400, "model_not_found"), select_errors)
+
+        chat_stream = self._find_route("POST", "/api/chat/stream")
+        body_params = {p["name"] for p in chat_stream["params"] if p["in"] == "body"}
+        self.assertIn("routeId", body_params)
+        self.assertIn("configVersion", body_params)
+        stream_errors = {(e["status"], e["error"]) for e in chat_stream["errors"]}
+        self.assertIn((400, "invalid configVersion"), stream_errors)
+        self.assertIn((409, "stale_selection"), stream_errors)
+        self.assertIn("turnRoute", chat_stream["notes"])
+
+        for marker in (
+            "catalogVisible",
+            "credentialReady",
+            "selectable",
+            "unselectableReason",
+            "model_not_found",
+            "stale_selection",
+            "turnRoute",
+        ):
+            self.assertIn(marker, self.doc)
+
 
 if __name__ == "__main__":
     unittest.main()

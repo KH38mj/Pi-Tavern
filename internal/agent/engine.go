@@ -31,6 +31,17 @@ import (
 	"github.com/pi-tavern/pi-tavern/internal/worldinfo"
 )
 
+// TurnRouteMeta reports the actual invoked route, model, protocol, and runtime
+// for the current turn (sanitized, zero secrets).
+type TurnRouteMeta struct {
+	RouteID       string `json:"routeId,omitempty"`
+	RouteName     string `json:"routeName,omitempty"`
+	ModelID       string `json:"modelId,omitempty"`
+	API           string `json:"api,omitempty"`
+	RuntimeMode   string `json:"runtimeMode,omitempty"`
+	ThinkingLevel string `json:"thinkingLevel,omitempty"`
+}
+
 // StreamEvent represents an incremental SSE packet emitted to the workbench UI.
 type StreamEvent struct {
 	RunID       string                    `json:"runId,omitempty"`
@@ -42,6 +53,7 @@ type StreamEvent struct {
 	VarsJSON    string                    `json:"varsJson,omitempty"`   // updated session vars JSON
 	Chapter     *store.SessionChapter     `json:"chapter,omitempty"`    // newly frozen chapter card
 	Turn        *store.Turn               `json:"turn,omitempty"`       // persisted assistant turn on "done"
+	TurnRoute   *TurnRouteMeta            `json:"turnRoute,omitempty"`  // actual invoked route/model/api metadata
 	PromptToks  int                       `json:"promptTokens,omitempty"`
 	CachedToks  int                       `json:"cachedTokens,omitempty"`
 	CacheRatio  float64                   `json:"cacheRatio,omitempty"`
@@ -581,6 +593,25 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 	if routeErr != nil {
 		return routeErr
 	}
+	var turnRouteMeta *TurnRouteMeta
+	if verifiedRoute != nil {
+		bareModel := model
+		if _, parsedModel, isManaged, ok := parseManagedPiRouteModel(model); isManaged && ok {
+			bareModel = parsedModel
+		}
+		rtMode := "direct"
+		if usePi {
+			rtMode = "pi_rpc"
+		}
+		turnRouteMeta = &TurnRouteMeta{
+			RouteID:       verifiedRoute.RouteID,
+			RouteName:     verifiedRoute.DisplayName,
+			ModelID:       bareModel,
+			API:           verifiedRoute.API,
+			RuntimeMode:   rtMode,
+			ThinkingLevel: strings.TrimSpace(cfg.ThinkingLevel),
+		}
+	}
 	scopeBudget(&cfg, model, usePi)
 	if !usePi && strings.TrimSpace(cfg.BaseURL) == "" {
 		return errors.New("尚未配置模型接口地址，请点击左下角「设置」选择预设或填入接口")
@@ -846,7 +877,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		}
 	}
 	if !isScratch && !store.IsEphemeralSession(sessionID) {
-		emit(StreamEvent{Type: "run_started", RunID: turnTx.RunID})
+		emit(StreamEvent{Type: "run_started", RunID: turnTx.RunID, TurnRoute: turnRouteMeta})
 	}
 	txCtx := store.WithTurnTransaction(ctx, turnTx)
 	txCtx = withTurnContextWindow(txCtx, cfg.ContextWindow)
@@ -1320,7 +1351,28 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: title, ToolDetail: tr.Detail})
 		return true
 	}
+	if !usePi && verifiedRoute != nil {
+		hasTurnImages := false
+		for i := len(msgs) - 1; i >= 1; i-- {
+			if msgs[i].Role == "user" {
+				hasTurnImages = len(msgs[i].Images) > 0
+				break
+			}
+		}
+		if hasTurnImages {
+			bareModel := model
+			if _, parsedModel, isManaged, ok := parseManagedPiRouteModel(model); isManaged && ok {
+				bareModel = parsedModel
+			}
+			if spec, explicit, ok := verifiedRoute.FindModelSpec(bareModel); ok && explicit && !spec.Vision {
+				return fmt.Errorf("%w: 当前所选模型不支持图像输入", store.ErrCapabilityUnsupported)
+			}
+		}
+	}
 	outboundGuard := newTurnOutboundGuard(e, routeSnap, model, !usePi)
+	if outboundGuard != nil && verifiedRoute != nil {
+		outboundGuard.expectedAPI = verifiedRoute.API
+	}
 	if usePi {
 		run := func(kind w9AttemptKind) (bool, error) {
 			if outboundGuard != nil {
@@ -1748,7 +1800,7 @@ skipMVUSettle:
 	if commitVars != "" {
 		emit(StreamEvent{Type: "vars_updated", VarsJSON: currVarsJSON})
 	}
-	emit(StreamEvent{Type: "done", Turn: saved})
+	emit(StreamEvent{Type: "done", Turn: saved, TurnRoute: turnRouteMeta})
 	return nil
 }
 

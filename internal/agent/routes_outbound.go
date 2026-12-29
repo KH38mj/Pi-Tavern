@@ -361,6 +361,11 @@ func (e *Engine) resolveTurnOutboundRoute(
 			if model == "" {
 				model = strings.TrimSpace(verified.DefaultModel)
 			}
+			if verified.Kind == "custom" && (verified.RouteID != store.LegacyRouteID || explicitRouteOverride) {
+				if !verified.HasDeclaredModel(model) {
+					return nil, nil, "", fmt.Errorf("%w: %s", store.ErrModelNotFound, model)
+				}
+			}
 			if usePi && model != "" {
 				model = formatManagedPiRouteModel(verified.RouteID, model)
 			}
@@ -431,12 +436,13 @@ func (e *Engine) verifyOutboundBeforeAttempt(
 // Once invalidated, the failure is latched for the lifetime of the turn so subsequent
 // re-authorization can never resurrect an old in-flight turn.
 type turnOutboundGuard struct {
-	mu         sync.Mutex
-	engine     *Engine
-	snap       *store.OutboundRouteSnapshot
-	model      string
-	directMode bool
-	stickyErr  error
+	mu          sync.Mutex
+	engine      *Engine
+	snap        *store.OutboundRouteSnapshot
+	model       string
+	expectedAPI string
+	directMode  bool
+	stickyErr   error
 }
 
 func newTurnOutboundGuard(e *Engine, snap *store.OutboundRouteSnapshot, model string, directMode bool) *turnOutboundGuard {

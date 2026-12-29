@@ -1009,11 +1009,7 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		if cfg, err := st.GetSettings(r.Context(), false); err == nil {
 			applyRuntimePolicy(cfg)
 		}
-		if piCli == nil {
-			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "本机 Pi RPC 未初始化"})
-			return
-		}
-		var models []pirpc.ModelInfo
+		var piModelsRaw []pirpc.ModelInfo
 		activeModel := ""
 		var err error
 		piMode := false
@@ -1021,44 +1017,59 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			piMode = eng.UsePiRPC(cfg)
 		}
 		if piMode {
-			models, activeModel, err = piCli.ListModels(r.Context())
+			if piCli == nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": "本机 Pi RPC 未初始化"})
+				return
+			}
+			piModelsRaw, activeModel, err = piCli.ListModels(r.Context())
 			if err != nil {
 				writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 				return
 			}
 		}
-		stInfo := piCli.GetStatus(r.Context())
+		var stInfo pirpc.Status
+		if piCli != nil {
+			stInfo = piCli.GetStatus(r.Context())
+		}
+		rs, rErr := st.GetRoutesState(r.Context())
+		piKind := inspectPiModelsConfig(opts.DataDir)
+		var models []pirpc.ModelInfo
+		var configVersion int64
+		var activeSelection store.RouteSelectionView
+		if rErr == nil {
+			configVersion = rs.ConfigVersion
+			activeSelection = rs.ActiveSelection
+			var routeActive string
+			models, routeActive = buildRouteAwareModelCatalog(&rs, piModelsRaw, piMode, eng.AllowLoopbackUpstream())
+			if piKind != "manual" && routeActive != "" {
+				activeModel = routeActive
+			}
+		} else {
+			models = piModelsRaw
+		}
+		if models == nil {
+			models = []pirpc.ModelInfo{}
+		}
 		if activeModel != "" {
 			stInfo.ActiveModel = activeModel
-		}
-		if rs, rErr := st.GetRoutesState(r.Context()); rErr == nil && len(rs.Routes) > 0 {
-			routeByProv := make(map[string]store.ProviderRouteView, len(rs.Routes))
-			for _, rt := range rs.Routes {
-				routeByProv["pt-rt-"+rt.RouteID] = rt
-				if rt.Kind == "native" && rt.NativeProvider != "" {
-					if _, exists := routeByProv[rt.NativeProvider]; !exists {
-						routeByProv[rt.NativeProvider] = rt
-					}
-				}
-			}
-			for i := range models {
-				if rt, ok := routeByProv[models[i].Provider]; ok {
-					models[i].RouteID = rt.RouteID
-					models[i].API = rt.API
-					models[i].CredentialStatus = rt.CredentialStatus
-				}
-			}
 		}
 		flat := make([]string, 0, len(models))
 		for _, m := range models {
 			flat = append(flat, m.ID)
 		}
+		effMode := "direct"
+		if piMode {
+			effMode = "pi_rpc"
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"piModels":       models,
-			"models":         flat,
-			"activeModel":    activeModel,
-			"pi":             stInfo,
-			"piModelsConfig": inspectPiModelsConfig(opts.DataDir),
+			"piModels":             models,
+			"models":               flat,
+			"activeModel":          activeModel,
+			"pi":                   stInfo,
+			"piModelsConfig":       piKind,
+			"configVersion":        configVersion,
+			"activeSelection":      activeSelection,
+			"effectiveRuntimeMode": effMode,
 		})
 	})
 
@@ -1291,6 +1302,8 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 			SessionID        string   `json:"sessionId"`
 			Content          string   `json:"content"`
 			Model            string   `json:"model"`
+			RouteID          string   `json:"routeId"`
+			ConfigVersion    int64    `json:"configVersion"`
 			Regenerate       bool     `json:"regenerate"`
 			ReuseTurnID      int64    `json:"reuseTurnId"`
 			ReuseTurnVersion string   `json:"reuseTurnVersion"`
@@ -1339,6 +1352,33 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		if req.ThinkingLevel != nil && !thinking.Valid(*req.ThinkingLevel) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "未知的思考强度"})
 			return
+		}
+		if req.ConfigVersion < 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid configVersion"})
+			return
+		}
+		if req.ConfigVersion > 0 || strings.TrimSpace(req.RouteID) != "" {
+			rs, rsErr := st.GetRoutesState(r.Context())
+			if rsErr != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "routes_unavailable"})
+				return
+			}
+			if req.ConfigVersion > 0 && rs.ConfigVersion != req.ConfigVersion {
+				writeJSON(w, http.StatusConflict, map[string]any{
+					"error":         "stale_selection",
+					"code":          "stale_selection",
+					"configVersion": rs.ConfigVersion,
+				})
+				return
+			}
+			if rid := strings.TrimSpace(req.RouteID); rid != "" && rs.ActiveSelection.RouteID != rid {
+				writeJSON(w, http.StatusConflict, map[string]any{
+					"error":         "stale_selection",
+					"code":          "stale_selection",
+					"configVersion": rs.ConfigVersion,
+				})
+				return
+			}
 		}
 		if req.ReuseTurnID < 0 || (req.ReuseTurnID == 0 && strings.TrimSpace(req.ReuseTurnVersion) != "") {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid reuseTurnId"})
@@ -1432,8 +1472,21 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 		})
 		if err != nil {
 			ev := agent.StreamEvent{Type: "error", Error: err.Error()}
-			if errors.Is(err, agent.ErrReuseTurnStale) {
+			switch {
+			case errors.Is(err, agent.ErrReuseTurnStale):
 				ev.Code = "retry_turn_stale"
+			case errors.Is(err, store.ErrModelNotFound):
+				ev.Code = "model_not_found"
+			case errors.Is(err, store.ErrCapabilityUnsupported):
+				ev.Code = "capability_unsupported"
+			case errors.Is(err, store.ErrCredentialRevoked):
+				ev.Code = "credential_revoked"
+			case errors.Is(err, store.ErrCredentialMissing):
+				ev.Code = "credential_missing"
+			case errors.Is(err, store.ErrNoActiveRoute):
+				ev.Code = "no_active_route"
+			case errors.Is(err, store.ErrRouteNotFound):
+				ev.Code = "route_not_found"
 			}
 			stream.send(ev)
 		}

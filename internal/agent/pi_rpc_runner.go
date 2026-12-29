@@ -514,8 +514,14 @@ func (e *Engine) runTurnViaPiRPC(
 				report(est)
 			}
 		},
-		Model:            model,
-		ThinkingLevel:    cfg.ThinkingLevel,
+		Model: model,
+		ExpectedAPI: func() string {
+			if outboundGuard != nil {
+				return outboundGuard.expectedAPI
+			}
+			return ""
+		}(),
+		ThinkingLevel: cfg.ThinkingLevel,
 		UserMessage:      userPrompt,
 		UserImages:       userImages,
 		SystemPrompt:     sysForPi,

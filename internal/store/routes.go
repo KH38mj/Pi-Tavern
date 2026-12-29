@@ -155,6 +155,7 @@ type OutboundRouteSnapshot struct {
 // VerifiedOutboundRoute is the result of Fail-Closed SQLite verification before outbound send.
 type VerifiedOutboundRoute struct {
 	RouteID           string
+	DisplayName       string
 	Kind              string
 	NativeProvider    string
 	API               string
@@ -168,6 +169,80 @@ type VerifiedOutboundRoute struct {
 	Secret            string
 	DefaultModel      string
 	ModelOverrides    RouteModelOverrides
+}
+
+// DeclaredModelCount returns the number of distinct models declared on this route
+// (explicit modelOverrides.models plus defaultModel if non-empty).
+func (r ProviderRouteView) DeclaredModelCount() int {
+	return declaredModelCount(r.DefaultModel, r.ModelOverrides)
+}
+
+// HasDeclaredModel reports whether modelID is explicitly declared in modelOverrides.models
+// or equals defaultModel (exact opaque match, never splitting on '/').
+func (r ProviderRouteView) HasDeclaredModel(modelID string) bool {
+	_, ok := findDeclaredModelSpec(modelID, r.DefaultModel, r.ModelOverrides)
+	return ok
+}
+
+// FindModelSpec looks up the CustomModelSpec for modelID on this route.
+// Returns (spec, true) if found in modelOverrides.models (with exact declared capabilities)
+// or if matching defaultModel (synthesizing default spec matching Pi projection).
+func (r ProviderRouteView) FindModelSpec(modelID string) (CustomModelSpec, bool) {
+	return findDeclaredModelSpec(modelID, r.DefaultModel, r.ModelOverrides)
+}
+
+// HasDeclaredModel reports whether modelID is declared on this verified route.
+func (v VerifiedOutboundRoute) HasDeclaredModel(modelID string) bool {
+	_, ok := findDeclaredModelSpec(modelID, v.DefaultModel, v.ModelOverrides)
+	return ok
+}
+
+// FindModelSpec looks up the CustomModelSpec for modelID on this verified route.
+// Returns (spec, explicit, ok) where explicit is true if the model was explicitly
+// declared in modelOverrides.models (carrying explicit vision/thinking/window caps).
+func (v VerifiedOutboundRoute) FindModelSpec(modelID string) (CustomModelSpec, bool, bool) {
+	modelID = strings.TrimSpace(modelID)
+	if modelID == "" {
+		return CustomModelSpec{}, false, false
+	}
+	for _, m := range v.ModelOverrides.Models {
+		if strings.TrimSpace(m.ID) == modelID {
+			return m, true, true
+		}
+	}
+	if strings.TrimSpace(v.DefaultModel) == modelID {
+		return CustomModelSpec{ID: modelID, Name: modelID, Vision: true}, false, true
+	}
+	return CustomModelSpec{}, false, false
+}
+
+func declaredModelCount(defaultModel string, overrides RouteModelOverrides) int {
+	seen := make(map[string]struct{}, len(overrides.Models)+1)
+	for _, m := range overrides.Models {
+		if id := strings.TrimSpace(m.ID); id != "" {
+			seen[id] = struct{}{}
+		}
+	}
+	if dm := strings.TrimSpace(defaultModel); dm != "" {
+		seen[dm] = struct{}{}
+	}
+	return len(seen)
+}
+
+func findDeclaredModelSpec(modelID, defaultModel string, overrides RouteModelOverrides) (CustomModelSpec, bool) {
+	modelID = strings.TrimSpace(modelID)
+	if modelID == "" {
+		return CustomModelSpec{}, false
+	}
+	for _, m := range overrides.Models {
+		if strings.TrimSpace(m.ID) == modelID {
+			return m, true
+		}
+	}
+	if strings.TrimSpace(defaultModel) == modelID {
+		return CustomModelSpec{ID: modelID, Name: modelID, Vision: true}, true
+	}
+	return CustomModelSpec{}, false
 }
 
 // SummaryTargetResult is returned by ResolveSummaryTarget.
@@ -913,6 +988,9 @@ func (s *Store) SelectRoute(ctx context.Context, in SelectRouteInput) (SelectRou
 			if !IsSupportedProtocol(r.API) || (in.DirectMode && !IsDirectSupportedProtocol(r.API)) {
 				return fmt.Errorf("%w: %s", ErrUnsupportedProtocol, r.API)
 			}
+			if r.Kind == "custom" && !r.HasDeclaredModel(modelID) {
+				return fmt.Errorf("%w: %s", ErrModelNotFound, modelID)
+			}
 			activeArg = routeID
 		}
 
@@ -939,6 +1017,9 @@ func (s *Store) SelectRoute(ctx context.Context, in SelectRouteInput) (SelectRou
 			}
 			if !IsSupportedProtocol(sr.API) || (in.DirectMode && !IsDirectSupportedProtocol(sr.API)) {
 				return fmt.Errorf("%w: %s", ErrUnsupportedProtocol, sr.API)
+			}
+			if sr.Kind == "custom" && !sr.HasDeclaredModel(sumModelID) {
+				return fmt.Errorf("%w: %s", ErrModelNotFound, sumModelID)
 			}
 			nextSumStatus = SummaryStatusExplicit
 			nextSumRoute = sumRouteID
@@ -1151,6 +1232,7 @@ func (s *Store) VerifyRouteForOutbound(
 
 	var (
 		rID            string
+		rDisplayName   string
 		rKind          string
 		rNativeProv    string
 		rAPI           string
@@ -1168,7 +1250,7 @@ func (s *Store) VerifyRouteForOutbound(
 		cSecret        sql.NullString
 	)
 	err := s.db.QueryRowContext(ctx, `
-		SELECT r.id, r.kind, r.native_provider, r.api, r.base_url, r.auth_mode, r.credential_ref,
+		SELECT r.id, r.display_name, r.kind, r.native_provider, r.api, r.base_url, r.auth_mode, r.credential_ref,
 		       r.default_model, r.model_overrides_json,
 		       c.route_id, c.credential_ref, c.canonical_endpoint, c.canonical_api,
 		       c.credential_version, c.revoked_at, c.secret_value
@@ -1176,7 +1258,7 @@ func (s *Store) VerifyRouteForOutbound(
 		LEFT JOIN route_credentials c ON c.route_id = r.id
 		WHERE r.id = ?
 	`, routeID).Scan(
-		&rID, &rKind, &rNativeProv, &rAPI, &rBaseURL, &rAuthMode, &rCredRef,
+		&rID, &rDisplayName, &rKind, &rNativeProv, &rAPI, &rBaseURL, &rAuthMode, &rCredRef,
 		&rDefaultModel, &rOverridesRaw,
 		&cRouteID, &cCredRef, &cCanonEndpoint, &cCanonAPI,
 		&cCredVer, &cRevokedAt, &cSecret,
@@ -1217,6 +1299,7 @@ func (s *Store) VerifyRouteForOutbound(
 		}
 		return &VerifiedOutboundRoute{
 			RouteID:           rID,
+			DisplayName:       rDisplayName,
 			Kind:              rKind,
 			NativeProvider:    rNativeProv,
 			API:               rAPI,
@@ -1263,6 +1346,7 @@ func (s *Store) VerifyRouteForOutbound(
 		}
 		return &VerifiedOutboundRoute{
 			RouteID:           rID,
+			DisplayName:       rDisplayName,
 			Kind:              rKind,
 			NativeProvider:    rNativeProv,
 			API:               rAPI,

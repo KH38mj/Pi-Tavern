@@ -812,7 +812,10 @@
           "models",
           "activeModel",
           "pi",
-          "piModelsConfig"
+          "piModelsConfig",
+          "configVersion",
+          "activeSelection",
+          "effectiveRuntimeMode"
         ]
       },
       "errors": [
@@ -828,9 +831,9 @@
         }
       ],
       "sideEffects": [
-        "Pi RPC 模式会向本地 Pi 进程发起模型列表请求；direct 模式不请求上游、不写入设置"
+        "Pi RPC 模式仅向本地 Pi 进程发起 get_available_models（不发上游探测或推理）；direct 模式零网络请求、不写入设置"
       ],
-      "notes": "piModelsConfig 取值 missing/managed/managed_stale/managed_pending_marker/manual，只读检查 <data-dir>/pi/models.json；每条 piModels 附带 routeId、api 与 credentialStatus。"
+      "notes": "piModelsConfig 取值 missing/managed/managed_stale/managed_pending_marker/manual，只读检查 <data-dir>/pi/models.json（不自动创建）；每条 piModels 区分四态（目录可见 catalogVisible / 凭证已配 credentialReady / 可选 selectable / 当前激活 active）并附带 routeId、routeName、routeKind、api、credentialStatus 与 unselectableReason。"
     },
     {
       "method": "GET",
@@ -1740,6 +1743,11 @@
           "when": "当前运行模式不支持所选路由协议"
         },
         {
+          "status": 400,
+          "error": "model_not_found",
+          "when": "目标主模型或显式摘要模型不在所选路由声明模型清单或原生目录中"
+        },
+        {
           "status": 403,
           "error": "denied",
           "when": "桌面缺少/无效 X-PT-Operator、LAN 非本机或跨站/Origin: null 请求"
@@ -2019,6 +2027,20 @@
           "description": "覆盖本次模型名"
         },
         {
+          "name": "routeId",
+          "in": "body",
+          "type": "string",
+          "required": false,
+          "description": "可选；调用方期望的当前激活路由 id，与服务端当前 activeSelection.routeId 不一致时在开流和追加 user 楼前返回 409 stale_selection"
+        },
+        {
+          "name": "configVersion",
+          "in": "body",
+          "type": "integer",
+          "required": false,
+          "description": "可选；调用方期望的路由配置版本号（>=1），过时返回 409 stale_selection，小于 0 返回 400 invalid configVersion"
+        },
+        {
           "name": "regenerate",
           "in": "body",
           "type": "boolean",
@@ -2146,6 +2168,16 @@
           "when": "images 无法解析为合法 data URL"
         },
         {
+          "status": 400,
+          "error": "invalid configVersion",
+          "when": "configVersion < 0"
+        },
+        {
+          "status": 409,
+          "error": "stale_selection",
+          "when": "请求携带的 configVersion 或 routeId 与当前激活路由配置不一致，在追加 user 楼与打开 SSE 前拒绝"
+        },
+        {
           "status": 409,
           "error": "retry_turn_stale",
           "when": "reuseTurnId 指向的 user 楼已变更、被删除/编辑/切换或不再是最新楼层"
@@ -2169,7 +2201,7 @@
         "失败/取消/协议不完整时回滚回合事务，不落库半截回复",
         "可选 catchupScope 仅在桌面可信输入框通过同一预载通道携带相同 X-PT-Operator 时生效，按本窗口有效授权与限额执行追赶；未携带时关闭追赶且旧 API 行为不变"
       ],
-      "notes": "正式局 run_started 含 runId，追赶发送使用单一 send_ 游标，覆盖所有重算和批次。tool_trace 仅返回分类和安全提示，不含原始参数、工具结果或扩展工具自定义名称；其中 protocol_param_compat 仅报告当前回合脱敏后的协议参数映射、忽略与截断原因，不混入剧情正文且不跨轮残留。流式事件字段：type, delta, toolName, toolTitle, toolDetail, varsJson, chapter, turn, promptTokens, cachedTokens, cacheRatio, error, code, extensionUI。断开会取消 context，不撤销已提交结果。未携带 catchupScope 的请求保持旧 API 契约不变。",
+      "notes": "正式局 run_started 含 runId，且 run_started 与 done 携带脱敏 turnRoute（routeId/routeName/modelId/api/runtimeMode/thinkingLevel）报告本轮实际调用路由与模型；追赶发送使用单一 send_ 游标，覆盖所有重算和批次。tool_trace 仅返回分类和安全提示，不含原始参数、工具结果或扩展工具自定义名称；其中 protocol_param_compat 仅报告当前回合脱敏后的协议参数映射、忽略与截断原因，不混入剧情正文且不跨轮残留。流式事件字段：type, delta, toolName, toolTitle, toolDetail, varsJson, chapter, turn, promptTokens, cachedTokens, cacheRatio, error, code, extensionUI, turnRoute；错误事件 code 可含 model_not_found/capability_unsupported/credential_revoked/credential_missing/no_active_route/route_not_found。断开会取消 context，不撤销已提交结果。未携带 catchupScope 的请求保持旧 API 契约不变。",
       "sse": {
         "contentType": "text/event-stream; charset=utf-8",
         "frameFormat": "每帧 data: <JSON>\n\n；终结后发送 data: [DONE]\n\n",

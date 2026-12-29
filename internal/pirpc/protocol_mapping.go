@@ -26,6 +26,7 @@ type TurnModelMeta struct {
 	Reasoning     bool           `json:"reasoning,omitempty"`
 	MaxTokens     int            `json:"maxTokens,omitempty"`
 	ContextWindow int            `json:"contextWindow,omitempty"`
+	Input         []string       `json:"input,omitempty"`
 	Compat        map[string]any `json:"compat,omitempty"`
 }
 
