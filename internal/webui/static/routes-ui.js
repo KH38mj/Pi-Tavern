@@ -31,6 +31,12 @@ export const COMPAT_BOOLEAN_KEYS = Object.freeze([
   { key: 'requiresThinkingAsText', label: '思考块按文本回传' }
 ]);
 
+export const COMPAT_TRISTATE_OPTIONS = Object.freeze([
+  { value: '', label: '默认' },
+  { value: 'true', label: '开启' },
+  { value: 'false', label: '关闭' }
+]);
+
 export const COMPAT_MAX_TOKENS_OPTIONS = Object.freeze([
   { value: '', label: '默认（按协议自动）' },
   { value: 'max_tokens', label: 'max_tokens' },
@@ -308,8 +314,13 @@ export function buildCompatPayload(compatState) {
   const out = {};
   if (!compatState || typeof compatState !== 'object') return out;
   for (const item of COMPAT_BOOLEAN_KEYS) {
-    if (typeof compatState[item.key] === 'boolean' && compatState[item.key]) {
+    const val = compatState[item.key];
+    if (typeof val === 'boolean') {
+      out[item.key] = val;
+    } else if (val === 'true') {
       out[item.key] = true;
+    } else if (val === 'false') {
+      out[item.key] = false;
     }
   }
   const mtf = String(compatState.maxTokensField || '').trim();

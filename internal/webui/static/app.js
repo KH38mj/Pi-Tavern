@@ -31,7 +31,7 @@ import {
   mergeUsageAndActivity, normalizeActivityList
 } from './activity-view.js';
 import {
-  PROTOCOL_OPTIONS, NATIVE_PROVIDER_SUGGESTIONS, COMPAT_BOOLEAN_KEYS, COMPAT_MAX_TOKENS_OPTIONS,
+  PROTOCOL_OPTIONS, NATIVE_PROVIDER_SUGGESTIONS, COMPAT_BOOLEAN_KEYS, COMPAT_TRISTATE_OPTIONS, COMPAT_MAX_TOKENS_OPTIONS,
   isDirectSupportedProtocol, protocolShortLabel, suggestApiForNativeProvider,
   credentialStatusInfo, piModelsConfigStatusInfo, unselectableReasonLabel, formatRouteApiError,
   isMultiRouteMode, modelsForRoute, findCatalogModel, preferredModelForRoute,
@@ -154,7 +154,7 @@ import {
       const serverErr = typeof data?.error === 'string' ? data.error.trim() : '';
       const code = typeof data?.code === 'string' && data.code.trim()
         ? data.code.trim()
-        : (serverErr === 'workspace_export_conflict' ? 'workspace_export_conflict' : '');
+        : (/^[a-z][a-z0-9_]+$/.test(serverErr) ? serverErr : '');
       const conflicts = Array.isArray(data?.conflicts) ? data.conflicts.map(String) : [];
       const fieldErrors = Array.isArray(data?.fieldErrors)
         ? data.fieldErrors.filter(e => e && typeof e === 'object').map(e => ({
@@ -4475,11 +4475,16 @@ import {
       if (compatGrid && !compatGrid.children.length) {
         for (const item of COMPAT_BOOLEAN_KEYS) {
           const lbl = document.createElement('label');
-          lbl.className = 'route-compat-check';
-          const cb = document.createElement('input');
-          cb.type = 'checkbox';
-          cb.dataset.compatKey = item.key;
-          lbl.append(cb, node('span', '', item.label));
+          lbl.className = 'route-compat-select';
+          lbl.append(node('span', '', item.label));
+          const sel = document.createElement('select');
+          sel.dataset.compatKey = item.key;
+          sel.replaceChildren(...COMPAT_TRISTATE_OPTIONS.map(o => {
+            const opt = node('option', '', o.label);
+            opt.value = o.value;
+            return opt;
+          }));
+          lbl.append(sel);
           compatGrid.append(lbl);
         }
         const mtfWrap = document.createElement('label');
@@ -4602,8 +4607,9 @@ import {
         });
       }
       const compat = {};
-      for (const cb of ($('routeEdCompatGrid')?.querySelectorAll('input[data-compat-key]') || [])) {
-        if (cb.checked) compat[cb.dataset.compatKey] = true;
+      for (const sel of ($('routeEdCompatGrid')?.querySelectorAll('select[data-compat-key]') || [])) {
+        if (sel.value === 'true') compat[sel.dataset.compatKey] = true;
+        else if (sel.value === 'false') compat[sel.dataset.compatKey] = false;
       }
       const mtf = $('routeEdCompatMaxTokens')?.value || '';
       if (mtf) compat.maxTokensField = mtf;
@@ -4667,8 +4673,9 @@ import {
       renderCustomModelRows(initModels);
 
       const compat = (isEdit && route.compat && typeof route.compat === 'object') ? route.compat : {};
-      for (const cb of ($('routeEdCompatGrid')?.querySelectorAll('input[data-compat-key]') || [])) {
-        cb.checked = Boolean(compat[cb.dataset.compatKey]);
+      for (const sel of ($('routeEdCompatGrid')?.querySelectorAll('select[data-compat-key]') || [])) {
+        const val = compat[sel.dataset.compatKey];
+        sel.value = val === true ? 'true' : (val === false ? 'false' : '');
       }
       if ($('routeEdCompatMaxTokens')) $('routeEdCompatMaxTokens').value = compat.maxTokensField || '';
       if ($('routeEdCompatDetails')) $('routeEdCompatDetails').open = Object.keys(compat).length > 0;
@@ -6297,13 +6304,18 @@ import {
               if ($('cacheStatusBadge').textContent.startsWith('思考')) $('cacheStatusBadge').textContent = '已完成';
             } else if (ev.type === 'error') {
               terminalError = true;
-              if (ev.code) {
-                throw new ApiError(ev.error || '生成中断', {
-                  status: ev.code === 'retry_turn_stale' ? 409 : 0,
-                  code: ev.code
+              const rawErr = String(ev.error || '');
+              let evCode = String(ev.code || '').trim();
+              if (!evCode && (rawErr.includes('projection_sync_pending') || rawErr.includes('config_out_of_sync'))) {
+                evCode = 'projection_sync_pending';
+              }
+              if (evCode) {
+                throw new ApiError(rawErr || '生成中断', {
+                  status: evCode === 'retry_turn_stale' ? 409 : 0,
+                  code: evCode
                 });
               }
-              throw new Error(ev.error || '生成中断');
+              throw new Error(rawErr || '生成中断');
             }
           }
         }

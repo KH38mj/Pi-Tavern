@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {
   PROTOCOL_OPTIONS,
   NATIVE_PROVIDER_SUGGESTIONS,
+  COMPAT_TRISTATE_OPTIONS,
   isSupportedProtocol,
   isDirectSupportedProtocol,
   protocolShortLabel,
@@ -17,6 +18,7 @@ import {
   preferredModelForRoute,
   modelSupportsVision,
   summarizeModelCapabilities,
+  buildCompatPayload,
   buildCreateRoutePayload,
   buildUpdateRoutePayload,
   buildStoredProbePayload,
@@ -172,4 +174,53 @@ test('isMultiRouteMode and formatTurnRouteSummary behave accurately', () => {
     formatTurnRouteSummary({ routeName: '线路 A', modelId: 'm1', configuredApi: 'openai-completions', api: 'openai-responses', fallbackUsed: true }),
     '线路 A · m1 · Responses（自 Chat 回退）'
   );
+});
+
+test('buildCompatPayload preserves explicit false and true booleans while omitting unset values', () => {
+  assert.deepEqual(COMPAT_TRISTATE_OPTIONS.map(o => o.value), ['', 'true', 'false']);
+
+  assert.deepEqual(buildCompatPayload({
+    supportsDeveloperRole: false,
+    supportsReasoningEffort: 'false',
+    supportsStore: true,
+    requiresToolResultName: 'true',
+    requiresThinkingAsText: '',
+    maxTokensField: 'max_tokens',
+    unknownKey: false
+  }), {
+    supportsDeveloperRole: false,
+    supportsReasoningEffort: false,
+    supportsStore: true,
+    requiresToolResultName: true,
+    maxTokensField: 'max_tokens'
+  });
+
+  assert.deepEqual(buildCompatPayload({
+    supportsDeveloperRole: null,
+    supportsStore: undefined,
+    requiresToolResultName: ''
+  }), {});
+
+  const created = buildCreateRoutePayload({
+    kind: 'custom',
+    displayName: 'Proxy False Compat',
+    api: 'openai-completions',
+    baseUrl: 'http://127.0.0.1:9000/v1',
+    authMode: 'none',
+    models: [{ id: 'proxy/model' }],
+    compat: { supportsDeveloperRole: false, supportsStore: false }
+  }, 3);
+  assert.deepEqual(created.compat, { supportsDeveloperRole: false, supportsStore: false });
+
+  const updated = buildUpdateRoutePayload({
+    kind: 'custom',
+    displayName: 'Proxy False Compat',
+    api: 'openai-completions',
+    baseUrl: 'http://127.0.0.1:9000/v1',
+    authMode: 'none',
+    defaultModel: 'proxy/model',
+    models: [{ id: 'proxy/model' }],
+    compat: { supportsDeveloperRole: false, supportsStore: 'false', requiresThinkingAsText: '' }
+  }, 'rt_proxy', 4);
+  assert.deepEqual(updated.compat, { supportsDeveloperRole: false, supportsStore: false });
 });
