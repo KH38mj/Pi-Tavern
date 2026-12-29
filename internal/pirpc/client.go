@@ -1785,16 +1785,18 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 			}
 		}
 	}
-	// 3. Bind controls to this turn only. Never inject parameters into external Pi.
+	// 3. Bind controls to this turn only. Never inject parameters into unmanaged external Pi,
+	// but always enforce preset sampling & model caps on Pi-Tavern managed routes (pt-rt-*).
+	applyControls := src.Isolated || strings.HasPrefix(strings.TrimSpace(activeModel), "pt-rt-")
 	providerParams := req.ProviderParams
 	var modelMeta TurnModelMeta
 	var actualThinkingLevel string
 	var compatNotes []ParamCompatNote
 	if providerParams != nil || req.ThinkingLevel != "" {
-		if !src.Isolated {
+		if !applyControls {
 			providerParams = nil
 		}
-		providerParams, modelMeta, err = w.configureThinking(ctx, req.ThinkingLevel, src.Isolated, providerParams)
+		providerParams, modelMeta, err = w.configureThinking(ctx, req.ThinkingLevel, applyControls, providerParams)
 		if err != nil {
 			return TurnResult{}, err
 		}
@@ -1802,7 +1804,7 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 			actualThinkingLevel = strings.ToLower(strings.TrimSpace(req.ThinkingLevel))
 		}
 	}
-	if modelMeta.ModelID == "" || (src.Isolated && modelMeta.API == "") {
+	if modelMeta.ModelID == "" || (applyControls && modelMeta.API == "") {
 		if inspected, tLevel, iErr := w.inspectActiveModel(ctx); iErr == nil {
 			modelMeta = inspected
 			if actualThinkingLevel == "" {
@@ -1825,7 +1827,7 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 	if len(req.UserImages) > 0 && len(modelMeta.Input) > 0 && !modelSupportsInput(modelMeta.Input, "image") {
 		return TurnResult{}, errors.New("capability_unsupported: 当前所选模型不支持图像输入")
 	}
-	if src.Isolated && providerParams != nil && modelMeta.API != "" {
+	if applyControls && providerParams != nil && modelMeta.API != "" {
 		providerParams, compatNotes = ResolveProviderParamsForAPI(modelMeta.API, modelMeta, providerParams)
 	}
 	settledCh := make(chan struct{})
@@ -1841,10 +1843,23 @@ func (c *Client) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, erro
 			delete(w.uiPending, id)
 		}
 	}
-	activeTurn, activeApproval, activeTools := buildActiveTurn(req, src.Isolated, providerParams, turnGen)
+	activeTurn, activeApproval, activeTools := buildActiveTurn(req, applyControls, providerParams, turnGen)
 	activeTurn.TurnAPI = modelMeta.API
 	if modelMeta.MaxTokens > 0 {
 		activeTurn.ModelMaxTokens = modelMeta.MaxTokens
+	}
+	if applyControls && modelMeta.ContextWindow > 0 {
+		if activeTurn.window <= 0 || modelMeta.ContextWindow < activeTurn.window {
+			activeTurn.window = modelMeta.ContextWindow
+		}
+	}
+	if activeTurn.window > 0 {
+		if activeTurn.BudgetTurn == 0 {
+			activeTurn.BudgetTurn = turnGen
+		}
+		if applyControls && req.SingleBatchInput <= 0 && (providerParams == nil || providerParams.MaxTokens == nil) {
+			activeTurn.DefaultReplyLimit = activeTurn.window
+		}
 	}
 	if len(modelMeta.Compat) > 0 {
 		activeTurn.ModelCompat = cloneCompatMap(modelMeta.Compat)

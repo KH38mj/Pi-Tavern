@@ -37,9 +37,48 @@ type TurnRouteMeta struct {
 	RouteID       string `json:"routeId,omitempty"`
 	RouteName     string `json:"routeName,omitempty"`
 	ModelID       string `json:"modelId,omitempty"`
+	ConfiguredAPI string `json:"configuredApi,omitempty"`
 	API           string `json:"api,omitempty"`
+	FallbackUsed  bool   `json:"fallbackUsed,omitempty"`
 	RuntimeMode   string `json:"runtimeMode,omitempty"`
 	ThinkingLevel string `json:"thinkingLevel,omitempty"`
+}
+
+func cloneTurnRouteMeta(m *TurnRouteMeta) *TurnRouteMeta {
+	if m == nil {
+		return nil
+	}
+	cp := *m
+	return &cp
+}
+
+// enforceModelImagePolicy checks the current user message against the resolved
+// model's vision capability (failing closed with ErrCapabilityUnsupported) and
+// strips historical image attachments from earlier turns in memory so text-only
+// routes never receive image payloads while preserving the SQLite archive intact.
+func enforceModelImagePolicy(msgs []chatMsg, caps effectiveModelCaps) error {
+	if !caps.VisionDeclared || caps.SupportsVision {
+		return nil
+	}
+	lastUserIdx := -1
+	for i := len(msgs) - 1; i >= 1; i-- {
+		if msgs[i].Role == "user" {
+			lastUserIdx = i
+			break
+		}
+	}
+	if lastUserIdx >= 1 && len(msgs[lastUserIdx].Images) > 0 {
+		return fmt.Errorf("%w: 当前所选模型不支持图像输入", store.ErrCapabilityUnsupported)
+	}
+	for i := 1; i < len(msgs); i++ {
+		if len(msgs[i].Images) > 0 {
+			msgs[i].Images = nil
+			if strings.TrimSpace(msgs[i].Content) == "" {
+				msgs[i].Content = "（历史消息含图片，当前纯文本模型已跳过图片附件）"
+			}
+		}
+	}
+	return nil
 }
 
 // StreamEvent represents an incremental SSE packet emitted to the workbench UI.
@@ -594,11 +633,12 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		return routeErr
 	}
 	var turnRouteMeta *TurnRouteMeta
+	bareModel := model
+	if _, parsedModel, isManaged, ok := parseManagedPiRouteModel(model); isManaged && ok {
+		bareModel = parsedModel
+	}
+	modelCaps := resolveEffectiveModelCapabilities(verifiedRoute, bareModel)
 	if verifiedRoute != nil {
-		bareModel := model
-		if _, parsedModel, isManaged, ok := parseManagedPiRouteModel(model); isManaged && ok {
-			bareModel = parsedModel
-		}
 		rtMode := "direct"
 		if usePi {
 			rtMode = "pi_rpc"
@@ -607,12 +647,33 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			RouteID:       verifiedRoute.RouteID,
 			RouteName:     verifiedRoute.DisplayName,
 			ModelID:       bareModel,
+			ConfiguredAPI: verifiedRoute.API,
 			API:           verifiedRoute.API,
 			RuntimeMode:   rtMode,
 			ThinkingLevel: strings.TrimSpace(cfg.ThinkingLevel),
 		}
 	}
-	scopeBudget(&cfg, model, usePi)
+	scopeBudgetForRoute(&cfg, verifiedRoute, bareModel, model, usePi, modelCaps.ContextWindow)
+	var directMaxOutputClampTrace *TraceRecord
+	if !usePi && modelCaps.MaxOutput > 0 && cfg.Sampling != nil && cfg.Sampling.MaxTokens != nil && *cfg.Sampling.MaxTokens > modelCaps.MaxOutput {
+		origMax := *cfg.Sampling.MaxTokens
+		samplingCopy := *cfg.Sampling
+		clamped := modelCaps.MaxOutput
+		samplingCopy.MaxTokens = &clamped
+		cfg.Sampling = &samplingCopy
+		apiLabel := ""
+		if verifiedRoute != nil {
+			apiLabel = verifiedRoute.API
+		}
+		if apiLabel == "" {
+			apiLabel = cfg.ProviderType
+		}
+		directMaxOutputClampTrace = &TraceRecord{
+			ToolName: "protocol_param_compat",
+			Title:    "协议参数兼容提示 · 1 项已调整",
+			Detail:   fmt.Sprintf("[%s] max_tokens clamped: max_tokens=%d 超过模型硬上限 %d，已截断为 %d", apiLabel, origMax, clamped, clamped),
+		}
+	}
 	if !usePi && strings.TrimSpace(cfg.BaseURL) == "" {
 		return errors.New("尚未配置模型接口地址，请点击左下角「设置」选择预设或填入接口")
 	}
@@ -877,7 +938,16 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		}
 	}
 	if !isScratch && !store.IsEphemeralSession(sessionID) {
-		emit(StreamEvent{Type: "run_started", RunID: turnTx.RunID, TurnRoute: turnRouteMeta})
+		emit(StreamEvent{Type: "run_started", RunID: turnTx.RunID, TurnRoute: cloneTurnRouteMeta(turnRouteMeta)})
+	}
+	if directMaxOutputClampTrace != nil {
+		traces = append(traces, *directMaxOutputClampTrace)
+		emit(StreamEvent{
+			Type:       "tool_trace",
+			ToolName:   directMaxOutputClampTrace.ToolName,
+			ToolTitle:  directMaxOutputClampTrace.Title,
+			ToolDetail: directMaxOutputClampTrace.Detail,
+		})
 	}
 	txCtx := store.WithTurnTransaction(ctx, turnTx)
 	txCtx = withTurnContextWindow(txCtx, cfg.ContextWindow)
@@ -1351,22 +1421,9 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		emit(StreamEvent{Type: "tool_trace", ToolName: tr.ToolName, ToolTitle: title, ToolDetail: tr.Detail})
 		return true
 	}
-	if !usePi && verifiedRoute != nil {
-		hasTurnImages := false
-		for i := len(msgs) - 1; i >= 1; i-- {
-			if msgs[i].Role == "user" {
-				hasTurnImages = len(msgs[i].Images) > 0
-				break
-			}
-		}
-		if hasTurnImages {
-			bareModel := model
-			if _, parsedModel, isManaged, ok := parseManagedPiRouteModel(model); isManaged && ok {
-				bareModel = parsedModel
-			}
-			if spec, explicit, ok := verifiedRoute.FindModelSpec(bareModel); ok && explicit && !spec.Vision {
-				return fmt.Errorf("%w: 当前所选模型不支持图像输入", store.ErrCapabilityUnsupported)
-			}
+	if verifiedRoute != nil {
+		if err := enforceModelImagePolicy(msgs, modelCaps); err != nil {
+			return err
 		}
 	}
 	outboundGuard := newTurnOutboundGuard(e, routeSnap, model, !usePi)
@@ -1395,12 +1452,23 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 		if err != nil {
 			return err
 		}
+		if turnRouteMeta != nil && outboundGuard != nil {
+			if actualAPI, actualThinking := outboundGuard.ActualResultMeta(); actualAPI != "" || actualThinking != "" {
+				if actualAPI != "" {
+					turnRouteMeta.API = actualAPI
+					turnRouteMeta.FallbackUsed = turnRouteMeta.ConfiguredAPI != "" && actualAPI != turnRouteMeta.ConfiguredAPI
+				}
+				if actualThinking != "" {
+					turnRouteMeta.ThinkingLevel = actualThinking
+				}
+			}
+		}
 		if handled {
 			// Synchronous Pi commands (for example /switch) did not start an
 			// agent run: finish without synthesizing an assistant reply.
 			_ = e.store.RevokeTurnTransaction(context.Background(), turnTx.RunID, "synchronous command")
 			txActive = false
-			emit(StreamEvent{Type: "done"})
+			emit(StreamEvent{Type: "done", TurnRoute: cloneTurnRouteMeta(turnRouteMeta)})
 			return nil
 		}
 	} else {
@@ -1419,6 +1487,11 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 					hookRes.dropOptionalAppliedRules()
 				}
 				msgs = nextMsgs
+				if verifiedRoute != nil {
+					if err := enforceModelImagePolicy(msgs, modelCaps); err != nil {
+						return err
+					}
+				}
 				if cfg.Sampling == nil {
 					samplingCopy := card.PresetSampling{}
 					cfg.Sampling = &samplingCopy
@@ -1573,6 +1646,16 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 				turnProto.responses = true
 				turnProto.baseURL = cfg.BaseURL
 				turnProto.model = model
+			}
+			if turnRouteMeta != nil {
+				actualAPI := "openai-completions"
+				if isGemini {
+					actualAPI = "google-generative-ai"
+				} else if usingResponses {
+					actualAPI = "openai-responses"
+				}
+				turnRouteMeta.API = actualAPI
+				turnRouteMeta.FallbackUsed = turnRouteMeta.ConfiguredAPI != "" && actualAPI != turnRouteMeta.ConfiguredAPI
 			}
 			if strictView != nil && len(strictView.allowedTools) == 0 && len(calls) > 0 {
 				return errors.New("严格视角模式禁止工具调用")
@@ -1800,7 +1883,7 @@ skipMVUSettle:
 	if commitVars != "" {
 		emit(StreamEvent{Type: "vars_updated", VarsJSON: currVarsJSON})
 	}
-	emit(StreamEvent{Type: "done", Turn: saved, TurnRoute: turnRouteMeta})
+	emit(StreamEvent{Type: "done", Turn: saved, TurnRoute: cloneTurnRouteMeta(turnRouteMeta)})
 	return nil
 }
 

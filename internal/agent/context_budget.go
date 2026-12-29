@@ -20,6 +20,26 @@ func scopeBudget(cfg *store.AppSettings, model string, pi bool) {
 	}
 }
 
+// scopeBudgetForRoute preserves user context settings for the active route/model
+// selection and enforces the resolved model's declared contextWindow as a hard upper bound.
+func scopeBudgetForRoute(cfg *store.AppSettings, verified *store.VerifiedOutboundRoute, bareModel, resolvedModel string, pi bool, modelContextWindow int) {
+	if verified == nil {
+		scopeBudget(cfg, resolvedModel, pi)
+	} else {
+		isActiveTarget := strings.TrimSpace(verified.RouteID) == strings.TrimSpace(verified.ActiveRouteID) &&
+			(strings.TrimSpace(bareModel) == "" || strings.TrimSpace(bareModel) == strings.TrimSpace(verified.ActiveModelID))
+		if !isActiveTarget {
+			cfg.ContextWindow = 0
+			cfg.ContextRetry = false
+		}
+	}
+	if modelContextWindow > 0 {
+		if cfg.ContextWindow <= 0 || modelContextWindow < cfg.ContextWindow {
+			cfg.ContextWindow = modelContextWindow
+		}
+	}
+}
+
 type estimateKey struct{}
 
 func checkPayload(ctx context.Context, cfg store.AppSettings, raw []byte, tools bool) error {

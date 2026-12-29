@@ -23,6 +23,7 @@ import (
 
 	"github.com/pi-tavern/pi-tavern/internal/agent"
 	"github.com/pi-tavern/pi-tavern/internal/card"
+	"github.com/pi-tavern/pi-tavern/internal/contextbudget"
 	"github.com/pi-tavern/pi-tavern/internal/lorevm"
 	"github.com/pi-tavern/pi-tavern/internal/macros"
 	"github.com/pi-tavern/pi-tavern/internal/pirpc"
@@ -1477,8 +1478,10 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 				ev.Code = "retry_turn_stale"
 			case errors.Is(err, store.ErrModelNotFound):
 				ev.Code = "model_not_found"
-			case errors.Is(err, store.ErrCapabilityUnsupported):
+			case errors.Is(err, store.ErrCapabilityUnsupported) || strings.Contains(err.Error(), "capability_unsupported"):
 				ev.Code = "capability_unsupported"
+			case errors.Is(err, contextbudget.ErrLocal) || errors.Is(err, contextbudget.ErrProvider) || strings.Contains(err.Error(), "context_length_exceeded"):
+				ev.Code = "context_length_exceeded"
 			case errors.Is(err, store.ErrCredentialRevoked):
 				ev.Code = "credential_revoked"
 			case errors.Is(err, store.ErrCredentialMissing):

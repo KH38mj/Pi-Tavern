@@ -19,6 +19,7 @@ Verifies P2 end-to-end against a real pi-tavern binary with:
 from __future__ import annotations
 
 import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import shutil
@@ -127,10 +128,17 @@ def http_sse(
 
 
 class ServerProcess:
-    def __init__(self, binary: Path, data_dir: Path, port: int) -> None:
+    def __init__(
+        self,
+        binary: Path,
+        data_dir: Path,
+        port: int,
+        pi_bin: Path | None = None,
+    ) -> None:
         self.binary = binary
         self.data_dir = data_dir
         self.port = port
+        self.pi_bin = pi_bin
         self.base_url = f"http://{HOST}:{port}"
         self.proc: subprocess.Popen[str] | None = None
         self.log_path = data_dir / f"server_{port}.log"
@@ -146,11 +154,16 @@ class ServerProcess:
             str(self.data_dir),
             "--allow-loopback-upstream",
         ]
+        env = dict(os.environ)
+        env["PI_CODING_AGENT_DIR"] = str(self.data_dir / "pi")
+        if self.pi_bin is not None:
+            env["PI_TAVERN_PI_BIN"] = str(self.pi_bin)
         self.proc = subprocess.Popen(
             cmd,
             stdout=log_f,
             stderr=subprocess.STDOUT,
             cwd=str(REPO_ROOT),
+            env=env,
         )
         deadline = time.time() + 20.0
         while time.time() < deadline:
@@ -202,7 +215,121 @@ def all_records_auth_ok(upstream: P0LoopbackUpstream, start_idx: int, expected_k
     return all(bool(r.get("authPresent")) and r.get("status", 200) == 200 for r in recs)
 
 
-def run_suite(binary: Path) -> int:
+PNG_1X1_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+)
+
+
+class ReviewLoopbackServer:
+    """Minimal 127.0.0.1 OpenAI-compatible loopback recorder for P2 review E2E cases."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.requests: list[dict[str, Any]] = []
+        self.mode: str = "ok"  # ok | tool_once | fallback_responses | fail_both
+        self._tool_emitted = False
+        parent = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length).decode("utf-8", errors="replace")
+                try:
+                    parsed = json.loads(raw) if raw else {}
+                except Exception:
+                    parsed = {}
+                auth = self.headers.get("Authorization") or ""
+                with parent._lock:
+                    parent.requests.append(
+                        {
+                            "path": self.path,
+                            "auth": auth,
+                            "raw": raw,
+                            "json": parsed,
+                        }
+                    )
+                    mode = parent.mode
+                    emit_tool = False
+                    if mode == "tool_once" and not parent._tool_emitted:
+                        parent._tool_emitted = True
+                        emit_tool = True
+
+                if mode == "fail_both":
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"error":{"message":"both endpoints failed"}}')
+                    return
+
+                if mode == "fallback_responses" and self.path.endswith("/chat/completions"):
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(
+                        b'{"error":{"message":"This model requires /v1/responses endpoint"}}'
+                    )
+                    return
+
+                if self.path.endswith("/responses"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    body = (
+                        'event: response.output_text.delta\n'
+                        'data: {"type":"response.output_text.delta","delta":"REVIEW_RESPONSES_OK"}\n\n'
+                        'event: response.completed\n'
+                        'data: {"type":"response.completed","response":{"status":"completed"}}\n\n'
+                    )
+                    self.wfile.write(body.encode("utf-8"))
+                    return
+
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                if emit_tool:
+                    chunk = (
+                        'data: {"id":"cmpl-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_rev_1","type":"function","function":{"name":"recall_history","arguments":"{\\"start_floor\\":1,\\"end_floor\\":2}"}}]},"finish_reason":"tool_calls"}]}\n\n'
+                        'data: [DONE]\n\n'
+                    )
+                else:
+                    chunk = (
+                        'data: {"id":"cmpl-2","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"REVIEW_CHAT_OK"},"finish_reason":null}]}\n\n'
+                        'data: {"id":"cmpl-2","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+                        'data: [DONE]\n\n'
+                    )
+                self.wfile.write(chunk.encode("utf-8"))
+
+        self._httpd = ThreadingHTTPServer((HOST, 0), Handler)
+        self.base_url = f"http://{HOST}:{self._httpd.server_address[1]}"
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread.start()
+
+    def set_mode(self, mode: str) -> None:
+        with self._lock:
+            self.mode = mode
+            self._tool_emitted = False
+
+    def snapshot_len(self) -> int:
+        with self._lock:
+            return len(self.requests)
+
+    def since(self, idx: int) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self.requests[idx:])
+
+    def close(self) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()
+
+
+def run_suite(
+    binary: Path,
+    runtime_mode: str = "direct",
+    pi_bin: Path | None = None,
+) -> int:
     tmp_root = Path(tempfile.mkdtemp(prefix="pi-tavern-p2-e2e-"))
     results: list[dict[str, Any]] = []
 
@@ -336,16 +463,17 @@ def run_suite(binary: Path) -> int:
     )
 
     port = find_free_port()
-    srv = ServerProcess(binary, data_dir, port)
+    srv = ServerProcess(binary, data_dir, port, pi_bin=pi_bin)
+    review_upstream = ReviewLoopbackServer()
 
     try:
         srv.start()
 
-        # Configure direct mode explicitly (0 Pi external dependency).
+        # Configure requested runtimeMode ("direct" or "pi_rpc").
         st, cur_cfg = http_json(srv.base_url, "GET", "/api/settings")
         assert st == 200
         settings_payload = dict(cur_cfg.get("settings") or {})
-        settings_payload["runtimeMode"] = "direct"
+        settings_payload["runtimeMode"] = runtime_mode
         st, _ = http_json(srv.base_url, "POST", "/api/settings", settings_payload)
         assert st == 200
 
@@ -862,20 +990,617 @@ def run_suite(binary: Path) -> int:
         )
         record_case("P2-09_mid_turn_credential_revoke", ok_p2_09, 0, da, 1, db, True, "credential_revoked", dc, "0 continuation, 0 fallback")
 
+        # =====================================================================
+        # P2 Independent Review Regression Cases (P2-10 .. P2-14)
+        # =====================================================================
+        st, sess_rev_resp = http_json(
+            srv.base_url,
+            "POST",
+            "/api/sessions",
+            {"cardId": card_id, "title": "P2 Review Session"},
+        )
+        assert st == 200
+        sess_rev_id = sess_rev_resp["session"]["id"]
+
+        # Refresh cfg_ver before review cases.
+        st, rstate_cur = http_json(srv.base_url, "GET", "/api/routes")
+        assert st == 200
+        cfg_ver = int(rstate_cur["configVersion"])
+
+        # ---- CASE P2-10: Native deepseek catalog inheritance, dual-account isolation, switch & restart ----
+        has_pi_runtime = pi_bin is not None or bool(os.environ.get("PI_TAVERN_PI_BIN"))
+        if has_pi_runtime:
+            KEY_DS1 = "sk-p2-native-ds-acct-1"
+            KEY_DS2 = "sk-p2-native-ds-acct-2"
+            st, ds1_res = http_json(
+                srv.base_url,
+                "POST",
+                "/api/routes",
+                {
+                    "configVersion": cfg_ver,
+                    "displayName": "DeepSeek Native Acct 1",
+                    "kind": "native",
+                    "nativeProvider": "deepseek",
+                    "api": "openai-completions",
+                    "baseUrl": f"{review_upstream.base_url}/ds1/v1",
+                    "authMode": "required",
+                    "defaultModel": "deepseek-v4-pro",
+                    "apiKey": KEY_DS1,
+                },
+            )
+            assert st == 200, f"create DS1 failed: {st} {ds1_res}"
+            ds1 = ds1_res["route"]
+            cfg_ver = int(ds1_res["configVersion"])
+
+            st, ds2_res = http_json(
+                srv.base_url,
+                "POST",
+                "/api/routes",
+                {
+                    "configVersion": cfg_ver,
+                    "displayName": "DeepSeek Native Acct 2 Empty",
+                    "kind": "native",
+                    "nativeProvider": "deepseek",
+                    "api": "openai-completions",
+                    "baseUrl": f"{review_upstream.base_url}/ds2/v1",
+                    "authMode": "required",
+                    "apiKey": KEY_DS2,
+                },
+            )
+            assert st == 200, f"create DS2 failed: {st} {ds2_res}"
+            ds2 = ds2_res["route"]
+            cfg_ver = int(ds2_res["configVersion"])
+
+            r0 = review_upstream.snapshot_len()
+            st, cat_ds = http_json(srv.base_url, "GET", "/api/pi/models")
+            assert st == 200
+            cat_reqs = len(review_upstream.since(r0))
+            pi_models_ds = cat_ds.get("piModels") or []
+            ds1_v4 = next((m for m in pi_models_ds if m.get("routeId") == ds1["routeId"] and m.get("modelId") == "deepseek-v4-pro"), None)
+            ds1_fl = next((m for m in pi_models_ds if m.get("routeId") == ds1["routeId"] and m.get("modelId") == "deepseek-flash"), None)
+            ds2_v4 = next((m for m in pi_models_ds if m.get("routeId") == ds2["routeId"] and m.get("modelId") == "deepseek-v4-pro"), None)
+            ds2_fl = next((m for m in pi_models_ds if m.get("routeId") == ds2["routeId"] and m.get("modelId") == "deepseek-flash"), None)
+            caps_ok = (
+                ds1_v4 is not None
+                and ds1_fl is not None
+                and ds2_v4 is not None
+                and ds2_fl is not None
+                and ds1_v4.get("input") == ["text"]
+                and ds1_v4.get("reasoning") is True
+                and ds1_v4.get("contextWindow") == 1000000
+                and ds1_v4.get("maxOutput") == 384000
+                and ds2_fl.get("input") == ["text", "image"]
+                and ds2_fl.get("reasoning") is True
+                and ds2_fl.get("contextWindow") == 1000000
+                and ds2_fl.get("maxOutput") == 384000
+            )
+
+            # Select DS1 deepseek-v4-pro -> tool continuation -> verify both packets use DS1 key & model.
+            st, sel_ds1 = http_json(
+                srv.base_url,
+                "POST",
+                "/api/routes/select",
+                {"configVersion": cfg_ver, "routeId": ds1["routeId"], "modelId": "deepseek-v4-pro"},
+            )
+            assert st == 200, f"select DS1 failed: {st} {sel_ds1}"
+            cfg_ver = int(sel_ds1["configVersion"])
+
+            review_upstream.set_mode("tool_once")
+            r0 = review_upstream.snapshot_len()
+            c0 = assistant_turn_count(srv.base_url, sess_rev_id)
+            st1, evs1, _ = http_sse(
+                srv.base_url,
+                "/api/chat/stream",
+                {"sessionId": sess_rev_id, "content": "Native DS1 turn with tool."},
+            )
+            reqs_ds1 = review_upstream.since(r0)
+            dc1 = assistant_turn_count(srv.base_url, sess_rev_id) - c0
+
+            # Switch to DS2 deepseek-flash -> restart -> verify DS2 key & model.
+            st, sel_ds2 = http_json(
+                srv.base_url,
+                "POST",
+                "/api/routes/select",
+                {"configVersion": cfg_ver, "routeId": ds2["routeId"], "modelId": "deepseek-flash"},
+            )
+            assert st == 200, f"select DS2 failed: {st} {sel_ds2}"
+            srv.stop()
+            srv.start()
+            st, rstate_after_ds = http_json(srv.base_url, "GET", "/api/routes")
+            assert st == 200
+            cfg_ver = int(rstate_after_ds["configVersion"])
+
+            review_upstream.set_mode("ok")
+            r0 = review_upstream.snapshot_len()
+            c0 = assistant_turn_count(srv.base_url, sess_rev_id)
+            st2, evs2, _ = http_sse(
+                srv.base_url,
+                "/api/chat/stream",
+                {"sessionId": sess_rev_id, "content": "Native DS2 after restart."},
+            )
+            reqs_ds2 = review_upstream.since(r0)
+            dc2 = assistant_turn_count(srv.base_url, sess_rev_id) - c0
+
+            ds1_auth_ok = len(reqs_ds1) == 2 and all(
+                r["auth"] == f"Bearer {KEY_DS1}" and r["path"].startswith("/ds1/") and r["json"].get("model") == "deepseek-v4-pro"
+                for r in reqs_ds1
+            )
+            ds2_auth_ok = len(reqs_ds2) == 1 and all(
+                r["auth"] == f"Bearer {KEY_DS2}" and r["path"].startswith("/ds2/") and r["json"].get("model") == "deepseek-flash"
+                for r in reqs_ds2
+            )
+            ok_p2_10 = (
+                cat_reqs == 0
+                and caps_ok
+                and st1 == 200
+                and st2 == 200
+                and ds1_auth_ok
+                and ds2_auth_ok
+                and dc1 == 1
+                and dc2 == 1
+            )
+            record_case(
+                "P2-10_native_deepseek_dual_acct",
+                ok_p2_10,
+                2,
+                len(reqs_ds1),
+                1,
+                len(reqs_ds2),
+                ds1_auth_ok and ds2_auth_ok,
+                "",
+                dc1 + dc2,
+                f"mode={runtime_mode} inherited caps+restart",
+            )
+
+        # ---- CASE P2-11: Empty native catalog rejects unknown select + native stream rejects unknown overrides ----
+        st, empty_nat_res = http_json(
+            srv.base_url,
+            "POST",
+            "/api/routes",
+            {
+                "configVersion": cfg_ver,
+                "displayName": "Empty Native Route",
+                "kind": "native",
+                "nativeProvider": "unknown-empty-native",
+                "api": "openai-completions",
+                "baseUrl": f"{review_upstream.base_url}/empty-nat/v1",
+                "authMode": "required",
+                "apiKey": "sk-empty-nat",
+            },
+        )
+        assert st == 200, f"create empty native failed: {st} {empty_nat_res}"
+        empty_nat = empty_nat_res["route"]
+        cfg_ver = int(empty_nat_res["configVersion"])
+
+        r0 = review_upstream.snapshot_len()
+        c0 = assistant_turn_count(srv.base_url, sess_rev_id)
+        st_esel, body_esel = http_json(
+            srv.base_url,
+            "POST",
+            "/api/routes/select",
+            {"configVersion": cfg_ver, "routeId": empty_nat["routeId"], "modelId": "no-such-model"},
+        )
+        # Also test bare & full unknown model overrides on chat/stream.
+        st_b, evs_b, _ = http_sse(
+            srv.base_url,
+            "/api/chat/stream",
+            {"sessionId": sess_rev_id, "content": "unknown bare", "model": "no-such-bare-id"},
+        )
+        st_f, evs_f, _ = http_sse(
+            srv.base_url,
+            "/api/chat/stream",
+            {"sessionId": sess_rev_id, "content": "unknown full", "model": f"pt-rt-{empty_nat['routeId']}/no-such-full-id"},
+        )
+        err_b = next((e for e in evs_b if e.get("type") == "error"), None)
+        err_f = next((e for e in evs_f if e.get("type") == "error"), None)
+        dreq_11 = len(review_upstream.since(r0))
+        dc_11 = assistant_turn_count(srv.base_url, sess_rev_id) - c0
+        ok_p2_11 = (
+            st_esel == 400
+            and body_esel.get("error") == "model_not_found"
+            and st_b == 200
+            and (err_b or {}).get("code") == "model_not_found"
+            and st_f == 200
+            and (err_f or {}).get("code") == "model_not_found"
+            and dreq_11 == 0
+            and dc_11 == 0
+        )
+        record_case("P2-11_empty_native_unknown_reject", ok_p2_11, 0, dreq_11, 0, 0, True, "model_not_found", dc_11, "empty native + bare/full")
+
+        # ---- CASE P2-12: Historical PNG not resent to text-only route; incompatible PNG rejected ----
+        st, sess_img_resp = http_json(
+            srv.base_url,
+            "POST",
+            "/api/sessions",
+            {"cardId": card_id, "title": "P2 Image Policy Session"},
+        )
+        assert st == 200
+        sess_img_id = sess_img_resp["session"]["id"]
+
+        st, rt_vis_res = http_json(
+            srv.base_url,
+            "POST",
+            "/api/routes",
+            {
+                "configVersion": cfg_ver,
+                "displayName": "Vision Route V",
+                "kind": "custom",
+                "api": "openai-completions",
+                "baseUrl": f"{review_upstream.base_url}/vis/v1",
+                "authMode": "required",
+                "defaultModel": "img-shared",
+                "models": [{"id": "img-shared", "vision": True}],
+                "apiKey": "sk-vis-v",
+            },
+        )
+        assert st == 200
+        rt_vis = rt_vis_res["route"]
+        cfg_ver = int(rt_vis_res["configVersion"])
+
+        st, rt_txt_res = http_json(
+            srv.base_url,
+            "POST",
+            "/api/routes",
+            {
+                "configVersion": cfg_ver,
+                "displayName": "TextOnly Route T",
+                "kind": "custom",
+                "api": "openai-completions",
+                "baseUrl": f"{review_upstream.base_url}/txt/v1",
+                "authMode": "required",
+                "defaultModel": "img-shared",
+                "models": [{"id": "img-shared", "vision": False}],
+                "apiKey": "sk-txt-t",
+            },
+        )
+        assert st == 200
+        rt_txt = rt_txt_res["route"]
+        cfg_ver = int(rt_txt_res["configVersion"])
+
+        # Select Vision Route V and send PNG.
+        st, sel_v = http_json(
+            srv.base_url,
+            "POST",
+            "/api/routes/select",
+            {"configVersion": cfg_ver, "routeId": rt_vis["routeId"], "modelId": "img-shared"},
+        )
+        assert st == 200
+        cfg_ver = int(sel_v["configVersion"])
+
+        review_upstream.set_mode("ok")
+        r0 = review_upstream.snapshot_len()
+        st_v, evs_v, _ = http_sse(
+            srv.base_url,
+            "/api/chat/stream",
+            {
+                "sessionId": sess_img_id,
+                "content": "Here is a PNG on vision route.",
+                "images": [{"mimeType": "image/png", "data": PNG_1X1_B64}],
+            },
+        )
+        reqs_v = review_upstream.since(r0)
+        vis_got_png = len(reqs_v) == 1 and PNG_1X1_B64 in reqs_v[0]["raw"]
+
+        # Switch to TextOnly Route T -> send text-only turn with tool continuation -> 0 image bytes on T.
+        st, sel_t = http_json(
+            srv.base_url,
+            "POST",
+            "/api/routes/select",
+            {"configVersion": cfg_ver, "routeId": rt_txt["routeId"], "modelId": "img-shared"},
+        )
+        assert st == 200
+        cfg_ver = int(sel_t["configVersion"])
+
+        review_upstream.set_mode("tool_once")
+        r0 = review_upstream.snapshot_len()
+        st_t, evs_t, _ = http_sse(
+            srv.base_url,
+            "/api/chat/stream",
+            {"sessionId": sess_img_id, "content": "Follow-up text only on Route T."},
+        )
+        reqs_t = review_upstream.since(r0)
+        txt_leaked_img = any(
+            ("image_url" in r["raw"] or "data:image/" in r["raw"] or PNG_1X1_B64 in r["raw"])
+            for r in reqs_t
+        )
+
+        # Incompatible PNG on TextOnly Route T -> rejected with capability_unsupported, 0 packets.
+        r0 = review_upstream.snapshot_len()
+        c0 = assistant_turn_count(srv.base_url, sess_img_id)
+        st_bad_img, evs_bad_img, _ = http_sse(
+            srv.base_url,
+            "/api/chat/stream",
+            {
+                "sessionId": sess_img_id,
+                "content": "Bad PNG on text-only route.",
+                "images": [{"mimeType": "image/png", "data": PNG_1X1_B64}],
+            },
+        )
+        err_bad_img = next((e for e in evs_bad_img if e.get("type") == "error"), None)
+        bad_img_reqs = len(review_upstream.since(r0))
+        bad_img_commits = assistant_turn_count(srv.base_url, sess_img_id) - c0
+
+        # Archive readback: verify original PNG on turn 1 is still intact in SQLite.
+        st_det, det_img = http_json(srv.base_url, "GET", f"/api/sessions/detail?id={sess_img_id}")
+        assert st_det == 200
+        archive_has_orig_png = any(
+            PNG_1X1_B64 in json.dumps(t.get("images") or t.get("stateJson") or "")
+            for t in (det_img.get("turns") or [])
+        )
+
+        ok_p2_12 = (
+            st_v == 200
+            and vis_got_png
+            and st_t == 200
+            and len(reqs_t) == 2
+            and not txt_leaked_img
+            and st_bad_img == 200
+            and (err_bad_img or {}).get("code") == "capability_unsupported"
+            and bad_img_reqs == 0
+            and bad_img_commits == 0
+            and archive_has_orig_png
+        )
+        record_case(
+            "P2-12_image_strip_and_reject",
+            ok_p2_12,
+            1,
+            len(reqs_v),
+            2,
+            len(reqs_t),
+            True,
+            "capability_unsupported",
+            bad_img_commits,
+            "0 img on T; archive intact",
+        )
+
+        # ---- CASE P2-13: Model maxOutput (512 vs 256/2048) and contextWindow (4096 vs 65536) ----
+        st, sess_cap_resp = http_json(
+            srv.base_url,
+            "POST",
+            "/api/sessions",
+            {"cardId": card_id, "title": "P2 Cap Session"},
+        )
+        assert st == 200
+        sess_cap_id = sess_cap_resp["session"]["id"]
+
+        # Import presets p256 and p2048 via multipart POST /api/presets/upload.
+        def upload_preset(filename: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            boundary = "----PiTavernP2Boundary7MA4YWxkTrZu0gW"
+            content_bytes = json.dumps(payload).encode("utf-8")
+            body = (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="files"; filename="{filename}"\r\n'
+                f"Content-Type: application/json\r\n\r\n"
+            ).encode("utf-8") + content_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+            req = urllib.request.Request(
+                srv.base_url + "/api/presets/upload",
+                data=body,
+                headers={
+                    "Content-Type": f"multipart/form-data; boundary={boundary}",
+                    "Origin": srv.base_url,
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=20.0) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                    return resp.status, (json.loads(raw) if raw.strip() else {})
+            except urllib.error.HTTPError as e:
+                raw = e.read().decode("utf-8", errors="replace")
+                return e.code, {"raw": raw}
+
+        for pname, pmax in (("p256", 256), ("p2048", 2048)):
+            st_p, body_p = upload_preset(
+                f"{pname}.json",
+                {
+                    "openai_max_tokens": pmax,
+                    "prompts": [
+                        {
+                            "identifier": "main",
+                            "name": "Main",
+                            "role": "system",
+                            "content": "Synthetic P2 test preset.",
+                            "enabled": True,
+                        }
+                    ],
+                },
+            )
+            assert st_p == 200, f"import preset {pname} failed: {st_p} {body_p}"
+
+        st, rt_cap_res = http_json(
+            srv.base_url,
+            "POST",
+            "/api/routes",
+            {
+                "configVersion": cfg_ver,
+                "displayName": "Capped Route",
+                "kind": "custom",
+                "api": "openai-completions",
+                "baseUrl": f"{review_upstream.base_url}/cap/v1",
+                "authMode": "required",
+                "defaultModel": "small-win",
+                "models": [
+                    {"id": "small-win", "contextWindow": 4096, "maxOutput": 512},
+                    {"id": "large-win", "contextWindow": 65536, "maxOutput": 512},
+                ],
+                "apiKey": "sk-cap-only",
+            },
+        )
+        assert st == 200
+        rt_cap = rt_cap_res["route"]
+        cfg_ver = int(rt_cap_res["configVersion"])
+
+        st, sel_small = http_json(
+            srv.base_url,
+            "POST",
+            "/api/routes/select",
+            {"configVersion": cfg_ver, "routeId": rt_cap["routeId"], "modelId": "small-win"},
+        )
+        assert st == 200
+        cfg_ver = int(sel_small["configVersion"])
+
+        review_upstream.set_mode("ok")
+        got_max_tokens: list[int] = []
+        for pname in ("p256", "p2048"):
+            st, cur_s = http_json(srv.base_url, "GET", "/api/settings")
+            assert st == 200
+            sp = dict(cur_s.get("settings") or {})
+            sp["activePresetName"] = pname
+            st, _ = http_json(srv.base_url, "POST", "/api/settings", sp)
+            assert st == 200
+            r0 = review_upstream.snapshot_len()
+            st_c, _, _ = http_sse(
+                srv.base_url,
+                "/api/chat/stream",
+                {"sessionId": sess_cap_id, "content": f"short prompt for {pname}"},
+            )
+            assert st_c == 200
+            reqs_c = review_upstream.since(r0)
+            assert len(reqs_c) == 1, f"expected 1 packet for {pname}, got {len(reqs_c)}"
+            mt = reqs_c[0]["json"].get("max_tokens") or reqs_c[0]["json"].get("max_completion_tokens") or 0
+            got_max_tokens.append(int(mt))
+
+        # Long input (" 195 692 847 935" * 1450) -> rejected on 4096, succeeds on 65536.
+        long_prompt = " 195 692 847 935" * 1450
+        r0 = review_upstream.snapshot_len()
+        c0 = assistant_turn_count(srv.base_url, sess_cap_id)
+        st_ovf, evs_ovf, _ = http_sse(
+            srv.base_url,
+            "/api/chat/stream",
+            {"sessionId": sess_cap_id, "content": long_prompt},
+        )
+        err_ovf = next((e for e in evs_ovf if e.get("type") == "error"), None)
+        ovf_reqs = len(review_upstream.since(r0))
+        ovf_commits = assistant_turn_count(srv.base_url, sess_cap_id) - c0
+
+        st, sel_large = http_json(
+            srv.base_url,
+            "POST",
+            "/api/routes/select",
+            {"configVersion": cfg_ver, "routeId": rt_cap["routeId"], "modelId": "large-win"},
+        )
+        assert st == 200
+        cfg_ver = int(sel_large["configVersion"])
+
+        r0 = review_upstream.snapshot_len()
+        c0 = assistant_turn_count(srv.base_url, sess_cap_id)
+        st_ok_lg, evs_ok_lg, _ = http_sse(
+            srv.base_url,
+            "/api/chat/stream",
+            {"sessionId": sess_cap_id, "content": long_prompt},
+        )
+        lg_reqs = len(review_upstream.since(r0))
+        lg_commits = assistant_turn_count(srv.base_url, sess_cap_id) - c0
+
+        ok_p2_13 = (
+            got_max_tokens == [256, 512]
+            and st_ovf == 200
+            and (err_ovf or {}).get("code") == "context_length_exceeded"
+            and ovf_reqs == 0
+            and ovf_commits == 0
+            and st_ok_lg == 200
+            and lg_reqs == 1
+            and lg_commits == 1
+        )
+        record_case(
+            "P2-13_maxOutput_and_contextWindow",
+            ok_p2_13,
+            0,
+            ovf_reqs,
+            1,
+            lg_reqs,
+            True,
+            "context_length_exceeded",
+            lg_commits,
+            f"maxTokens={got_max_tokens}",
+        )
+
+        # ---- CASE P2-14: Direct protocol fallback receipt (normal, fallback, failure controls) ----
+        if runtime_mode == "direct":
+            st, sess_fb_resp = http_json(
+                srv.base_url,
+                "POST",
+                "/api/sessions",
+                {"cardId": card_id, "title": "P2 Fallback Receipt Session"},
+            )
+            assert st == 200
+            sess_fb_id = sess_fb_resp["session"]["id"]
+
+            # Clear activePresetName for clean receipt test.
+            st, cur_s = http_json(srv.base_url, "GET", "/api/settings")
+            sp = dict(cur_s.get("settings") or {})
+            sp["activePresetName"] = ""
+            http_json(srv.base_url, "POST", "/api/settings", sp)
+
+            # 1) Normal control
+            review_upstream.set_mode("ok")
+            _, evs_norm, _ = http_sse(
+                srv.base_url,
+                "/api/chat/stream",
+                {"sessionId": sess_fb_id, "content": "normal control"},
+            )
+            tr_norm = (next((e for e in evs_norm if e.get("type") == "done"), None) or {}).get("turnRoute") or {}
+
+            # 2) Fallback control: /chat/completions 400 -> /responses 200
+            review_upstream.set_mode("fallback_responses")
+            _, evs_fb, _ = http_sse(
+                srv.base_url,
+                "/api/chat/stream",
+                {"sessionId": sess_fb_id, "content": "fallback control"},
+            )
+            tr_fb = (next((e for e in evs_fb if e.get("type") == "done"), None) or {}).get("turnRoute") or {}
+
+            # 3) Failure control: both 400 -> error, no done, 0 assistant commits
+            review_upstream.set_mode("fail_both")
+            c0 = assistant_turn_count(srv.base_url, sess_fb_id)
+            _, evs_fail, _ = http_sse(
+                srv.base_url,
+                "/api/chat/stream",
+                {"sessionId": sess_fb_id, "content": "failure control"},
+            )
+            has_fail_err = any(e.get("type") == "error" for e in evs_fail)
+            has_fail_done = any(e.get("type") == "done" for e in evs_fail)
+            fail_commits = assistant_turn_count(srv.base_url, sess_fb_id) - c0
+
+            ok_p2_14 = (
+                tr_norm.get("api") == "openai-completions"
+                and tr_norm.get("configuredApi") == "openai-completions"
+                and bool(tr_norm.get("fallbackUsed", False)) is False
+                and tr_fb.get("api") == "openai-responses"
+                and tr_fb.get("configuredApi") == "openai-completions"
+                and tr_fb.get("fallbackUsed") is True
+                and has_fail_err
+                and not has_fail_done
+                and fail_commits == 0
+            )
+            record_case(
+                "P2-14_direct_fallback_receipt",
+                ok_p2_14,
+                0,
+                0,
+                0,
+                0,
+                True,
+                "",
+                fail_commits,
+                "norm+fallback+fail controls",
+            )
+
         # Print sanitized summary table.
-        print("\n=== P2 Dual-Loopback E2E Acceptance Summary (0 external requests, $0 cost) ===")
-        header = f"{'Case':<36} {'Status':<6} {'A(got/exp)':<11} {'B(got/exp)':<11} {'AuthOK':<7} {'ErrorCode':<20} {'CommitΔ':<8} {'Note'}"
+        print(f"\n=== P2 Dual-Loopback E2E Acceptance Summary (mode={runtime_mode}, 0 external requests, $0 cost) ===")
+        header = f"{'Case':<36} {'Status':<6} {'A(got/exp)':<11} {'B(got/exp)':<11} {'AuthOK':<7} {'ErrorCode':<24} {'CommitΔ':<8} {'Note'}"
         print(header)
         print("-" * len(header))
         for r in results:
             print(
                 f"{r['case']:<36} {r['status']:<6} {r['a_packets']:<11} {r['b_packets']:<11} "
-                f"{str(r['auth_ok']):<7} {r['error_code']:<20} {r['commit_delta']:<8} {r['note']}"
+                f"{str(r['auth_ok']):<7} {r['error_code']:<24} {r['commit_delta']:<8} {r['note']}"
             )
-        print(f"\nALL {len(results)}/{len(results)} P2 DUAL-LOOPBACK CASES PASSED.")
+        print(f"\nALL {len(results)}/{len(results)} P2 DUAL-LOOPBACK CASES PASSED (mode={runtime_mode}).")
         return 0
     finally:
         srv.stop()
+        review_upstream.close()
         upstream_a.close()
         upstream_b.close()
         shutil.rmtree(tmp_root, ignore_errors=True)
@@ -884,6 +1609,18 @@ def run_suite(binary: Path) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="P2 Dual-Loopback E2E Acceptance Suite")
     parser.add_argument("--binary", type=Path, default=None, help="Path to compiled pi-tavern binary")
+    parser.add_argument(
+        "--runtime-mode",
+        choices=("direct", "pi_rpc"),
+        default="direct",
+        help="Runtime mode to test (direct or pi_rpc)",
+    )
+    parser.add_argument(
+        "--pi-bin",
+        type=Path,
+        default=None,
+        help="Optional path to locked Pi CLI wrapper/binary (sets PI_TAVERN_PI_BIN)",
+    )
     args = parser.parse_args()
 
     built_tmp: Path | None = None
@@ -900,7 +1637,7 @@ def main() -> int:
             check=True,
         )
     try:
-        return run_suite(binary)
+        return run_suite(binary, runtime_mode=args.runtime_mode, pi_bin=args.pi_bin)
     finally:
         if built_tmp is not None:
             shutil.rmtree(built_tmp, ignore_errors=True)

@@ -2201,7 +2201,7 @@
         "失败/取消/协议不完整时回滚回合事务，不落库半截回复",
         "可选 catchupScope 仅在桌面可信输入框通过同一预载通道携带相同 X-PT-Operator 时生效，按本窗口有效授权与限额执行追赶；未携带时关闭追赶且旧 API 行为不变"
       ],
-      "notes": "正式局 run_started 含 runId，且 run_started 与 done 携带脱敏 turnRoute（routeId/routeName/modelId/api/runtimeMode/thinkingLevel）报告本轮实际调用路由与模型；追赶发送使用单一 send_ 游标，覆盖所有重算和批次。tool_trace 仅返回分类和安全提示，不含原始参数、工具结果或扩展工具自定义名称；其中 protocol_param_compat 仅报告当前回合脱敏后的协议参数映射、忽略与截断原因，不混入剧情正文且不跨轮残留。流式事件字段：type, delta, toolName, toolTitle, toolDetail, varsJson, chapter, turn, promptTokens, cachedTokens, cacheRatio, error, code, extensionUI, turnRoute；错误事件 code 可含 model_not_found/capability_unsupported/credential_revoked/credential_missing/no_active_route/route_not_found。断开会取消 context，不撤销已提交结果。未携带 catchupScope 的请求保持旧 API 契约不变。",
+      "notes": "正式局 run_started 含 runId，且 run_started 与 done 携带脱敏 turnRoute（routeId/routeName/modelId/configuredApi/api/fallbackUsed/runtimeMode/thinkingLevel）区分配置协议与实际成功调用协议（如直连 Chat 400 回退 Responses 成功时 done.turnRoute.configuredApi=openai-completions、api=openai-responses、fallbackUsed=true）；追赶发送使用单一 send_ 游标，覆盖所有重算和批次。tool_trace 仅返回分类和安全提示，不含原始参数、工具结果或扩展工具自定义名称；其中 protocol_param_compat 仅报告当前回合脱敏后的协议参数映射、忽略与截断原因，不混入剧情正文且不跨轮残留。流式事件字段：type, delta, toolName, toolTitle, toolDetail, varsJson, chapter, turn, promptTokens, cachedTokens, cacheRatio, error, code, extensionUI, turnRoute；错误事件 code 可含 model_not_found/capability_unsupported/context_length_exceeded/credential_revoked/credential_missing/no_active_route/route_not_found。断开会取消 context，不撤销已提交结果。未携带 catchupScope 的请求保持旧 API 契约不变。",
       "sse": {
         "contentType": "text/event-stream; charset=utf-8",
         "frameFormat": "每帧 data: <JSON>\n\n；终结后发送 data: [DONE]\n\n",

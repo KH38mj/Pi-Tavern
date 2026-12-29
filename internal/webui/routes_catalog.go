@@ -65,6 +65,7 @@ func buildRouteAwareModelCatalog(
 		piByProvider[m.Provider] = append(piByProvider[m.Provider], m)
 	}
 
+	nativeCatalog := pirpc.LoadNativeProviderCatalog(pirpc.DefaultSourcePolicy())
 	consumedProviders := make(map[string]bool)
 	out := make([]pirpc.ModelInfo, 0, len(piModels)+len(rs.Routes))
 
@@ -77,7 +78,8 @@ func buildRouteAwareModelCatalog(
 
 		credReady, selectable, reason := routeCatalogEligibility(rt, piMode, allowLoopback)
 
-		// Index Pi models for this route (managed pt-rt-<routeId> takes precedence over nativeProvider).
+		// Index Pi models for this route (managed pt-rt-<routeId> takes precedence over nativeProvider
+		// and locked Pi built-in native catalog).
 		piByModelID := make(map[string]pirpc.ModelInfo)
 		piOrder := make([]string, 0)
 		addPiCandidate := func(m pirpc.ModelInfo) {
@@ -94,8 +96,12 @@ func buildRouteAwareModelCatalog(
 			addPiCandidate(m)
 		}
 		if rt.Kind == "native" && strings.TrimSpace(rt.NativeProvider) != "" {
-			for _, m := range piByProvider[strings.TrimSpace(rt.NativeProvider)] {
+			nativeProv := strings.TrimSpace(rt.NativeProvider)
+			for _, m := range piByProvider[nativeProv] {
 				addPiCandidate(m)
+			}
+			for _, nm := range nativeCatalog[nativeProv] {
+				addPiCandidate(nm.ToModelInfo(provKey))
 			}
 		}
 
@@ -280,25 +286,19 @@ func (rc *routesAPIContext) validateNativeSelectionModel(ctx context.Context, in
 		if rt.HasDeclaredModel(modelID) {
 			return nil
 		}
-		if in.DirectMode {
-			if rt.DeclaredModelCount() > 0 {
-				return fmt.Errorf("%w: %s", store.ErrModelNotFound, modelID)
-			}
-			return nil
-		}
-		models := loadPiModels()
-		if len(models) == 0 {
-			// Pi catalog unavailable in this environment; fall back to declared count if present.
-			if rt.DeclaredModelCount() > 0 {
-				return fmt.Errorf("%w: %s", store.ErrModelNotFound, modelID)
-			}
-			return nil
-		}
-		provKey := "pt-rt-" + rt.RouteID
 		nativeProv := strings.TrimSpace(rt.NativeProvider)
-		for _, m := range models {
-			if m.ModelID == modelID && (m.Provider == provKey || (nativeProv != "" && m.Provider == nativeProv)) {
+		if nativeProv != "" {
+			if _, ok := pirpc.FindNativeProviderModel(pirpc.DefaultSourcePolicy(), nativeProv, modelID); ok {
 				return nil
+			}
+		}
+		if !in.DirectMode {
+			models := loadPiModels()
+			provKey := "pt-rt-" + rt.RouteID
+			for _, m := range models {
+				if m.ModelID == modelID && (m.Provider == provKey || (nativeProv != "" && m.Provider == nativeProv)) {
+					return nil
+				}
 			}
 		}
 		return fmt.Errorf("%w: %s", store.ErrModelNotFound, modelID)

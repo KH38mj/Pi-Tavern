@@ -549,6 +549,9 @@ class HttpApiCheckerTests(unittest.TestCase):
         self.assertIn((400, "invalid configVersion"), stream_errors)
         self.assertIn((409, "stale_selection"), stream_errors)
         self.assertIn("turnRoute", chat_stream["notes"])
+        self.assertIn("configuredApi", chat_stream["notes"])
+        self.assertIn("fallbackUsed", chat_stream["notes"])
+        self.assertIn("context_length_exceeded", chat_stream["notes"])
 
         for marker in (
             "catalogVisible",
@@ -558,6 +561,9 @@ class HttpApiCheckerTests(unittest.TestCase):
             "model_not_found",
             "stale_selection",
             "turnRoute",
+            "configuredApi",
+            "fallbackUsed",
+            "context_length_exceeded",
         ):
             self.assertIn(marker, self.doc)
 

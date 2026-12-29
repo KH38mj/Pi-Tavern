@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/pi-tavern/pi-tavern/internal/pirpc"
 	"github.com/pi-tavern/pi-tavern/internal/store"
 )
 
@@ -361,8 +362,8 @@ func (e *Engine) resolveTurnOutboundRoute(
 			if model == "" {
 				model = strings.TrimSpace(verified.DefaultModel)
 			}
-			if verified.Kind == "custom" && (verified.RouteID != store.LegacyRouteID || explicitRouteOverride) {
-				if !verified.HasDeclaredModel(model) {
+			if verified.RouteID != store.LegacyRouteID || explicitRouteOverride {
+				if !e.isModelApprovedForRoute(ctx, verified, model, usePi) {
 					return nil, nil, "", fmt.Errorf("%w: %s", store.ErrModelNotFound, model)
 				}
 			}
@@ -407,6 +408,88 @@ func formatManagedPiRouteModel(routeID, modelID string) string {
 	return "pt-rt-" + routeID + "/" + modelID
 }
 
+// isModelApprovedForRoute verifies that bareModel is an approved model on the
+// target route (custom routes: declared models or defaultModel; native routes:
+// declared overrides/defaultModel, locked Pi native catalog, or live Pi catalog
+// in pi_rpc mode). Fails closed when the model is empty, unknown, or the catalog
+// is empty.
+func (e *Engine) isModelApprovedForRoute(ctx context.Context, verified *store.VerifiedOutboundRoute, bareModel string, usePi bool) bool {
+	if verified == nil {
+		return false
+	}
+	bareModel = strings.TrimSpace(bareModel)
+	if bareModel == "" {
+		return false
+	}
+	if verified.HasDeclaredModel(bareModel) {
+		return true
+	}
+	if verified.Kind != "native" {
+		return false
+	}
+	nativeProv := strings.TrimSpace(verified.NativeProvider)
+	if nativeProv != "" {
+		if _, ok := pirpc.FindNativeProviderModel(pirpc.DefaultSourcePolicy(), nativeProv, bareModel); ok {
+			return true
+		}
+	}
+	if usePi && e != nil && e.piClient != nil {
+		if list, _, err := e.piClient.ListModels(ctx); err == nil {
+			provKey := "pt-rt-" + verified.RouteID
+			for _, m := range list {
+				if m.ModelID == bareModel && (m.Provider == provKey || (nativeProv != "" && m.Provider == nativeProv)) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+type effectiveModelCaps struct {
+	VisionDeclared bool
+	SupportsVision bool
+	MaxOutput      int
+	ContextWindow  int
+}
+
+// resolveEffectiveModelCapabilities merges locked Pi native model metadata (for
+// native routes) with explicit route model overrides to determine effective
+// vision support, max output token cap, and context window.
+func resolveEffectiveModelCapabilities(verified *store.VerifiedOutboundRoute, bareModel string) effectiveModelCaps {
+	var caps effectiveModelCaps
+	if verified == nil {
+		return caps
+	}
+	bareModel = strings.TrimSpace(bareModel)
+	if bareModel == "" {
+		return caps
+	}
+	if verified.Kind == "native" && strings.TrimSpace(verified.NativeProvider) != "" {
+		if nm, ok := pirpc.FindNativeProviderModel(pirpc.DefaultSourcePolicy(), verified.NativeProvider, bareModel); ok {
+			caps.VisionDeclared = true
+			caps.SupportsVision = nm.SupportsVision()
+			if nm.MaxTokens > 0 {
+				caps.MaxOutput = nm.MaxTokens
+			}
+			if nm.ContextWindow > 0 {
+				caps.ContextWindow = nm.ContextWindow
+			}
+		}
+	}
+	if spec, explicit, ok := verified.FindModelSpec(bareModel); ok && explicit {
+		caps.VisionDeclared = true
+		caps.SupportsVision = spec.Vision
+		if spec.MaxOutput > 0 {
+			caps.MaxOutput = spec.MaxOutput
+		}
+		if spec.ContextWindow > 0 {
+			caps.ContextWindow = spec.ContextWindow
+		}
+	}
+	return caps
+}
+
 // verifyOutboundBeforeAttempt re-reads SQLite before EVERY outbound attempt
 // (initial packet, retry, tool continuation, sub-request) to enforce empty active
 // selection (§2.2.1) and route/credential lifecycle invariants (§4.3).
@@ -436,13 +519,38 @@ func (e *Engine) verifyOutboundBeforeAttempt(
 // Once invalidated, the failure is latched for the lifetime of the turn so subsequent
 // re-authorization can never resurrect an old in-flight turn.
 type turnOutboundGuard struct {
-	mu          sync.Mutex
-	engine      *Engine
-	snap        *store.OutboundRouteSnapshot
-	model       string
-	expectedAPI string
-	directMode  bool
-	stickyErr   error
+	mu                  sync.Mutex
+	engine              *Engine
+	snap                *store.OutboundRouteSnapshot
+	model               string
+	expectedAPI         string
+	directMode          bool
+	stickyErr           error
+	actualAPI           string
+	actualThinkingLevel string
+}
+
+func (g *turnOutboundGuard) RecordActualResultMeta(api, thinkingLevel string) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	if strings.TrimSpace(api) != "" {
+		g.actualAPI = strings.TrimSpace(api)
+	}
+	if strings.TrimSpace(thinkingLevel) != "" {
+		g.actualThinkingLevel = strings.TrimSpace(thinkingLevel)
+	}
+	g.mu.Unlock()
+}
+
+func (g *turnOutboundGuard) ActualResultMeta() (string, string) {
+	if g == nil {
+		return "", ""
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.actualAPI, g.actualThinkingLevel
 }
 
 func newTurnOutboundGuard(e *Engine, snap *store.OutboundRouteSnapshot, model string, directMode bool) *turnOutboundGuard {

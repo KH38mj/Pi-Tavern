@@ -81,6 +81,10 @@ type managedProjectionBundle struct {
 // - auth_mode="none" routes NEVER receive dummy/placeholder apiKeys.
 // - Revoked, missing, or scope-mismatched credentials NEVER appear in models.json or auth.json.
 func BuildManagedPiProjection(records []store.ProjectionRouteRecord, configVersion int64) (managedProjectionBundle, error) {
+	return buildManagedPiProjectionWithCatalog(records, configVersion, pirpc.LoadNativeProviderCatalog(pirpc.DefaultSourcePolicy()))
+}
+
+func buildManagedPiProjectionWithCatalog(records []store.ProjectionRouteRecord, configVersion int64, nativeCatalog map[string][]pirpc.NativeModelDef) (managedProjectionBundle, error) {
 	sorted := append([]store.ProjectionRouteRecord(nil), records...)
 	sort.Slice(sorted, func(i, j int) bool {
 		return sorted[i].Route.RouteID < sorted[j].Route.RouteID
@@ -95,7 +99,14 @@ func BuildManagedPiProjection(records []store.ProjectionRouteRecord, configVersi
 		r := rec.Route
 		provKey := "pt-rt-" + r.RouteID
 
-		modelEntries := make([]map[string]any, 0, len(r.ModelOverrides.Models)+1)
+		explicitByID := make(map[string]store.CustomModelSpec, len(r.ModelOverrides.Models))
+		for _, ms := range r.ModelOverrides.Models {
+			if id := strings.TrimSpace(ms.ID); id != "" {
+				explicitByID[id] = ms
+			}
+		}
+
+		modelEntries := make([]map[string]any, 0, len(r.ModelOverrides.Models)+4)
 		seenModel := make(map[string]bool)
 		addModelSpec := func(spec store.CustomModelSpec) {
 			id := strings.TrimSpace(spec.ID)
@@ -131,6 +142,48 @@ func BuildManagedPiProjection(records []store.ProjectionRouteRecord, configVersi
 			modelEntries = append(modelEntries, entry)
 		}
 
+		fallbackBaseURL := ""
+		fallbackAPI := ""
+		if r.Kind == "native" && strings.TrimSpace(r.NativeProvider) != "" {
+			for _, nm := range nativeCatalog[strings.TrimSpace(r.NativeProvider)] {
+				id := strings.TrimSpace(nm.ID)
+				if id == "" || seenModel[id] {
+					continue
+				}
+				seenModel[id] = true
+				if fallbackBaseURL == "" && strings.TrimSpace(nm.BaseURL) != "" {
+					fallbackBaseURL = strings.TrimSpace(nm.BaseURL)
+				}
+				if fallbackAPI == "" && strings.TrimSpace(nm.API) != "" {
+					fallbackAPI = strings.TrimSpace(nm.API)
+				}
+				entry := nm.ToModelsJSONEntry()
+				if spec, hasOverride := explicitByID[id]; hasOverride {
+					if strings.TrimSpace(spec.Name) != "" {
+						entry["name"] = strings.TrimSpace(spec.Name)
+					}
+					if spec.ContextWindow > 0 {
+						entry["contextWindow"] = spec.ContextWindow
+					}
+					if spec.MaxOutput > 0 {
+						entry["maxTokens"] = spec.MaxOutput
+					}
+					if spec.Vision {
+						entry["input"] = []string{"text", "image"}
+					} else {
+						entry["input"] = []string{"text"}
+					}
+					entry["reasoning"] = spec.Thinking
+					if spec.Compat != nil {
+						if cm := compatToMap(spec.Compat); len(cm) > 0 {
+							entry["compat"] = cm
+						}
+					}
+				}
+				modelEntries = append(modelEntries, entry)
+			}
+		}
+
 		for _, ms := range r.ModelOverrides.Models {
 			addModelSpec(ms)
 		}
@@ -138,12 +191,20 @@ func BuildManagedPiProjection(records []store.ProjectionRouteRecord, configVersi
 			addModelSpec(store.CustomModelSpec{ID: dm, Name: dm, Vision: true})
 		}
 
+		api := strings.TrimSpace(r.API)
+		if api == "" {
+			api = fallbackAPI
+		}
 		pDef := map[string]any{
-			"api":    r.API,
+			"api":    api,
 			"models": modelEntries,
 		}
-		if strings.TrimSpace(r.BaseURL) != "" {
-			pDef["baseUrl"] = strings.TrimSpace(r.BaseURL)
+		baseURL := strings.TrimSpace(r.BaseURL)
+		if baseURL == "" {
+			baseURL = fallbackBaseURL
+		}
+		if baseURL != "" {
+			pDef["baseUrl"] = baseURL
 		}
 		if cm := compatToMap(&r.Compat); len(cm) > 0 {
 			pDef["compat"] = cm
