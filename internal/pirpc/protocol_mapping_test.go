@@ -1398,4 +1398,82 @@ func TestP2DefaultReplyClampedByAvailableWindowPreservingExplicitAndOverflow(t *
 		t.Fatalf("case E (genuine over-window input): expected overBudget & 0 hits, aborted=%v overBudget=%v",
 			resE.Aborted, resE.OverBudget)
 	}
+
+	// F. Exact reviewer matrix on window=262144 with short message "Hi!" and no preset:
+	// maxOutput in {512, 131072, 235929, 260000, 262144} MUST all succeed (200 OK, 1 hit).
+	// Values already fitting the available window (512, 131072, 235929) stay exact;
+	// values crowding out input+tools+margin (260000, 262144) clamp to fit the available window.
+	for i, tc := range []struct {
+		maxOutput   int
+		expectExact bool
+	}{
+		{512, true},
+		{131072, true},
+		{235929, true},
+		{260000, false},
+		{262144, false},
+	} {
+		res := runBridgeBeforeProviderRequest(t, bridgeRunInput{
+			TurnCtx: TurnContext{
+				Active:            true,
+				BudgetTurn:        uint64(200 + i),
+				window:            262144,
+				DefaultReplyLimit: 262144,
+				TurnAPI:           APIOpenAICompletions,
+				ModelMaxTokens:    tc.maxOutput,
+			},
+			Payload: map[string]any{
+				"model":      fmt.Sprintf("custom-%d", tc.maxOutput),
+				"max_tokens": tc.maxOutput,
+				"messages":   []any{map[string]any{"role": "user", "content": "Hi!"}},
+				"tools":      toolDef,
+			},
+			UpstreamURL:  upstream.URL,
+			UpstreamPath: "/v1/chat/completions",
+		})
+		if res.Aborted || res.OverBudget || res.UpstreamStatus != http.StatusOK || resetHits() != 1 {
+			t.Fatalf("case F (window=262144, maxOutput=%d, no preset): expected 200 OK & 1 hit, aborted=%v overBudget=%v status=%d err=%v",
+				tc.maxOutput, res.Aborted, res.OverBudget, res.UpstreamStatus, res.PreSendErr)
+		}
+		gotMT, ok := res.Payload["max_tokens"].(float64)
+		if !ok || gotMT <= 0 {
+			t.Fatalf("case F (maxOutput=%d): missing/invalid max_tokens=%v", tc.maxOutput, res.Payload["max_tokens"])
+		}
+		if tc.expectExact && int(gotMT) != tc.maxOutput {
+			t.Fatalf("case F (maxOutput=%d): got max_tokens=%v, want exact %d", tc.maxOutput, gotMT, tc.maxOutput)
+		}
+		if !tc.expectExact && int(gotMT) >= tc.maxOutput {
+			t.Fatalf("case F (maxOutput=%d): expected max_tokens clamped below %d, got %v", tc.maxOutput, tc.maxOutput, gotMT)
+		}
+	}
+
+	// G. Explicit preset max_tokens=2048 on window=262144 with maxOutput=260000 and 262144:
+	// Both MUST pass with exact max_tokens=2048.
+	for i, maxOut := range []int{260000, 262144} {
+		res := runBridgeBeforeProviderRequest(t, bridgeRunInput{
+			TurnCtx: TurnContext{
+				Active:         true,
+				BudgetTurn:     uint64(220 + i),
+				window:         262144,
+				TurnAPI:        APIOpenAICompletions,
+				ModelMaxTokens: maxOut,
+				ProviderParams: &ProviderParams{MaxTokens: p3Int(2048)},
+			},
+			Payload: map[string]any{
+				"model":      fmt.Sprintf("custom-%d", maxOut),
+				"max_tokens": maxOut,
+				"messages":   []any{map[string]any{"role": "user", "content": "Hi!"}},
+				"tools":      toolDef,
+			},
+			UpstreamURL:  upstream.URL,
+			UpstreamPath: "/v1/chat/completions",
+		})
+		if res.Aborted || res.OverBudget || res.UpstreamStatus != http.StatusOK || resetHits() != 1 {
+			t.Fatalf("case G (window=262144, maxOutput=%d, preset=2048): expected 200 OK & 1 hit, aborted=%v overBudget=%v status=%d",
+				maxOut, res.Aborted, res.OverBudget, res.UpstreamStatus)
+		}
+		if gotMT, ok := res.Payload["max_tokens"].(float64); !ok || int(gotMT) != 2048 {
+			t.Fatalf("case G (maxOutput=%d, preset=2048): got max_tokens=%v, want 2048", maxOut, res.Payload["max_tokens"])
+		}
+	}
 }

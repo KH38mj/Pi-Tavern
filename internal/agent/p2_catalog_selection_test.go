@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/pi-tavern/pi-tavern/internal/card"
 	"github.com/pi-tavern/pi-tavern/internal/store"
 )
 
@@ -525,5 +526,182 @@ func TestP2DirectNoPresetEnforcesModelMaxOutputAcrossProtocolsFallbackAndContinu
 	mu.Unlock()
 	if got260k <= 0 || got260k >= 260000 {
 		t.Fatalf("cap-260k without preset: expected max_tokens clamped to available window (<260000), got %v", got260k)
+	}
+
+	// 5. Explicit presets (p256 -> 256, p2048 -> 512) across Chat+continuation, direct Responses, fallback Responses, and Gemini.
+	v256, v2048 := 256, 2048
+	if _, err := st.UpsertParsedPreset(ctx, &card.ParsedPreset{Name: "p256", Sampling: card.PresetSampling{MaxTokens: &v256}}); err != nil {
+		t.Fatalf("UpsertParsedPreset p256: %v", err)
+	}
+	if _, err := st.UpsertParsedPreset(ctx, &card.ParsedPreset{Name: "p2048", Sampling: card.PresetSampling{MaxTokens: &v2048}}); err != nil {
+		t.Fatalf("UpsertParsedPreset p2048: %v", err)
+	}
+	state, _ = st.GetRoutesState(ctx)
+	rResp, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+		ConfigVersion: state.ConfigVersion,
+		DisplayName:   "Direct Cap Responses",
+		Kind:          "custom",
+		API:           "openai-responses",
+		BaseURL:       srv.URL + "/v1",
+		AuthMode:      store.AuthModeRequired,
+		DefaultModel:  "resp-cap-512",
+		Models:        []store.CustomModelSpec{{ID: "resp-cap-512", ContextWindow: 65536, MaxOutput: 512}},
+		APIKey:        "sk-cap-resp",
+	})
+	if err != nil {
+		t.Fatalf("CreateRoute responses: %v", err)
+	}
+	setPreset := func(name string) {
+		cur, err := st.GetSettings(ctx, false)
+		if err != nil {
+			t.Fatalf("GetSettings: %v", err)
+		}
+		cur.RuntimeMode = "direct"
+		cur.ActivePresetName = name
+		if _, err := st.SaveSettings(ctx, cur); err != nil {
+			t.Fatalf("SaveSettings(%q): %v", name, err)
+		}
+	}
+
+	// 5a. Direct openai-responses: none -> 512, p256 -> 256, p2048 -> 512
+	selResp, err := st.SelectRoute(ctx, store.SelectRouteInput{
+		ConfigVersion: cfgVer,
+		RouteID:       rResp.RouteID,
+		ModelID:       "resp-cap-512",
+	})
+	if err != nil {
+		t.Fatalf("SelectRoute responses: %v", err)
+	}
+	cfgVer = selResp.ConfigVersion
+	for _, tc := range []struct {
+		preset string
+		want   int
+	}{{"", 512}, {"p256", 256}, {"p2048", 512}} {
+		setPreset(tc.preset)
+		mu.Lock()
+		captured = nil
+		paths = nil
+		mode = "ok"
+		mu.Unlock()
+		if _, err := st.AppendTurn(ctx, sess.ID, "user", "resp "+tc.preset, ""); err != nil {
+			t.Fatalf("AppendTurn: %v", err)
+		}
+		if err := eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {}); err != nil {
+			t.Fatalf("RunTurn direct responses preset=%q: %v", tc.preset, err)
+		}
+		mu.Lock()
+		if len(captured) != 1 {
+			mu.Unlock()
+			t.Fatalf("direct responses preset=%q: expected 1 packet, got %d", tc.preset, len(captured))
+		}
+		got, ok := captured[0]["max_output_tokens"].(float64)
+		mu.Unlock()
+		if !ok || int(got) != tc.want {
+			t.Fatalf("direct responses preset=%q: max_output_tokens=%v, want %d", tc.preset, got, tc.want)
+		}
+	}
+
+	// 5b. Direct Gemini: p256 -> 256, p2048 -> 512 (none -> 512 already checked above)
+	selGem2, err := st.SelectRoute(ctx, store.SelectRouteInput{
+		ConfigVersion: cfgVer,
+		RouteID:       rGem.RouteID,
+		ModelID:       "gemini-cap-512",
+	})
+	if err != nil {
+		t.Fatalf("SelectRoute gemini 2: %v", err)
+	}
+	cfgVer = selGem2.ConfigVersion
+	for _, tc := range []struct {
+		preset string
+		want   int
+	}{{"p256", 256}, {"p2048", 512}} {
+		setPreset(tc.preset)
+		mu.Lock()
+		captured = nil
+		paths = nil
+		mode = "gemini"
+		mu.Unlock()
+		if _, err := st.AppendTurn(ctx, sess.ID, "user", "gem "+tc.preset, ""); err != nil {
+			t.Fatalf("AppendTurn: %v", err)
+		}
+		if err := eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {}); err != nil {
+			t.Fatalf("RunTurn gemini preset=%q: %v", tc.preset, err)
+		}
+		mu.Lock()
+		if len(captured) != 1 {
+			mu.Unlock()
+			t.Fatalf("gemini preset=%q: expected 1 packet, got %d", tc.preset, len(captured))
+		}
+		genCfg, _ := captured[0]["generationConfig"].(map[string]any)
+		got, ok := genCfg["maxOutputTokens"].(float64)
+		mu.Unlock()
+		if !ok || int(got) != tc.want {
+			t.Fatalf("gemini preset=%q: generationConfig.maxOutputTokens=%v, want %d", tc.preset, got, tc.want)
+		}
+	}
+
+	// 5c. OpenAI Chat + tool continuation & fallback /responses: p256 -> 256, p2048 -> 512
+	selChat2, err := st.SelectRoute(ctx, store.SelectRouteInput{
+		ConfigVersion: cfgVer,
+		RouteID:       rChat.RouteID,
+		ModelID:       "cap-512",
+	})
+	if err != nil {
+		t.Fatalf("SelectRoute chat 2: %v", err)
+	}
+	_ = selChat2
+	for _, tc := range []struct {
+		preset string
+		want   int
+	}{{"p256", 256}, {"p2048", 512}} {
+		setPreset(tc.preset)
+		mu.Lock()
+		captured = nil
+		paths = nil
+		mode = "tool_once"
+		toolSent = false
+		mu.Unlock()
+		if _, err := st.AppendTurn(ctx, sess.ID, "user", "chat-tool "+tc.preset, ""); err != nil {
+			t.Fatalf("AppendTurn: %v", err)
+		}
+		if err := eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {}); err != nil {
+			t.Fatalf("RunTurn chat tool preset=%q: %v", tc.preset, err)
+		}
+		mu.Lock()
+		if len(captured) != 2 {
+			mu.Unlock()
+			t.Fatalf("chat tool preset=%q: expected 2 packets, got %d", tc.preset, len(captured))
+		}
+		for i, reqBody := range captured {
+			if got, ok := reqBody["max_tokens"].(float64); !ok || int(got) != tc.want {
+				mu.Unlock()
+				t.Fatalf("chat tool preset=%q step %d: max_tokens=%v, want %d", tc.preset, i+1, reqBody["max_tokens"], tc.want)
+			}
+		}
+		captured = nil
+		paths = nil
+		mode = "fallback_responses"
+		mu.Unlock()
+
+		if _, err := st.AppendTurn(ctx, sess.ID, "user", "fb "+tc.preset, ""); err != nil {
+			t.Fatalf("AppendTurn: %v", err)
+		}
+		if err := eng.RunTurn(ctx, sess.ID, "", false, func(StreamEvent) {}); err != nil {
+			t.Fatalf("RunTurn fallback preset=%q: %v", tc.preset, err)
+		}
+		mu.Lock()
+		var fbBody map[string]any
+		for i, p := range paths {
+			if p == "/v1/responses" {
+				fbBody = captured[i]
+			}
+		}
+		mu.Unlock()
+		if fbBody == nil {
+			t.Fatalf("fallback preset=%q: expected /v1/responses request", tc.preset)
+		}
+		if got, ok := fbBody["max_output_tokens"].(float64); !ok || int(got) != tc.want {
+			t.Fatalf("fallback preset=%q: max_output_tokens=%v, want %d", tc.preset, fbBody["max_output_tokens"], tc.want)
+		}
 	}
 }
