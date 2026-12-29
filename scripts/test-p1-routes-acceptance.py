@@ -2681,11 +2681,12 @@ def run_all(binary: str, runtime_dir: str = "") -> list[CaseReport]:
                     detail="Empty activeSelection with no model -> SSE no_active_route, 0 pkts, 0 commits",
                 ))
 
-                # 2) Old-window A full model ID under empty selection (+ generate-raw + summary rollup)
-                #    -> MUST fail closed with no_active_route, 0 pkts, 0 commits.
+                # 2) Old-window A full model ID under empty selection (+ generate-raw + follow_active summary rollup)
+                #    -> MUST fail closed with no_active_route, 0 pkts, 0 commits, 0 chapters.
                 up_a.reset("simple")
                 up_b.reset("simple")
                 before = count_assistant_turns(des, sess_id)
+                ch_before_fa = count_chapters(des, sess_id)
                 sc1, evs1, raw1 = srv_es.chat_stream(sess_id, "Direct empty selection old window A", model=old_a_full_id)
                 after = count_assistant_turns(des, sess_id)
                 c_raw, b_raw = srv_es.request("POST", "/api/agent/generate-raw", {
@@ -2694,14 +2695,17 @@ def run_all(binary: str, runtime_dir: str = "") -> list[CaseReport]:
                     "userInput": "sidecar under empty selection",
                 })
                 c_roll, b_roll = srv_es.request("POST", "/api/sessions/chapters/rollup", {"sessionId": sess_id})
+                ch_after_fa = count_chapters(des, sess_id)
                 pa1, pb1 = up_a.snapshot(), up_b.snapshot()
                 err1 = extract_sse_error(evs1, raw1)
                 raw_err = str(b_raw.get("error", "")) if isinstance(b_raw, dict) else str(b_raw)
                 roll_err = str(b_roll.get("error", "")) if isinstance(b_roll, dict) else str(b_roll)
                 ok_es1 = (
                     sel_is_empty
+                    and st_empty["activeSelection"].get("summaryStatus") == "follow_active"
                     and len(pa1) == 0 and len(pb1) == 0
                     and (after - before) == 0
+                    and (ch_after_fa - ch_before_fa) == 0
                     and ("no_active_route" in err1 or "model_not_selected" in err1)
                     and c_raw != 200 and ("no_active_route" in raw_err or "model_not_selected" in raw_err)
                     and c_roll == 400 and ("no_active_route" in roll_err or "model_not_selected" in roll_err)
@@ -2709,18 +2713,58 @@ def run_all(binary: str, runtime_dir: str = "") -> list[CaseReport]:
                 reports.append(CaseReport(
                     case_id="G1-EmptySelection-Direct-OldWindowID-And-Aux",
                     group="G1",
-                    run_path="direct/http empty selection -> chat(pt-rt-A) + generate-raw + rollup",
+                    run_path="direct/http empty selection -> chat(pt-rt-A) + generate-raw + rollup(follow_active)",
                     expected_a=0, actual_a=len(pa1),
                     expected_b=0, actual_b=len(pb1),
                     auth_matched=True,
                     target_error=err1 or raw_err or roll_err,
                     assistant_commit_delta=after - before,
                     passed=ok_es1,
-                    detail="Empty activeSelection rejects old-window A ID on chat/generate-raw/rollup: 0 pkts, 0 commits",
+                    detail="Empty activeSelection rejects old-window A ID on chat/generate-raw/follow_active rollup: 0 pkts, 0 commits, 0 chapters",
+                ))
+            finally:
+                srv_es.stop()
+
+            # 2b) Restart under empty selection (follow_active) -> rollup still blocked, 0 pkts, 0 chapters -> re-select A recovers.
+            srv_es2 = TavernInstance(binary, des)
+            srv_es2.start()
+            try:
+                _, st_fa_rst = srv_es2.request("GET", "/api/routes")
+                cv = st_fa_rst["configVersion"]
+                fa_rst_empty = (
+                    st_fa_rst["activeSelection"].get("routeId") == ""
+                    and st_fa_rst["activeSelection"].get("modelId") == ""
+                    and st_fa_rst["activeSelection"].get("summaryStatus") == "follow_active"
+                )
+                up_a.reset("simple")
+                up_b.reset("simple")
+                ch_before_far = count_chapters(des, sess_id)
+                c_far, b_far = srv_es2.request("POST", "/api/sessions/chapters/rollup", {"sessionId": sess_id})
+                ch_after_far = count_chapters(des, sess_id)
+                pa_far, pb_far = up_a.snapshot(), up_b.snapshot()
+                err_far = str(b_far.get("error", "")) if isinstance(b_far, dict) else str(b_far)
+                ok_far = (
+                    fa_rst_empty
+                    and c_far == 400
+                    and ("no_active_route" in err_far or "model_not_selected" in err_far)
+                    and len(pa_far) == 0 and len(pb_far) == 0
+                    and (ch_after_far - ch_before_far) == 0
+                )
+                reports.append(CaseReport(
+                    case_id="G1-EmptySelection-Direct-FollowActive-RestartBlocked",
+                    group="G1",
+                    run_path="direct/http restart -> empty primary (follow_active) -> POST /api/sessions/chapters/rollup",
+                    expected_a=0, actual_a=len(pa_far),
+                    expected_b=0, actual_b=len(pb_far),
+                    auth_matched=fa_rst_empty,
+                    target_error=err_far,
+                    assistant_commit_delta=ch_after_far - ch_before_far,
+                    passed=ok_far,
+                    detail="After restart: empty primary still blocks follow_active rollup (0/0 pkts, 0 chapters)",
                 ))
 
                 # 3) Explicit operator re-selection of A -> recovers normally (1 pkt A, +1 commit).
-                c_re, sel_re = srv_es.request("POST", "/api/routes/select", {
+                c_re, sel_re = srv_es2.request("POST", "/api/routes/select", {
                     "configVersion": cv,
                     "routeId": ra_id,
                     "modelId": "same-model",
@@ -2729,7 +2773,7 @@ def run_all(binary: str, runtime_dir: str = "") -> list[CaseReport]:
                 up_a.reset("simple")
                 up_b.reset("simple")
                 before = count_assistant_turns(des, sess_id)
-                sc2, evs2, raw2 = srv_es.chat_stream(sess_id, "Direct after re-selecting A", model=old_a_full_id)
+                sc2, evs2, raw2 = srv_es2.chat_stream(sess_id, "Direct after re-selecting A", model=old_a_full_id)
                 after = count_assistant_turns(des, sess_id)
                 pa2, pb2 = up_a.snapshot(), up_b.snapshot()
                 auth_ok2 = len(pa2) == 1 and pa2[0].auth_header == "Bearer sk-p1-fake-es-dir-a"
@@ -2747,7 +2791,7 @@ def run_all(binary: str, runtime_dir: str = "") -> list[CaseReport]:
                     detail="After explicit re-select A: 1 pkt to A with A key, 0 to B, +1 commit",
                 ))
             finally:
-                srv_es.stop()
+                srv_es2.stop()
 
         # =====================================================================
         # Round 5: Empty primary selection + explicit independent summary (Direct)
@@ -2813,26 +2857,39 @@ def run_all(binary: str, runtime_dir: str = "") -> list[CaseReport]:
                 assert c_sel == 200
                 cv = sel_b["configVersion"]
 
-                # 1) Normal control: primary B != explicit summary A -> rollup hits A (not B), +1 chapter.
+                # 1) Normal control: primary B != explicit summary A -> main chat hits B (0/1), rollup hits A (1/0), +1 chapter.
                 up_a.reset("simple")
                 up_b.reset("simple")
+                asst_before_c = count_assistant_turns(des_sum, sess_id)
+                sc_chat_c, evs_chat_c, raw_chat_c = srv_es_sum.chat_stream(sess_id, "Direct split-route main chat to B")
+                asst_after_c = count_assistant_turns(des_sum, sess_id)
+                pa_chat_c, pb_chat_c = up_a.snapshot(), up_b.snapshot()
                 ch_before = count_chapters(des_sum, sess_id)
                 c_ctrl, b_ctrl = srv_es_sum.request("POST", "/api/sessions/chapters/rollup", {"sessionId": sess_id})
                 ch_after = count_chapters(des_sum, sess_id)
                 pa_c, pb_c = up_a.snapshot(), up_b.snapshot()
-                auth_ok_c = len(pa_c) == 1 and pa_c[0].auth_header == "Bearer sk-p1-fake-expsum-dir-a"
-                ok_ctrl = c_ctrl == 200 and len(pa_c) == 1 and len(pb_c) == 0 and auth_ok_c and (ch_after - ch_before) == 1
+                auth_ok_c = (
+                    len(pa_chat_c) == 0 and len(pb_chat_c) == 1
+                    and pb_chat_c[0].auth_header == "Bearer sk-p1-fake-expsum-dir-b"
+                    and len(pa_c) == 1 and len(pb_c) == 1
+                    and pa_c[0].auth_header == "Bearer sk-p1-fake-expsum-dir-a"
+                )
+                ok_ctrl = (
+                    sc_chat_c == 200 and (asst_after_c - asst_before_c) == 1
+                    and c_ctrl == 200 and (ch_after - ch_before) == 1
+                    and auth_ok_c
+                )
                 reports.append(CaseReport(
                     case_id="G1-EmptySelection-Direct-ExplicitSummary-Control",
                     group="G1",
-                    run_path="direct/http primary=B explicit summary=A -> POST /api/sessions/chapters/rollup",
+                    run_path="direct/http primary=B explicit summary=A -> chat(B) + rollup(A)",
                     expected_a=1, actual_a=len(pa_c),
-                    expected_b=0, actual_b=len(pb_c),
+                    expected_b=1, actual_b=len(pb_c),
                     auth_matched=auth_ok_c,
-                    target_error="" if c_ctrl == 200 else str(b_ctrl),
+                    target_error=extract_sse_error(evs_chat_c, raw_chat_c) or ("" if c_ctrl == 200 else str(b_ctrl)),
                     assistant_commit_delta=ch_after - ch_before,
                     passed=ok_ctrl,
-                    detail="Control (primary B, explicit summary A): 1 pkt to A with A key, 0 to B, +1 chapter",
+                    detail="Control (primary B, explicit summary A): main chat -> B (0/1, B key, +1 turn), summary -> A (1/0, A key, +1 chapter)",
                 ))
 
                 # 2) Delete B -> activeSelection becomes empty, explicit summary A preserved, rollup blocked.
@@ -3473,8 +3530,10 @@ def run_all(binary: str, runtime_dir: str = "") -> list[CaseReport]:
                     roll_err = str(b_roll.get("error", "")) if isinstance(b_roll, dict) else str(b_roll)
                     ok_pes1 = (
                         sel_is_empty
+                        and st_empty["activeSelection"].get("summaryStatus") == "follow_active"
                         and len(pa1) == 0 and len(pb1) == 0
                         and (after - before) == 0
+                        and (count_chapters(dpes, sess_id) == 0)
                         and ("no_active_route" in err1 or "model_not_selected" in err1)
                         and c_raw != 200 and ("no_active_route" in raw_err or "model_not_selected" in raw_err)
                         and c_roll == 400 and ("no_active_route" in roll_err or "model_not_selected" in roll_err)
@@ -3482,18 +3541,58 @@ def run_all(binary: str, runtime_dir: str = "") -> list[CaseReport]:
                     reports.append(CaseReport(
                         case_id="G1-Pi-EmptySelection-OldWindowID-And-Aux",
                         group="G1",
-                        run_path="pi_rpc/http empty selection -> chat(pt-rt-A) + generate-raw + rollup",
+                        run_path="pi_rpc/http empty selection -> chat(pt-rt-A) + generate-raw + rollup(follow_active)",
                         expected_a=0, actual_a=len(pa1),
                         expected_b=0, actual_b=len(pb1),
                         auth_matched=True,
                         target_error=err1 or raw_err or roll_err,
                         assistant_commit_delta=after - before,
                         passed=ok_pes1,
-                        detail="Bundled Pi empty activeSelection rejects old-window A ID on chat/generate-raw/rollup: 0 pkts, 0 commits",
+                        detail="Bundled Pi empty activeSelection rejects old-window A ID on chat/generate-raw/follow_active rollup: 0 pkts, 0 commits, 0 chapters",
+                    ))
+                finally:
+                    srv_pes.stop()
+
+                # 2b) Restart under empty selection (follow_active) -> rollup still blocked, 0 pkts, 0 chapters -> re-select A recovers.
+                srv_pes2 = TavernInstance(binary, dpes, runtime_dir=runtime_dir)
+                srv_pes2.start()
+                try:
+                    _, st_fa_rst = srv_pes2.request("GET", "/api/routes")
+                    cv = st_fa_rst["configVersion"]
+                    fa_rst_empty = (
+                        st_fa_rst["activeSelection"].get("routeId") == ""
+                        and st_fa_rst["activeSelection"].get("modelId") == ""
+                        and st_fa_rst["activeSelection"].get("summaryStatus") == "follow_active"
+                    )
+                    up_a.reset("simple")
+                    up_b.reset("simple")
+                    ch_before_far = count_chapters(dpes, sess_id)
+                    c_far, b_far = srv_pes2.request("POST", "/api/sessions/chapters/rollup", {"sessionId": sess_id})
+                    ch_after_far = count_chapters(dpes, sess_id)
+                    pa_far, pb_far = up_a.snapshot(), up_b.snapshot()
+                    err_far = str(b_far.get("error", "")) if isinstance(b_far, dict) else str(b_far)
+                    ok_far = (
+                        fa_rst_empty
+                        and c_far == 400
+                        and ("no_active_route" in err_far or "model_not_selected" in err_far)
+                        and len(pa_far) == 0 and len(pb_far) == 0
+                        and (ch_after_far - ch_before_far) == 0
+                    )
+                    reports.append(CaseReport(
+                        case_id="G1-Pi-EmptySelection-FollowActive-RestartBlocked",
+                        group="G1",
+                        run_path="pi_rpc/http restart -> empty primary (follow_active) -> POST /api/sessions/chapters/rollup",
+                        expected_a=0, actual_a=len(pa_far),
+                        expected_b=0, actual_b=len(pb_far),
+                        auth_matched=fa_rst_empty,
+                        target_error=err_far,
+                        assistant_commit_delta=ch_after_far - ch_before_far,
+                        passed=ok_far,
+                        detail="Bundled Pi after restart: empty primary still blocks follow_active rollup (0/0 pkts, 0 chapters)",
                     ))
 
                     # 3) Explicit operator re-selection of A -> recovers normally (1 pkt A, +1 commit).
-                    c_re, _ = srv_pes.request("POST", "/api/routes/select", {
+                    c_re, _ = srv_pes2.request("POST", "/api/routes/select", {
                         "configVersion": cv,
                         "routeId": ra_id,
                         "modelId": "same-model",
@@ -3502,7 +3601,7 @@ def run_all(binary: str, runtime_dir: str = "") -> list[CaseReport]:
                     up_a.reset("simple")
                     up_b.reset("simple")
                     before = count_assistant_turns(dpes, sess_id)
-                    sc2, evs2, raw2 = srv_pes.chat_stream(sess_id, "Bundled Pi after re-selecting A", model=old_a_full_id)
+                    sc2, evs2, raw2 = srv_pes2.chat_stream(sess_id, "Bundled Pi after re-selecting A", model=old_a_full_id)
                     after = count_assistant_turns(dpes, sess_id)
                     pa2, pb2 = up_a.snapshot(), up_b.snapshot()
                     auth_ok2 = len(pa2) == 1 and pa2[0].auth_header == "Bearer sk-p1-fake-es-pi-a"
@@ -3520,7 +3619,7 @@ def run_all(binary: str, runtime_dir: str = "") -> list[CaseReport]:
                         detail="Bundled Pi after explicit re-select A: 1 pkt to A with A key, 0 to B, +1 commit",
                     ))
                 finally:
-                    srv_pes.stop()
+                    srv_pes2.stop()
 
             # Bundled Pi: Round 5 empty primary selection + explicit independent summary regression
             with tempfile.TemporaryDirectory(prefix="p1-pi-empty-sel-expsum-") as tmp:
@@ -3571,26 +3670,39 @@ def run_all(binary: str, runtime_dir: str = "") -> list[CaseReport]:
                     assert c_sel == 200
                     cv = sel_b["configVersion"]
 
-                    # 1) Normal control: primary B != explicit summary A -> rollup hits A (not B), +1 chapter.
+                    # 1) Normal control: primary B != explicit summary A -> main chat hits B (0/1), rollup hits A (1/0), +1 chapter.
                     up_a.reset("simple")
                     up_b.reset("simple")
+                    asst_before_c = count_assistant_turns(dpes_sum, sess_id)
+                    sc_chat_c, evs_chat_c, raw_chat_c = srv_pes_sum.chat_stream(sess_id, "Bundled Pi split-route main chat to B")
+                    asst_after_c = count_assistant_turns(dpes_sum, sess_id)
+                    pa_chat_c, pb_chat_c = up_a.snapshot(), up_b.snapshot()
                     ch_before = count_chapters(dpes_sum, sess_id)
                     c_ctrl, b_ctrl = srv_pes_sum.request("POST", "/api/sessions/chapters/rollup", {"sessionId": sess_id})
                     ch_after = count_chapters(dpes_sum, sess_id)
                     pa_c, pb_c = up_a.snapshot(), up_b.snapshot()
-                    auth_ok_c = len(pa_c) == 1 and pa_c[0].auth_header == "Bearer sk-p1-fake-expsum-pi-a"
-                    ok_ctrl = c_ctrl == 200 and len(pa_c) == 1 and len(pb_c) == 0 and auth_ok_c and (ch_after - ch_before) == 1
+                    auth_ok_c = (
+                        len(pa_chat_c) == 0 and len(pb_chat_c) == 1
+                        and pb_chat_c[0].auth_header == "Bearer sk-p1-fake-expsum-pi-b"
+                        and len(pa_c) == 1 and len(pb_c) == 1
+                        and pa_c[0].auth_header == "Bearer sk-p1-fake-expsum-pi-a"
+                    )
+                    ok_ctrl = (
+                        sc_chat_c == 200 and (asst_after_c - asst_before_c) == 1
+                        and c_ctrl == 200 and (ch_after - ch_before) == 1
+                        and auth_ok_c
+                    )
                     reports.append(CaseReport(
                         case_id="G1-Pi-EmptySelection-ExplicitSummary-Control",
                         group="G1",
-                        run_path="pi_rpc/http primary=B explicit summary=A -> POST /api/sessions/chapters/rollup",
+                        run_path="pi_rpc/http primary=B explicit summary=A -> chat(B) + rollup(A)",
                         expected_a=1, actual_a=len(pa_c),
-                        expected_b=0, actual_b=len(pb_c),
+                        expected_b=1, actual_b=len(pb_c),
                         auth_matched=auth_ok_c,
-                        target_error="" if c_ctrl == 200 else str(b_ctrl),
+                        target_error=extract_sse_error(evs_chat_c, raw_chat_c) or ("" if c_ctrl == 200 else str(b_ctrl)),
                         assistant_commit_delta=ch_after - ch_before,
                         passed=ok_ctrl,
-                        detail="Bundled Pi control (primary B, explicit summary A): 1 pkt to A with A key, 0 to B, +1 chapter",
+                        detail="Bundled Pi control (primary B, explicit summary A): main chat -> B (0/1, B key, +1 turn), summary -> A (1/0, A key, +1 chapter)",
                     ))
 
                     # 2) Delete B -> activeSelection empty, explicit summary A preserved, rollup blocked.
