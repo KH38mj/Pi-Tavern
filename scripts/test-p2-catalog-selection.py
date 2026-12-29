@@ -301,6 +301,21 @@ class ReviewLoopbackServer:
                         'data: {"id":"cmpl-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_rev_1","type":"function","function":{"name":"recall_history","arguments":"{\\"start_floor\\":1,\\"end_floor\\":2}"}}]},"finish_reason":"tool_calls"}]}\n\n'
                         'data: [DONE]\n\n'
                     )
+                elif mode == "rollup_chapter":
+                    chapter_xml = (
+                        "<chapter_card>"
+                        "<title>旧港回溯</title>"
+                        "<summary>合成测试旧港归档摘要，记录了六楼关键线索与约定。</summary>"
+                        "<state>旧港灯塔旁</state>"
+                        "<hooks>暂无</hooks>"
+                        "<memories><item category=\\\"fact\\\">旧港归档记忆锚点</item></memories>"
+                        "</chapter_card>"
+                    )
+                    chunk = (
+                        f'data: {{"id":"cmpl-rollup","object":"chat.completion.chunk","choices":[{{"index":0,"delta":{{"role":"assistant","content":"{chapter_xml}"}},"finish_reason":null}}]}}\n\n'
+                        'data: {"id":"cmpl-rollup","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+                        'data: [DONE]\n\n'
+                    )
                 else:
                     chunk = (
                         'data: {"id":"cmpl-2","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"REVIEW_CHAT_OK"},"finish_reason":null}]}\n\n'
@@ -507,6 +522,7 @@ def run_suite(
     port = find_free_port()
     srv = ServerProcess(binary, data_dir, port, pi_runtime=pi_runtime, pi_bin=pi_bin)
     review_upstream = ReviewLoopbackServer()
+    review_upstream_b = ReviewLoopbackServer()
 
     try:
         srv.start()
@@ -1732,6 +1748,314 @@ def run_suite(
                 "norm+fallback+fail controls",
             )
 
+        # ---- CASE P2-15: POST /api/agent/generate-raw enforces target model contextWindow (4096 vs 65536) ----
+        raw_model_id = "org/a"
+        raw_key_a = "sk-p2-raw-summary-a-only"
+        raw_key_b = "sk-p2-raw-main-b-only"
+        st, rt_raw_a_res = http_json(
+            srv.base_url,
+            "POST",
+            "/api/routes",
+            {
+                "configVersion": cfg_ver,
+                "displayName": "Raw/Summary Route A",
+                "kind": "custom",
+                "api": "openai-completions",
+                "baseUrl": f"{review_upstream.base_url}/raw-a/v1",
+                "authMode": "required",
+                "defaultModel": raw_model_id,
+                "models": [{"id": raw_model_id, "contextWindow": 4096, "maxOutput": 512}],
+                "apiKey": raw_key_a,
+            },
+        )
+        assert st == 200, f"create Raw/Summary Route A failed: {st} {rt_raw_a_res}"
+        rt_raw_a = rt_raw_a_res["route"]
+        cfg_ver = int(rt_raw_a_res["configVersion"])
+
+        st, rt_raw_b_res = http_json(
+            srv.base_url,
+            "POST",
+            "/api/routes",
+            {
+                "configVersion": cfg_ver,
+                "displayName": "Raw/Main Route B",
+                "kind": "custom",
+                "api": "openai-completions",
+                "baseUrl": f"{review_upstream_b.base_url}/raw-b/v1",
+                "authMode": "required",
+                "defaultModel": raw_model_id,
+                "models": [{"id": raw_model_id, "contextWindow": 65536, "maxOutput": 512}],
+                "apiKey": raw_key_b,
+            },
+        )
+        assert st == 200, f"create Raw/Main Route B failed: {st} {rt_raw_b_res}"
+        rt_raw_b = rt_raw_b_res["route"]
+        cfg_ver = int(rt_raw_b_res["configVersion"])
+
+        def set_global_context_window(win: int) -> None:
+            for _ in range(2):
+                st_g, cur_g = http_json(srv.base_url, "GET", "/api/settings")
+                assert st_g == 200
+                sp_g = dict(cur_g.get("settings") or {})
+                sp_g["contextWindow"] = win
+                sp_g["activePresetName"] = ""
+                st_p, _ = http_json(srv.base_url, "POST", "/api/settings", sp_g)
+                assert st_p == 200
+            st_chk, cur_chk = http_json(srv.base_url, "GET", "/api/settings")
+            assert st_chk == 200 and int((cur_chk.get("settings") or {}).get("contextWindow") or 0) == win, (
+                f"expected global contextWindow={win}, got {cur_chk}"
+            )
+
+        def update_route_model_window(route_id: str, new_win: int) -> None:
+            nonlocal cfg_ver
+            st_r, rs_r = http_json(srv.base_url, "GET", "/api/routes")
+            assert st_r == 200
+            r_cur = next(r for r in rs_r["routes"] if r["routeId"] == route_id)
+            st_u, res_u = http_json(
+                srv.base_url,
+                "PUT",
+                "/api/routes",
+                {
+                    "routeId": route_id,
+                    "version": int(r_cur["version"]),
+                    "models": [{"id": raw_model_id, "contextWindow": new_win, "maxOutput": 512}],
+                },
+            )
+            assert st_u == 200, f"update route {route_id} window={new_win} failed: {st_u} {res_u}"
+            cfg_ver = int(res_u["configVersion"])
+
+        # Select Route A (org/a, window=4096) and set global contextWindow=65536.
+        st, sel_raw_a = http_json(
+            srv.base_url,
+            "POST",
+            "/api/routes/select",
+            {"configVersion": cfg_ver, "routeId": rt_raw_a["routeId"], "modelId": raw_model_id},
+        )
+        assert st == 200, f"select Raw Route A failed: {st} {sel_raw_a}"
+        cfg_ver = int(sel_raw_a["configVersion"])
+        set_global_context_window(65536)
+
+        review_upstream.set_mode("ok")
+        review_upstream_b.set_mode("ok")
+        raw_long_prompt = " 195 692 847 935" * 1450
+
+        # 15a. 4096 window + long prompt -> local context_length_exceeded, 0 packets on both receivers.
+        a0_15 = review_upstream.snapshot_len()
+        b0_15 = review_upstream_b.snapshot_len()
+        st_raw_ovf, body_raw_ovf = http_json(
+            srv.base_url,
+            "POST",
+            "/api/agent/generate-raw",
+            {"prompt": raw_long_prompt},
+            timeout=30.0,
+        )
+        raw_ovf_a = len(review_upstream.since(a0_15))
+        raw_ovf_b = len(review_upstream_b.since(b0_15))
+        raw_ovf_err = str(body_raw_ovf.get("error") or "")
+
+        # 15b. 4096 window + short prompt -> HTTP 200, 1 packet on A (max_tokens=512), 0 on B.
+        a0_15s = review_upstream.snapshot_len()
+        b0_15s = review_upstream_b.snapshot_len()
+        st_raw_short, body_raw_short = http_json(
+            srv.base_url,
+            "POST",
+            "/api/agent/generate-raw",
+            {"prompt": "short synthetic raw check"},
+            timeout=30.0,
+        )
+        raw_short_reqs_a = review_upstream.since(a0_15s)
+        raw_short_reqs_b = review_upstream_b.since(b0_15s)
+        raw_short_mt = int((raw_short_reqs_a[0]["json"].get("max_tokens") or raw_short_reqs_a[0]["json"].get("max_completion_tokens") or 0)) if raw_short_reqs_a else 0
+
+        # 15c. 65536 window + long prompt -> HTTP 200, 1 packet on A (max_tokens=512), 0 on B.
+        update_route_model_window(rt_raw_a["routeId"], 65536)
+        a0_15l = review_upstream.snapshot_len()
+        b0_15l = review_upstream_b.snapshot_len()
+        st_raw_lg, body_raw_lg = http_json(
+            srv.base_url,
+            "POST",
+            "/api/agent/generate-raw",
+            {"prompt": raw_long_prompt},
+            timeout=30.0,
+        )
+        raw_lg_reqs_a = review_upstream.since(a0_15l)
+        raw_lg_reqs_b = review_upstream_b.since(b0_15l)
+        raw_lg_mt = int((raw_lg_reqs_a[0]["json"].get("max_tokens") or raw_lg_reqs_a[0]["json"].get("max_completion_tokens") or 0)) if raw_lg_reqs_a else 0
+        raw_auth_ok = (
+            all(r.get("auth") == f"Bearer {raw_key_a}" for r in raw_short_reqs_a + raw_lg_reqs_a)
+            and raw_ovf_a == 0
+            and raw_ovf_b == 0
+            and len(raw_short_reqs_b) == 0
+            and len(raw_lg_reqs_b) == 0
+        )
+
+        raw_short_mt_ok = (raw_short_mt == 512) if runtime_mode == "direct" else (0 < raw_short_mt <= 512)
+        ok_p2_15 = (
+            st_raw_ovf != 200
+            and "context_length_exceeded" in raw_ovf_err
+            and raw_ovf_a == 0
+            and raw_ovf_b == 0
+            and st_raw_short == 200
+            and bool(str(body_raw_short.get("text") or "").strip())
+            and len(raw_short_reqs_a) == 1
+            and len(raw_short_reqs_b) == 0
+            and raw_short_mt_ok
+            and st_raw_lg == 200
+            and bool(str(body_raw_lg.get("text") or "").strip())
+            and len(raw_lg_reqs_a) == 1
+            and len(raw_lg_reqs_b) == 0
+            and raw_lg_mt == 512
+            and raw_auth_ok
+        )
+        record_case(
+            "P2-15_generate_raw_contextWindow",
+            ok_p2_15,
+            0,
+            raw_ovf_a,
+            0,
+            raw_ovf_b,
+            raw_auth_ok,
+            "context_length_exceeded",
+            0,
+            f"short={st_raw_short}/mt={raw_short_mt} lg65k={st_raw_lg}/mt={raw_lg_mt}",
+        )
+
+        # ---- CASE P2-16: POST /api/sessions/chapters/rollup with explicit summary Route A (4096 vs 65536) and main Route B (65536) ----
+        update_route_model_window(rt_raw_a["routeId"], 4096)
+        st, sel_rollup = http_json(
+            srv.base_url,
+            "POST",
+            "/api/routes/select",
+            {
+                "configVersion": cfg_ver,
+                "routeId": rt_raw_b["routeId"],
+                "modelId": raw_model_id,
+                "summaryMode": "explicit",
+                "summaryRouteId": rt_raw_a["routeId"],
+                "summaryModelId": raw_model_id,
+            },
+        )
+        assert st == 200, f"select main B + explicit summary A failed: {st} {sel_rollup}"
+        cfg_ver = int(sel_rollup["configVersion"])
+        set_global_context_window(65536)
+
+        # Import isolated synthetic session: opening + 6 floors of "合成测试旧港记忆" * 130.
+        floor_body = "合成测试旧港记忆" * 130
+        jsonl_lines = [
+            json.dumps({"user_name": "Tester", "character_name": "OldHarbor"}, ensure_ascii=False),
+            json.dumps({"name": "OldHarbor", "is_user": False, "mes": "合成测试开场白"}, ensure_ascii=False),
+        ]
+        for floor_idx in range(6):
+            is_user = (floor_idx % 2 == 0)
+            jsonl_lines.append(
+                json.dumps(
+                    {
+                        "name": "Tester" if is_user else "OldHarbor",
+                        "is_user": is_user,
+                        "mes": floor_body,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        jsonl_bytes = ("\n".join(jsonl_lines) + "\n").encode("utf-8")
+        boundary_j = "----PiTavernP2RollupJsonlBoundary9X"
+        mp_body = (
+            f"--{boundary_j}\r\n"
+            f'Content-Disposition: form-data; name="cardId"\r\n\r\n'
+            f"{card_id}\r\n"
+            f"--{boundary_j}\r\n"
+            f'Content-Disposition: form-data; name="files"; filename="p2-rollup-window.jsonl"\r\n'
+            f"Content-Type: application/jsonl\r\n\r\n"
+        ).encode("utf-8") + jsonl_bytes + f"\r\n--{boundary_j}--\r\n".encode("utf-8")
+        req_imp = urllib.request.Request(
+            srv.base_url + "/api/sessions/import-jsonl",
+            data=mp_body,
+            headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary_j}",
+                "Origin": srv.base_url,
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req_imp, timeout=20.0) as resp_imp:
+            imp_data = json.loads(resp_imp.read().decode("utf-8", errors="replace"))
+        rollup_sess_id = imp_data["session"]["id"]
+
+        def chapter_and_memory_counts(sid: str) -> tuple[int, int]:
+            st_ch, ch_body = http_json(srv.base_url, "GET", f"/api/sessions/chapters?id={sid}")
+            assert st_ch == 200
+            st_mm, mm_body = http_json(srv.base_url, "GET", f"/api/memories?sessionId={sid}&includeHidden=1")
+            assert st_mm == 200
+            return len(ch_body.get("chapters") or []), len(mm_body.get("memories") or [])
+
+        ch0, mem0 = chapter_and_memory_counts(rollup_sess_id)
+        review_upstream.set_mode("rollup_chapter")
+        review_upstream_b.set_mode("rollup_chapter")
+
+        # 16a. Summary Route A window=4096 -> local context_length_exceeded, 0 packets on A & B, 0 chapters/memories added.
+        a0_16 = review_upstream.snapshot_len()
+        b0_16 = review_upstream_b.snapshot_len()
+        st_ru_ovf, body_ru_ovf = http_json(
+            srv.base_url,
+            "POST",
+            "/api/sessions/chapters/rollup",
+            {"sessionId": rollup_sess_id},
+            timeout=30.0,
+        )
+        ru_ovf_a = len(review_upstream.since(a0_16))
+        ru_ovf_b = len(review_upstream_b.since(b0_16))
+        ru_ovf_err = str(body_ru_ovf.get("error") or "")
+        ch1, mem1 = chapter_and_memory_counts(rollup_sess_id)
+
+        # 16b. Summary Route A window=65536 -> HTTP 200, 1 packet on A only (0 on B), +1 chapter.
+        update_route_model_window(rt_raw_a["routeId"], 65536)
+        a0_16_ok = review_upstream.snapshot_len()
+        b0_16_ok = review_upstream_b.snapshot_len()
+        st_ru_ok, body_ru_ok = http_json(
+            srv.base_url,
+            "POST",
+            "/api/sessions/chapters/rollup",
+            {"sessionId": rollup_sess_id},
+            timeout=30.0,
+        )
+        ru_ok_reqs_a = review_upstream.since(a0_16_ok)
+        ru_ok_reqs_b = review_upstream_b.since(b0_16_ok)
+        ch2, mem2 = chapter_and_memory_counts(rollup_sess_id)
+        ru_ok_mt = int((ru_ok_reqs_a[0]["json"].get("max_tokens") or ru_ok_reqs_a[0]["json"].get("max_completion_tokens") or 0)) if ru_ok_reqs_a else 0
+        ru_auth_ok = (
+            len(ru_ok_reqs_a) == 1
+            and ru_ok_reqs_a[0].get("auth") == f"Bearer {raw_key_a}"
+            and ru_ovf_a == 0
+            and ru_ovf_b == 0
+            and len(ru_ok_reqs_b) == 0
+        )
+
+        ok_p2_16 = (
+            st_ru_ovf != 200
+            and "context_length_exceeded" in ru_ovf_err
+            and ru_ovf_a == 0
+            and ru_ovf_b == 0
+            and (ch1 - ch0) == 0
+            and (mem1 - mem0) == 0
+            and st_ru_ok == 200
+            and len(ru_ok_reqs_a) == 1
+            and len(ru_ok_reqs_b) == 0
+            and ru_ok_mt == 512
+            and (ch2 - ch1) == 1
+            and ru_auth_ok
+        )
+        record_case(
+            "P2-16_rollup_summary_contextWindow",
+            ok_p2_16,
+            1,
+            len(ru_ok_reqs_a),
+            0,
+            len(ru_ok_reqs_b),
+            ru_auth_ok,
+            "context_length_exceeded",
+            ch2 - ch0,
+            f"ovfA={ru_ovf_a}/B={ru_ovf_b}/ch={ch1 - ch0}/mem={mem1 - mem0} okMt={ru_ok_mt}",
+        )
+
         # Print sanitized summary table.
         print(f"\n=== P2 Dual-Loopback E2E Acceptance Summary (mode={runtime_mode}, 0 external requests, $0 cost) ===")
         header = f"{'Case':<36} {'Status':<6} {'A(got/exp)':<11} {'B(got/exp)':<11} {'AuthOK':<7} {'ErrorCode':<24} {'CommitΔ':<8} {'Note'}"
@@ -1756,6 +2080,7 @@ def run_suite(
     finally:
         srv.stop()
         review_upstream.close()
+        review_upstream_b.close()
         upstream_a.close()
         upstream_b.close()
         shutil.rmtree(tmp_root, ignore_errors=True)

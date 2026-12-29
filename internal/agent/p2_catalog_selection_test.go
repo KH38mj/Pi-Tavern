@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/pi-tavern/pi-tavern/internal/card"
+	"github.com/pi-tavern/pi-tavern/internal/contextbudget"
 	"github.com/pi-tavern/pi-tavern/internal/store"
 )
 
@@ -705,3 +707,272 @@ func TestP2DirectNoPresetEnforcesModelMaxOutputAcrossProtocolsFallbackAndContinu
 		}
 	}
 }
+
+func TestP2GenerateRawAndRollupEnforceTargetRouteModelContextWindow(t *testing.T) {
+	ctx := context.Background()
+	st, eng, _ := newAgentRouteTestEnv(t)
+
+	type recordedReq struct {
+		auth      string
+		maxTokens int
+		bodyBytes int
+	}
+	var muA, muB sync.Mutex
+	var reqsA, reqsB []recordedReq
+	replyA := "RAW_A_OK"
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		rawBytes := 0
+		if r.Body != nil {
+			var dec json.RawMessage
+			_ = json.NewDecoder(r.Body).Decode(&dec)
+			rawBytes = len(dec)
+			_ = json.Unmarshal(dec, &body)
+		}
+		mt := 0
+		if v, ok := body["max_tokens"].(float64); ok {
+			mt = int(v)
+		}
+		muA.Lock()
+		reqsA = append(reqsA, recordedReq{auth: r.Header.Get("Authorization"), maxTokens: mt, bodyBytes: rawBytes})
+		curReply := replyA
+		muA.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		payload, _ := json.Marshal(curReply)
+		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":%s},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n", payload)
+	}))
+	defer srvA.Close()
+
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		rawBytes := 0
+		if r.Body != nil {
+			var dec json.RawMessage
+			_ = json.NewDecoder(r.Body).Decode(&dec)
+			rawBytes = len(dec)
+			_ = json.Unmarshal(dec, &body)
+		}
+		mt := 0
+		if v, ok := body["max_tokens"].(float64); ok {
+			mt = int(v)
+		}
+		muB.Lock()
+		reqsB = append(reqsB, recordedReq{auth: r.Header.Get("Authorization"), maxTokens: mt, bodyBytes: rawBytes})
+		muB.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"RAW_B_OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer srvB.Close()
+
+	countA := func() int {
+		muA.Lock()
+		defer muA.Unlock()
+		return len(reqsA)
+	}
+	countB := func() int {
+		muB.Lock()
+		defer muB.Unlock()
+		return len(reqsB)
+	}
+	lastA := func() recordedReq {
+		muA.Lock()
+		defer muA.Unlock()
+		return reqsA[len(reqsA)-1]
+	}
+
+	const modelID = "org/a"
+	state, err := st.GetRoutesState(ctx)
+	if err != nil {
+		t.Fatalf("GetRoutesState: %v", err)
+	}
+	rA, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+		ConfigVersion: state.ConfigVersion,
+		DisplayName:   "Raw Route A",
+		Kind:          "custom",
+		API:           "openai-completions",
+		BaseURL:       srvA.URL + "/v1",
+		AuthMode:      store.AuthModeRequired,
+		DefaultModel:  modelID,
+		Models:        []store.CustomModelSpec{{ID: modelID, ContextWindow: 4096, MaxOutput: 512}},
+		APIKey:        "sk-raw-a-only",
+	})
+	if err != nil {
+		t.Fatalf("CreateRoute A: %v", err)
+	}
+	rB, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+		ConfigVersion: cfgVer,
+		DisplayName:   "Raw Route B",
+		Kind:          "custom",
+		API:           "openai-completions",
+		BaseURL:       srvB.URL + "/v1",
+		AuthMode:      store.AuthModeRequired,
+		DefaultModel:  modelID,
+		Models:        []store.CustomModelSpec{{ID: modelID, ContextWindow: 65536, MaxOutput: 512}},
+		APIKey:        "sk-raw-b-only",
+	})
+	if err != nil {
+		t.Fatalf("CreateRoute B: %v", err)
+	}
+
+	// Select Route A (4096) and set global contextWindow=65536.
+	sel, err := st.SelectRoute(ctx, store.SelectRouteInput{
+		ConfigVersion: cfgVer,
+		RouteID:       rA.RouteID,
+		ModelID:       modelID,
+	})
+	if err != nil {
+		t.Fatalf("SelectRoute A: %v", err)
+	}
+	cfgVer = sel.ConfigVersion
+	setGlobalWindow := func(win int) {
+		cur, err := st.GetSettings(ctx, false)
+		if err != nil {
+			t.Fatalf("GetSettings: %v", err)
+		}
+		cur.RuntimeMode = "direct"
+		cur.ContextWindow = win
+		if _, err := st.SaveSettings(ctx, cur); err != nil {
+			t.Fatalf("SaveSettings(1): %v", err)
+		}
+		cur, _ = st.GetSettings(ctx, false)
+		cur.RuntimeMode = "direct"
+		cur.ContextWindow = win
+		if _, err := st.SaveSettings(ctx, cur); err != nil {
+			t.Fatalf("SaveSettings(2): %v", err)
+		}
+	}
+	setGlobalWindow(65536)
+
+	longPrompt := strings.Repeat(" 195 692 847 935", 1450)
+
+	// 1a. GenerateRaw over 4096 window must fail locally with context_length_exceeded and 0 packets.
+	if _, err := eng.GenerateRaw(ctx, GenerateRawRequest{Prompt: longPrompt}); !errors.Is(err, contextbudget.ErrLocal) {
+		t.Fatalf("GenerateRaw(4096, long) err = %v, want contextbudget.ErrLocal", err)
+	}
+	if countA() != 0 || countB() != 0 {
+		t.Fatalf("GenerateRaw(4096, long) sent packets: A=%d B=%d, want 0/0", countA(), countB())
+	}
+
+	// 1b. GenerateRaw with short input on 4096 window succeeds with max_tokens=512.
+	txt, err := eng.GenerateRaw(ctx, GenerateRawRequest{Prompt: "short raw prompt"})
+	if err != nil || txt != "RAW_A_OK" {
+		t.Fatalf("GenerateRaw(4096, short) = (%q, %v), want (RAW_A_OK, nil)", txt, err)
+	}
+	if countA() != 1 || countB() != 0 || lastA().maxTokens != 512 || lastA().auth != "Bearer sk-raw-a-only" {
+		t.Fatalf("GenerateRaw(4096, short) unexpected traffic: A=%d B=%d lastA=%+v", countA(), countB(), lastA())
+	}
+
+	// 1c. Update Route A window to 65536 -> long prompt succeeds.
+	updateRouteAWin := func(win int) {
+		rAView, err := st.GetRouteView(ctx, rA.RouteID)
+		if err != nil {
+			t.Fatalf("GetRouteView A: %v", err)
+		}
+		models := []store.CustomModelSpec{{ID: modelID, ContextWindow: win, MaxOutput: 512}}
+		updRes, err := st.UpdateRoute(ctx, store.UpdateRouteInput{
+			RouteID: rA.RouteID,
+			Version: rAView.Version,
+			Models:  &models,
+		})
+		if err != nil {
+			t.Fatalf("UpdateRoute A(%d): %v", win, err)
+		}
+		cfgVer = updRes.ConfigVersion
+	}
+	updateRouteAWin(65536)
+	txt, err = eng.GenerateRaw(ctx, GenerateRawRequest{Prompt: longPrompt})
+	if err != nil || txt != "RAW_A_OK" {
+		t.Fatalf("GenerateRaw(65536, long) = (%q, %v), want (RAW_A_OK, nil)", txt, err)
+	}
+	if countA() != 2 || countB() != 0 || lastA().maxTokens != 512 {
+		t.Fatalf("GenerateRaw(65536, long) unexpected traffic: A=%d B=%d lastA=%+v", countA(), countB(), lastA())
+	}
+
+	// 1d. Stricter user global window (2048 < 65536) on active target must be enforced.
+	setGlobalWindow(2048)
+	medPrompt := strings.Repeat(" 195 692 847 935", 500)
+	if _, err := eng.GenerateRaw(ctx, GenerateRawRequest{Prompt: medPrompt}); !errors.Is(err, contextbudget.ErrLocal) {
+		t.Fatalf("GenerateRaw(active stricter user 2048) err = %v, want contextbudget.ErrLocal", err)
+	}
+	if countA() != 2 || countB() != 0 {
+		t.Fatalf("GenerateRaw(active stricter user 2048) sent packets: A=%d B=%d", countA(), countB())
+	}
+
+	// 2. Rollup with main chat Route B (65536) and independent summary Route A (4096 -> 65536), same model org/a.
+	updateRouteAWin(4096)
+	sel, err = st.SelectRoute(ctx, store.SelectRouteInput{
+		ConfigVersion:  cfgVer,
+		RouteID:        rB.RouteID,
+		ModelID:        modelID,
+		SummaryMode:    "explicit",
+		SummaryRouteID: rA.RouteID,
+		SummaryModelID: modelID,
+	})
+	if err != nil {
+		t.Fatalf("SelectRoute B + explicit summary A: %v", err)
+	}
+	cfgVer = sel.ConfigVersion
+	setGlobalWindow(65536)
+
+	// Cross-route GenerateRaw override targeting Route A (4096) must not borrow Route B's 65536 window.
+	if _, err := eng.GenerateRaw(ctx, GenerateRawRequest{
+		Model:  formatManagedPiRouteModel(rA.RouteID, modelID),
+		Prompt: longPrompt,
+	}); !errors.Is(err, contextbudget.ErrLocal) {
+		t.Fatalf("GenerateRaw(cross-route A 4096) err = %v, want contextbudget.ErrLocal", err)
+	}
+	if countA() != 2 || countB() != 0 {
+		t.Fatalf("GenerateRaw(cross-route A 4096) sent packets: A=%d B=%d", countA(), countB())
+	}
+
+	// Seed synthetic session: opening + 6 floors of "合成测试旧港记忆" * 130.
+	rollupSess, err := st.CreateSession(ctx, "sess_p2_rollup_win", "card_p2_rollup", "旧港角色", "Rollup Window Test", "合成开场白")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	floorText := strings.Repeat("合成测试旧港记忆", 130)
+	for i := 0; i < 6; i++ {
+		role := "user"
+		if i%2 == 1 {
+			role = "assistant"
+		}
+		if _, err := st.AppendTurn(ctx, rollupSess.ID, role, floorText, ""); err != nil {
+			t.Fatalf("AppendTurn %d: %v", i, err)
+		}
+	}
+
+	muA.Lock()
+	replyA = "<chapter_card><title>旧港回溯</title><summary>合成归档摘要</summary><state>旧港灯塔旁</state><hooks>暂无</hooks><memories><item category=\"fact\">旧港归档记忆</item></memories></chapter_card>"
+	muA.Unlock()
+
+	// 2a. Summary Route A window=4096 -> must fail locally with context_length_exceeded, 0 packets on A & B, 0 chapters/memories.
+	if ch, err := eng.RollupSessionChapter(ctx, rollupSess.ID, true); !errors.Is(err, contextbudget.ErrLocal) || ch != nil {
+		t.Fatalf("RollupSessionChapter(A=4096) = (%+v, %v), want (nil, ErrLocal)", ch, err)
+	}
+	if countA() != 2 || countB() != 0 {
+		t.Fatalf("RollupSessionChapter(A=4096) sent packets: A=%d B=%d", countA(), countB())
+	}
+	if chs, _ := st.ListSessionChapters(ctx, rollupSess.ID); len(chs) != 0 {
+		t.Fatalf("RollupSessionChapter(A=4096) created %d chapters, want 0", len(chs))
+	}
+	if mems, _ := st.ManagedMemories(ctx, "card_p2_rollup", rollupSess.ID, "", 50, true); len(mems) != 0 {
+		t.Fatalf("RollupSessionChapter(A=4096) created %d memories, want 0", len(mems))
+	}
+
+	// 2b. Update Summary Route A window=65536 and set main route B's global window to stricter 2048:
+	// Summary Route A must NOT borrow main route B's 2048 window; it must succeed on Route A only.
+	updateRouteAWin(65536)
+	setGlobalWindow(2048)
+
+	ch, err := eng.RollupSessionChapter(ctx, rollupSess.ID, true)
+	if err != nil || ch == nil {
+		t.Fatalf("RollupSessionChapter(A=65536) = (%+v, %v), want 1 chapter", ch, err)
+	}
+	if countA() != 3 || countB() != 0 || lastA().maxTokens != 512 || lastA().auth != "Bearer sk-raw-a-only" {
+		t.Fatalf("RollupSessionChapter(A=65536) unexpected traffic: A=%d B=%d lastA=%+v", countA(), countB(), lastA())
+	}
+	if chs, _ := st.ListSessionChapters(ctx, rollupSess.ID); len(chs) != 1 {
+		t.Fatalf("RollupSessionChapter(A=65536) chapters=%d, want 1", len(chs))
+	}
+}
+

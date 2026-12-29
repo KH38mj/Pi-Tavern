@@ -2433,16 +2433,14 @@ func (e *Engine) GenerateRaw(ctx context.Context, req GenerateRawRequest) (strin
 			ctx = context.WithValue(ctx, estimateKey{}, account(ctx).setEstimate)
 		}
 	}
-	scopeBudget(&cfg, model, usePi)
-	if !usePi {
-		rawBareModel := model
-		if _, parsedModel, isManaged, ok := parseManagedPiRouteModel(model); isManaged && ok {
-			rawBareModel = parsedModel
-		}
-		rawCaps := resolveEffectiveModelCapabilities(verifiedRoute, rawBareModel)
-		if rawCaps.MaxOutput > 0 {
-			ctx = withTurnModelMaxOutput(ctx, rawCaps.MaxOutput)
-		}
+	rawBareModel := model
+	if _, parsedModel, isManaged, ok := parseManagedPiRouteModel(model); isManaged && ok {
+		rawBareModel = parsedModel
+	}
+	rawCaps := resolveEffectiveModelCapabilities(verifiedRoute, rawBareModel)
+	scopeBudgetForRoute(&cfg, verifiedRoute, rawBareModel, model, usePi, rawCaps.ContextWindow)
+	if !usePi && rawCaps.MaxOutput > 0 {
+		ctx = withTurnModelMaxOutput(ctx, rawCaps.MaxOutput)
 	}
 	charge, hasCharge := ctx.Value(archiveChargeKey{}).(store.CatchupCharge)
 	if hasCharge {
