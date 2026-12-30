@@ -3153,14 +3153,73 @@ dialog.settings-dialog {
 
 .pi-rpc-info-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px 10px;
   margin: 0 18px 8px 18px;
-  padding: 7px 11px;
+  padding: 8px 11px;
   border-radius: 7px;
   border: 1px dashed rgba(217, 130, 43, 0.35);
   background: rgba(217, 130, 43, 0.06);
+  min-width: 0;
+}
+
+.pi-rpc-info-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.pi-rpc-detail-text {
+  min-width: 0;
+  flex: 1 1 200px;
+  line-height: 1.45;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.pi-models-config-badge {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  white-space: nowrap;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--hairline);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.72rem;
+  line-height: 1.35;
+}
+
+.pi-models-config-badge:empty {
+  display: none;
+}
+
+.pi-rpc-info-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.pi-rpc-info-controls select {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.pi-rpc-info-controls .btn-mini,
+.routes-workbench .btn-mini,
+.route-card-actions .btn-mini,
+.route-subpanel .btn-mini {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .preset-workbench {
@@ -5848,10 +5907,19 @@ button.route-meta-action:hover {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 4px 10px;
   font-size: 0.74rem;
   color: var(--secondary);
-  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.route-meta-endpoint,
+.route-meta-models {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .route-card-actions {
@@ -6149,8 +6217,65 @@ button.route-meta-action:hover {
 }
 
 @media (max-width: 520px) {
+  .pi-rpc-info-bar {
+    margin: 0 12px 8px;
+    padding: 8px 10px;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .pi-rpc-info-meta {
+    flex: 0 0 auto;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+    width: 100%;
+  }
+
+  .pi-rpc-detail-text {
+    flex: 0 0 auto;
+    width: 100%;
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  .pi-models-config-badge {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .pi-rpc-info-controls {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .pi-rpc-info-controls select {
+    flex: 1 1 140px;
+  }
+
   .routes-workbench {
+    margin: 0 12px 12px;
     padding: 10px;
+  }
+
+  .routes-workbench-head {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .routes-workbench-actions {
+    width: 100%;
+  }
+
+  .route-card-meta {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 3px;
   }
 
   .route-card-actions {

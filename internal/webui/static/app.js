@@ -36,7 +36,8 @@ import {
   credentialStatusInfo, piModelsConfigStatusInfo, unselectableReasonLabel, formatRouteApiError,
   isMultiRouteMode, modelsForRoute, findCatalogModel, preferredModelForRoute,
   modelSupportsVision, summarizeModelCapabilities, buildCreateRoutePayload, buildUpdateRoutePayload,
-  buildStoredProbePayload, buildDraftProbePayload, formatTurnRouteSummary
+  buildStoredProbePayload, buildDraftProbePayload, routeDraftScopeKey, shouldClearDraftCredential,
+  formatTurnRouteSummary
 } from './routes-ui.js';
 
 (() => {
@@ -109,7 +110,7 @@ import {
       piModelsNotice: ''
     };
     let routeCatalog = [], routesReadOnlyNotice = '';
-    let routeEditorState = null, routeCredTargetId = '';
+    let routeEditorState = null, routeCredTargetId = '', routeDraftScopeSeq = 0, routeCredScopeSeq = 0;
     let lastTurnRoute = null, lastTurnCompatNote = '';
     let settingsDraftModelsSource = '', settingsFetchSeq = 0, chatSelectSnapshot = null;
     let personas = [], editingPersonaId = '', editingPersonaAvatar = '', effectivePersona = null;
@@ -4628,16 +4629,50 @@ import {
       };
     }
 
+    function setRouteDraftApiKeyHint(msg = '') {
+      const hintEl = $('routeEdApiKeyHint');
+      if (!hintEl) return;
+      hintEl.textContent = msg;
+      hintEl.hidden = !msg;
+    }
+
+    function syncRouteDraftScope() {
+      if (!routeEditorState) return;
+      const draft = readRouteEditorDraft();
+      const keyIn = $('routeEdApiKey');
+      const isNone = routeEditorState.mode === 'create' && draft.authMode === 'none';
+      if (keyIn) keyIn.disabled = isNone;
+      const nextScope = routeDraftScopeKey(draft, routeEditorState);
+      if (shouldClearDraftCredential(routeEditorState.scopeKey, nextScope)) {
+        const hadKey = Boolean(keyIn && keyIn.value);
+        routeEditorState.scopeKey = nextScope;
+        routeDraftScopeSeq++;
+        if (keyIn) keyIn.value = '';
+        if (routeEditorState.mode === 'create') {
+          if (isNone) {
+            setRouteDraftApiKeyHint('');
+          } else if (hadKey || draft.baseUrl || draft.nativeProvider) {
+            setRouteDraftApiKeyHint('目标地址、协议或供应商已变更，已自动清空草稿密钥，请重新输入。');
+          }
+        }
+      } else if (isNone && keyIn) {
+        keyIn.value = '';
+        setRouteDraftApiKeyHint('');
+      }
+    }
+
     function openRouteEditor(mode, route = null) {
       populateRouteEditorStaticOptions();
       closeRouteCredPanel();
+      routeDraftScopeSeq++;
       const isEdit = mode === 'edit' && route;
       const kind = isEdit ? (route.kind === 'native' ? 'native' : 'custom') : (mode === 'native' ? 'native' : 'custom');
       routeEditorState = {
         mode: isEdit ? 'edit' : 'create',
         kind,
         routeId: isEdit ? route.routeId : '',
-        version: isEdit ? route.version : 0
+        version: isEdit ? route.version : 0,
+        scopeKey: ''
       };
       const panel = $('routeEditorPanel');
       if (!panel) return;
@@ -4665,6 +4700,7 @@ import {
       $('routeEdBaseUrl').value = isEdit ? (route.baseUrl || '') : '';
       $('routeEdApiKey').value = '';
       $('routeEdApiKey').disabled = !isEdit && $('routeEdAuthMode').value === 'none';
+      setRouteDraftApiKeyHint('');
       $('routeEdDefaultModel').value = isEdit ? (route.defaultModel || '') : '';
 
       const initModels = isEdit && Array.isArray(route.modelOverrides?.models)
@@ -4680,12 +4716,15 @@ import {
       if ($('routeEdCompatMaxTokens')) $('routeEdCompatMaxTokens').value = compat.maxTokensField || '';
       if ($('routeEdCompatDetails')) $('routeEdCompatDetails').open = Object.keys(compat).length > 0;
       if ($('routeEdError')) { $('routeEdError').hidden = true; $('routeEdError').textContent = ''; }
+      routeEditorState.scopeKey = routeDraftScopeKey(readRouteEditorDraft(), routeEditorState);
       $('routeEdDisplayName').focus();
     }
 
     function closeRouteEditor() {
+      routeDraftScopeSeq++;
       routeEditorState = null;
       if ($('routeEdApiKey')) $('routeEdApiKey').value = '';
+      setRouteDraftApiKeyHint('');
       if ($('routeEditorPanel')) $('routeEditorPanel').hidden = true;
       if ($('routeEdError')) { $('routeEdError').hidden = true; $('routeEdError').textContent = ''; }
     }
@@ -4693,6 +4732,7 @@ import {
     function openRouteCredPanel(route) {
       if (!route) return;
       closeRouteEditor();
+      routeCredScopeSeq++;
       routeCredTargetId = route.routeId;
       const panel = $('routeCredentialPanel');
       if (!panel) return;
@@ -4707,6 +4747,7 @@ import {
     }
 
     function closeRouteCredPanel() {
+      routeCredScopeSeq++;
       routeCredTargetId = '';
       if ($('routeCredApiKey')) $('routeCredApiKey').value = '';
       if ($('routeCredentialPanel')) $('routeCredentialPanel').hidden = true;
@@ -4920,10 +4961,12 @@ import {
             const meta = node('div', 'route-card-meta');
             const endpointLabel = rt.baseUrl || (rt.kind === 'native' ? `Pi 原生默认 (${rt.nativeProvider})` : '未设地址');
             const activeModelText = isActive && activeSel.modelId ? `当前模型：${activeSel.modelId}` : (rt.defaultModel ? `默认模型：${rt.defaultModel}` : '未设默认模型');
-            meta.append(
-              node('span', 'route-meta-endpoint', endpointLabel),
-              node('span', 'route-meta-models', `${activeModelText} · 目录 ${rtModels.length} 个`)
-            );
+            const endpointEl = node('span', 'route-meta-endpoint', endpointLabel);
+            endpointEl.title = endpointLabel;
+            const modelsText = `${activeModelText} · 目录 ${rtModels.length} 个`;
+            const modelsEl = node('span', 'route-meta-models', modelsText);
+            modelsEl.title = modelsText;
+            meta.append(endpointEl, modelsEl);
 
             card.append(top, meta);
             list.append(card);
@@ -4933,31 +4976,37 @@ import {
       renderSummaryRouteSection();
     }
 
-    async function loadRoutesState(inheritedSeq = null) {
+    async function loadRoutesState(inheritedSeq = null, { fetchCatalog = true } = {}) {
       const reqSeq = inheritedSeq !== null ? inheritedSeq : ++settingsFetchSeq;
       try {
-        const [rRes, catRes] = await Promise.all([
-          api('routes'),
-          api('pi/models').catch(() => null)
-        ]);
+        const rRes = await api('routes');
         if (reqSeq !== settingsFetchSeq) return;
+        const nextRoutes = Array.isArray(rRes?.routes) ? rRes.routes : [];
         routesState = {
           configVersion: Number(rRes?.configVersion) || 1,
           schemaVersion: Number(rRes?.schemaVersion) || 1,
           activeSelection: rRes?.activeSelection || { routeId: '', modelId: '', summaryStatus: 'follow_active', summaryRouteId: '', summaryModelId: '', summaryUnresolvedRaw: '' },
-          routes: Array.isArray(rRes?.routes) ? rRes.routes : [],
+          routes: nextRoutes,
           piModelsConfig: rRes?.piModelsConfig || piModelsConfig,
           piModelsNotice: rRes?.piModelsNotice || ''
         };
         if (rRes?.piModelsConfig) piModelsConfig = rRes.piModelsConfig;
-        if (catRes) {
-          routeCatalog = Array.isArray(catRes.piModels) ? catRes.piModels : [];
-          if (effectiveRuntimeMode === 'pi_rpc') piModels = routeCatalog;
-          if (catRes.pi) piStatus = catRes.pi;
-          if (catRes.piModelsConfig) {
-            piModelsConfig = catRes.piModelsConfig;
-            routesState.piModelsConfig = catRes.piModelsConfig;
+
+        const shouldFetchCatalog = fetchCatalog && (effectiveRuntimeMode === 'pi_rpc' || nextRoutes.length > 0);
+        if (shouldFetchCatalog) {
+          const catRes = await api('pi/models').catch(() => null);
+          if (reqSeq !== settingsFetchSeq) return;
+          if (catRes) {
+            routeCatalog = Array.isArray(catRes.piModels) ? catRes.piModels : [];
+            if (effectiveRuntimeMode === 'pi_rpc') piModels = routeCatalog;
+            if (catRes.pi) piStatus = catRes.pi;
+            if (catRes.piModelsConfig) {
+              piModelsConfig = catRes.piModelsConfig;
+              routesState.piModelsConfig = catRes.piModelsConfig;
+            }
           }
+        } else if (nextRoutes.length === 0 && effectiveRuntimeMode !== 'pi_rpc') {
+          routeCatalog = [];
         }
         renderComposerRouteControls();
         renderRoutesWorkbench();
@@ -5031,8 +5080,11 @@ import {
 
     async function submitRouteEditor() {
       if (!routeEditorState) return;
+      syncRouteDraftScope();
       const errEl = $('routeEdError');
       if (errEl) { errEl.hidden = true; errEl.textContent = ''; }
+      const submitSeq = routeDraftScopeSeq;
+      const submitScope = routeEditorState.scopeKey;
       const draft = readRouteEditorDraft();
       if (!draft.displayName) {
         if (errEl) { errEl.textContent = '请填写线路显示名（1–64 字符）。'; errEl.hidden = false; }
@@ -5058,10 +5110,13 @@ import {
           const extra = res.credentialDetached ? '（端点或协议已变更，旧凭证已自动解绑，请重新配置密钥）' : '';
           setRoutesActionStatus(`已更新线路：${res.route?.displayName || draft.displayName}${extra}`);
         }
-        closeRouteEditor();
+        if (routeEditorState && submitSeq === routeDraftScopeSeq && submitScope === routeEditorState.scopeKey) {
+          closeRouteEditor();
+        }
         await loadRoutesState();
       } catch (err) {
         if (err?.status === 403 || err?.code === 'denied') routesReadOnlyNotice = formatRouteApiError(err);
+        if (!routeEditorState || submitSeq !== routeDraftScopeSeq || submitScope !== routeEditorState.scopeKey) return;
         const msg = formatRouteApiError(err, '保存线路失败');
         if (errEl) { errEl.textContent = msg; errEl.hidden = false; }
         setRoutesActionStatus(msg, true);
@@ -5072,8 +5127,12 @@ import {
     }
 
     async function probeDraftRoute() {
+      if (!routeEditorState) return;
+      syncRouteDraftScope();
       const errEl = $('routeEdError');
       if (errEl) { errEl.hidden = true; errEl.textContent = ''; }
+      const probeSeq = routeDraftScopeSeq;
+      const probeScope = routeEditorState.scopeKey;
       const draft = readRouteEditorDraft();
       if (!draft.baseUrl) {
         if (errEl) { errEl.textContent = '草稿探活前请先填写接口地址 (Base URL)。'; errEl.hidden = false; }
@@ -5083,6 +5142,7 @@ import {
       try {
         const payload = buildDraftProbePayload(draft);
         const res = await trustedRouteApi('routes/probe', payload, 'POST');
+        if (!routeEditorState || probeSeq !== routeDraftScopeSeq || probeScope !== routeEditorState.scopeKey) return;
         const models = Array.isArray(res?.models) ? res.models.filter(Boolean) : [];
         if (!models.length) {
           if (errEl) { errEl.textContent = '探活成功，但上游未返回任何模型。'; errEl.hidden = false; }
@@ -5101,6 +5161,7 @@ import {
         }
         setRoutesActionStatus(`草稿探活成功：已拉取 ${models.length} 个模型`);
       } catch (err) {
+        if (!routeEditorState || probeSeq !== routeDraftScopeSeq || probeScope !== routeEditorState.scopeKey) return;
         const msg = formatRouteApiError(err, '草稿探活失败');
         if (errEl) { errEl.textContent = msg; errEl.hidden = false; }
         setRoutesActionStatus(msg, true);
@@ -5123,6 +5184,7 @@ import {
     async function saveRouteCredential() {
       const rt = (routesState?.routes || []).find(r => r.routeId === routeCredTargetId);
       if (!rt) return;
+      const credSeq = routeCredScopeSeq;
       const errEl = $('routeCredError');
       if (errEl) { errEl.hidden = true; errEl.textContent = ''; }
       const apiKey = $('routeCredApiKey')?.value.trim() || '';
@@ -5137,11 +5199,14 @@ import {
           action: 'set',
           apiKey
         }, 'POST');
-        if ($('routeCredApiKey')) $('routeCredApiKey').value = '';
-        closeRouteCredPanel();
+        if (credSeq === routeCredScopeSeq && routeCredTargetId === rt.routeId) {
+          if ($('routeCredApiKey')) $('routeCredApiKey').value = '';
+          closeRouteCredPanel();
+        }
         await loadRoutesState();
         setRoutesActionStatus(`已更新「${rt.displayName}」凭证（v${res.credentialVersion || 1}）${res.piModelsNotice ? ' · ' + res.piModelsNotice : ''}`);
       } catch (err) {
+        if (credSeq !== routeCredScopeSeq || routeCredTargetId !== rt.routeId) return;
         const msg = formatRouteApiError(err, '保存凭证失败');
         if (errEl) { errEl.textContent = msg; errEl.hidden = false; }
         setRoutesActionStatus(msg, true);
@@ -5328,6 +5393,7 @@ import {
           if (piModels.length) parts.push(`共 ${piModels.length} 个模型`);
           parts.push('宿主工具：' + ((caps?.bridgeTools || ['card_lore','update_vars','recall_history','memory_store','preset_tool']).join(' / ')));
           detailEl.textContent = parts.join(' · ');
+          detailEl.title = detailEl.textContent;
         }
       }
     }
@@ -5740,8 +5806,10 @@ import {
         await syncPiModelsNow(true, 'both', saveSeq);
         if (saveSeq !== settingsFetchSeq) return;
         if (res.piModelsConfig) piModelsConfig = res.piModelsConfig;
+        await loadRoutesState(saveSeq, { fetchCatalog: false });
+      } else {
+        await loadRoutesState(saveSeq);
       }
-      await loadRoutesState(saveSeq);
       if (saveSeq !== settingsFetchSeq) return;
       if (!routesState.routes.length) {
         populateModelSelects(settings.models, settings.defaultModel);
@@ -6968,17 +7036,18 @@ import {
     on('btnSubmitRouteEditor', 'click', () => run(submitRouteEditor));
     on('btnRouteDraftProbe', 'click', () => run(probeDraftRoute));
     on('btnAddCustomModelRow', 'click', () => appendCustomModelRow({}));
+    on('routeEdNativeProvider', 'input', () => syncRouteDraftScope());
     on('routeEdNativeProvider', 'change', () => {
       const suggested = suggestApiForNativeProvider($('routeEdNativeProvider')?.value || '');
       if (suggested && $('routeEdApi')) $('routeEdApi').value = suggested;
+      syncRouteDraftScope();
     });
-    on('routeEdAuthMode', 'change', () => {
-      const isNone = $('routeEdAuthMode')?.value === 'none';
-      const keyIn = $('routeEdApiKey');
-      if (keyIn) {
-        keyIn.disabled = isNone;
-        if (isNone) keyIn.value = '';
-      }
+    on('routeEdBaseUrl', 'input', () => syncRouteDraftScope());
+    on('routeEdBaseUrl', 'change', () => syncRouteDraftScope());
+    on('routeEdApi', 'change', () => syncRouteDraftScope());
+    on('routeEdAuthMode', 'change', () => syncRouteDraftScope());
+    on('routeEdApiKey', 'input', () => {
+      if ($('routeEdApiKey')?.value.trim()) setRouteDraftApiKeyHint('');
     });
     on('cfgSummaryMode', 'change', () => {
       const isExplicit = $('cfgSummaryMode')?.value === 'explicit';

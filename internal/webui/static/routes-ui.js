@@ -432,6 +432,21 @@ export function buildDraftProbePayload(draft) {
   return payload;
 }
 
+export function routeDraftScopeKey(draft, editorState = null) {
+  const mode = String(editorState?.mode || draft?.mode || 'create').trim() || 'create';
+  const routeId = String(editorState?.routeId || draft?.routeId || '').trim();
+  const kind = (draft?.kind || editorState?.kind) === 'native' ? 'native' : 'custom';
+  const nativeProvider = kind === 'native' ? String(draft?.nativeProvider || '').trim().toLowerCase() : '';
+  const baseUrl = String(draft?.baseUrl || '').trim();
+  const api = String(draft?.api || '').trim().toLowerCase();
+  const authMode = kind === 'native' ? 'required' : (draft?.authMode === 'none' ? 'none' : 'required');
+  return JSON.stringify([mode, routeId, kind, nativeProvider, baseUrl, api, authMode]);
+}
+
+export function shouldClearDraftCredential(prevScope, nextScope) {
+  return Boolean(prevScope) && prevScope !== nextScope;
+}
+
 export function formatTurnRouteSummary(turnRoute) {
   if (!turnRoute || typeof turnRoute !== 'object') return '';
   const parts = [];

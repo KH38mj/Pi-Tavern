@@ -24,6 +24,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import websocket
@@ -63,14 +64,30 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _record_request(self, method, endpoint):
+        parsed = urllib.parse.urlsplit(self.path)
+        q = urllib.parse.parse_qs(parsed.query)
+        rec = {
+            'method': method,
+            'endpoint': endpoint,
+            'path': parsed.path,
+            'authorization': self.headers.get('Authorization', ''),
+            'x_api_key': self.headers.get('x-api-key', ''),
+            'query_key': (q.get('key') or [''])[0],
+        }
+        with self.lock:
+            Upstream.records.setdefault('all_requests', []).append(rec)
+        return parsed.path
+
     def do_POST(self):
         size = int(self.headers.get('Content-Length', '0'))
         payload = self.rfile.read(size)
         endpoint = 'p4a' if self.path.startswith('/p4a/') else ('p4b' if self.path.startswith('/p4b/') else ('a' if self.path.startswith('/a/') else ('b' if self.path.startswith('/b/') else '')))
+        clean_path = self._record_request('POST', endpoint)
         auth = self.headers.get('Authorization', '')
         with self.lock:
             Upstream.records.setdefault(endpoint + '_chat', []).append(auth)
-        if self.path.endswith('/chat/completions'):
+        if clean_path.endswith('/chat/completions'):
             reply = 'A_REPLY_OK' if endpoint in ('a', 'p4a') else 'B_REPLY_OK'
             try:
                 request_json = json.loads(payload or b'{}')
@@ -106,15 +123,16 @@ class Upstream(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         endpoint = 'p4a' if self.path.startswith('/p4a/') else ('p4b' if self.path.startswith('/p4b/') else ('a' if self.path.startswith('/a/') else ('b' if self.path.startswith('/b/') else '')))
+        clean_path = self._record_request('GET', endpoint)
         auth = self.headers.get('Authorization', '')
-        if self.path.endswith('/models'):
+        if clean_path.endswith('/models'):
             with self.lock:
                 Upstream.records.setdefault(endpoint + '_models', []).append(auth)
             if endpoint in ('p4a', 'p4b'):
                 models = ['shared/model-x', 'team-qa/model-a'] if endpoint == 'p4a' else ['shared/model-x', 'model-b']
             else:
                 models = ['team-qa/model-a', 'z-other/ns/model-b'] if endpoint == 'a' else ['model-b']
-            self._json(200, {'object': 'list', 'data': [{'id': m, 'object': 'model'} for m in models]})
+            self._json(200, {'object': 'list', 'data': [{'id': m, 'object': 'model'} for m in models], 'models': [{'name': 'models/' + m} for m in models]})
             return
         self._json(404, {'error': 'not found'})
 
@@ -500,9 +518,60 @@ def run_p4_multi_route(app, browser, upstream_url, screenshot_dir=None):
     browser.call('Page.navigate', url=app.base)
     browser.until("document.querySelector('#messageList') && document.querySelector('#composerInput') && document.querySelector('#settingsModal')?.hidden === true && !document.querySelector('#composerInput').disabled", 'p4 UI ready')
 
-    # Open settings and switch to direct mode so local loopback receiver works without Pi runtime.
+    # Open settings and switch to direct mode, then persist & verify effectiveRuntimeMode == 'direct'.
     open_settings(browser)
     browser.js("document.querySelector('#btnModeDirect').click()")
+    save_settings(browser)
+    assert app.api('settings').get('effectiveRuntimeMode') == 'direct', app.api('settings')
+    open_settings(browser)
+
+    # 0. Verify draft credential scope isolation (Item 1):
+    # 0a. Custom route URL change A -> B clears draft key; probe to B sends 0 requests with A's key.
+    browser.js("document.querySelector('#btnAddCustomRoute').click()")
+    browser.until("!document.querySelector('#routeEditorPanel').hidden", 'route editor open for draft scope check')
+    set_value(browser, '#routeEdDisplayName', 'Draft Scope Guard')
+    set_value(browser, '#routeEdApi', 'openai-completions', 'change')
+    set_value(browser, '#routeEdBaseUrl', upstream_url + '/p4a/v1')
+    set_value(browser, '#routeEdApiKey', 'SYNTH-DRAFT-LEAK-A')
+    set_value(browser, '#routeEdBaseUrl', upstream_url + '/p4b/v1')
+    assert browser.js("document.querySelector('#routeEdApiKey').value") == '', 'changing draft baseUrl left stale apiKey'
+    assert browser.js("!document.querySelector('#routeEdApiKeyHint').hidden"), 'expected draft key cleared hint on URL change'
+    req_idx_before_b = len(Upstream.records.get('all_requests', []))
+    browser.js("document.querySelector('#btnRouteDraftProbe').click()")
+    browser.until("!document.querySelector('#routeEdError').hidden", 'draft probe B rejected without re-entered key')
+    b_reqs = [r for r in Upstream.records.get('all_requests', [])[req_idx_before_b:] if r['endpoint'] == 'p4b']
+    assert len(b_reqs) == 0, f'expected 0 requests to B without re-entered key, got: {b_reqs}'
+    assert all('SYNTH-DRAFT-LEAK-A' not in (r['authorization'] + r['x_api_key'] + r['query_key']) for r in Upstream.records.get('all_requests', [])[req_idx_before_b:]), f'LEAKED A key: {Upstream.records.get("all_requests", [])[req_idx_before_b:]}'
+
+    # 0b. Custom route protocol (api) change clears draft key; probe sends 0 requests with old key.
+    set_value(browser, '#routeEdBaseUrl', upstream_url + '/p4a/v1')
+    set_value(browser, '#routeEdApiKey', 'SYNTH-DRAFT-LEAK-PROTO')
+    set_value(browser, '#routeEdApi', 'google-generative-ai', 'change')
+    assert browser.js("document.querySelector('#routeEdApiKey').value") == '', 'changing draft api protocol left stale apiKey'
+    req_idx_before_proto = len(Upstream.records.get('all_requests', []))
+    browser.js("document.querySelector('#btnRouteDraftProbe').click()")
+    browser.until("!document.querySelector('#routeEdError').hidden || document.querySelector('#routesActionStatus').textContent.includes('草稿探活')", 'draft probe after protocol change completed')
+    proto_reqs = Upstream.records.get('all_requests', [])[req_idx_before_proto:]
+    assert all('SYNTH-DRAFT-LEAK-PROTO' not in (r['authorization'] + r['x_api_key'] + r['query_key']) for r in proto_reqs), f'LEAKED key across protocol change: {proto_reqs}'
+    browser.js("document.querySelector('#btnCloseRouteEditor').click()")
+    browser.until("document.querySelector('#routeEditorPanel').hidden", 'closed custom draft scope editor')
+
+    # 0c. Native route provider / URL / protocol change clears draft key.
+    browser.js("document.querySelector('#btnAddNativeRoute').click()")
+    browser.until("!document.querySelector('#routeEditorPanel').hidden", 'native route editor open for scope check')
+    set_value(browser, '#routeEdNativeProvider', 'deepseek')
+    set_value(browser, '#routeEdApiKey', 'SYNTH-NATIVE-LEAK-A')
+    set_value(browser, '#routeEdNativeProvider', 'openai')
+    assert browser.js("document.querySelector('#routeEdApiKey').value") == '', 'changing nativeProvider left stale apiKey'
+    set_value(browser, '#routeEdApiKey', 'SYNTH-NATIVE-LEAK-B')
+    set_value(browser, '#routeEdBaseUrl', upstream_url + '/p4b/v1')
+    assert browser.js("document.querySelector('#routeEdApiKey').value") == '', 'changing native baseUrl left stale apiKey'
+    set_value(browser, '#routeEdApiKey', 'SYNTH-NATIVE-LEAK-C')
+    set_value(browser, '#routeEdApi', 'openai-completions', 'change')
+    assert browser.js("document.querySelector('#routeEdApiKey').value") == '', 'changing native api left stale apiKey'
+    browser.js("document.querySelector('#btnCloseRouteEditor').click()")
+    browser.until("document.querySelector('#routeEditorPanel').hidden", 'closed native draft scope editor')
+
     # 1. Create Route A (custom openai-completions) with draft probe first.
     browser.js("document.querySelector('#btnAddCustomRoute').click()")
     browser.until("!document.querySelector('#routeEditorPanel').hidden", 'route editor open for A')
@@ -570,15 +639,26 @@ def run_p4_multi_route(app, browser, upstream_url, screenshot_dir=None):
     browser.until("document.querySelector('#routesActionStatus').textContent.includes('探活成功')", 'stored probe B succeeded')
     assert Upstream.records.get('p4b_models', [])[b_models_before:] == ['Bearer SYNTH-P4-B'], Upstream.records
 
-    # Verify failed draft preserves user inputs (does not wipe form).
+    # Verify failed draft preserves non-sensitive user inputs (displayName, baseUrl, api, models, compat).
     browser.js("document.querySelector('#btnAddCustomRoute').click()")
     browser.until("!document.querySelector('#routeEditorPanel').hidden", 'route editor open for failed draft')
     set_value(browser, '#routeEdDisplayName', 'Broken Draft Route')
+    set_value(browser, '#routeEdApi', 'openai-responses', 'change')
     set_value(browser, '#routeEdBaseUrl', 'http://127.0.0.1:1/unreachable/v1')
+    browser.js("document.querySelector('#btnAddCustomModelRow').click()")
+    browser.js("""(() => {
+      const rows = [...document.querySelectorAll('.route-model-row')];
+      rows[rows.length - 1].querySelector('.rm-id').value = 'draft/kept-model';
+      const devSel = document.querySelector('#routeEdCompatGrid select[data-compat-key="supportsDeveloperRole"]');
+      if (devSel) devSel.value = 'false';
+    })()""")
     browser.js("document.querySelector('#btnRouteDraftProbe').click()")
     browser.until("!document.querySelector('#routeEdError').hidden", 'failed draft error shown')
     assert browser.js("document.querySelector('#routeEdDisplayName').value") == 'Broken Draft Route', 'failed draft wiped name'
     assert browser.js("document.querySelector('#routeEdBaseUrl').value") == 'http://127.0.0.1:1/unreachable/v1', 'failed draft wiped url'
+    assert browser.js("document.querySelector('#routeEdApi').value") == 'openai-responses', 'failed draft wiped api'
+    assert browser.js("document.querySelector('.route-model-row .rm-id')?.value") == 'draft/kept-model', 'failed draft wiped models'
+    assert browser.js("document.querySelector('#routeEdCompatGrid select[data-compat-key=\"supportsDeveloperRole\"]')?.value") == 'false', 'failed draft wiped compat'
     browser.js("document.querySelector('#btnCloseRouteEditor').click()")
     browser.until("document.querySelector('#routeEditorPanel').hidden", 'closed failed draft editor')
 
@@ -602,11 +682,47 @@ def run_p4_multi_route(app, browser, upstream_url, screenshot_dir=None):
     # Capture dark-mode settings workbench screenshot with both routes visible.
     capture_screenshot(browser, screenshot_dir, 'p4-settings-routes-dark.png')
 
-    # Verify mobile narrow viewport (390x844) has no horizontal overflow and capture screenshot.
+    # Verify mobile narrow viewport (390x844) layout, DOM bounding boxes, and capture screenshots.
     browser.call('Emulation.setDeviceMetricsOverride', width=390, height=844, deviceScaleFactor=2, mobile=True)
     time.sleep(0.2)
     overflow_px = browser.js("document.documentElement.scrollWidth - window.innerWidth")
     assert overflow_px <= 2, f'mobile viewport horizontal overflow: {overflow_px}px'
+
+    # Check Pi runtime sync bar layout at 390x844 (no 1-char vertical columns, compact long IDs).
+    browser.js("""(() => {
+      document.querySelector('#piRpcPanel').hidden = false;
+      document.querySelector('#piRpcDetailText').textContent = '随包 Pi 1.3.0 · Node v22.21.0 · 扩展 0 · Skills 0 · 模板 0 · MCP 未配置 · 当前默认：pt-rt-rt_1234567890abcdef1234567890abcdef/shared/model-x · 共 12 个模型';
+      document.querySelector('#piModelsConfigBadge').textContent = '托管 Pi 配置已同步';
+    })()""")
+    time.sleep(0.15)
+    pi_metrics = browser.js("""(() => {
+      const btn = document.querySelector('#btnSyncPiModels').getBoundingClientRect();
+      const badge = document.querySelector('#piModelsConfigBadge').getBoundingClientRect();
+      const detail = document.querySelector('#piRpcDetailText').getBoundingClientRect();
+      return {
+        btnW: Math.round(btn.width), btnH: Math.round(btn.height),
+        badgeW: Math.round(badge.width), badgeH: Math.round(badge.height),
+        detailH: Math.round(detail.height),
+        overflow: document.documentElement.scrollWidth - window.innerWidth
+      };
+    })()""")
+    assert pi_metrics['overflow'] <= 2, f'390x844 Pi bar overflow: {pi_metrics}'
+    assert pi_metrics['btnW'] >= 90 and pi_metrics['btnH'] <= 48, f'390x844 sync button collapsed vertically: {pi_metrics}'
+    assert pi_metrics['badgeW'] >= 60 and pi_metrics['badgeH'] <= 40, f'390x844 status badge collapsed vertically: {pi_metrics}'
+    assert pi_metrics['detailH'] <= 90, f'390x844 long runtime ID consumed excessive height: {pi_metrics}'
+    capture_screenshot(browser, screenshot_dir, 'p4-settings-mobile-pi.png')
+    browser.js("document.querySelector('#piRpcPanel').hidden = true;")
+    time.sleep(0.1)
+
+    # Check Routes Workbench buttons & cards at 390x844.
+    wb_metrics = browser.js("""(() => {
+      const btns = [...document.querySelectorAll('#routesWorkbench button')].filter(b => b.offsetParent !== null);
+      return btns.map(b => {
+        const r = b.getBoundingClientRect();
+        return { text: b.textContent.trim(), w: Math.round(r.width), h: Math.round(r.height) };
+      });
+    })()""")
+    assert wb_metrics and all(m['w'] >= 32 and m['h'] <= 44 for m in wb_metrics), f'390x844 workbench button squeezed: {wb_metrics}'
     capture_screenshot(browser, screenshot_dir, 'p4-settings-mobile.png')
     browser.call('Emulation.setDeviceMetricsOverride', width=1440, height=900, deviceScaleFactor=1, mobile=False)
     time.sleep(0.15)
@@ -616,9 +732,11 @@ def run_p4_multi_route(app, browser, upstream_url, screenshot_dir=None):
         browser.js(f"document.documentElement.dataset.theme = {json.dumps(theme)};")
         assert browser.js("!document.querySelector('#routesWorkbench').hidden"), f'workbench hidden in theme {theme}'
 
-    # Close settings and switch from A -> B via composer #routeSelect (same model name shared/model-x).
-    browser.js("document.querySelector('#settingsCloseBtn').click()")
-    browser.until("document.querySelector('#settingsModal').hidden", 'settings closed before switching to B')
+    # Verify keyboard navigation (Tab/Escape inside settings modal closes modal cleanly).
+    browser.js("document.querySelector('#settingsCloseBtn')?.focus()")
+    browser.call('Input.dispatchKeyEvent', type='keyDown', key='Escape', code='Escape', windowsVirtualKeyCode=27)
+    browser.call('Input.dispatchKeyEvent', type='keyUp', key='Escape', code='Escape', windowsVirtualKeyCode=27)
+    browser.until("document.querySelector('#settingsModal').hidden", 'Escape closed settings modal')
     beta_id = browser.js("""(() => {
       const opt = [...document.querySelector('#routeSelect').options].find(o => o.textContent.includes('Route Beta'));
       if (!opt) throw new Error('Route Beta missing in #routeSelect');
@@ -633,6 +751,8 @@ def run_p4_multi_route(app, browser, upstream_url, screenshot_dir=None):
     assert Upstream.records.get('p4b_chat', [])[b_chat_before2:] == ['Bearer SYNTH-P4-B'], Upstream.records
     assert Upstream.records.get('p4b_chat_models', [])[-1] == 'shared/model-x', Upstream.records
     assert len(Upstream.records.get('p4a_chat', [])) == a_chat_before2, 'Route A should not receive traffic during Route B turn'
+    db_after_b = app.api(f'sessions/detail?id={session_id}')
+    assert any('B_REPLY_OK' in (t.get('content') or '') for t in db_after_b.get('turns', [])), db_after_b
     capture_screenshot(browser, screenshot_dir, 'p4-composer-route-bar.png')
 
     # 3. Restart server and verify Route B + shared/model-x survives restart cleanly.
@@ -647,6 +767,8 @@ def run_p4_multi_route(app, browser, upstream_url, screenshot_dir=None):
         browser.until("document.querySelector('#btnSend').textContent.includes('发送') && !document.querySelector('#btnSend').disabled", 'turn B after restart finished', 30)
         assert Upstream.records.get('p4b_chat', [])[b_chat_before3:] == ['Bearer SYNTH-P4-B'], Upstream.records
         assert Upstream.records.get('p4b_chat_models', [])[-1] == 'shared/model-x', Upstream.records
+        db_after_restart = restarted.api(f'sessions/detail?id={session_id}')
+        assert sum(1 for t in db_after_restart.get('turns', []) if 'B_REPLY_OK' in (t.get('content') or '')) >= 2, db_after_restart
 
         # 4. Delete active Route B -> confirm no silent fallback to A.
         open_settings(browser)
@@ -689,6 +811,8 @@ def run_p4_multi_route(app, browser, upstream_url, screenshot_dir=None):
         browser.until("document.querySelector('#btnSend').textContent.includes('发送') && !document.querySelector('#btnSend').disabled", 'turn B reborn finished', 30)
         assert Upstream.records.get('p4b_chat', [])[b_chat_before4:] == ['Bearer SYNTH-P4-B2'], Upstream.records
         assert Upstream.records.get('p4b_chat_models', [])[-1] == 'shared/model-x', Upstream.records
+        db_after_reborn = restarted.api(f'sessions/detail?id={session_id}')
+        assert sum(1 for t in db_after_reborn.get('turns', []) if 'B_REPLY_OK' in (t.get('content') or '')) >= 3, db_after_reborn
     finally:
         restarted.close()
 

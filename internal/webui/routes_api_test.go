@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1380,6 +1382,473 @@ func TestRoutesCredentialsManualAuthReportsNotEffective(t *testing.T) {
 				if !bytes.Equal(afterAuth, editedAuth) {
 					t.Fatalf("manual %s: auth.json bytes were overwritten!", tc.editMode)
 				}
+			}
+		})
+	}
+}
+
+func writeAuthPollutingMockPiBinary(t *testing.T, dir string) string {
+	t.Helper()
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available in PATH")
+	}
+	mockJS := filepath.Join(dir, "mock_pi_cold_start.mjs")
+	script := `import fs from "node:fs";
+import path from "node:path";
+import readline from "node:readline";
+
+// Replicate Pi 1.3.0 AuthStorage behavior: create 2-byte "{}" auth.json on boot if missing.
+const agentDir = process.env.PI_CODING_AGENT_DIR || "";
+if (agentDir) {
+  fs.mkdirSync(agentDir, { recursive: true });
+  const authPath = path.join(agentDir, "auth.json");
+  if (!fs.existsSync(authPath)) {
+    fs.writeFileSync(authPath, "{}");
+  }
+}
+
+let activeProvider = "";
+let activeModelId = "";
+
+function readManagedModels() {
+  const out = [{ provider: "anthropic", id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5", api: "anthropic-messages", contextWindow: 200000, maxTokens: 8192, reasoning: true, input: ["text", "image"] }];
+  if (!agentDir) return out;
+  const mp = path.join(agentDir, "models.json");
+  if (!fs.existsSync(mp)) return out;
+  try {
+    const doc = JSON.parse(fs.readFileSync(mp, "utf8"));
+    for (const [prov, cfg] of Object.entries(doc.providers || {})) {
+      for (const m of (cfg.models || [])) {
+        out.push({
+          provider: prov,
+          id: m.id,
+          name: m.name || m.id,
+          api: m.api || cfg.api || "openai-completions",
+          contextWindow: m.contextWindow || 128000,
+          maxTokens: m.maxTokens || 4096,
+          reasoning: Boolean(m.reasoning),
+          input: m.input || ["text"]
+        });
+      }
+    }
+  } catch {}
+  return out;
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", async (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  const id = msg.id;
+  const reply = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
+  if (msg.type === "get_available_models") {
+    reply({ type: "response", id, command: "get_available_models", success: true, data: { models: readManagedModels() } });
+    return;
+  }
+  if (msg.type === "get_state") {
+    reply({ type: "response", id, command: "get_state", success: true, data: { model: activeProvider && activeModelId ? { provider: activeProvider, id: activeModelId } : null } });
+    return;
+  }
+  if (msg.type === "get_commands") {
+    reply({ type: "response", id, command: "get_commands", success: true, data: { commands: [] } });
+    return;
+  }
+  if (msg.type === "new_session") {
+    reply({ type: "response", id, command: "new_session", success: true, data: {} });
+    return;
+  }
+  if (msg.type === "set_model") {
+    activeProvider = msg.provider || "";
+    activeModelId = msg.modelId || "";
+    const models = readManagedModels();
+    const ok = models.some(m => m.provider === activeProvider && m.id === activeModelId);
+    if (!ok) {
+      reply({ type: "response", id, command: "set_model", success: false, error: "model not found: " + activeProvider + "/" + activeModelId });
+      return;
+    }
+    reply({ type: "response", id, command: "set_model", success: true, data: { provider: activeProvider, id: activeModelId } });
+    return;
+  }
+  if (msg.type === "set_thinking_level") {
+    reply({ type: "response", id, command: "set_thinking_level", success: true, data: {} });
+    return;
+  }
+  if (msg.type === "prompt") {
+    let replyText = "NO_MANAGED_MODELS";
+    try {
+      const modelsDoc = JSON.parse(fs.readFileSync(path.join(agentDir, "models.json"), "utf8"));
+      const authDoc = JSON.parse(fs.readFileSync(path.join(agentDir, "auth.json"), "utf8"));
+      const prov = (modelsDoc.providers || {})[activeProvider];
+      const authEntry = authDoc[activeProvider];
+      if (!prov || !prov.baseUrl) {
+        reply({ type: "response", id, command: "prompt", success: false, error: "provider missing in models.json: " + activeProvider });
+        return;
+      }
+      const key = (authEntry && authEntry.key) || prov.apiKey || "";
+      const res = await fetch(prov.baseUrl.replace(/\/+$/, "") + "/chat/completions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(key ? { Authorization: "Bearer " + key } : {})
+        },
+        body: JSON.stringify({ model: activeModelId, messages: [{ role: "user", content: msg.message || "" }] })
+      });
+      const data = await res.json();
+      replyText = data?.choices?.[0]?.message?.content || "EMPTY";
+    } catch (e) {
+      reply({ type: "response", id, command: "prompt", success: false, error: String(e) });
+      return;
+    }
+    reply({ type: "response", id, command: "prompt", success: true, data: {} });
+    reply({ type: "agent_start" });
+    reply({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: replyText } });
+    reply({
+      type: "agent_end",
+      messages: [{
+        role: "assistant",
+        content: [{ type: "text", text: replyText }],
+        usage: { input: 10, output: 5, totalTokens: 15 }
+      }]
+    });
+    reply({ type: "agent_settled" });
+    return;
+  }
+  reply({ type: "response", id, command: msg.type, success: true, data: {} });
+});
+`
+	if err := os.WriteFile(mockJS, []byte(script), 0o600); err != nil {
+		t.Fatalf("write mock_pi_cold_start.mjs: %v", err)
+	}
+	if runtime.GOOS == "windows" {
+		launcher := filepath.Join(dir, "mock_pi_cold_start.cmd")
+		body := fmt.Sprintf("@echo off\r\n\"%s\" \"%s\" %%*\r\n", nodeBin, mockJS)
+		if err := os.WriteFile(launcher, []byte(body), 0o755); err != nil {
+			t.Fatalf("write launcher: %v", err)
+		}
+		return launcher
+	}
+	launcher := filepath.Join(dir, "mock_pi_cold_start.sh")
+	body := fmt.Sprintf("#!/bin/sh\nexec %q %q \"$@\"\n", nodeBin, mockJS)
+	if err := os.WriteFile(launcher, []byte(body), 0o755); err != nil {
+		t.Fatalf("write launcher: %v", err)
+	}
+	return launcher
+}
+
+func TestColdStartEmptyDataDirPiModelsDoesNotPolluteAuthJSON(t *testing.T) {
+	t.Run("empty_data_dir_cold_start_then_route_create_and_first_chat_turn", func(t *testing.T) {
+		tmp := t.TempDir()
+		binDir := filepath.Join(tmp, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatalf("mkdir bin: %v", err)
+		}
+		mockPi := writeAuthPollutingMockPiBinary(t, binDir)
+		dataDir := filepath.Join(tmp, "data")
+		if err := os.MkdirAll(dataDir, 0o755); err != nil {
+			t.Fatalf("mkdir data: %v", err)
+		}
+
+		// Point PI_CODING_AGENT_DIR at <data-dir>/pi to match bundled Pi's isolated agentDir.
+		t.Setenv("PI_TAVERN_PI_RUNTIME", "")
+		t.Setenv("PI_TAVERN_PI_BIN", mockPi)
+		t.Setenv("PI_CODING_AGENT_DIR", filepath.Join(dataDir, "pi"))
+
+		var gotAuthHeader atomic.Value
+		var gotModel atomic.Value
+		var hits atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			gotAuthHeader.Store(r.Header.Get("Authorization"))
+			var body struct {
+				Model string `json:"model"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			gotModel.Store(body.Model)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"COLD_START_A_OK"}}]}`))
+		}))
+		defer upstream.Close()
+
+		st, err := store.Open(filepath.Join(dataDir, "tavern.db"))
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		defer st.Close()
+
+		h := NewHandlerWithOptions(st, Options{
+			DataDir:               dataDir,
+			AllowLoopbackUpstream: true,
+		})
+		closeH := func(hh http.Handler) {
+			if c, ok := hh.(io.Closer); ok {
+				_ = c.Close()
+			}
+		}
+
+		// 1. Cold start GET /api/settings?startup=1 -> missing, no pi/auth.json on disk.
+		rec := doJSONReq(t, h, http.MethodGet, "/api/settings?startup=1", nil, nil, "")
+		if rec.Code != http.StatusOK {
+			closeH(h)
+			t.Fatalf("GET /api/settings?startup=1 status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var settingsResp map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &settingsResp)
+		if settingsResp["piModelsConfig"] != "missing" {
+			closeH(h)
+			t.Fatalf("startup piModelsConfig=%v, want missing", settingsResp["piModelsConfig"])
+		}
+
+		// 2. GET /api/pi/models on empty dir -> still missing, NO stray pi/auth.json created!
+		rec = doJSONReq(t, h, http.MethodGet, "/api/pi/models", nil, nil, "")
+		if rec.Code != http.StatusOK {
+			closeH(h)
+			t.Fatalf("GET /api/pi/models status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var piModelsResp map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &piModelsResp)
+		if piModelsResp["piModelsConfig"] != "missing" {
+			closeH(h)
+			t.Fatalf("GET /api/pi/models polluted piModelsConfig=%v, want missing", piModelsResp["piModelsConfig"])
+		}
+		if _, statErr := os.Stat(piAuthFilePath(dataDir)); !os.IsNotExist(statErr) {
+			closeH(h)
+			t.Fatalf("GET /api/pi/models created stray pi/auth.json in empty data-dir (statErr=%v)", statErr)
+		}
+
+		// 3. Create Route A and select it -> piModelsConfig == "managed" with managed models.json + auth.json.
+		rec = doJSONReq(t, h, http.MethodPost, "/api/routes", map[string]any{
+			"configVersion": 1,
+			"kind":          "custom",
+			"displayName":   "ColdStart Route A",
+			"api":           "openai-completions",
+			"authMode":      "required",
+			"baseUrl":       upstream.URL + "/v1",
+			"apiKey":        "SYNTH-COLD-A",
+			"defaultModel":  "shared/cold-a",
+			"models": []map[string]any{
+				{"id": "shared/cold-a", "name": "Cold A", "contextWindow": 65536, "maxOutput": 4096},
+			},
+		}, nil, "")
+		if rec.Code != http.StatusOK {
+			closeH(h)
+			t.Fatalf("POST /api/routes status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var createResp struct {
+			ConfigVersion  int64  `json:"configVersion"`
+			PiModelsConfig string `json:"piModelsConfig"`
+			Route          struct {
+				RouteID string `json:"routeId"`
+			} `json:"route"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &createResp)
+		if createResp.PiModelsConfig != "managed" {
+			closeH(h)
+			t.Fatalf("after route create piModelsConfig=%q, want managed (body=%s)", createResp.PiModelsConfig, rec.Body.String())
+		}
+
+		rec = doJSONReq(t, h, http.MethodPost, "/api/routes/select", map[string]any{
+			"configVersion": createResp.ConfigVersion,
+			"routeId":       createResp.Route.RouteID,
+			"modelId":       "shared/cold-a",
+		}, nil, "")
+		if rec.Code != http.StatusOK {
+			closeH(h)
+			t.Fatalf("POST /api/routes/select status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var selectResp struct {
+			ConfigVersion int64 `json:"configVersion"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &selectResp)
+		if got := inspectPiModelsConfig(dataDir); got != "managed" {
+			closeH(h)
+			t.Fatalf("after route select inspectPiModelsConfig=%q, want managed", got)
+		}
+
+		// 4. First chat turn hits loopback A with SYNTH-COLD-A and commits to SQLite.
+		rec = doJSONReq(t, h, http.MethodPost, "/api/sessions", map[string]any{
+			"cardId":    store.ScratchCardID,
+			"title":     "Cold Start Pi Turn",
+			"ephemeral": false,
+		}, nil, "")
+		if rec.Code != http.StatusOK {
+			closeH(h)
+			t.Fatalf("POST /api/sessions status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var sessResp struct {
+			Session struct {
+				ID string `json:"id"`
+			} `json:"session"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &sessResp)
+
+		rec = doJSONReq(t, h, http.MethodPost, "/api/chat/stream", map[string]any{
+			"sessionId":     sessResp.Session.ID,
+			"content":       "hello cold start",
+			"routeId":       createResp.Route.RouteID,
+			"model":         "shared/cold-a",
+			"configVersion": selectResp.ConfigVersion,
+		}, nil, "")
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "COLD_START_A_OK") {
+			closeH(h)
+			t.Fatalf("POST /api/chat/stream status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		if hits.Load() != 1 {
+			closeH(h)
+			t.Fatalf("upstream hits=%d, want 1", hits.Load())
+		}
+		if gotAuthHeader.Load() != "Bearer SYNTH-COLD-A" {
+			closeH(h)
+			t.Fatalf("upstream Authorization=%v, want Bearer SYNTH-COLD-A", gotAuthHeader.Load())
+		}
+		if gotModel.Load() != "shared/cold-a" {
+			closeH(h)
+			t.Fatalf("upstream model=%v, want shared/cold-a", gotModel.Load())
+		}
+		turns, err := st.ListTurns(context.Background(), sessResp.Session.ID)
+		if err != nil || len(turns) < 2 {
+			closeH(h)
+			t.Fatalf("expected committed turns in SQLite, got len=%d err=%v", len(turns), err)
+		}
+
+		// 5. Restart preserves managed state.
+		closeH(h)
+		h2 := NewHandlerWithOptions(st, Options{
+			DataDir:               dataDir,
+			AllowLoopbackUpstream: true,
+		})
+		defer closeH(h2)
+		rec = doJSONReq(t, h2, http.MethodGet, "/api/settings?startup=1", nil, nil, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("restart GET /api/settings?startup=1 status=%d", rec.Code)
+		}
+		var restartResp map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &restartResp)
+		if restartResp["piModelsConfig"] != "managed" {
+			t.Fatalf("restart piModelsConfig=%v, want managed", restartResp["piModelsConfig"])
+		}
+	})
+
+	for _, tc := range []struct {
+		name      string
+		fileName  string
+		fileBytes []byte
+	}{
+		{name: "preexisting_manual_2byte_auth_json", fileName: "auth.json", fileBytes: []byte(`{}`)},
+		{name: "preexisting_manual_models_json", fileName: "models.json", fileBytes: []byte(`{"providers":{"custom":{"baseUrl":"http://127.0.0.1:9999/v1"}}}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			binDir := filepath.Join(tmp, "bin")
+			if err := os.MkdirAll(binDir, 0o755); err != nil {
+				t.Fatalf("mkdir bin: %v", err)
+			}
+			mockPi := writeAuthPollutingMockPiBinary(t, binDir)
+			dataDir := filepath.Join(tmp, "data")
+			piDir := filepath.Join(dataDir, "pi")
+			if err := os.MkdirAll(piDir, 0o755); err != nil {
+				t.Fatalf("mkdir piDir: %v", err)
+			}
+			manualPath := filepath.Join(piDir, tc.fileName)
+			if err := os.WriteFile(manualPath, tc.fileBytes, 0o600); err != nil {
+				t.Fatalf("write manual %s: %v", tc.fileName, err)
+			}
+
+			t.Setenv("PI_TAVERN_PI_RUNTIME", "")
+			t.Setenv("PI_TAVERN_PI_BIN", mockPi)
+			t.Setenv("PI_CODING_AGENT_DIR", piDir)
+
+			st, err := store.Open(filepath.Join(dataDir, "tavern.db"))
+			if err != nil {
+				t.Fatalf("store.Open: %v", err)
+			}
+			defer st.Close()
+
+			h := NewHandlerWithOptions(st, Options{
+				DataDir:               dataDir,
+				AllowLoopbackUpstream: true,
+			})
+			closeH := func(hh http.Handler) {
+				if c, ok := hh.(io.Closer); ok {
+					_ = c.Close()
+				}
+			}
+
+			// Boot -> manual
+			rec := doJSONReq(t, h, http.MethodGet, "/api/settings?startup=1", nil, nil, "")
+			var bootResp map[string]any
+			_ = json.Unmarshal(rec.Body.Bytes(), &bootResp)
+			if bootResp["piModelsConfig"] != "manual" {
+				closeH(h)
+				t.Fatalf("boot piModelsConfig=%v, want manual", bootResp["piModelsConfig"])
+			}
+
+			// GET /api/pi/models -> still manual, bytes unchanged
+			rec = doJSONReq(t, h, http.MethodGet, "/api/pi/models", nil, nil, "")
+			if rec.Code != http.StatusOK {
+				closeH(h)
+				t.Fatalf("GET /api/pi/models status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			var pmResp map[string]any
+			_ = json.Unmarshal(rec.Body.Bytes(), &pmResp)
+			if pmResp["piModelsConfig"] != "manual" {
+				closeH(h)
+				t.Fatalf("after GET /api/pi/models piModelsConfig=%v, want manual", pmResp["piModelsConfig"])
+			}
+			if got, err := os.ReadFile(manualPath); err != nil || !bytes.Equal(got, tc.fileBytes) {
+				closeH(h)
+				t.Fatalf("manual %s altered after GET /api/pi/models: got=%q want=%q err=%v", tc.fileName, string(got), string(tc.fileBytes), err)
+			}
+
+			// Route creation -> still manual, bytes unchanged
+			rec = doJSONReq(t, h, http.MethodPost, "/api/routes", map[string]any{
+				"configVersion": 1,
+				"kind":          "custom",
+				"displayName":   "Manual Preservation Route",
+				"api":           "openai-completions",
+				"authMode":      "required",
+				"baseUrl":       "http://127.0.0.1:19999/v1",
+				"apiKey":        "SYNTH-MANUAL-TEST",
+				"defaultModel":  "shared/m1",
+				"models":        []map[string]any{{"id": "shared/m1"}},
+			}, nil, "")
+			if rec.Code != http.StatusOK {
+				closeH(h)
+				t.Fatalf("POST /api/routes status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			var crResp map[string]any
+			_ = json.Unmarshal(rec.Body.Bytes(), &crResp)
+			if crResp["piModelsConfig"] != "manual" {
+				closeH(h)
+				t.Fatalf("after route create piModelsConfig=%v, want manual", crResp["piModelsConfig"])
+			}
+			if got, err := os.ReadFile(manualPath); err != nil || !bytes.Equal(got, tc.fileBytes) {
+				closeH(h)
+				t.Fatalf("manual %s altered after route create: got=%q want=%q err=%v", tc.fileName, string(got), string(tc.fileBytes), err)
+			}
+			if tc.fileName == "auth.json" {
+				if _, statErr := os.Stat(piModelsFilePath(dataDir)); !os.IsNotExist(statErr) {
+					closeH(h)
+					t.Fatalf("models.json must not be created when manual auth.json exists (statErr=%v)", statErr)
+				}
+			}
+
+			// Restart -> still manual, bytes unchanged
+			closeH(h)
+			h2 := NewHandlerWithOptions(st, Options{
+				DataDir:               dataDir,
+				AllowLoopbackUpstream: true,
+			})
+			defer closeH(h2)
+			rec = doJSONReq(t, h2, http.MethodGet, "/api/settings?startup=1", nil, nil, "")
+			var restartResp map[string]any
+			_ = json.Unmarshal(rec.Body.Bytes(), &restartResp)
+			if restartResp["piModelsConfig"] != "manual" {
+				t.Fatalf("restart piModelsConfig=%v, want manual", restartResp["piModelsConfig"])
+			}
+			if got, err := os.ReadFile(manualPath); err != nil || !bytes.Equal(got, tc.fileBytes) {
+				t.Fatalf("manual %s altered after restart: got=%q want=%q err=%v", tc.fileName, string(got), string(tc.fileBytes), err)
 			}
 		})
 	}

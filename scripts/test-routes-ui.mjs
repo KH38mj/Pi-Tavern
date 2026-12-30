@@ -23,6 +23,8 @@ import {
   buildUpdateRoutePayload,
   buildStoredProbePayload,
   buildDraftProbePayload,
+  routeDraftScopeKey,
+  shouldClearDraftCredential,
   formatTurnRouteSummary
 } from '../internal/webui/static/routes-ui.js';
 
@@ -223,4 +225,53 @@ test('buildCompatPayload preserves explicit false and true booleans while omitti
     compat: { supportsDeveloperRole: false, supportsStore: 'false', requiresThinkingAsText: '' }
   }, 'rt_proxy', 4);
   assert.deepEqual(updated.compat, { supportsDeveloperRole: false, supportsStore: false });
+});
+
+test('routeDraftScopeKey & shouldClearDraftCredential bind credentials across target fields for custom and native routes', () => {
+  const baseCustom = {
+    kind: 'custom',
+    displayName: 'Route A',
+    baseUrl: 'http://127.0.0.1:9001/v1',
+    api: 'openai-completions',
+    authMode: 'required',
+    defaultModel: 'm1'
+  };
+  const s1 = routeDraftScopeKey(baseCustom, { mode: 'create', routeId: '' });
+  // Non-sensitive edits (displayName, defaultModel) keep the exact same scope.
+  const s1Renamed = routeDraftScopeKey({ ...baseCustom, displayName: 'Route A Renamed', defaultModel: 'm2' }, { mode: 'create', routeId: '' });
+  assert.equal(shouldClearDraftCredential(s1, s1Renamed), false);
+
+  // URL change clears draft credential.
+  const sUrl = routeDraftScopeKey({ ...baseCustom, baseUrl: 'http://127.0.0.1:9002/v1' }, { mode: 'create', routeId: '' });
+  assert.equal(shouldClearDraftCredential(s1, sUrl), true);
+
+  // Protocol (api) change clears draft credential.
+  const sApi = routeDraftScopeKey({ ...baseCustom, api: 'google-generative-ai' }, { mode: 'create', routeId: '' });
+  assert.equal(shouldClearDraftCredential(s1, sApi), true);
+
+  // authMode change clears draft credential.
+  const sAuth = routeDraftScopeKey({ ...baseCustom, authMode: 'none' }, { mode: 'create', routeId: '' });
+  assert.equal(shouldClearDraftCredential(s1, sAuth), true);
+
+  // Switching route ID or mode clears draft credential.
+  const sOtherRoute = routeDraftScopeKey(baseCustom, { mode: 'edit', routeId: 'rt_other' });
+  assert.equal(shouldClearDraftCredential(s1, sOtherRoute), true);
+
+  // Native route: changing nativeProvider, baseUrl, or api clears draft credential.
+  const baseNative = {
+    kind: 'native',
+    nativeProvider: 'deepseek',
+    baseUrl: '',
+    api: 'openai-completions',
+    authMode: 'required'
+  };
+  const n1 = routeDraftScopeKey(baseNative, { mode: 'create', routeId: '' });
+  const nProv = routeDraftScopeKey({ ...baseNative, nativeProvider: 'openai' }, { mode: 'create', routeId: '' });
+  const nUrl = routeDraftScopeKey({ ...baseNative, baseUrl: 'http://127.0.0.1:9009/v1' }, { mode: 'create', routeId: '' });
+  const nApi = routeDraftScopeKey({ ...baseNative, api: 'anthropic-messages' }, { mode: 'create', routeId: '' });
+  assert.equal(shouldClearDraftCredential(n1, nProv), true);
+  assert.equal(shouldClearDraftCredential(n1, nUrl), true);
+  assert.equal(shouldClearDraftCredential(n1, nApi), true);
+  // Switching kind custom <-> native clears draft credential.
+  assert.equal(shouldClearDraftCredential(s1, n1), true);
 });
