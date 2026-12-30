@@ -428,6 +428,48 @@ type stepContinuationState struct {
 	geminiParts   []geminiModelPart
 }
 
+type turnCallIDAllocator struct {
+	mu   sync.Mutex
+	seq  int64
+	used map[string]struct{}
+}
+
+type turnCallIDAllocatorKey struct{}
+
+func withTurnCallIDAllocator(ctx context.Context) context.Context {
+	return context.WithValue(ctx, turnCallIDAllocatorKey{}, &turnCallIDAllocator{
+		used: make(map[string]struct{}),
+	})
+}
+
+// resolveTurnCallID preserves any non-empty upstream call ID verbatim (so
+// upstream replay and duplicate-ID conflict detection remain exact), and
+// allocates a turn-wide unique local idempotency ID when upstream omits id.
+func resolveTurnCallID(ctx context.Context, upstreamID, prefix string, fallbackIndex int) string {
+	alloc, _ := ctx.Value(turnCallIDAllocatorKey{}).(*turnCallIDAllocator)
+	if upstreamID != "" {
+		if alloc != nil {
+			alloc.mu.Lock()
+			alloc.used[upstreamID] = struct{}{}
+			alloc.mu.Unlock()
+		}
+		return upstreamID
+	}
+	if alloc == nil {
+		return fmt.Sprintf("%s_%d", prefix, fallbackIndex)
+	}
+	alloc.mu.Lock()
+	defer alloc.mu.Unlock()
+	for {
+		alloc.seq++
+		cand := fmt.Sprintf("%s_%d", prefix, alloc.seq)
+		if _, exists := alloc.used[cand]; !exists {
+			alloc.used[cand] = struct{}{}
+			return cand
+		}
+	}
+}
+
 type chatMsg struct {
 	budgetTail    bool                    // host-created system message also carried by Pi TailContext
 	chatReasoning *gateway.ChatReasoning  // transient intra-turn Chat Completions reasoning (never persisted)
@@ -1518,6 +1560,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			baseURL   string
 			model     string
 		}
+		txCtx = withTurnCallIDAllocator(txCtx)
 		for step := 0; step < 4; step++ {
 			if step > 0 && ledger != nil {
 				ledger.purpose = "tool"
@@ -3307,10 +3350,7 @@ func (e *Engine) streamOpenAIOnceWithState(
 		if c.name == "" {
 			continue
 		}
-		id := c.id
-		if id == "" {
-			id = fmt.Sprintf("call_%d", i+1)
-		}
+		id := resolveTurnCallID(ctx, c.id, "call", i+1)
 		outCalls = append(outCalls, toolCall{
 			ID:   id,
 			Type: "function",
@@ -3617,10 +3657,7 @@ func (e *Engine) streamGeminiOnceWithState(
 				onDelta(p.Text)
 			}
 			if p.FunctionCall != nil && p.FunctionCall.Name != "" {
-				callID := p.FunctionCall.ID
-				if callID == "" {
-					callID = fmt.Sprintf("gem_call_%d", len(outCalls)+1)
-				}
+				callID := resolveTurnCallID(ctx, p.FunctionCall.ID, "gem_call", len(outCalls)+1)
 				outCalls = append(outCalls, toolCall{
 					rawGeminiID: p.FunctionCall.ID,
 					ID:          callID,
@@ -3880,10 +3917,7 @@ func (e *Engine) streamOpenAIResponsesOnce(
 			}
 		case "response.output_item.done":
 			if ev.Item != nil && ev.Item.Type == "function_call" && ev.Item.Name != "" {
-				cid := ev.Item.CallID
-				if cid == "" {
-					cid = fmt.Sprintf("resp_call_%d", len(outCalls)+1)
-				}
+				cid := resolveTurnCallID(ctx, ev.Item.CallID, "resp_call", len(outCalls)+1)
 				outCalls = append(outCalls, toolCall{
 					ID:   cid,
 					Type: "function",

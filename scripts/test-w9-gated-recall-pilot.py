@@ -2488,7 +2488,7 @@ def test_p6_google_generative_ai_direct_http_rehearsal_and_ttft(binary: Path, tm
     zero_m = {"settled_usd": 0.0, "held_unknown_usd": 0.0, "pending_reserved_usd": 0.0, "reserved_http": 0}
     sc_bad_sig = pilot.score_turn_evidence(
         question=q2, group="C", gateway_records=fake_sig_records,
-        host_tool_returns=[{"step": 1, "call_id": "g1", "tool_name": "recall_history", "output": f"{baseline['facts']['q2']['exact_quote']} {baseline['facts']['q2']['emotion']}"}],
+        host_tool_returns=[{"step": 0, "call_id": "g1", "tool_name": "recall_history", "output": f"{baseline['facts']['q2']['exact_quote']} {baseline['facts']['q2']['emotion']}"}],
         stream_result={"has_done": True, "has_error": False, "final_text": f"{baseline['facts']['q2']['exact_quote']} {baseline['facts']['q2']['emotion']}", "ttft_ms": 20.0, "total_latency_ms": 25.0},
         commit_delta=1, zero_archive={"ok": True}, mode="rehearsal", meter_before=zero_m, meter_after={**zero_m, "reserved_http": 2}, path_label="direct_http", protocol="google-generative-ai",
     )
@@ -2539,7 +2539,7 @@ def test_p6_idless_gemini_unique_pairing_and_counterexamples() -> dict:
     # 1. Singleton ID-less call -> uniquely paired -> found_via_tool.
     sc_single = _run_case(
         [{"functionCall": {"name": "recall_history", "args": {"start_floor": 119}}}],
-        [{"step": 1, "call_id": "", "tool_name": "recall_history", "output": f"{ev_a} {ev_b}"}],
+        [{"step": 0, "call_id": "", "tool_name": "recall_history", "output": f"{ev_a} {ev_b}"}],
         [{"name": "recall_history", "response": {"output": f"{ev_a} {ev_b}"}}],
     )
     _assert(sc_single["attribution"] == "found_via_tool", f"singleton ID-less Gemini must be found_via_tool: {sc_single}")
@@ -2552,8 +2552,8 @@ def test_p6_idless_gemini_unique_pairing_and_counterexamples() -> dict:
             {"functionCall": {"name": "recall_history", "args": {"start_floor": 120}}},
         ],
         [
-            {"step": 1, "call_id": "", "tool_name": "recall_history", "output": f"floor119:{ev_a}"},
-            {"step": 1, "call_id": "", "tool_name": "recall_history", "output": f"floor120:{ev_b}"},
+            {"step": 0, "call_id": "", "tool_name": "recall_history", "output": f"floor119:{ev_a}"},
+            {"step": 0, "call_id": "", "tool_name": "recall_history", "output": f"floor120:{ev_b}"},
         ],
         [
             {"name": "recall_history", "response": {"output": f"floor119:{ev_a}"}},
@@ -2569,8 +2569,8 @@ def test_p6_idless_gemini_unique_pairing_and_counterexamples() -> dict:
             {"functionCall": {"name": "recall_history", "args": {"start_floor": 120}}},
         ],
         [
-            {"step": 1, "call_id": "", "tool_name": "recall_history", "output": f"floor119:{ev_a}"},
-            {"step": 1, "call_id": "", "tool_name": "recall_history", "output": f"floor120:{ev_b}"},
+            {"step": 0, "call_id": "", "tool_name": "recall_history", "output": f"floor119:{ev_a}"},
+            {"step": 0, "call_id": "", "tool_name": "recall_history", "output": f"floor120:{ev_b}"},
         ],
         [
             {"name": "recall_history", "response": {"output": f"floor120:{ev_b}"}},
@@ -2592,7 +2592,7 @@ def test_p6_idless_gemini_unique_pairing_and_counterexamples() -> dict:
     # 5. Singleton source-ID + host-ID + ID-less continuation exact match -> found_via_tool.
     sc_pi_gem_single = _run_case(
         [{"functionCall": {"id": "q2_C_1", "name": "recall_history", "args": {"start_floor": 119}}}],
-        [{"step": 1, "call_id": "q2_C_1", "tool_name": "recall_history", "output": f"{ev_a} {ev_b}"}],
+        [{"step": 0, "call_id": "q2_C_1", "tool_name": "recall_history", "output": f"{ev_a} {ev_b}"}],
         [{"name": "recall_history", "response": {"output": f"{ev_a} {ev_b}"}}],
     )
     _assert(sc_pi_gem_single["attribution"] == "found_via_tool", f"Pi Gemini source-ID + ID-less continuation must be found_via_tool: {sc_pi_gem_single}")
@@ -2610,8 +2610,8 @@ def test_p6_idless_gemini_unique_pairing_and_counterexamples() -> dict:
             {"functionCall": {"id": "q2_C_2", "name": "recall_history", "args": {"start_floor": 120}}},
         ],
         [
-            {"step": 1, "call_id": "q2_C_1", "tool_name": "recall_history", "output": f"floor119:{ev_a}"},
-            {"step": 1, "call_id": "q2_C_2", "tool_name": "recall_history", "output": f"floor120:{ev_b}"},
+            {"step": 0, "call_id": "q2_C_1", "tool_name": "recall_history", "output": f"floor119:{ev_a}"},
+            {"step": 0, "call_id": "q2_C_2", "tool_name": "recall_history", "output": f"floor120:{ev_b}"},
         ],
         [
             {"name": "recall_history", "response": {"output": f"floor119:{ev_a}"}},
@@ -2624,7 +2624,7 @@ def test_p6_idless_gemini_unique_pairing_and_counterexamples() -> dict:
     # 7. Counterexample: explicit WRONG continuation ID must NEVER be downgraded to ID-less!
     sc_wrong_cont_id = _run_case(
         [{"functionCall": {"id": "q2_C_1", "name": "recall_history", "args": {"start_floor": 119}}}],
-        [{"step": 1, "call_id": "q2_C_1", "tool_name": "recall_history", "output": f"{ev_a} {ev_b}"}],
+        [{"step": 0, "call_id": "q2_C_1", "tool_name": "recall_history", "output": f"{ev_a} {ev_b}"}],
         [{"id": "q2_C_WRONG", "name": "recall_history", "response": {"output": f"{ev_a} {ev_b}"}}],
     )
     _assert(sc_wrong_cont_id["attribution"] == "guessed_without_evidence", f"explicit wrong continuation ID must NOT be downgraded: {sc_wrong_cont_id}")
@@ -2641,8 +2641,8 @@ def test_p6_idless_gemini_unique_pairing_and_counterexamples() -> dict:
             {"functionCall": {"id": "q2_C_2", "name": "recall_history", "args": {"start_floor": 120}}},
         ],
         [
-            {"step": 1, "call_id": "q2_C_1", "tool_name": "recall_history", "output": f"floor119:{ev_a}"},
-            {"step": 1, "call_id": "q2_C_2", "tool_name": "recall_history", "output": f"floor120:{ev_b}"},
+            {"step": 0, "call_id": "q2_C_1", "tool_name": "recall_history", "output": f"floor119:{ev_a}"},
+            {"step": 0, "call_id": "q2_C_2", "tool_name": "recall_history", "output": f"floor120:{ev_b}"},
         ],
         [
             {"name": "recall_history", "response": {"output": f"floor120:{ev_b}"}},
@@ -2659,8 +2659,8 @@ def test_p6_idless_gemini_unique_pairing_and_counterexamples() -> dict:
             {"functionCall": {"id": "q2_C_2", "name": "recall_history", "args": {"start_floor": 119}}},
         ],
         [
-            {"step": 1, "call_id": "q2_C_1", "tool_name": "recall_history", "output": f"{ev_a} {ev_b}"},
-            {"step": 1, "call_id": "q2_C_2", "tool_name": "recall_history", "output": f"{ev_a} {ev_b}"},
+            {"step": 0, "call_id": "q2_C_1", "tool_name": "recall_history", "output": f"{ev_a} {ev_b}"},
+            {"step": 0, "call_id": "q2_C_2", "tool_name": "recall_history", "output": f"{ev_a} {ev_b}"},
         ],
         [
             {"name": "recall_history", "response": {"output": f"{ev_a} {ev_b}"}},
@@ -2676,7 +2676,7 @@ def test_p6_idless_gemini_unique_pairing_and_counterexamples() -> dict:
     # 10. Counterexample: AMBIGUITY — extra duplicate ID-less continuation response for 1 call -> REJECTED!
     sc_pi_gem_ambig_extra = _run_case(
         [{"functionCall": {"id": "q2_C_1", "name": "recall_history", "args": {"start_floor": 119}}}],
-        [{"step": 1, "call_id": "q2_C_1", "tool_name": "recall_history", "output": f"{ev_a} {ev_b}"}],
+        [{"step": 0, "call_id": "q2_C_1", "tool_name": "recall_history", "output": f"{ev_a} {ev_b}"}],
         [
             {"name": "recall_history", "response": {"output": f"{ev_a} {ev_b}"}},
             {"name": "recall_history", "response": {"output": f"{ev_a} {ev_b}"}},
@@ -2687,7 +2687,7 @@ def test_p6_idless_gemini_unique_pairing_and_counterexamples() -> dict:
     # 11. Counterexample: source ID present, MISSING host record (even if an ID-less/wrong-ID host record exists!) -> REJECTED!
     sc_src_id_wrong_host = _run_case(
         [{"functionCall": {"id": "q2_C_1", "name": "recall_history", "args": {"start_floor": 119}}}],
-        [{"step": 1, "call_id": "", "tool_name": "recall_history", "output": f"{ev_a} {ev_b}"}],
+        [{"step": 0, "call_id": "", "tool_name": "recall_history", "output": f"{ev_a} {ev_b}"}],
         [{"name": "recall_history", "response": {"output": f"{ev_a} {ev_b}"}}],
     )
     _assert(sc_src_id_wrong_host["attribution"] == "guessed_without_evidence", f"source ID must strictly verify host ID (never fall back to ID-less host): {sc_src_id_wrong_host}")
@@ -2721,7 +2721,7 @@ def test_p6_idless_gemini_unique_pairing_and_counterexamples() -> dict:
     ]
     sc_missing_cont = pilot.score_turn_evidence(
         question=q2, group="C", gateway_records=stale_cont_recs,
-        host_tool_returns=[{"step": 1, "call_id": "q2_C_1", "tool_name": "recall_history", "output": f"{ev_a} {ev_b}"}],
+        host_tool_returns=[{"step": 0, "call_id": "q2_C_1", "tool_name": "recall_history", "output": f"{ev_a} {ev_b}"}],
         stream_result=sres_ok, commit_delta=1, zero_archive={"ok": True}, mode="rehearsal",
         meter_before=zero_m, meter_after={**zero_m, "reserved_http": 2}, path_label="direct_http", protocol="google-generative-ai",
     )
@@ -2734,7 +2734,7 @@ def test_p6_idless_gemini_unique_pairing_and_counterexamples() -> dict:
     # 13. Counterexample: CONTENT MISMATCH (same tool name + BOTH contain expected answer terms, but bytes differ!) -> REJECTED!
     sc_content_mismatch = _run_case(
         [{"functionCall": {"id": "q2_C_1", "name": "recall_history", "args": {"start_floor": 119}}}],
-        [{"step": 1, "call_id": "q2_C_1", "tool_name": "recall_history", "output": f"{ev_a} {ev_b} [host-exact]"}],
+        [{"step": 0, "call_id": "q2_C_1", "tool_name": "recall_history", "output": f"{ev_a} {ev_b} [host-exact]"}],
         [{"name": "recall_history", "response": {"output": f"{ev_a} {ev_b} [tampered]"}}],
     )
     _assert(sc_content_mismatch["attribution"] == "guessed_without_evidence", f"content mismatch must NOT pass by tool name or answer hit: {sc_content_mismatch}")
@@ -2760,11 +2760,105 @@ def test_p6_idless_gemini_unique_pairing_and_counterexamples() -> dict:
     ]
     sc_chat_no_cont_id = pilot.score_turn_evidence(
         question=q2, group="C", gateway_records=chat_missing_cont_id_recs,
-        host_tool_returns=[{"step": 1, "call_id": "chat_c1", "tool_name": "recall_history", "output": f"{ev_a} {ev_b}"}],
+        host_tool_returns=[{"step": 0, "call_id": "chat_c1", "tool_name": "recall_history", "output": f"{ev_a} {ev_b}"}],
         stream_result=sres_ok, commit_delta=1, zero_archive={"ok": True}, mode="rehearsal",
         meter_before=zero_m, meter_after={**zero_m, "reserved_http": 2}, path_label="direct_http", protocol="openai-completions",
     )
     _assert(sc_chat_no_cont_id["attribution"] == "guessed_without_evidence", f"non-Gemini protocol must NEVER use ID-less continuation fallback: {sc_chat_no_cont_id}")
+
+    # 15. Strict 0-based step counterexamples: wrong step (step=1 for step_idx=0), missing step, and step=0 MUST NOT be a wildcard for step_idx=1!
+    sc_wrong_step_1 = _run_case(
+        [{"functionCall": {"name": "recall_history", "args": {"start_floor": 119}}}],
+        [{"step": 1, "call_id": "", "tool_name": "recall_history", "output": f"{ev_a} {ev_b}"}],
+        [{"name": "recall_history", "response": {"output": f"{ev_a} {ev_b}"}}],
+    )
+    _assert(sc_wrong_step_1["attribution"] == "guessed_without_evidence", f"wrong host step (1 for step_idx=0) must be rejected: {sc_wrong_step_1}")
+    _assert(
+        sc_wrong_step_1["aligned_calls"][0]["pairing_rejection_reason"] == "idless_host_count_mismatch:calls=1,host=0",
+        f"expected idless_host_count_mismatch for wrong step: {sc_wrong_step_1['aligned_calls']}",
+    )
+
+    sc_missing_step = _run_case(
+        [{"functionCall": {"name": "recall_history", "args": {"start_floor": 119}}}],
+        [{"call_id": "", "tool_name": "recall_history", "output": f"{ev_a} {ev_b}"}],
+        [{"name": "recall_history", "response": {"output": f"{ev_a} {ev_b}"}}],
+    )
+    _assert(sc_missing_step["attribution"] == "guessed_without_evidence", f"missing host step must be rejected: {sc_missing_step}")
+    _assert(
+        sc_missing_step["aligned_calls"][0]["pairing_rejection_reason"] == "idless_host_count_mismatch:calls=1,host=0",
+        f"expected idless_host_count_mismatch for missing step: {sc_missing_step['aligned_calls']}",
+    )
+
+    # 16. Multi-hop (3-hop) both-sides ID-less positive (steps 0/1/2) AND negative (step=0 must NOT match step_idx=1!)
+    q3 = next(q for q in questions if q["question_id"] == "Q3")
+    q3_org = facts["q3"]["organization"]
+    q3_prom = facts["q3"]["promise"]
+    q3_final = f"这是『{q3_org}』的信物，旧约『{q3_prom}』。"
+    q3_sres = {"has_done": True, "has_error": False, "final_text": q3_final, "ttft_ms": 15.0, "total_latency_ms": 25.0}
+    hop0_out = f"lore:{q3_org}"
+    hop1_out = f"search:{q3_org} -> {facts['q3']['workspace_doc']}"
+    hop2_out = f"read:{q3_org} | {q3_prom}"
+    q3_recs = [
+        {
+            "index": 0, "method": "POST", "path": want_path, "status": 200, "raw_req_bytes": 120,
+            "request_body": {"contents": [{"role": "user", "parts": [{"text": "Q3"}]}], "tools": [{"functionDeclarations": [{"name": "card_lore"}, {"name": "workspace_search"}, {"name": "workspace_read"}]}]},
+            "raw_resp_text": "data: " + json.dumps({"candidates": [{"content": {"role": "model", "parts": [{"functionCall": {"name": "card_lore", "args": {"query": "徽章"}}}]}, "finishReason": "STOP"}], "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 15}}, ensure_ascii=False) + "\n\n",
+            "ttfb_ms": 4.0, "first_text_delta_ms": None, "ttft_ms": None, "total_ms": 8.0, "error": "",
+        },
+        {
+            "index": 1, "method": "POST", "path": want_path, "status": 200, "raw_req_bytes": 180,
+            "request_body": {"contents": [{"role": "user", "parts": [{"text": "Q3"}]}, {"role": "model", "parts": [{"functionCall": {"name": "card_lore", "args": {"query": "徽章"}}}]}, {"role": "user", "parts": [{"functionResponse": {"name": "card_lore", "response": {"output": hop0_out}}}]}]},
+            "raw_resp_text": "data: " + json.dumps({"candidates": [{"content": {"role": "model", "parts": [{"functionCall": {"name": "workspace_search", "args": {"query": q3_org}}}]}, "finishReason": "STOP"}], "usageMetadata": {"promptTokenCount": 120, "candidatesTokenCount": 15}}, ensure_ascii=False) + "\n\n",
+            "ttfb_ms": 4.0, "first_text_delta_ms": None, "ttft_ms": None, "total_ms": 8.0, "error": "",
+        },
+        {
+            "index": 2, "method": "POST", "path": want_path, "status": 200, "raw_req_bytes": 240,
+            "request_body": {"contents": [{"role": "user", "parts": [{"text": "Q3"}]}, {"role": "model", "parts": [{"functionCall": {"name": "workspace_search", "args": {"query": q3_org}}}]}, {"role": "user", "parts": [{"functionResponse": {"name": "workspace_search", "response": {"output": hop1_out}}}]}]},
+            "raw_resp_text": "data: " + json.dumps({"candidates": [{"content": {"role": "model", "parts": [{"functionCall": {"name": "workspace_read", "args": {"path": facts["q3"]["workspace_doc"]}}}]}, "finishReason": "STOP"}], "usageMetadata": {"promptTokenCount": 140, "candidatesTokenCount": 15}}, ensure_ascii=False) + "\n\n",
+            "ttfb_ms": 4.0, "first_text_delta_ms": None, "ttft_ms": None, "total_ms": 8.0, "error": "",
+        },
+        {
+            "index": 3, "method": "POST", "path": want_path, "status": 200, "raw_req_bytes": 300,
+            "request_body": {"contents": [{"role": "user", "parts": [{"text": "Q3"}]}, {"role": "model", "parts": [{"functionCall": {"name": "workspace_read", "args": {"path": facts["q3"]["workspace_doc"]}}}]}, {"role": "user", "parts": [{"functionResponse": {"name": "workspace_read", "response": {"output": hop2_out}}}]}]},
+            "raw_resp_text": "data: " + json.dumps({"candidates": [{"content": {"role": "model", "parts": [{"text": q3_final}]}, "finishReason": "STOP"}], "usageMetadata": {"promptTokenCount": 160, "candidatesTokenCount": 25}}, ensure_ascii=False) + "\n\n",
+            "ttfb_ms": 4.0, "first_text_delta_ms": 5.0, "ttft_ms": 5.0, "total_ms": 9.0, "error": "",
+        },
+    ]
+    sc_3hop_ok = pilot.score_turn_evidence(
+        question=q3, group="C", gateway_records=q3_recs,
+        host_tool_returns=[
+            {"step": 0, "call_id": "gem_call_1", "tool_name": "card_lore", "output": hop0_out},
+            {"step": 1, "call_id": "gem_call_2", "tool_name": "workspace_search", "output": hop1_out},
+            {"step": 2, "call_id": "gem_call_3", "tool_name": "workspace_read", "output": hop2_out},
+        ],
+        stream_result=q3_sres, commit_delta=1, zero_archive={"ok": True}, mode="rehearsal",
+        meter_before=zero_m, meter_after={**zero_m, "reserved_http": 4}, path_label="direct_http", protocol="google-generative-ai",
+    )
+    _assert(sc_3hop_ok["attribution"] == "found_via_tool", f"3-hop ID-less Gemini (steps 0/1/2) must be found_via_tool: {sc_3hop_ok}")
+    _assert(
+        [c["step"] for c in sc_3hop_ok["aligned_calls"]] == [0, 1, 2]
+        and all(c["unique_pairing_verified"] is True for c in sc_3hop_ok["aligned_calls"]),
+        f"3-hop ID-less aligned_calls must verify all 3 steps 0/1/2: {sc_3hop_ok['aligned_calls']}",
+    )
+
+    # Counterexample: step=0 on hops 1 & 2 MUST NOT act as an arbitrary-step wildcard!
+    sc_3hop_zero_wildcard = pilot.score_turn_evidence(
+        question=q3, group="C", gateway_records=q3_recs,
+        host_tool_returns=[
+            {"step": 0, "call_id": "gem_call_1", "tool_name": "card_lore", "output": hop0_out},
+            {"step": 0, "call_id": "gem_call_2", "tool_name": "workspace_search", "output": hop1_out},
+            {"step": 0, "call_id": "gem_call_3", "tool_name": "workspace_read", "output": hop2_out},
+        ],
+        stream_result=q3_sres, commit_delta=1, zero_archive={"ok": True}, mode="rehearsal",
+        meter_before=zero_m, meter_after={**zero_m, "reserved_http": 4}, path_label="direct_http", protocol="google-generative-ai",
+    )
+    _assert(sc_3hop_zero_wildcard["aligned_calls"][0]["unique_pairing_verified"] is True, f"hop 0 should match step=0: {sc_3hop_zero_wildcard['aligned_calls']}")
+    _assert(
+        sc_3hop_zero_wildcard["aligned_calls"][1]["unique_pairing_verified"] is False
+        and sc_3hop_zero_wildcard["aligned_calls"][2]["unique_pairing_verified"] is False,
+        f"step=0 must NEVER act as a wildcard for step_idx=1 or 2: {sc_3hop_zero_wildcard['aligned_calls']}",
+    )
+    _assert(sc_3hop_zero_wildcard["attribution"] == "guessed_without_evidence", f"3-hop with wrong step=0 on hops 1/2 must NOT credit found_via_tool: {sc_3hop_zero_wildcard}")
 
     return {
         "ok": True,
@@ -3457,33 +3551,58 @@ def test_p6_bundled_pi_projection_and_worker_identity(binary: Path, tmp_root: Pa
                 "PI_TAVERN_ALLOW_LOOPBACK_UPSTREAM": "1",
             },
         ) as app:
-            # 1. Save pi_rpc settings on cloned DB (legacy v1 projection path).
+            # 1. Switch to pi_rpc, then create & select a managed v2 route for this protocol.
             app.api(
                 "settings",
                 {
                     "runtimeMode": "pi_rpc",
                     "providerType": prov_type,
                     "baseUrl": base_url,
-                    "apiKey": "sk-synth-pi-proj",
                     "defaultModel": "w9-6-pilot-synth",
                     "models": ["w9-6-pilot-synth"],
                 },
             )
+            created = app.api(
+                "routes",
+                {
+                    "configVersion": 1,
+                    "displayName": f"Synth {api_name}",
+                    "kind": "custom",
+                    "api": api_name,
+                    "baseUrl": base_url,
+                    "authMode": "required",
+                    "apiKey": "sk-synth-pi-proj",
+                    "defaultModel": "w9-6-pilot-synth",
+                },
+            )
+            route_obj = created.get("route") or {}
+            route_id = str(route_obj.get("routeId") or "")
+            cfg_ver = int(created.get("configVersion") or 2)
+            _assert(bool(route_id), f"{api_name} failed to create managed route: {created}")
+            app.api(
+                "routes/select",
+                {
+                    "configVersion": cfg_ver,
+                    "routeId": route_id,
+                    "modelId": "w9-6-pilot-synth",
+                },
+            )
 
-            # 2. /api/pi/models must discover tavern/w9-6-pilot-synth.
+            provider_key = f"pt-rt-{route_id}"
+
+            # 2. /api/pi/models must discover <provider_key>/w9-6-pilot-synth.
             m_resp = app.api("pi/models")
             models = m_resp.get("models") or []
             _assert(
                 any(
-                    (isinstance(m, str) and m in ("tavern/w9-6-pilot-synth", "w9-6-pilot-synth"))
-                    or (isinstance(m, dict) and m.get("provider") == "tavern" and m.get("id") == "w9-6-pilot-synth")
+                    (isinstance(m, str) and m in (f"{provider_key}/w9-6-pilot-synth", "w9-6-pilot-synth"))
+                    or (isinstance(m, dict) and m.get("provider") == provider_key and m.get("id") == "w9-6-pilot-synth")
                     for m in models
                 ),
-                f"{api_name} /api/pi/models missing tavern/w9-6-pilot-synth: {models}",
+                f"{api_name} /api/pi/models missing {provider_key}/w9-6-pilot-synth: {models}",
             )
 
             # 3. POST /api/chat/stream runs Engine.checkProjectionGate -> ReconcileManagedPiProjection -> piClient.RunTurn.
-            #    Before the fix, checkProjectionGate wiped models.json to {"providers":{}} and caused "Model not found: w9-6-pilot-synth".
             stream_res = pilot._post_chat_stream(
                 app.origin,
                 {
@@ -3499,21 +3618,137 @@ def test_p6_bundled_pi_projection_and_worker_identity(binary: Path, tmp_root: Pa
                 f"{api_name} chat stream failed through projection gate / Pi RPC worker: {stream_res}",
             )
 
-            # 4. Verify models.json on disk was NOT wiped by checkProjectionGate.
+            # 4. Verify models.json on disk kept the route's api and model intact.
             models_path = clone_dir / "data" / "pi" / "models.json"
             if not models_path.is_file():
                 models_path = clone_dir / "pi" / "models.json"
             models_on_disk = json.loads(models_path.read_text(encoding="utf-8"))
-            tavern_cfg = (models_on_disk.get("providers") or {}).get("tavern") or {}
+            route_cfg = (models_on_disk.get("providers") or {}).get(provider_key) or {}
             _assert(
-                tavern_cfg.get("api") == api_name and any(m.get("id") == "w9-6-pilot-synth" for m in tavern_cfg.get("models") or []),
+                route_cfg.get("api") == api_name and any(m.get("id") == "w9-6-pilot-synth" for m in route_cfg.get("models") or []),
                 f"{api_name} models.json after chat turn was altered/wiped: {models_on_disk}",
             )
-            verified[api_name] = {"ok": True, "provider_type": prov_type, "final_text": stream_res.get("final_text")}
+            verified[api_name] = {"ok": True, "provider_type": prov_type, "route_id": route_id, "final_text": stream_res.get("final_text")}
 
     selections = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
     _assert(len(selections) == 4, f"expected 4 worker set_model events, got {selections}")
     return {"ok": True, "status": "verified_synthetic_mock_pi_rpc", "protocols": verified}
+
+
+def test_p6_gemini_both_sides_idless_15_turn_regression(binary: Path, tmp_root: Path, runtime: Path | None = None) -> dict:
+    """Follow-up 3: Formal 15-turn Old Harbor regression with omit_id=True on EVERY tool call (Direct HTTP + optional Bundled Pi)."""
+    facts = harbor.derive_seed_facts(harbor.DEFAULT_PILOT_SEED)
+    questions = harbor.build_five_paired_questions(facts, "s-main", "s-ctrl")
+
+    def _idless_script(question: dict, group: str, facts_obj: dict) -> list[dict]:
+        base = pilot.build_default_rehearsal_script(question, group, facts_obj)
+        for step in base:
+            if step.get("type") == "tool_calls":
+                for c in step.get("calls") or []:
+                    c["omit_id"] = True
+        return base
+
+    def _run_one(path_kind: str, rt: Path | None, subdir: str) -> tuple[dict, dict[tuple[str, str], str]]:
+        plan = pmeter.build_frozen_plan(
+            mode="rehearsal",
+            seed=harbor.DEFAULT_PILOT_SEED,
+            question_order=questions,
+            model_version="w9-6-pilot-synth",
+            protocol="google-generative-ai",
+            runtime_path_kind=path_kind,
+            endpoint="http://127.0.0.1/loopback-rehearsal",
+            context_window=harbor.CONFIGURED_CONTEXT_WINDOW,
+            max_tool_steps=4,
+            max_question_http=4,
+            max_batch_http=60,
+            pricing_table=pilot.DEFAULT_SYNTHETIC_PRICE_TABLE,
+            upper_bound=pilot.DEFAULT_REQUEST_UPPER_BOUND,
+            max_question_usd=1.0,
+            max_batch_usd=5.0,
+        )
+        with pilot.RehearsalMockUpstream() as mock_up:
+            res = pilot.run_pilot_execution(
+                mode="rehearsal",
+                binary=binary,
+                seed=harbor.DEFAULT_PILOT_SEED,
+                output_dir=tmp_root / subdir,
+                frozen_plan=plan,
+                target_upstream_url=mock_up.url,
+                api_key="sk-w9-6-gemini-idless-synthetic",
+                runtime=rt,
+                rehearsal_upstream=mock_up,
+                script_provider=_idless_script,
+            )
+            received_packets = len(mock_up.received_paths)
+            raw_bodies = list(mock_up.received_bodies)
+
+        ev_summary = _assert_old_harbor_15_turn_evidence(res, "google-generative-ai", f"{path_kind}_idless", received_packets)
+
+        # Verify wire fidelity & actual hop execution (no duplicate tool call id rejection, no synthetic id leaked onto Gemini wire).
+        for pkt_idx, body in enumerate(raw_bodies):
+            if not isinstance(body, dict):
+                continue
+            for content in body.get("contents") or []:
+                if not isinstance(content, dict):
+                    continue
+                for part in content.get("parts") or []:
+                    if not isinstance(part, dict):
+                        continue
+                    if isinstance(part.get("functionCall"), dict):
+                        _assert(
+                            "id" not in part["functionCall"] or not part["functionCall"].get("id"),
+                            f"{path_kind}_idless pkt {pkt_idx} leaked id onto ID-less functionCall: {part['functionCall']}",
+                        )
+                    if isinstance(part.get("functionResponse"), dict):
+                        fr = part["functionResponse"]
+                        _assert(
+                            "id" not in fr or not fr.get("id"),
+                            f"{path_kind}_idless pkt {pkt_idx} leaked id onto ID-less functionResponse: {fr}",
+                        )
+                        fr_text = json.dumps(fr.get("response") or {}, ensure_ascii=False)
+                        _assert(
+                            "duplicate tool call id" not in fr_text and "工具调用被拒绝" not in fr_text,
+                            f"{path_kind}_idless pkt {pkt_idx} tool hop rejected instead of executed: {fr_text[:240]}",
+                        )
+
+        # Verify Q3 B/C/D 3 hops specifically: exact steps [0, 1, 2], idless_unique_positional, found_via_tool.
+        attr_map: dict[tuple[str, str], str] = {}
+        for t in res["summary"]["turns"]:
+            attr_map[(t["question_id"], t["group"])] = t["attribution"]
+            if t["question_id"] == "Q3":
+                calls = t.get("aligned_calls") or []
+                _assert([c.get("step") for c in calls] == [0, 1, 2], f"{path_kind}_idless Q3/{t['group']} steps != [0,1,2]: {calls}")
+                _assert(
+                    all(c.get("pairing_mode") == "idless_unique_positional" and c.get("unique_pairing_verified") is True for c in calls),
+                    f"{path_kind}_idless Q3/{t['group']} pairing mismatch: {calls}",
+                )
+        return ev_summary, attr_map
+
+    direct_summary, direct_attr = _run_one("direct_http", None, "p6_gemini_idless_direct_out")
+
+    # Compare 15-turn attribution parity against expected ID-ed Old Harbor control map.
+    expected_id_ed_attr = {
+        ("Q1", "B"): "natural_no_lookup", ("Q1", "C"): "natural_no_lookup", ("Q1", "D"): "natural_no_lookup",
+        ("Q2", "B"): "found_via_tool", ("Q2", "C"): "found_via_tool", ("Q2", "D"): "found_via_tool",
+        ("Q3", "B"): "found_via_tool", ("Q3", "C"): "found_via_tool", ("Q3", "D"): "found_via_tool",
+        ("Q4", "B"): "already_in_first_packet", ("Q4", "C"): "found_via_tool", ("Q4", "D"): "found_via_tool",
+        ("Q5", "B"): "no_tool_capability_clean", ("Q5", "C"): "no_tool_capability_clean", ("Q5", "D"): "no_tool_capability_clean",
+    }
+    _assert(direct_attr == expected_id_ed_attr, f"Direct HTTP ID-less attribution drifted from ID-ed control: {direct_attr}")
+
+    if runtime is not None:
+        pi_summary, pi_attr = _run_one("bundled_pi", runtime, "p6_gemini_idless_pi_out")
+        _assert(pi_attr == expected_id_ed_attr, f"Bundled Pi ID-less attribution drifted from ID-ed control: {pi_attr}")
+        pi_res = {"status": "verified", **pi_summary}
+    else:
+        pi_res = {"status": "unverified", "reason": "no_--runtime_bundled_pi_provided"}
+
+    return {
+        "ok": True,
+        "direct_http_idless": direct_summary,
+        "bundled_pi_idless": pi_res,
+        "attribution_parity_with_id_control": True,
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -3553,6 +3788,7 @@ def main(argv: list[str] | None = None) -> int:
             "p6_token_inclusion_and_billing_coverage_matrix": test_p6_token_inclusion_and_billing_coverage_matrix(),
             "p6_gemini_thinking_split_price_repro_and_controls": test_p6_gemini_thinking_split_price_repro_and_controls(binary, tmp_root),
             "p6_bundled_pi_projection_and_worker_identity": test_p6_bundled_pi_projection_and_worker_identity(binary, tmp_root, runtime_path),
+            "p6_gemini_both_sides_idless_15_turn_regression": test_p6_gemini_both_sides_idless_15_turn_regression(binary, tmp_root, runtime_path),
             "p6_bundled_pi_4_protocols": test_p6_bundled_pi_4_protocols(binary, tmp_root, runtime_path),
         }
         print(json.dumps({"ok": True, "suite": "w9-6-gated-recall-pilot", "results": report}, ensure_ascii=False, indent=2))

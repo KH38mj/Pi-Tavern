@@ -1189,9 +1189,6 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "写入隔离 Pi 配置失败: " + pErr.Error()})
 					return
 				}
-				if updated && piCli != nil {
-					piCli.RetireAllWorkers()
-				}
 				piModelsConfig, piModelsUpdated, piModelsNotice = kind, updated, notice
 			}
 		}

@@ -676,6 +676,7 @@ class RehearsalMockUpstream:
         self.received_queries: list[str] = []
         self.received_headers: list[dict[str, str]] = []
         self.received_max_output_tokens: list[int | None] = []
+        self.received_bodies: list[dict] = []
         self.redirect_target: str | None = None
         self._httpd = None
         self._thread = None
@@ -736,6 +737,7 @@ class RehearsalMockUpstream:
                     owner.received_queries.append(req_query)
                     owner.received_headers.append({k.lower(): v for k, v in self.headers.items()})
                     owner.received_max_output_tokens.append(out_lim)
+                    owner.received_bodies.append(req_obj)
                     redir = owner.redirect_target
                     if owner.cursor < len(owner.script):
                         action = owner.script[owner.cursor]
@@ -1470,14 +1472,24 @@ def score_turn_evidence(
 
             # Resolve host returns for this group:
             # - ID-ed source calls MUST use their strict ID-matched host record from Pass 1.
-            # - ID-less source calls match unconsumed step host returns in exact execution order.
+            # - ID-less source calls match unconsumed step host returns in exact execution order
+            #   with strict 0-based step equality (NEVER treating 0 as an arbitrary-step wildcard).
+            def _host_matches_exact_step(hr: dict, want_step: int) -> bool:
+                raw_step = hr.get("step")
+                if raw_step is None or isinstance(raw_step, bool):
+                    return False
+                try:
+                    return int(raw_step) == want_step
+                except (TypeError, ValueError):
+                    return False
+
             idless_src_positions = [pos for pos in positions if not str(step_calls[pos].get("call_id") or "")]
             step_host_cands = [
                 (hr_idx, hr)
                 for hr_idx, hr in enumerate(host_returns_list)
                 if hr_idx not in used_host_indices
                 and str(hr.get("tool_name") or "") == tname
-                and int(hr.get("step") or 0) in (step_idx + 1, 0)
+                and _host_matches_exact_step(hr, step_idx)
             ] if idless_src_positions else []
 
             if idless_src_positions and len(step_host_cands) != len(idless_src_positions):
