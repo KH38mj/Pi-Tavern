@@ -91,7 +91,8 @@ func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *
 		}
 		return e.executeToolInner(ctx, sessionID, cardID, pc, allTurns, coldCutIdx, currVarsJSON, lastUserMsg, userName, tc, extraTools...)
 	}
-	auth, err := e.store.AuthorizeTurnToolCall(ctx, tx, tc.ID, name, tc.Function.Arguments)
+	authCallID := tc.authCallID()
+	auth, err := e.store.AuthorizeTurnToolCall(ctx, tx, authCallID, name, tc.Function.Arguments)
 	if err != nil {
 		out := "工具调用被拒绝: " + err.Error()
 		return out, TraceRecord{ToolName: name, Title: "工具调用被拒绝 · " + name, Detail: err.Error()}, ""
@@ -113,7 +114,7 @@ func (e *Engine) executeTool(ctx context.Context, sessionID, cardID string, pc *
 	if strings.HasPrefix(out, "工具调用被拒绝") || strings.Contains(out, "失败") || strings.Contains(out, "未找到属于当前角色卡") {
 		status = "failed"
 	}
-	_ = e.store.CompleteTurnToolCall(context.Background(), tx, tc.ID, out, status)
+	_ = e.store.CompleteTurnToolCall(context.Background(), tx, authCallID, out, status)
 	return out, trace, nextVars
 }
 

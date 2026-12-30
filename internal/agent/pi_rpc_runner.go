@@ -181,14 +181,21 @@ func (e *Engine) runTurnViaPiRPC(
 	}
 
 	var piToolSeq int64
-	nextCallID := func(prefix string) string {
-		return fmt.Sprintf("%s_%d", prefix, atomic.AddInt64(&piToolSeq, 1))
-	}
-	callIDOr := func(callID, prefix string) string {
-		if strings.TrimSpace(callID) != "" {
-			return strings.TrimSpace(callID)
+	callIDOr := func(callID, prefix string) resolvedToolCallID {
+		trimmed := strings.TrimSpace(callID)
+		if trimmed != "" {
+			return resolvedToolCallID{
+				wireID:         trimmed,
+				idempotencyKey: "upstream:" + trimmed,
+				explicit:       true,
+			}
 		}
-		return nextCallID(prefix)
+		seq := atomic.AddInt64(&piToolSeq, 1)
+		return resolvedToolCallID{
+			wireID:         fmt.Sprintf("%s_%d", prefix, seq),
+			idempotencyKey: fmt.Sprintf("synthetic:pi:%d", seq),
+			explicit:       false,
+		}
 	}
 	var piToolStep int
 	observeHostTool := func(callID, toolName, out string) {
@@ -216,13 +223,15 @@ func (e *Engine) runTurnViaPiRPC(
 		varsSnap := *currVarsJSON
 		stateMu.Unlock()
 		rawArgs, _ := json.Marshal(map[string]any{"query": query})
-		resolvedCallID := callIDOr(callID, "pi_lore")
+		resolvedCall := callIDOr(callID, "pi_lore")
 		out, tr, _ := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, varsSnap, lastUserMsg, cfg.UserName, toolCall{
-			ID:       resolvedCallID,
-			Type:     "function",
-			Function: toolFunction{Name: "card_lore", Arguments: string(rawArgs)},
+			idempotencyKey: resolvedCall.idempotencyKey,
+			explicitID:     resolvedCall.explicit,
+			ID:             resolvedCall.wireID,
+			Type:           "function",
+			Function:       toolFunction{Name: "card_lore", Arguments: string(rawArgs)},
 		})
-		observeHostTool(resolvedCallID, "card_lore", out)
+		observeHostTool(resolvedCall.wireID, "card_lore", out)
 		stateMu.Lock()
 		*traces = append(*traces, tr)
 		stateMu.Unlock()
@@ -248,13 +257,15 @@ func (e *Engine) runTurnViaPiRPC(
 		varsSnap := *currVarsJSON
 		stateMu.Unlock()
 		rawArgs, _ := json.Marshal(map[string]any{"patch": updates})
-		resolvedCallID := callIDOr(callID, "pi_vars")
+		resolvedCall := callIDOr(callID, "pi_vars")
 		out, tr, nextVars := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, varsSnap, lastUserMsg, cfg.UserName, toolCall{
-			ID:       resolvedCallID,
-			Type:     "function",
-			Function: toolFunction{Name: "update_vars", Arguments: string(rawArgs)},
+			idempotencyKey: resolvedCall.idempotencyKey,
+			explicitID:     resolvedCall.explicit,
+			ID:             resolvedCall.wireID,
+			Type:           "function",
+			Function:       toolFunction{Name: "update_vars", Arguments: string(rawArgs)},
 		})
-		observeHostTool(resolvedCallID, "update_vars", out)
+		observeHostTool(resolvedCall.wireID, "update_vars", out)
 		if cfg.EnableZhuyinCodec {
 			out = gateway.EncodeNaturalText(out)
 		}
@@ -292,13 +303,15 @@ func (e *Engine) runTurnViaPiRPC(
 		stateMu.Lock()
 		varsSnap := *currVarsJSON
 		stateMu.Unlock()
-		resolvedCallID := callIDOr(callID, "pi_memory")
+		resolvedCall := callIDOr(callID, "pi_memory")
 		out, tr, _ := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, varsSnap, lastUserMsg, cfg.UserName, toolCall{
-			ID:       resolvedCallID,
-			Type:     "function",
-			Function: toolFunction{Name: "memory_store", Arguments: string(rawArgs)},
+			idempotencyKey: resolvedCall.idempotencyKey,
+			explicitID:     resolvedCall.explicit,
+			ID:             resolvedCall.wireID,
+			Type:           "function",
+			Function:       toolFunction{Name: "memory_store", Arguments: string(rawArgs)},
 		})
-		observeHostTool(resolvedCallID, "memory_store", out)
+		observeHostTool(resolvedCall.wireID, "memory_store", out)
 		stateMu.Lock()
 		*traces = append(*traces, tr)
 		stateMu.Unlock()
@@ -330,13 +343,15 @@ func (e *Engine) runTurnViaPiRPC(
 		stateMu.Lock()
 		varsSnap := *currVarsJSON
 		stateMu.Unlock()
-		resolvedCallID := callIDOr(callID, "pi_preset")
+		resolvedCall := callIDOr(callID, "pi_preset")
 		out, tr, _ := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, varsSnap, lastUserMsg, cfg.UserName, toolCall{
-			ID:       resolvedCallID,
-			Type:     "function",
-			Function: toolFunction{Name: name, Arguments: string(rawArgs)},
+			idempotencyKey: resolvedCall.idempotencyKey,
+			explicitID:     resolvedCall.explicit,
+			ID:             resolvedCall.wireID,
+			Type:           "function",
+			Function:       toolFunction{Name: name, Arguments: string(rawArgs)},
 		}, presetToolRuntimeMap(presetToolRuntimes))
-		observeHostTool(resolvedCallID, name, out)
+		observeHostTool(resolvedCall.wireID, name, out)
 		stateMu.Lock()
 		*traces = append(*traces, tr)
 		stateMu.Unlock()
@@ -357,13 +372,15 @@ func (e *Engine) runTurnViaPiRPC(
 		stateMu.Lock()
 		varsSnap := *currVarsJSON
 		stateMu.Unlock()
-		resolvedCallID := callIDOr(callID, "pi_recall")
+		resolvedCall := callIDOr(callID, "pi_recall")
 		out, tr, _ := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, varsSnap, lastUserMsg, cfg.UserName, toolCall{
-			ID:       resolvedCallID,
-			Type:     "function",
-			Function: toolFunction{Name: "recall_history", Arguments: string(rawArgs)},
+			idempotencyKey: resolvedCall.idempotencyKey,
+			explicitID:     resolvedCall.explicit,
+			ID:             resolvedCall.wireID,
+			Type:           "function",
+			Function:       toolFunction{Name: "recall_history", Arguments: string(rawArgs)},
 		})
-		observeHostTool(resolvedCallID, "recall_history", out)
+		observeHostTool(resolvedCall.wireID, "recall_history", out)
 		stateMu.Lock()
 		*traces = append(*traces, tr)
 		stateMu.Unlock()
@@ -384,13 +401,15 @@ func (e *Engine) runTurnViaPiRPC(
 		stateMu.Lock()
 		varsSnap := *currVarsJSON
 		stateMu.Unlock()
-		resolvedCallID := callIDOr(callID, "pi_ws_list")
+		resolvedCall := callIDOr(callID, "pi_ws_list")
 		out, tr, _ := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, varsSnap, lastUserMsg, cfg.UserName, toolCall{
-			ID:       resolvedCallID,
-			Type:     "function",
-			Function: toolFunction{Name: toolWorkspaceList, Arguments: string(rawArgs)},
+			idempotencyKey: resolvedCall.idempotencyKey,
+			explicitID:     resolvedCall.explicit,
+			ID:             resolvedCall.wireID,
+			Type:           "function",
+			Function:       toolFunction{Name: toolWorkspaceList, Arguments: string(rawArgs)},
 		})
-		observeHostTool(resolvedCallID, toolWorkspaceList, out)
+		observeHostTool(resolvedCall.wireID, toolWorkspaceList, out)
 		stateMu.Lock()
 		*traces = append(*traces, tr)
 		stateMu.Unlock()
@@ -414,13 +433,15 @@ func (e *Engine) runTurnViaPiRPC(
 		stateMu.Lock()
 		varsSnap := *currVarsJSON
 		stateMu.Unlock()
-		resolvedCallID := callIDOr(callID, "pi_ws_read")
+		resolvedCall := callIDOr(callID, "pi_ws_read")
 		out, tr, _ := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, varsSnap, lastUserMsg, cfg.UserName, toolCall{
-			ID:       resolvedCallID,
-			Type:     "function",
-			Function: toolFunction{Name: toolWorkspaceRead, Arguments: string(rawArgs)},
+			idempotencyKey: resolvedCall.idempotencyKey,
+			explicitID:     resolvedCall.explicit,
+			ID:             resolvedCall.wireID,
+			Type:           "function",
+			Function:       toolFunction{Name: toolWorkspaceRead, Arguments: string(rawArgs)},
 		})
-		observeHostTool(resolvedCallID, toolWorkspaceRead, out)
+		observeHostTool(resolvedCall.wireID, toolWorkspaceRead, out)
 		stateMu.Lock()
 		*traces = append(*traces, tr)
 		stateMu.Unlock()
@@ -444,13 +465,15 @@ func (e *Engine) runTurnViaPiRPC(
 		stateMu.Lock()
 		varsSnap := *currVarsJSON
 		stateMu.Unlock()
-		resolvedCallID := callIDOr(callID, "pi_ws_search")
+		resolvedCall := callIDOr(callID, "pi_ws_search")
 		out, tr, _ := e.executeTool(ctx, sess.ID, sess.CardID, parsedCard, promptTurns, coldCutIdx, varsSnap, lastUserMsg, cfg.UserName, toolCall{
-			ID:       resolvedCallID,
-			Type:     "function",
-			Function: toolFunction{Name: toolWorkspaceSearch, Arguments: string(rawArgs)},
+			idempotencyKey: resolvedCall.idempotencyKey,
+			explicitID:     resolvedCall.explicit,
+			ID:             resolvedCall.wireID,
+			Type:           "function",
+			Function:       toolFunction{Name: toolWorkspaceSearch, Arguments: string(rawArgs)},
 		})
-		observeHostTool(resolvedCallID, toolWorkspaceSearch, out)
+		observeHostTool(resolvedCall.wireID, toolWorkspaceSearch, out)
 		stateMu.Lock()
 		*traces = append(*traces, tr)
 		stateMu.Unlock()

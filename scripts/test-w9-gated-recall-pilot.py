@@ -3751,6 +3751,149 @@ def test_p6_gemini_both_sides_idless_15_turn_regression(binary: Path, tmp_root: 
     }
 
 
+def test_p6_gemini_mixed_id_collision_and_per_hop_evidence(binary: Path, tmp_root: Path) -> dict:
+    """Follow-up 4: Formal 15-turn Old Harbor Direct Gemini regression covering all 3 Q3 mixed-ID collision variants:
+    - Q3/B: omitted hop 0 -> explicit q3_B_2 -> explicit gem_call_1 (hop 2 collision)
+    - Q3/C: omitted hop 0 -> explicit gem_call_1 -> explicit q3_C_3 (middle hop 1 collision)
+    - Q3/D: omitted hop 0 -> explicit synthetic:1 -> explicit gem_call_1 (adversarial internal-key collision)
+    Asserts per-hop actual execution results (non-rejected, real byte lengths), host evidence, and Gemini wire fidelity."""
+    facts = harbor.derive_seed_facts(harbor.DEFAULT_PILOT_SEED)
+    questions = harbor.build_five_paired_questions(facts, "s-main", "s-ctrl")
+
+    q3_specs: dict[str, tuple[list[dict], list[str | None]]] = {
+        "B": (
+            [{"omit_id": True}, {"id": "q3_B_2", "omit_id": False}, {"id": "gem_call_1", "omit_id": False}],
+            [None, "q3_B_2", "gem_call_1"],
+        ),
+        "C": (
+            [{"omit_id": True}, {"id": "gem_call_1", "omit_id": False}, {"id": "q3_C_3", "omit_id": False}],
+            [None, "gem_call_1", "q3_C_3"],
+        ),
+        "D": (
+            [{"omit_id": True}, {"id": "synthetic:1", "omit_id": False}, {"id": "gem_call_1", "omit_id": False}],
+            [None, "synthetic:1", "gem_call_1"],
+        ),
+    }
+
+    def _mixed_script(question: dict, group: str, facts_obj: dict) -> list[dict]:
+        base = pilot.build_default_rehearsal_script(question, group, facts_obj)
+        if question.get("question_id") == "Q3" and group in q3_specs:
+            specs, _ = q3_specs[group]
+            tool_steps = [s for s in base if s.get("type") == "tool_calls"]
+            _assert(len(tool_steps) == 3, f"expected 3 tool steps in Q3/{group}, got {len(tool_steps)}")
+            for step_obj, spec in zip(tool_steps, specs):
+                c = step_obj["calls"][0]
+                if spec.get("omit_id"):
+                    c["omit_id"] = True
+                    c.pop("id", None)
+                else:
+                    c["omit_id"] = False
+                    c["id"] = spec["id"]
+        return base
+
+    plan = pmeter.build_frozen_plan(
+        mode="rehearsal",
+        seed=harbor.DEFAULT_PILOT_SEED,
+        question_order=questions,
+        model_version="w9-6-pilot-synth",
+        protocol="google-generative-ai",
+        runtime_path_kind="direct_http",
+        endpoint="http://127.0.0.1/loopback-rehearsal",
+        context_window=harbor.CONFIGURED_CONTEXT_WINDOW,
+        max_tool_steps=4,
+        max_question_http=4,
+        max_batch_http=60,
+        pricing_table=pilot.DEFAULT_SYNTHETIC_PRICE_TABLE,
+        upper_bound=pilot.DEFAULT_REQUEST_UPPER_BOUND,
+        max_question_usd=1.0,
+        max_batch_usd=5.0,
+    )
+    with pilot.RehearsalMockUpstream() as mock_up:
+        res = pilot.run_pilot_execution(
+            mode="rehearsal",
+            binary=binary,
+            seed=harbor.DEFAULT_PILOT_SEED,
+            output_dir=tmp_root / "p6_mixed_id_collision_out",
+            frozen_plan=plan,
+            target_upstream_url=mock_up.url,
+            api_key="sk-w9-6-gemini-mixed-synthetic",
+            rehearsal_upstream=mock_up,
+            script_provider=_mixed_script,
+        )
+        received_packets = len(mock_up.received_paths)
+        raw_bodies = list(mock_up.received_bodies)
+
+    ev_summary = _assert_old_harbor_15_turn_evidence(res, "google-generative-ai", "direct_http_mixed_id", received_packets)
+
+    # Locate the final continuation packet for each Q3 group (packets with 3 functionResponse parts).
+    q3_final_bodies: list[dict] = []
+    for body in raw_bodies:
+        if not isinstance(body, dict):
+            continue
+        fr_count = 0
+        for content in body.get("contents") or []:
+            if not isinstance(content, dict):
+                continue
+            for part in content.get("parts") or []:
+                if isinstance(part, dict) and isinstance(part.get("functionResponse"), dict):
+                    fr_count += 1
+        if fr_count == 3:
+            q3_final_bodies.append(body)
+    _assert(len(q3_final_bodies) == 3, f"expected 3 Q3 final continuation packets (B/C/D), got {len(q3_final_bodies)}")
+
+    q3_turns = [t for t in res["summary"]["turns"] if t.get("question_id") == "Q3"]
+    _assert(len(q3_turns) == 3, f"expected 3 Q3 turns, got {len(q3_turns)}")
+
+    per_group: dict[str, dict] = {}
+    for t_turn, final_body in zip(q3_turns, q3_final_bodies):
+        grp = str(t_turn.get("group"))
+        _, want_wire_ids = q3_specs[grp]
+        _assert(int(t_turn.get("commit_count") or 0) == 1, f"Q3/{grp}: commit_count != 1: {t_turn.get('commit_count')}")
+        _assert(t_turn.get("attribution") == "found_via_tool", f"Q3/{grp}: expected found_via_tool, got {t_turn.get('attribution')}")
+        aligned = t_turn.get("aligned_calls") or []
+        _assert([c.get("step") for c in aligned] == [0, 1, 2], f"Q3/{grp}: steps != [0,1,2]: {aligned}")
+        _assert([c.get("tool_name") for c in aligned] == ["card_lore", "workspace_search", "workspace_read"], f"Q3/{grp}: unexpected tools: {aligned}")
+        for hop_i, c in enumerate(aligned):
+            _assert(c.get("host_record_present") is True, f"Q3/{grp} hop {hop_i}: host_record_present != True")
+            _assert(c.get("continuation_carried") is True, f"Q3/{grp} hop {hop_i}: continuation_carried != True")
+            _assert(c.get("unique_pairing_verified") is True, f"Q3/{grp} hop {hop_i}: unique_pairing_verified != True")
+
+        fc_parts: list[dict] = []
+        fr_parts: list[dict] = []
+        for content in final_body.get("contents") or []:
+            if not isinstance(content, dict):
+                continue
+            for part in content.get("parts") or []:
+                if not isinstance(part, dict):
+                    continue
+                if isinstance(part.get("functionCall"), dict):
+                    fc_parts.append(part["functionCall"])
+                if isinstance(part.get("functionResponse"), dict):
+                    fr_parts.append(part["functionResponse"])
+        _assert(len(fc_parts) == 3 and len(fr_parts) == 3, f"Q3/{grp}: expected 3 fc/fr, got {len(fc_parts)}/{len(fr_parts)}")
+        hop_byte_lens: list[int] = []
+        for hop_i, (fc, fr, want_id) in enumerate(zip(fc_parts, fr_parts, want_wire_ids)):
+            if want_id is None:
+                _assert("id" not in fc or not fc.get("id"), f"Q3/{grp} hop {hop_i}: omitted functionCall leaked id: {fc}")
+                _assert("id" not in fr or not fr.get("id"), f"Q3/{grp} hop {hop_i}: omitted functionResponse leaked id: {fr}")
+            else:
+                _assert(fc.get("id") == want_id, f"Q3/{grp} hop {hop_i}: functionCall.id={fc.get('id')!r} != {want_id!r}")
+                _assert(fr.get("id") == want_id, f"Q3/{grp} hop {hop_i}: functionResponse.id={fr.get('id')!r} != {want_id!r}")
+            result_txt = str((fr.get("response") or {}).get("result") or "")
+            _assert(
+                "duplicate tool call id" not in result_txt and "工具调用被拒绝" not in result_txt,
+                f"Q3/{grp} hop {hop_i} ({fr.get('name')}) was rejected: {result_txt!r}",
+            )
+            hop_byte_lens.append(len(result_txt.encode("utf-8")))
+        # Per-hop non-trivial execution proof (matching Old Harbor Q3 real tool outputs: ~283B, ~346B, ~1969B).
+        _assert(hop_byte_lens[0] >= 150, f"Q3/{grp}: hop 0 card_lore too short ({hop_byte_lens[0]}B)")
+        _assert(hop_byte_lens[1] >= 200, f"Q3/{grp}: hop 1 workspace_search too short ({hop_byte_lens[1]}B)")
+        _assert(hop_byte_lens[2] >= 1000, f"Q3/{grp}: hop 2 workspace_read too short ({hop_byte_lens[2]}B)")
+        per_group[grp] = {"wire_ids": want_wire_ids, "hop_byte_lens": hop_byte_lens, "attribution": t_turn.get("attribution")}
+
+    return {"ok": True, "evidence_summary": ev_summary, "q3_groups": per_group}
+
+
 def main(argv: list[str] | None = None) -> int:
     import argparse
     parser = argparse.ArgumentParser(description="W9-6 & P6 Gated Recall Pilot self-test suite (0 external requests).")
@@ -3789,6 +3932,7 @@ def main(argv: list[str] | None = None) -> int:
             "p6_gemini_thinking_split_price_repro_and_controls": test_p6_gemini_thinking_split_price_repro_and_controls(binary, tmp_root),
             "p6_bundled_pi_projection_and_worker_identity": test_p6_bundled_pi_projection_and_worker_identity(binary, tmp_root, runtime_path),
             "p6_gemini_both_sides_idless_15_turn_regression": test_p6_gemini_both_sides_idless_15_turn_regression(binary, tmp_root, runtime_path),
+            "p6_gemini_mixed_id_collision_and_per_hop_evidence": test_p6_gemini_mixed_id_collision_and_per_hop_evidence(binary, tmp_root),
             "p6_bundled_pi_4_protocols": test_p6_bundled_pi_4_protocols(binary, tmp_root, runtime_path),
         }
         print(json.dumps({"ok": True, "suite": "w9-6-gated-recall-pilot", "results": report}, ensure_ascii=False, indent=2))
