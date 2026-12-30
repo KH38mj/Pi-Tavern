@@ -489,13 +489,16 @@ func InspectManagedProjection(ctx context.Context, st *store.Store, dataDir stri
 	// Legacy v1 managed projection (no managed provider_routes have ever been created):
 	// syncManagedPiModels wrote <dataDir>/pi/models.json (v1 marker, no auth.json) from
 	// legacy app_settings. Do NOT clobber it with {"providers":{}} on projection-gate
-	// reconciliation; once routes are created or deleted (RouteCount > 0 || configVer > 1),
-	// v2 reconciliation takes over cleanly.
+	// reconciliation — even if Pi 1.3.0's AuthStorage subsequently wrote an empty "{}"
+	// auth.json matching expected.AuthSHA256. Any non-empty/manual auth.json (or manual
+	// auth.json without managed models.json) still falls through to "manual" untouched,
+	// and once routes are created or deleted (RouteCount > 0 || configVer > 1), v2
+	// reconciliation takes over cleanly.
 	if expected.RouteCount == 0 && configVer <= 1 &&
 		marker.Version < 2 &&
 		marker.Managed &&
 		diskModelsSHA == markerModelsSHA &&
-		!authExists {
+		(!authExists || authMatchesExpected) {
 		return "legacy_managed", expected, nil
 	}
 

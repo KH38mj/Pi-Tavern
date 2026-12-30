@@ -2353,6 +2353,7 @@ def test_p6_google_generative_ai_direct_http_rehearsal_and_ttft(binary: Path, tm
     _assert(all(not any(k.startswith("x-pi-tavern-w9-") for k in h.keys()) for h in req_headers), "gateway must strip X-Pi-Tavern-W9-* headers")
     _assert(all(isinstance(v, int) and 0 < v <= 1024 for v in req_out_limits), f"expected 0 < maxOutputTokens <= 1024, got {set(req_out_limits)}")
 
+    _assert_old_harbor_15_turn_evidence(res_gem, "google-generative-ai", "direct_http", len(req_paths))
     bm = res_gem["summary"]["batch_meter_summary"]
     _assert(bm["reserved_http"] == 30 and bm["settled_count"] == 30, f"expected 30/30 reserves/settles: {bm}")
     turns = res_gem["summary"]["turns"]
@@ -2587,7 +2588,200 @@ def test_p6_idless_gemini_unique_pairing_and_counterexamples() -> dict:
     )
     _assert(sc_missing_host["attribution"] == "guessed_without_evidence", f"missing host return must NOT credit found_via_tool: {sc_missing_host}")
 
-    return {"ok": True, "singleton_ok": True, "parallel_ordered_ok": True, "parallel_swapped_rejected": True, "missing_host_rejected": True}
+    # --- Source-ID + Host-ID present, adjacent Gemini continuation omits functionResponse.id (Bundled Pi / pi-ai < Gemini 3) ---
+    # 5. Singleton source-ID + host-ID + ID-less continuation exact match -> found_via_tool.
+    sc_pi_gem_single = _run_case(
+        [{"functionCall": {"id": "q2_C_1", "name": "recall_history", "args": {"start_floor": 119}}}],
+        [{"step": 1, "call_id": "q2_C_1", "tool_name": "recall_history", "output": f"{ev_a} {ev_b}"}],
+        [{"name": "recall_history", "response": {"output": f"{ev_a} {ev_b}"}}],
+    )
+    _assert(sc_pi_gem_single["attribution"] == "found_via_tool", f"Pi Gemini source-ID + ID-less continuation must be found_via_tool: {sc_pi_gem_single}")
+    _assert(
+        sc_pi_gem_single["aligned_calls"][0]["pairing_mode"] == "source_id_host_unique_idless_continuation"
+        and sc_pi_gem_single["aligned_calls"][0]["unique_pairing_verified"] is True
+        and sc_pi_gem_single["aligned_calls"][0]["host_call_id"] == "q2_C_1",
+        f"unexpected Pi Gemini singleton aligned_calls: {sc_pi_gem_single['aligned_calls']}",
+    )
+
+    # 6. Same-name parallel source-ID + host-ID + ID-less continuation in exact order -> found_via_tool.
+    sc_pi_gem_par_ok = _run_case(
+        [
+            {"functionCall": {"id": "q2_C_1", "name": "recall_history", "args": {"start_floor": 119}}},
+            {"functionCall": {"id": "q2_C_2", "name": "recall_history", "args": {"start_floor": 120}}},
+        ],
+        [
+            {"step": 1, "call_id": "q2_C_1", "tool_name": "recall_history", "output": f"floor119:{ev_a}"},
+            {"step": 1, "call_id": "q2_C_2", "tool_name": "recall_history", "output": f"floor120:{ev_b}"},
+        ],
+        [
+            {"name": "recall_history", "response": {"output": f"floor119:{ev_a}"}},
+            {"name": "recall_history", "response": {"output": f"floor120:{ev_b}"}},
+        ],
+    )
+    _assert(sc_pi_gem_par_ok["attribution"] == "found_via_tool", f"Pi Gemini ordered parallel must be found_via_tool: {sc_pi_gem_par_ok}")
+    _assert(all(c["unique_pairing_verified"] is True for c in sc_pi_gem_par_ok["aligned_calls"]), f"ordered parallel must verify: {sc_pi_gem_par_ok['aligned_calls']}")
+
+    # 7. Counterexample: explicit WRONG continuation ID must NEVER be downgraded to ID-less!
+    sc_wrong_cont_id = _run_case(
+        [{"functionCall": {"id": "q2_C_1", "name": "recall_history", "args": {"start_floor": 119}}}],
+        [{"step": 1, "call_id": "q2_C_1", "tool_name": "recall_history", "output": f"{ev_a} {ev_b}"}],
+        [{"id": "q2_C_WRONG", "name": "recall_history", "response": {"output": f"{ev_a} {ev_b}"}}],
+    )
+    _assert(sc_wrong_cont_id["attribution"] == "guessed_without_evidence", f"explicit wrong continuation ID must NOT be downgraded: {sc_wrong_cont_id}")
+    _assert(
+        sc_wrong_cont_id["aligned_calls"][0]["unique_pairing_verified"] is False
+        and sc_wrong_cont_id["aligned_calls"][0]["pairing_rejection_reason"] == "explicit_wrong_continuation_id",
+        f"expected explicit_wrong_continuation_id: {sc_wrong_cont_id['aligned_calls']}",
+    )
+
+    # 8. Counterexample: same-name parallel source-ID calls with SWAPPED ID-less continuations -> REJECTED!
+    sc_pi_gem_par_swap = _run_case(
+        [
+            {"functionCall": {"id": "q2_C_1", "name": "recall_history", "args": {"start_floor": 119}}},
+            {"functionCall": {"id": "q2_C_2", "name": "recall_history", "args": {"start_floor": 120}}},
+        ],
+        [
+            {"step": 1, "call_id": "q2_C_1", "tool_name": "recall_history", "output": f"floor119:{ev_a}"},
+            {"step": 1, "call_id": "q2_C_2", "tool_name": "recall_history", "output": f"floor120:{ev_b}"},
+        ],
+        [
+            {"name": "recall_history", "response": {"output": f"floor120:{ev_b}"}},
+            {"name": "recall_history", "response": {"output": f"floor119:{ev_a}"}},
+        ],
+    )
+    _assert(sc_pi_gem_par_swap["attribution"] == "guessed_without_evidence", f"swapped Pi Gemini parallel must NOT credit: {sc_pi_gem_par_swap}")
+    _assert(all(c["unique_pairing_verified"] is False for c in sc_pi_gem_par_swap["aligned_calls"]), f"swapped parallel must fail: {sc_pi_gem_par_swap['aligned_calls']}")
+
+    # 9. Counterexample: AMBIGUITY — identical outputs on same-name parallel calls without continuation IDs -> REJECTED!
+    sc_pi_gem_ambig_same = _run_case(
+        [
+            {"functionCall": {"id": "q2_C_1", "name": "recall_history", "args": {"start_floor": 119}}},
+            {"functionCall": {"id": "q2_C_2", "name": "recall_history", "args": {"start_floor": 119}}},
+        ],
+        [
+            {"step": 1, "call_id": "q2_C_1", "tool_name": "recall_history", "output": f"{ev_a} {ev_b}"},
+            {"step": 1, "call_id": "q2_C_2", "tool_name": "recall_history", "output": f"{ev_a} {ev_b}"},
+        ],
+        [
+            {"name": "recall_history", "response": {"output": f"{ev_a} {ev_b}"}},
+            {"name": "recall_history", "response": {"output": f"{ev_a} {ev_b}"}},
+        ],
+    )
+    _assert(sc_pi_gem_ambig_same["attribution"] == "guessed_without_evidence", f"ambiguous identical parallel outputs must NOT credit: {sc_pi_gem_ambig_same}")
+    _assert(
+        all(c["pairing_rejection_reason"] == "ambiguous_identical_parallel_outputs" for c in sc_pi_gem_ambig_same["aligned_calls"]),
+        f"expected ambiguous_identical_parallel_outputs: {sc_pi_gem_ambig_same['aligned_calls']}",
+    )
+
+    # 10. Counterexample: AMBIGUITY — extra duplicate ID-less continuation response for 1 call -> REJECTED!
+    sc_pi_gem_ambig_extra = _run_case(
+        [{"functionCall": {"id": "q2_C_1", "name": "recall_history", "args": {"start_floor": 119}}}],
+        [{"step": 1, "call_id": "q2_C_1", "tool_name": "recall_history", "output": f"{ev_a} {ev_b}"}],
+        [
+            {"name": "recall_history", "response": {"output": f"{ev_a} {ev_b}"}},
+            {"name": "recall_history", "response": {"output": f"{ev_a} {ev_b}"}},
+        ],
+    )
+    _assert(sc_pi_gem_ambig_extra["attribution"] == "guessed_without_evidence", f"duplicate continuation response must NOT credit: {sc_pi_gem_ambig_extra}")
+
+    # 11. Counterexample: source ID present, MISSING host record (even if an ID-less/wrong-ID host record exists!) -> REJECTED!
+    sc_src_id_wrong_host = _run_case(
+        [{"functionCall": {"id": "q2_C_1", "name": "recall_history", "args": {"start_floor": 119}}}],
+        [{"step": 1, "call_id": "", "tool_name": "recall_history", "output": f"{ev_a} {ev_b}"}],
+        [{"name": "recall_history", "response": {"output": f"{ev_a} {ev_b}"}}],
+    )
+    _assert(sc_src_id_wrong_host["attribution"] == "guessed_without_evidence", f"source ID must strictly verify host ID (never fall back to ID-less host): {sc_src_id_wrong_host}")
+    _assert(
+        sc_src_id_wrong_host["aligned_calls"][0]["pairing_rejection_reason"] == "missing_host_record_for_source_id",
+        f"expected missing_host_record_for_source_id: {sc_src_id_wrong_host['aligned_calls']}",
+    )
+
+    # 12. Counterexample: MISSING continuation response (and stale prior-step response must NOT leak!) -> REJECTED!
+    stale_cont_recs = [
+        {
+            "index": 0, "method": "POST", "path": want_path, "status": 200, "raw_req_bytes": 120,
+            "request_body": {"contents": [{"role": "user", "parts": [{"text": "Q2"}]}], "tools": [{"functionDeclarations": [{"name": "recall_history"}]}]},
+            "raw_resp_text": "data: " + json.dumps({"candidates": [{"content": {"role": "model", "parts": [{"functionCall": {"id": "q2_C_1", "name": "recall_history", "args": {"start_floor": 119}}}]}, "finishReason": "STOP"}], "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 20}}, ensure_ascii=False) + "\n\n",
+            "ttfb_ms": 4.0, "first_text_delta_ms": None, "ttft_ms": None, "total_ms": 8.0, "error": "",
+        },
+        {
+            "index": 1, "method": "POST", "path": want_path, "status": 200, "raw_req_bytes": 220,
+            "request_body": {
+                "contents": [
+                    {"role": "user", "parts": [{"text": "Q2"}]},
+                    # Earlier stale functionResponse BEFORE the latest model functionCall:
+                    {"role": "user", "parts": [{"functionResponse": {"name": "recall_history", "response": {"output": f"{ev_a} {ev_b}"}}}]},
+                    {"role": "model", "parts": [{"functionCall": {"id": "q2_C_1", "name": "recall_history", "args": {"start_floor": 119}}}]},
+                    {"role": "user", "parts": [{"text": "continue without functionResponse"}]},
+                ],
+            },
+            "raw_resp_text": "data: " + json.dumps({"candidates": [{"content": {"role": "model", "parts": [{"text": sres_ok["final_text"]}]}, "finishReason": "STOP"}], "usageMetadata": {"promptTokenCount": 140, "candidatesTokenCount": 30}}, ensure_ascii=False) + "\n\n",
+            "ttfb_ms": 4.0, "first_text_delta_ms": 5.0, "ttft_ms": 5.0, "total_ms": 9.0, "error": "",
+        },
+    ]
+    sc_missing_cont = pilot.score_turn_evidence(
+        question=q2, group="C", gateway_records=stale_cont_recs,
+        host_tool_returns=[{"step": 1, "call_id": "q2_C_1", "tool_name": "recall_history", "output": f"{ev_a} {ev_b}"}],
+        stream_result=sres_ok, commit_delta=1, zero_archive={"ok": True}, mode="rehearsal",
+        meter_before=zero_m, meter_after={**zero_m, "reserved_http": 2}, path_label="direct_http", protocol="google-generative-ai",
+    )
+    _assert(sc_missing_cont["attribution"] == "guessed_without_evidence", f"missing continuation response must NOT inherit stale response: {sc_missing_cont}")
+    _assert(
+        sc_missing_cont["aligned_calls"][0]["pairing_rejection_reason"] == "missing_continuation_response",
+        f"expected missing_continuation_response: {sc_missing_cont['aligned_calls']}",
+    )
+
+    # 13. Counterexample: CONTENT MISMATCH (same tool name + BOTH contain expected answer terms, but bytes differ!) -> REJECTED!
+    sc_content_mismatch = _run_case(
+        [{"functionCall": {"id": "q2_C_1", "name": "recall_history", "args": {"start_floor": 119}}}],
+        [{"step": 1, "call_id": "q2_C_1", "tool_name": "recall_history", "output": f"{ev_a} {ev_b} [host-exact]"}],
+        [{"name": "recall_history", "response": {"output": f"{ev_a} {ev_b} [tampered]"}}],
+    )
+    _assert(sc_content_mismatch["attribution"] == "guessed_without_evidence", f"content mismatch must NOT pass by tool name or answer hit: {sc_content_mismatch}")
+    _assert(
+        sc_content_mismatch["aligned_calls"][0]["pairing_rejection_reason"] == "idless_host_continuation_mismatch",
+        f"expected idless_host_continuation_mismatch: {sc_content_mismatch['aligned_calls']}",
+    )
+
+    # 14. Counterexample: non-Gemini protocol (openai-completions) omitting continuation tool_call_id -> REJECTED!
+    chat_missing_cont_id_recs = [
+        {
+            "index": 0, "method": "POST", "path": "/v1/chat/completions", "status": 200, "raw_req_bytes": 120,
+            "request_body": {"messages": [{"role": "user", "content": "Q2"}], "tools": [{"type": "function", "function": {"name": "recall_history"}}]},
+            "raw_resp_text": 'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"chat_c1","type":"function","function":{"name":"recall_history","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n',
+            "ttfb_ms": 4.0, "first_text_delta_ms": None, "ttft_ms": None, "total_ms": 8.0, "error": "",
+        },
+        {
+            "index": 1, "method": "POST", "path": "/v1/chat/completions", "status": 200, "raw_req_bytes": 220,
+            "request_body": {"messages": [{"role": "user", "content": "Q2"}, {"role": "tool", "name": "recall_history", "content": f"{ev_a} {ev_b}"}]},
+            "raw_resp_text": 'data: ' + json.dumps({"choices": [{"delta": {"content": sres_ok["final_text"]}, "finish_reason": "stop"}]}, ensure_ascii=False) + '\n\ndata: [DONE]\n\n',
+            "ttfb_ms": 4.0, "first_text_delta_ms": 5.0, "ttft_ms": 5.0, "total_ms": 9.0, "error": "",
+        },
+    ]
+    sc_chat_no_cont_id = pilot.score_turn_evidence(
+        question=q2, group="C", gateway_records=chat_missing_cont_id_recs,
+        host_tool_returns=[{"step": 1, "call_id": "chat_c1", "tool_name": "recall_history", "output": f"{ev_a} {ev_b}"}],
+        stream_result=sres_ok, commit_delta=1, zero_archive={"ok": True}, mode="rehearsal",
+        meter_before=zero_m, meter_after={**zero_m, "reserved_http": 2}, path_label="direct_http", protocol="openai-completions",
+    )
+    _assert(sc_chat_no_cont_id["attribution"] == "guessed_without_evidence", f"non-Gemini protocol must NEVER use ID-less continuation fallback: {sc_chat_no_cont_id}")
+
+    return {
+        "ok": True,
+        "singleton_ok": True,
+        "parallel_ordered_ok": True,
+        "parallel_swapped_rejected": True,
+        "missing_host_rejected": True,
+        "pi_gemini_source_id_idless_cont_ok": True,
+        "pi_gemini_parallel_ordered_ok": True,
+        "explicit_wrong_cont_id_rejected": True,
+        "pi_gemini_parallel_swapped_rejected": True,
+        "ambiguous_parallel_and_duplicate_rejected": True,
+        "source_id_host_strict_rejected": True,
+        "missing_and_stale_continuation_rejected": True,
+        "content_mismatch_rejected": True,
+        "non_gemini_idless_cont_rejected": True,
+    }
 
 
 def test_p6_anthropic_and_gemini_protocol_checks_and_gateway() -> dict:
@@ -2763,6 +2957,87 @@ def test_p6_token_inclusion_and_billing_coverage_matrix() -> dict:
     return {"ok": True, "protocols_verified": 4, "missing_usage_held": True, "unverified_coverage_blocked": True}
 
 
+def _assert_old_harbor_15_turn_evidence(res: dict, protocol: str, runtime_label: str, received_packets: int) -> dict:
+    """Strictly verify all 15 turns, 15/15 tool evidence alignments, and 8 active lookup attributions."""
+    label = f"{runtime_label}/{protocol}"
+    _assert(res.get("ok") is True, f"{label} rehearsal failed: {res.get('aborted_reason')} / {res.get('batch_failures')}")
+    summary = res["summary"]
+    turns = summary["turns"]
+    _assert(len(turns) == 15, f"{label}: expected 15 turns, got {len(turns)}")
+    commits = sum(int(t.get("commit_count") or 0) for t in turns)
+    _assert(commits == 15, f"{label}: expected 15 commits, got {commits}")
+    _assert(received_packets == 30, f"{label}: expected 30 upstream packets, got {received_packets}")
+    bm = summary["batch_meter_summary"]
+    _assert(bm["reserved_http"] == 30 and bm["settled_count"] == 30, f"{label}: expected 30/30 reserves/settles, got {bm}")
+
+    expected_calls_by_q = {
+        "Q1": [],
+        "Q2": ["recall_history"],
+        "Q3": ["card_lore", "workspace_search", "workspace_read"],
+        "Q4": ["memory_store"],
+        "Q5": [],
+    }
+    verified_tool_calls = 0
+    total_tool_calls = 0
+    found_via_tool_count = 0
+    guessed_without_evidence_count = 0
+
+    for t in turns:
+        qid = t["question_id"]
+        grp = t["group"]
+        attr = t["attribution"]
+        calls = t.get("aligned_calls") or []
+        _assert(t["execution_status"] == "completed", f"{label} {qid}/{grp} failed: {t.get('failure_reason')} {t.get('protocol_errors')}")
+        _assert(int(t.get("commit_count") or 0) == 1, f"{label} {qid}/{grp} commit_count != 1: {t}")
+        _assert(int(t.get("forbidden_hits_count") or 0) == 0, f"{label} {qid}/{grp} forbidden leak: {t}")
+
+        if attr == "found_via_tool":
+            found_via_tool_count += 1
+        elif attr == "guessed_without_evidence":
+            guessed_without_evidence_count += 1
+
+        want_tools = expected_calls_by_q[qid]
+        got_tools = [c.get("tool_name") for c in calls]
+        _assert(got_tools == want_tools, f"{label} {qid}/{grp} tool sequence mismatch: got={got_tools} want={want_tools}")
+
+        for c in calls:
+            total_tool_calls += 1
+            _assert(
+                c.get("unique_pairing_verified") is True
+                and c.get("host_record_present") is True
+                and c.get("continuation_carried") is True
+                and int(c.get("host_return_bytes") or 0) > 0,
+                f"{label} {qid}/{grp} tool evidence alignment failed: {c}",
+            )
+            verified_tool_calls += 1
+
+        if qid == "Q1":
+            _assert(attr == "natural_no_lookup", f"{label} Q1/{grp} expected natural_no_lookup, got {attr}")
+        elif qid in ("Q2", "Q3"):
+            _assert(attr == "found_via_tool", f"{label} {qid}/{grp} expected found_via_tool, got {attr} (calls={calls})")
+        elif qid == "Q4":
+            want_attr = "already_in_first_packet" if grp == "B" else "found_via_tool"
+            _assert(attr == want_attr, f"{label} Q4/{grp} expected {want_attr}, got {attr} (calls={calls})")
+        elif qid == "Q5":
+            _assert(
+                attr == "no_tool_capability_clean" and int(t.get("declared_tools_count") or 0) == 0,
+                f"{label} Q5/{grp} strict view mismatch: {t}",
+            )
+
+    _assert(total_tool_calls == 15 and verified_tool_calls == 15, f"{label}: expected 15/15 verified tool evidence calls, got {verified_tool_calls}/{total_tool_calls}")
+    _assert(found_via_tool_count == 8, f"{label}: expected 8 found_via_tool turns, got {found_via_tool_count}")
+    _assert(guessed_without_evidence_count == 0, f"{label}: expected 0 guessed_without_evidence turns, got {guessed_without_evidence_count}")
+    return {
+        "ok": True,
+        "packets": received_packets,
+        "commits": commits,
+        "verified_tool_evidence_calls": verified_tool_calls,
+        "total_tool_calls": total_tool_calls,
+        "found_via_tool_count": found_via_tool_count,
+        "guessed_without_evidence_count": guessed_without_evidence_count,
+    }
+
+
 def test_p6_bundled_pi_4_protocols(binary: Path, tmp_root: Path, runtime: Path | None) -> dict:
     """P6-6: Optional full 15-turn Bundled Pi rehearsals across all 4 protocols when --runtime is supplied."""
     if runtime is None:
@@ -2800,12 +3075,7 @@ def test_p6_bundled_pi_4_protocols(binary: Path, tmp_root: Path, runtime: Path |
                 runtime=runtime,
                 rehearsal_upstream=mock_up,
             )
-            _assert(res["ok"] is True, f"Bundled Pi {proto} rehearsal failed: {res['aborted_reason']} / {res['batch_failures']}")
-            out[proto] = {
-                "ok": True,
-                "packets": len(mock_up.received_paths),
-                "commits": sum(int(t.get("commit_count") or 0) for t in res["summary"]["turns"]),
-            }
+            out[proto] = _assert_old_harbor_15_turn_evidence(res, proto, "bundled_pi", len(mock_up.received_paths))
     return {"ok": True, "status": "verified", "protocols": out}
 
 
@@ -2974,19 +3244,42 @@ def test_p6_gemini_thinking_split_price_repro_and_controls(binary: Path, tmp_roo
     }
 
 
-def _build_synthetic_pi_rpc_runtime(runtime_dir: Path, log_file: Path) -> Path:
-    """Build a valid isolated synthetic runtime manifest + mock Pi RPC worker (strictly for projection/worker-identity testing)."""
+def _resolve_node_executable(fallback_runtime: Path | None = None) -> str | None:
+    """Resolve the real native node executable path (cross-platform, handles shims/symlinks and bundled --runtime)."""
+    is_win = sys.platform == "win32" or os.name == "nt"
+    candidates: list[str] = []
+    which_node = shutil.which("node")
+    if which_node:
+        candidates.append(which_node)
+    if fallback_runtime is not None:
+        rt_node = fallback_runtime / "node" / ("node.exe" if is_win else "node")
+        if rt_node.is_file():
+            candidates.append(str(rt_node))
+    for cand in candidates:
+        try:
+            real_exe = subprocess.check_output([cand, "-p", "process.execPath"], text=True, timeout=15).strip()
+            if real_exe and Path(real_exe).is_file():
+                return real_exe
+        except Exception:
+            if Path(cand).is_file():
+                return cand
+    return None
+
+
+def _build_synthetic_pi_rpc_runtime(runtime_dir: Path, log_file: Path, fallback_runtime: Path | None = None) -> Path:
+    """Build a valid cross-platform isolated synthetic runtime manifest + mock Pi RPC worker."""
     import hashlib
     import platform
     import stat
 
-    node_bin = shutil.which("node")
+    node_bin = _resolve_node_executable(fallback_runtime=fallback_runtime)
     if not node_bin:
         raise RuntimeError("node_not_found_for_synthetic_pi_rpc_test")
-    node_ver = subprocess.check_output([node_bin, "--version"], text=True).strip()
+    node_ver = subprocess.check_output([node_bin, "--version"], text=True, timeout=15).strip()
 
+    is_win = sys.platform == "win32" or platform.system().lower() == "windows"
     runtime_dir.mkdir(parents=True, exist_ok=True)
-    node_rel = "node/node"
+    node_rel = "node/node.exe" if is_win else "node/node"
     entry_rel = "pi/dist/bundle/cli.js"
     pkg_rel = "pi/package.json"
     lic_rel = "licenses.json"
@@ -2994,10 +3287,14 @@ def _build_synthetic_pi_rpc_runtime(runtime_dir: Path, log_file: Path) -> Path:
     for rel in (node_rel, entry_rel, pkg_rel, lic_rel):
         (runtime_dir / rel).parent.mkdir(parents=True, exist_ok=True)
 
-    # Wrapper script invoking local node binary so manifest SHA stays small & deterministic.
-    node_wrapper = f"#!/bin/sh\nexec {json.dumps(node_bin)} \"$@\"\n"
-    (runtime_dir / node_rel).write_text(node_wrapper, encoding="utf-8")
-    (runtime_dir / node_rel).chmod(stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
+    if is_win:
+        # Windows cannot exec a #!/bin/sh script; copy the real native node.exe into the isolated runtime tree.
+        shutil.copy2(node_bin, runtime_dir / node_rel)
+    else:
+        # POSIX wrapper invoking the resolved local node binary keeps manifest hashing fast & deterministic.
+        node_wrapper = f"#!/bin/sh\nexec {json.dumps(node_bin)} \"$@\"\n"
+        (runtime_dir / node_rel).write_text(node_wrapper, encoding="utf-8")
+        (runtime_dir / node_rel).chmod(stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
 
     # Mock Pi RPC worker: reads PI_CODING_AGENT_DIR/models.json, implements get_available_models, set_model, prompt.
     worker_js = f"""
@@ -3121,14 +3418,14 @@ rl.on("line", (line) => {{
     return runtime_dir
 
 
-def test_p6_bundled_pi_projection_and_worker_identity(binary: Path, tmp_root: Path) -> dict:
+def test_p6_bundled_pi_projection_and_worker_identity(binary: Path, tmp_root: Path, runtime: Path | None = None) -> dict:
     """Follow-up Item 1: Cloned baseline DB -> POST /api/settings (pi_rpc) -> projection gate -> Pi RPC worker model selection across all 4 protocols."""
-    if not shutil.which("node"):
+    if not _resolve_node_executable(fallback_runtime=runtime):
         return {"ok": True, "status": "unverified", "reason": "node_not_installed"}
 
     work_dir = tmp_root / "p6_bundled_pi_proj"
     log_file = work_dir / "worker_selections.jsonl"
-    runtime_dir = _build_synthetic_pi_rpc_runtime(work_dir / "synth_runtime", log_file)
+    runtime_dir = _build_synthetic_pi_rpc_runtime(work_dir / "synth_runtime", log_file, fallback_runtime=runtime)
 
     # Create a baseline snapshot DB in direct mode (same path as W9 pilot).
     base_dir = work_dir / "base_data"
@@ -3255,7 +3552,7 @@ def main(argv: list[str] | None = None) -> int:
             "p6_anthropic_and_gemini_protocol_checks_and_gateway": test_p6_anthropic_and_gemini_protocol_checks_and_gateway(),
             "p6_token_inclusion_and_billing_coverage_matrix": test_p6_token_inclusion_and_billing_coverage_matrix(),
             "p6_gemini_thinking_split_price_repro_and_controls": test_p6_gemini_thinking_split_price_repro_and_controls(binary, tmp_root),
-            "p6_bundled_pi_projection_and_worker_identity": test_p6_bundled_pi_projection_and_worker_identity(binary, tmp_root),
+            "p6_bundled_pi_projection_and_worker_identity": test_p6_bundled_pi_projection_and_worker_identity(binary, tmp_root, runtime_path),
             "p6_bundled_pi_4_protocols": test_p6_bundled_pi_4_protocols(binary, tmp_root, runtime_path),
         }
         print(json.dumps({"ok": True, "suite": "w9-6-gated-recall-pilot", "results": report}, ensure_ascii=False, indent=2))

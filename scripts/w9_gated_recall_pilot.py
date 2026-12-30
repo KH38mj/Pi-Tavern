@@ -252,6 +252,7 @@ def _extract_packet_details(body: dict, protocol: str | None = None) -> dict:
                 turn_resps.append(rec)
         if turn_calls and role == "model":
             last_model_call_signatures = turn_calls
+            last_tool_responses = []
         if turn_resps:
             last_tool_responses = turn_resps
 
@@ -1387,69 +1388,153 @@ def score_turn_evidence(
                     if not matched_sig:
                         protocol_errors.append(f"step_{step_idx}:thought_signature_not_preserved")
 
-        # Separate ID-ed calls from ID-less calls (Gemini omits functionCall.id in some responses).
-        idless_by_name: dict[str, list[int]] = {}
+        # Pass 1: Strictly match independent host returns for all ID-ed calls by exact
+        # protocol-preserving ID AND tool_name (consuming each host record at most once;
+        # NEVER falling back to ID-less host lookup when the source call has an ID).
+        id_host_matches: dict[int, tuple[str, dict]] = {}
         for tc_pos, tc in enumerate(step_calls):
-            if not str(tc.get("call_id") or ""):
-                idless_by_name.setdefault(str(tc.get("name") or ""), []).append(tc_pos)
+            cid = str(tc.get("call_id") or "")
+            tc_name = str(tc.get("name") or "")
+            if not cid:
+                continue
+            for expected_hid in _expected_host_call_ids(tc):
+                matched = False
+                for hr_idx, cand in host_by_exact_id.get(expected_hid, []):
+                    if hr_idx in used_host_indices:
+                        continue
+                    if not tc_name or str(cand.get("tool_name") or "") == tc_name:
+                        id_host_matches[tc_pos] = (expected_hid, cand)
+                        used_host_indices.add(hr_idx)
+                        matched = True
+                        break
+                if matched:
+                    break
 
-        # Precompute strict unique pairing for ID-less tool calls grouped by tool_name.
+        # Pass 2: Identify calls needing ID-less continuation pairing:
+        # - Genuinely ID-less source calls (cid == ""), OR
+        # - google-generative-ai calls with source cid != "" whose cid is absent from
+        #   next_pkt["tool_results_by_id"] (e.g. Bundled Pi / pi-ai omits functionResponse.id
+        #   on Gemini < 3). Non-Gemini protocols NEVER use ID-less continuation pairing.
+        need_idless_cont_by_name: dict[str, list[int]] = {}
+        for tc_pos, tc in enumerate(step_calls):
+            cid = str(tc.get("call_id") or "")
+            tc_name = str(tc.get("name") or "")
+            if not cid:
+                need_idless_cont_by_name.setdefault(tc_name, []).append(tc_pos)
+            elif rec_proto == "google-generative-ai" and not (next_pkt and cid in next_pkt["tool_results_by_id"]):
+                need_idless_cont_by_name.setdefault(tc_name, []).append(tc_pos)
+
+        # Pass 3: Prove strict 1-to-1 same-step / adjacent-continuation correspondence for
+        # ID-less continuation groups. NEVER downgrade explicit wrong continuation IDs,
+        # NEVER pass by tool name or answer hit alone, NEVER accept out-of-order / ambiguous
+        # same-name parallel calls or missing host/continuation records.
         idless_pairing: dict[int, dict] = {}
-        for tname, positions in idless_by_name.items():
-            # Candidate unconsumed host returns for this step + tool_name (in exact execution order).
+        all_cont_resps = list(next_pkt.get("last_tool_responses") or []) if next_pkt else []
+        step_call_ids = {str(tc.get("call_id") or "") for tc in step_calls if str(tc.get("call_id") or "")}
+        any_wrong_cont_id = any(
+            str(cr.get("id") or "") and str(cr.get("id") or "") not in step_call_ids
+            for cr in all_cont_resps
+        )
+
+        def _reject_group(positions: list[int], reason: str) -> None:
+            for pos in positions:
+                idless_pairing[pos] = {
+                    "verified": False,
+                    "reason": reason,
+                    "host_rec": None,
+                    "host_call_id": None,
+                    "cont_text": "",
+                }
+
+        for tname, positions in need_idless_cont_by_name.items():
+            tname_all_cont = [cr for cr in all_cont_resps if str(cr.get("name") or "") == tname]
+            tname_wrong_id_cont = [
+                cr for cr in tname_all_cont
+                if str(cr.get("id") or "") and str(cr.get("id") or "") not in step_call_ids
+            ]
+            tname_idless_cont = [cr for cr in tname_all_cont if not str(cr.get("id") or "")]
+            n_calls = len(positions)
+
+            if tname_wrong_id_cont or any_wrong_cont_id:
+                _reject_group(positions, "explicit_wrong_continuation_id")
+                continue
+            if next_pkt is None or len(all_cont_resps) == 0:
+                _reject_group(positions, "missing_continuation_response")
+                continue
+            if len(all_cont_resps) != len(step_calls):
+                _reject_group(positions, f"step_continuation_count_mismatch:calls={len(step_calls)},cont={len(all_cont_resps)}")
+                continue
+            if len(tname_idless_cont) != n_calls:
+                _reject_group(positions, f"idless_cont_count_mismatch:calls={n_calls},cont={len(tname_idless_cont)}")
+                continue
+
+            # Resolve host returns for this group:
+            # - ID-ed source calls MUST use their strict ID-matched host record from Pass 1.
+            # - ID-less source calls match unconsumed step host returns in exact execution order.
+            idless_src_positions = [pos for pos in positions if not str(step_calls[pos].get("call_id") or "")]
             step_host_cands = [
                 (hr_idx, hr)
                 for hr_idx, hr in enumerate(host_returns_list)
                 if hr_idx not in used_host_indices
                 and str(hr.get("tool_name") or "") == tname
                 and int(hr.get("step") or 0) in (step_idx + 1, 0)
-            ]
-            # Candidate continuation responses for this step + tool_name (in exact packet order).
-            cont_cands = [
-                cr
-                for cr in (next_pkt.get("last_tool_responses") if next_pkt else [])
-                if str(cr.get("name") or "") == tname and not str(cr.get("id") or "")
-            ]
-            n_calls = len(positions)
-            if len(step_host_cands) != n_calls or len(cont_cands) != n_calls:
-                for pos in positions:
-                    idless_pairing[pos] = {
-                        "verified": False,
-                        "reason": f"idless_count_mismatch:calls={n_calls},host={len(step_host_cands)},cont={len(cont_cands)}",
-                        "host_rec": None,
-                        "host_idx": None,
-                        "cont_text": "",
-                    }
+            ] if idless_src_positions else []
+
+            if idless_src_positions and len(step_host_cands) != len(idless_src_positions):
+                _reject_group(positions, f"idless_host_count_mismatch:calls={len(idless_src_positions)},host={len(step_host_cands)}")
                 continue
-            # Strict positional equivalence proof: for BOTH singleton (n==1) and same-name parallel
-            # calls (n>1), every position k must have non-empty host output == continuation text.
-            # Any swapped/out-of-order/dropped/modified entry fails the entire same-name group.
+
+            resolved_hosts: list[tuple[int | None, str | None, dict]] = []
+            idless_cursor = 0
+            missing_source_id_host = False
+            for pos in positions:
+                src_cid = str(step_calls[pos].get("call_id") or "")
+                if src_cid:
+                    hm = id_host_matches.get(pos)
+                    if hm is None or not str(hm[1].get("output") or ""):
+                        missing_source_id_host = True
+                        break
+                    resolved_hosts.append((None, hm[0], hm[1]))
+                else:
+                    h_idx, h_rec = step_host_cands[idless_cursor]
+                    idless_cursor += 1
+                    resolved_hosts.append((h_idx, str(h_rec.get("call_id") or "") or None, h_rec))
+            if missing_source_id_host:
+                _reject_group(positions, "missing_host_record_for_source_id")
+                continue
+
+            h_outs = [str(item[2].get("output") or "") for item in resolved_hosts]
+            if any(not o for o in h_outs):
+                _reject_group(positions, "empty_host_output")
+                continue
+            if n_calls > 1 and len(set(h_outs)) != n_calls:
+                _reject_group(positions, "ambiguous_identical_parallel_outputs")
+                continue
+
+            # Strict positional byte-exact equivalence proof across all calls in the group.
             all_pos_match = True
             for k in range(n_calls):
-                h_out = str(step_host_cands[k][1].get("output") or "")
-                c_txt = str(cont_cands[k].get("text") or "")
-                if not h_out or h_out != c_txt:
+                c_txt = str(tname_idless_cont[k].get("text") or "")
+                if not h_outs[k] or h_outs[k] != c_txt:
                     all_pos_match = False
                     break
             if not all_pos_match:
-                for pos in positions:
-                    idless_pairing[pos] = {
-                        "verified": False,
-                        "reason": "idless_parallel_order_or_content_mismatch" if n_calls > 1 else "idless_host_continuation_mismatch",
-                        "host_rec": None,
-                        "host_idx": None,
-                        "cont_text": "",
-                    }
+                _reject_group(
+                    positions,
+                    "idless_parallel_order_or_content_mismatch" if n_calls > 1 else "idless_host_continuation_mismatch",
+                )
                 continue
+
             for k, pos in enumerate(positions):
-                h_idx, h_rec = step_host_cands[k]
-                used_host_indices.add(h_idx)
+                h_idx, h_cid, h_rec = resolved_hosts[k]
+                if h_idx is not None:
+                    used_host_indices.add(h_idx)
                 idless_pairing[pos] = {
                     "verified": True,
                     "reason": "unique_positional_equivalence",
                     "host_rec": h_rec,
-                    "host_idx": h_idx,
-                    "cont_text": str(cont_cands[k].get("text") or ""),
+                    "host_call_id": h_cid,
+                    "cont_text": str(tname_idless_cont[k].get("text") or ""),
                 }
 
         for tc_pos, tc in enumerate(step_calls):
@@ -1461,33 +1546,34 @@ def score_turn_evidence(
             pairing_rejection_reason: str | None = None
 
             if cid:
-                cont_carried = bool(next_pkt and cid in next_pkt["tool_results_by_id"])
-                cont_text = next_pkt["tool_results_by_id"].get(cid, "") if cont_carried else ""
-
-                # Match independent host record by exact protocol-preserving ID AND tool_name
-                # (consuming each host record at most once; never splitting on '|' or prefix-matching).
-                matched_host = None
-                matched_host_call_id = None
-                for expected_hid in _expected_host_call_ids(tc):
-                    for hr_idx, cand in host_by_exact_id.get(expected_hid, []):
-                        if hr_idx in used_host_indices:
-                            continue
-                        if not tc_name or str(cand.get("tool_name") or "") == tc_name:
-                            matched_host = cand
-                            matched_host_call_id = expected_hid
-                            used_host_indices.add(hr_idx)
-                            break
-                    if matched_host is not None:
-                        break
+                hm = id_host_matches.get(tc_pos)
+                matched_host = hm[1] if hm is not None else None
+                matched_host_call_id = hm[0] if hm is not None else None
                 host_present = matched_host is not None and bool(str(matched_host.get("output") or ""))
                 host_ret = str(matched_host.get("output") or "") if host_present else ""
+
+                if next_pkt and cid in next_pkt["tool_results_by_id"]:
+                    cont_carried = True
+                    cont_text = next_pkt["tool_results_by_id"].get(cid, "")
+                elif tc_pos in idless_pairing:
+                    pairing_mode = "source_id_host_unique_idless_continuation"
+                    pair = idless_pairing[tc_pos]
+                    unique_pairing_verified = bool(pair["verified"])
+                    pairing_rejection_reason = None if unique_pairing_verified else str(pair["reason"])
+                    cont_carried = unique_pairing_verified and bool(pair["cont_text"])
+                    cont_text = str(pair["cont_text"]) if cont_carried else ""
+                else:
+                    cont_carried = False
+                    cont_text = ""
+                    unique_pairing_verified = False
+                    pairing_rejection_reason = "missing_or_mismatched_continuation_id"
             else:
                 pairing_mode = "idless_unique_positional"
-                pair = idless_pairing.get(tc_pos) or {"verified": False, "reason": "idless_unpaired", "host_rec": None, "cont_text": ""}
+                pair = idless_pairing.get(tc_pos) or {"verified": False, "reason": "idless_unpaired", "host_rec": None, "host_call_id": None, "cont_text": ""}
                 unique_pairing_verified = bool(pair["verified"])
                 pairing_rejection_reason = None if unique_pairing_verified else str(pair["reason"])
                 matched_host = pair["host_rec"] if unique_pairing_verified else None
-                matched_host_call_id = str(matched_host.get("call_id") or "") if isinstance(matched_host, dict) else None
+                matched_host_call_id = pair.get("host_call_id")
                 host_present = unique_pairing_verified and matched_host is not None and bool(str(matched_host.get("output") or ""))
                 host_ret = str(matched_host.get("output") or "") if host_present else ""
                 cont_carried = unique_pairing_verified and bool(pair["cont_text"])
