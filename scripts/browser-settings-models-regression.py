@@ -216,6 +216,21 @@ def press_escape(browser):
     browser.call('Input.dispatchKeyEvent', type='keyUp', key='Escape', code='Escape', windowsVirtualKeyCode=27)
 
 
+def navigate_ready(browser, url, desc, require_composer=True):
+    browser.js("window.__ptPrevNav = true")
+    browser.call('Page.navigate', url=url)
+    cond = (
+        f"!window.__ptPrevNav && window.location.href.startsWith({json.dumps(url)})"
+        " && document.readyState === 'complete'"
+        " && document.querySelector('#messageList')"
+        " && document.querySelector('#composerInput')"
+        " && document.querySelector('#settingsModal')?.hidden === true"
+    )
+    if require_composer:
+        cond += " && !document.querySelector('#composerInput').disabled && document.querySelector('#startupStatus')?.hidden === true"
+    browser.until(cond, desc)
+
+
 def open_settings(browser):
     browser.js("document.querySelector('#btnOpenSettings').click()")
     browser.until(
@@ -336,7 +351,7 @@ def check_thinking(app, browser):
     assert app.api('settings')['settings']['thinkingLevel'] == 'xhigh'
     browser.js("window.__beforeReload = true")
     browser.call('Page.reload')
-    browser.until("!window.__beforeReload && document.querySelector('#chatThinking')?.value==='xhigh' && !document.querySelector('#composerInput')?.disabled", 'restored saved level after reload')
+    browser.until("!window.__beforeReload && document.readyState === 'complete' && document.querySelector('#settingsModal')?.hidden === true && document.querySelector('#chatThinking')?.value==='xhigh' && !document.querySelector('#composerInput')?.disabled", 'restored saved level after reload')
     print('PASS thinking controls, upstream effort, reset and reload')
 
 
@@ -344,8 +359,7 @@ def run_direct(app, browser, upstream_url):
     app.api('sessions', {'cardId': '__scratch__', 'title': 'Credential Scope', 'ephemeral': False})
     has_pi = app.api('settings').get('effectiveRuntimeMode') == 'pi_rpc'
     gate_id = install_delivery_gate(browser, '/api/pi/models') if has_pi else None
-    browser.call('Page.navigate', url=app.base)
-    browser.until("document.querySelector('#messageList') && document.querySelector('#composerInput') && document.querySelector('#settingsModal')?.hidden === true && !document.querySelector('#composerInput').disabled", 'direct UI ready')
+    navigate_ready(browser, app.base, 'direct UI ready')
     if has_pi:
         browser.until("window.__deliveryGate && __deliveryGate.pending('/api/pi/models') >= 1", 'startup Pi models request held at delivery')
     open_settings(browser)
@@ -387,8 +401,7 @@ def run_direct(app, browser, upstream_url):
     app.close()
     restarted = App(app.binary, app.root, app.env)
     try:
-        browser.call('Page.navigate', url=restarted.base)
-        browser.until("document.querySelector('#messageList') && document.querySelector('#composerInput') && document.querySelector('#settingsModal')?.hidden === true && !document.querySelector('#composerInput').disabled", 'restarted UI ready')
+        navigate_ready(browser, restarted.base, 'restarted UI ready')
         send_message(browser, 'direct B after restart', 'B_REPLY_OK')
         assert Upstream.records['b_chat'][-1] == 'Bearer SYNTH-B'
         assert Upstream.records['b_chat_models'][-1] == 'model-b', Upstream.records['b_chat_models']
@@ -416,8 +429,7 @@ def run_late_load_settings(app, browser, upstream_url):
     app.api('sessions', {'cardId': '__scratch__', 'title': 'Late Load Draft', 'ephemeral': False})
     gate_id = install_delivery_gate(browser, None)
     try:
-        browser.call('Page.navigate', url=app.base)
-        browser.until("document.querySelector('#messageList') && document.querySelector('#composerInput')", 'late-load UI ready')
+        navigate_ready(browser, app.base, 'late-load UI ready')
         browser.js("__deliveryGate.hold('/api/settings')")
         browser.js("document.querySelector('#btnOpenSettings').click()")
         browser.until("!document.querySelector('#settingsModal').hidden && document.querySelector('#cfgBaseUrl')", 'late-load settings open')
@@ -442,8 +454,7 @@ def run_late_load_settings(app, browser, upstream_url):
 def run_pi(app, browser, upstream_url):
     sess = app.api('sessions', {'cardId': '__scratch__', 'title': 'Managed Pi Scope', 'ephemeral': False})['session']
     session_id = sess['id']
-    browser.call('Page.navigate', url=app.base)
-    browser.until("document.querySelector('#messageList') && document.querySelector('#composerInput') && !document.querySelector('#composerInput').disabled", 'pi UI ready')
+    navigate_ready(browser, app.base, 'pi UI ready')
     open_settings(browser)
     browser.js("document.querySelector('#btnModePiRpc').click()")
     set_value(browser, '#cfgRuntimeSource', 'bundled', 'change')
@@ -524,8 +535,7 @@ def run_pi(app, browser, upstream_url):
     app.close()
     restarted = App(app.binary, app.root, app.env)
     try:
-        browser.call('Page.navigate', url=restarted.base)
-        browser.until("document.querySelector('#messageList') && document.querySelector('#composerInput') && !document.querySelector('#composerInput').disabled", 'restarted Pi UI ready')
+        navigate_ready(browser, restarted.base, 'restarted Pi UI ready')
         send_message(browser, 'pi B after restart', 'B_REPLY_OK')
         browser.until("document.querySelector('#btnSend').textContent.includes('发送') && !document.querySelector('#btnSend').disabled", 'pi B restart turn finished', 30)
         assert Upstream.records['b_chat'][-1] == 'Bearer SYNTH-B'
@@ -539,8 +549,7 @@ def run_pi(app, browser, upstream_url):
 def run_p4_multi_route(app, browser, upstream_url, screenshot_dir=None):
     sess = app.api('sessions', {'cardId': '__scratch__', 'title': 'P4 Multi-Route', 'ephemeral': False})['session']
     session_id = sess['id']
-    browser.call('Page.navigate', url=app.base)
-    browser.until("document.querySelector('#messageList') && document.querySelector('#composerInput') && document.querySelector('#settingsModal')?.hidden === true && !document.querySelector('#composerInput').disabled", 'p4 UI ready')
+    navigate_ready(browser, app.base, 'p4 UI ready')
 
     # Open settings and switch to direct mode, then persist & verify effectiveRuntimeMode == 'direct'.
     open_settings(browser)
@@ -782,8 +791,7 @@ def run_p4_multi_route(app, browser, upstream_url, screenshot_dir=None):
     app.close()
     restarted = App(app.binary, app.root, app.env)
     try:
-        browser.call('Page.navigate', url=restarted.base)
-        browser.until("document.querySelector('#messageList') && document.querySelector('#composerInput') && document.querySelector('#settingsModal')?.hidden === true && !document.querySelector('#composerInput').disabled", 'p4 restarted UI ready')
+        navigate_ready(browser, restarted.base, 'p4 restarted UI ready')
         browser.until("document.querySelector('#composerRouteMeta').textContent.includes('Route Beta')", 'Route Beta restored after restart')
         b_chat_before3 = len(Upstream.records.get('p4b_chat', []))
         send_message(browser, 'p4 route B after restart', 'B_REPLY_OK')

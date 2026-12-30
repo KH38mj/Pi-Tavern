@@ -195,9 +195,6 @@ func buildManagedPiProjectionWithCatalog(records []store.ProjectionRouteRecord, 
 		if api == "" {
 			api = fallbackAPI
 		}
-		if r.RouteID == store.LegacyRouteID {
-			api = w9OverridePiAPI(api)
-		}
 		pDef := map[string]any{
 			"api":    api,
 			"models": modelEntries,
