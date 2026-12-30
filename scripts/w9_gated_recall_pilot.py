@@ -652,6 +652,7 @@ def _parse_upstream_sse_response(raw_text: str, protocol: str | None = None) -> 
     anthropic_slots: dict[int, dict] = {}
     usage: dict | None = None
     content_parts: list[str] = []
+    reasoning_parts: list[str] = []
     finish_reason: str | None = None
     saw_done = False
     saw_response_completed = False
@@ -669,9 +670,12 @@ def _parse_upstream_sse_response(raw_text: str, protocol: str | None = None) -> 
         if line.startswith("event:"):
             current_event = line[6:].strip()
             continue
-        if not line.startswith("data:"):
+        if line.startswith("data:"):
+            payload_str = line[5:].strip()
+        elif line.startswith("{"):
+            payload_str = line
+        else:
             continue
-        payload_str = line[5:].strip()
         if payload_str == "[DONE]":
             saw_done = True
             continue
@@ -711,6 +715,8 @@ def _parse_upstream_sse_response(raw_text: str, protocol: str | None = None) -> 
                     if not isinstance(part, dict):
                         continue
                     if part.get("thought") is True:
+                        if isinstance(part.get("text"), str) and part["text"]:
+                            reasoning_parts.append(part["text"])
                         continue
                     if isinstance(part.get("text"), str):
                         content_parts.append(part["text"])
@@ -776,6 +782,8 @@ def _parse_upstream_sse_response(raw_text: str, protocol: str | None = None) -> 
                         }
                     elif btype == "text" and isinstance(blk.get("text"), str) and blk["text"]:
                         content_parts.append(blk["text"])
+                    elif btype == "thinking" and isinstance(blk.get("thinking"), str) and blk["thinking"]:
+                        reasoning_parts.append(blk["thinking"])
                 continue
             if ev_type == "content_block_delta":
                 idx = int(obj.get("index", 0))
@@ -784,6 +792,8 @@ def _parse_upstream_sse_response(raw_text: str, protocol: str | None = None) -> 
                     dtype = str(delta.get("type") or "")
                     if dtype == "text_delta" and isinstance(delta.get("text"), str):
                         content_parts.append(delta["text"])
+                    elif dtype == "thinking_delta" and isinstance(delta.get("thinking"), str):
+                        reasoning_parts.append(delta["thinking"])
                     elif dtype == "input_json_delta" and isinstance(delta.get("partial_json"), str):
                         slot = anthropic_slots.get(idx)
                         if slot is not None:
@@ -827,6 +837,15 @@ def _parse_upstream_sse_response(raw_text: str, protocol: str | None = None) -> 
                 if isinstance(delta_txt, str):
                     content_parts.append(delta_txt)
                 continue
+            if ev_type in (
+                "response.reasoning_text.delta",
+                "response.reasoning_summary_text.delta",
+                "response.reasoning.delta",
+            ):
+                delta_txt = obj.get("delta")
+                if isinstance(delta_txt, str):
+                    reasoning_parts.append(delta_txt)
+                continue
             if ev_type == "response.output_item.added":
                 item = obj.get("item")
                 if isinstance(item, dict) and item.get("type") == "function_call":
@@ -869,6 +888,16 @@ def _parse_upstream_sse_response(raw_text: str, protocol: str | None = None) -> 
                 continue
             if ev_type == "response.output_item.done":
                 item = obj.get("item")
+                if isinstance(item, dict) and item.get("type") == "reasoning":
+                    for rfield in ("summary", "content"):
+                        rval = item.get(rfield)
+                        if isinstance(rval, list):
+                            for rblk in rval:
+                                if isinstance(rblk, dict) and isinstance(rblk.get("text"), str) and rblk["text"]:
+                                    reasoning_parts.append(rblk["text"])
+                                elif isinstance(rblk, str) and rblk:
+                                    reasoning_parts.append(rblk)
+                    continue
                 if isinstance(item, dict) and item.get("type") == "function_call":
                     oidx = int(obj.get("output_index", len(responses_calls)))
                     raw_args = item.get("arguments")
@@ -931,6 +960,10 @@ def _parse_upstream_sse_response(raw_text: str, protocol: str | None = None) -> 
                     continue
                 if isinstance(delta.get("content"), str):
                     content_parts.append(delta["content"])
+                for rkey in ("reasoning_content", "reasoning"):
+                    rval = delta.get(rkey)
+                    if isinstance(rval, str) and rval:
+                        reasoning_parts.append(rval)
                 for tc in delta.get("tool_calls") or []:
                     if not isinstance(tc, dict):
                         continue
@@ -1016,6 +1049,7 @@ def _parse_upstream_sse_response(raw_text: str, protocol: str | None = None) -> 
         "tool_calls": tool_calls,
         "usage": usage,
         "content": "".join(content_parts),
+        "reasoning_content": "".join(reasoning_parts),
         "terminal_ok": terminal_ok,
         "finish_reason": finish_reason,
         "truncated": truncated,
@@ -2099,6 +2133,9 @@ def score_turn_evidence(
         reassembled_content = parsed_resp.get("content") or ""
         if reassembled_content:
             upstream_scan_parts.append(reassembled_content)
+        reassembled_reasoning = parsed_resp.get("reasoning_content") or ""
+        if reassembled_reasoning:
+            upstream_scan_parts.append(reassembled_reasoning)
         for tc in parsed_resp.get("tool_calls") or []:
             arg_txt = _serialize_structured_arg_text(str(tc.get("name") or ""), tc.get("arguments"))
             if arg_txt:

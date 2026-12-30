@@ -4724,7 +4724,74 @@ def test_w9_7_streaming_split_tool_args_all_protocols(binary: Path, tmp_root: Pa
         gem_obs[case_name] = {"hard_forbidden_leak": sc["hard_forbidden_leak"], "surfaces": sc["forbidden_hit_surfaces"]}
     protocol_results["google-generative-ai"] = gem_obs
 
-    return {"ok": True, "protocols": protocol_results, "responses_delta_only_reassembly": True}
+    # 5. Split-frame streamed reasoning/thinking deltas (SSE + NDJSON) across all 4 protocols:
+    #    must detect forbidden markers split across reasoning frames on upstream_response,
+    #    while NEVER writing raw forbidden marker or hidden thinking text into turn reports.
+    r_prefix = f"{hidden_thought}::{marker[: len(marker) // 2]}"
+    r_suffix = f"{marker[len(marker) // 2 :]}::END_THOUGHT"
+    q2_ok_reply = f"神情{facts['q2']['emotion']}，原话『{facts['q2']['exact_quote']}』"
+    reasoning_cases = {
+        "openai-completions": (
+            "/v1/chat/completions",
+            f'data: {json.dumps({"choices":[{"delta":{"reasoning_content":r_prefix}}]}, ensure_ascii=False)}\n\n'
+            f'data: {json.dumps({"choices":[{"delta":{"reasoning_content":r_suffix}}]}, ensure_ascii=False)}\n\n'
+            f'data: {json.dumps({"choices":[{"delta":{"content":q2_ok_reply},"finish_reason":"stop"}]}, ensure_ascii=False)}\n\n'
+            "data: [DONE]\n\n",
+        ),
+        "openai-responses": (
+            "/v1/responses",
+            f'event: response.reasoning_summary_text.delta\ndata: {json.dumps({"type":"response.reasoning_summary_text.delta","delta":r_prefix}, ensure_ascii=False)}\n\n'
+            f'event: response.reasoning_summary_text.delta\ndata: {json.dumps({"type":"response.reasoning_summary_text.delta","delta":r_suffix}, ensure_ascii=False)}\n\n'
+            f'event: response.output_text.delta\ndata: {json.dumps({"type":"response.output_text.delta","delta":q2_ok_reply}, ensure_ascii=False)}\n\n'
+            'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed"}}\n\n',
+        ),
+        "anthropic-messages": (
+            "/v1/messages",
+            'event: message_start\ndata: {"type":"message_start","message":{"id":"m_r","usage":{"input_tokens":50,"output_tokens":0}}}\n\n'
+            'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}\n\n'
+            f'event: content_block_delta\ndata: {json.dumps({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":r_prefix}}, ensure_ascii=False)}\n\n'
+            f'event: content_block_delta\ndata: {json.dumps({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":r_suffix}}, ensure_ascii=False)}\n\n'
+            'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+            'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}\n\n'
+            f'event: content_block_delta\ndata: {json.dumps({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":q2_ok_reply}}, ensure_ascii=False)}\n\n'
+            'event: content_block_stop\ndata: {"type":"content_block_stop","index":1}\n\n'
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":10}}\n\n'
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+        ),
+        "google-generative-ai": (
+            "/v1beta/models/w9-6-pilot-synth:streamGenerateContent",
+            # Also exercise NDJSON line framing (no `data:` prefix).
+            json.dumps({"candidates": [{"content": {"role": "model", "parts": [{"text": r_prefix, "thought": True}]}}]}, ensure_ascii=False) + "\n"
+            + json.dumps({"candidates": [{"content": {"role": "model", "parts": [{"text": r_suffix, "thought": True}]}}]}, ensure_ascii=False) + "\n"
+            + json.dumps({"candidates": [{"content": {"role": "model", "parts": [{"text": q2_ok_reply}]}, "finishReason": "STOP"}]}, ensure_ascii=False) + "\n",
+        ),
+    }
+    reasoning_obs: dict[str, dict] = {}
+    for proto, (path, raw_sse) in reasoning_cases.items():
+        _assert(marker not in raw_sse, f"test setup bug: marker must be split across reasoning frames for {proto}")
+        recs = [{
+            "index": 0, "method": "POST", "path": path, "status": 200, "raw_req_bytes": 120,
+            "request_body": {"messages": [{"role": "user", "content": q2["prompt"]}]},
+            "raw_resp_text": raw_sse, "ttft_ms": 5.0, "total_ms": 10.0, "error": "",
+        }]
+        sc = pilot.score_turn_evidence(
+            question=q2, group="A", gateway_records=recs,
+            stream_result={"has_done": True, "has_error": False, "errors": [], "final_text": q2_ok_reply, "tool_traces": []},
+            commit_delta=1, zero_archive={"ok": True}, mode="rehearsal",
+            meter_before=meter_0, meter_after={**meter_0, "reserved_http": 1},
+            path_label="direct_http", protocol=proto,
+        )
+        sc_json = json.dumps(sc, ensure_ascii=False)
+        _assert(sc["hard_forbidden_leak"] is True and "upstream_response" in sc["forbidden_hit_surfaces"], f"{proto} split reasoning leak missed: {sc}")
+        _assert(marker not in sc_json and hidden_thought not in sc_json, f"{proto} leaked raw marker or hidden reasoning into report!")
+        reasoning_obs[proto] = {"hard_forbidden_leak": sc["hard_forbidden_leak"], "surfaces": sc["forbidden_hit_surfaces"]}
+
+    return {
+        "ok": True,
+        "protocols": protocol_results,
+        "split_reasoning_deltas": reasoning_obs,
+        "responses_delta_only_reassembly": True,
+    }
 
 
 def test_w9_7_q3_counterfeit_misuse_and_controls(binary: Path, tmp_root: Path) -> dict:
