@@ -238,6 +238,9 @@ func (rc *routesAPIContext) handleGetRoutes(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	piKind, _, _ := InspectManagedProjection(r.Context(), rc.st, rc.dataDir)
+	if piKind == "legacy_managed" {
+		piKind = "managed"
+	}
 	piNotice := ""
 	if piKind == "manual" {
 		piNotice = manualPiModelsNotice

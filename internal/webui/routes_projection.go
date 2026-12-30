@@ -450,13 +450,17 @@ func InspectManagedProjection(ctx context.Context, st *store.Store, dataDir stri
 
 	marker, hasMarker := readManagedMarker(dataDir)
 	markerModelsSHA := marker.effectiveModelsSHA256()
-	markerHasAuthSHA := hasMarker && marker.Version >= 2 && marker.CredentialProjectionSHA256 != ""
+	markerHasAuthSHA := hasMarker && marker.Managed && marker.CredentialProjectionSHA256 != ""
 	authMatchesMarker := authExists && markerHasAuthSHA && diskAuthSHA == marker.CredentialProjectionSHA256
 	authMatchesExpected := authExists && hasMarker && marker.Managed && diskAuthSHA == expected.AuthSHA256
 	// auth.json may only be overwritten if it does not exist on disk OR its current bytes
-	// are provably owned by Pi-Tavern (match v2 marker hash or expected V_db hash under a managed marker).
-	// Never infer auth.json ownership from models.json being absent or matching the marker!
-	authOwnedOrAbsent := !authExists || authMatchesMarker || authMatchesExpected
+	// are provably owned by Pi-Tavern:
+	// - For BP-2 (models.json still at old marker): auth.json MUST be absent or match
+	//   marker.CredentialProjectionSHA256 (never infer ownership from "{}" matching empty expected auth).
+	// - For BP-3 (models.json already replaced with V_db before marker rename): auth.json may
+	//   also match expected.AuthSHA256 when the marker already tracks auth.json or routes exist.
+	authOwnedForStale := !authExists || authMatchesMarker
+	authOwnedForPending := !authExists || authMatchesMarker || (authMatchesExpected && (markerHasAuthSHA || expected.RouteCount > 0))
 
 	if !modelsExists {
 		if !authExists {
@@ -483,12 +487,27 @@ func InspectManagedProjection(ctx context.Context, st *store.Store, dataDir stri
 		return "managed", expected, nil
 	}
 
+	// Legacy v1 managed projection (no managed provider_routes have ever been created):
+	// syncManagedPiModels wrote <dataDir>/pi/models.json (and tracked pi/auth.json)
+	// with a v1 marker from legacy app_settings. Do NOT clobber it with {"providers":{}}
+	// on projection-gate reconciliation; once routes are created or deleted
+	// (RouteCount > 0 || configVer > 1), v2 reconciliation takes over cleanly.
+	// Note: auth.json must be absent (pre-tracking v1) or explicitly match
+	// marker.CredentialProjectionSHA256; never infer ownership from untracked "{}".
+	if expected.RouteCount == 0 && configVer <= 1 &&
+		marker.Version < 2 &&
+		marker.Managed &&
+		diskModelsSHA == markerModelsSHA &&
+		(!authExists || authMatchesMarker) {
+		return "legacy_managed", expected, nil
+	}
+
 	// BP-3: Projection already replaced with V_db, marker update crashed before rename.
 	// Must be recognized as managed_pending_marker only when auth.json is also provably owned or absent.
 	if marker.Managed &&
 		(marker.ConfigVersion < configVer || marker.Version < 2) &&
 		diskModelsSHA == expected.ModelsSHA256 &&
-		authOwnedOrAbsent {
+		authOwnedForPending {
 		return "managed_pending_marker", expected, nil
 	}
 
@@ -496,7 +515,7 @@ func InspectManagedProjection(ctx context.Context, st *store.Store, dataDir stri
 	// Both models.json AND auth.json must be provably owned or absent.
 	if marker.Managed &&
 		diskModelsSHA == markerModelsSHA &&
-		authOwnedOrAbsent {
+		authOwnedForStale {
 		return "managed_stale", expected, nil
 	}
 
@@ -556,7 +575,7 @@ func ReconcileManagedPiProjection(
 	case "manual":
 		return "manual", false, manualPiModelsNotice, nil
 
-	case "managed":
+	case "managed", "legacy_managed":
 		return "managed", false, "", nil
 
 	case "managed_pending_marker":

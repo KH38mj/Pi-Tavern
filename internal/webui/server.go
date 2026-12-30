@@ -236,7 +236,7 @@ func inspectPiModelsConfig(dataDir string) string {
 		if !authExists {
 			return "missing"
 		}
-		if hasMarker && marker.Version >= 2 && marker.CredentialProjectionSHA256 != "" && modelsSHA256(rawAuth) == marker.CredentialProjectionSHA256 {
+		if hasMarker && marker.Managed && marker.CredentialProjectionSHA256 != "" && modelsSHA256(rawAuth) == marker.CredentialProjectionSHA256 {
 			return "managed"
 		}
 		return "manual"
@@ -245,7 +245,7 @@ func inspectPiModelsConfig(dataDir string) string {
 		return "manual"
 	}
 	if authExists {
-		if marker.Version < 2 || marker.CredentialProjectionSHA256 == "" || modelsSHA256(rawAuth) != marker.CredentialProjectionSHA256 {
+		if marker.CredentialProjectionSHA256 == "" || modelsSHA256(rawAuth) != marker.CredentialProjectionSHA256 {
 			return "manual"
 		}
 	}
@@ -255,49 +255,77 @@ func inspectPiModelsConfig(dataDir string) string {
 // syncManagedPiModels is called only from explicit settings saves. It never
 // overwrites a hand-authored file; a managed file is updated in place when the
 // provider URL/key/model list changes so the running Pi instance must reload.
+// It also writes and tracks an empty managed pi/auth.json ("{}") in the v1
+// marker's CredentialProjectionSHA256 so Pi's AuthStorage does not create an
+// untracked auth.json on subsequent catalog/turn runs.
 func syncManagedPiModels(dataDir string, cfg store.AppSettings) (kind string, updated bool, notice string, err error) {
 	if strings.TrimSpace(dataDir) == "" {
 		return "missing", false, "", nil
 	}
+	projectionReconcileMu.Lock()
+	defer projectionReconcileMu.Unlock()
+
 	kind = inspectPiModelsConfig(dataDir)
 	if kind == "manual" {
-		return "manual", false, "检测到手工维护的 Pi models.json，已保留原文件未自动覆盖；如需让设置生效请手动更新其中的模型地址或密钥。", nil
+		return "manual", false, manualPiModelsNotice, nil
 	}
 	desired, ok := buildPiModelsJSON(cfg)
-	modelsPath := filepath.Join(dataDir, "pi", "models.json")
-	if !ok {
+	modelsPath := piModelsFilePath(dataDir)
+	authPath := piAuthFilePath(dataDir)
+	emptyAuth := []byte(`{}`)
+	emptyAuthSHA := modelsSHA256(emptyAuth)
+
+	writeLegacyManaged := func(modelsBytes []byte) (string, bool, string, error) {
+		modelsSHA := modelsSHA256(modelsBytes)
+		modelsChanged := true
 		if kind == "managed" {
-			empty := []byte(`{"providers":{}}`)
-			if existing, readErr := os.ReadFile(modelsPath); readErr == nil && string(existing) == string(empty) {
-				return "managed", false, "", nil
+			if existing, readErr := os.ReadFile(modelsPath); readErr == nil && string(existing) == string(modelsBytes) {
+				modelsChanged = false
 			}
-			if err = os.WriteFile(modelsPath, empty, 0o600); err != nil {
+		}
+		authChanged := true
+		if existingAuth, readErr := os.ReadFile(authPath); readErr == nil && string(existingAuth) == string(emptyAuth) {
+			authChanged = false
+		}
+		marker, hasMarker := readManagedMarker(dataDir)
+		markerSynced := hasMarker &&
+			marker.Managed &&
+			marker.Version == 1 &&
+			marker.effectiveModelsSHA256() == modelsSHA &&
+			marker.CredentialProjectionSHA256 == emptyAuthSHA
+		if kind == "managed" && !modelsChanged && !authChanged && markerSynced {
+			return "managed", false, "", nil
+		}
+		if modelsChanged {
+			if err = writeFileAtomic(modelsPath, modelsBytes, 0o600); err != nil {
 				return kind, false, "", err
 			}
-			stateRaw, _ := json.Marshal(piModelsManagedState{Version: 1, Managed: true, SHA256: modelsSHA256(empty)})
-			if err = os.WriteFile(piModelsStatePath(dataDir), stateRaw, 0o600); err != nil {
-				return "managed", true, "", err
+		}
+		if authChanged {
+			if err = writeFileAtomic(authPath, emptyAuth, 0o600); err != nil {
+				return kind, false, "", err
 			}
-			return "managed", true, "", nil
+		}
+		stateRaw, _ := json.Marshal(piManagedMarkerV2{
+			Version:                    1,
+			Managed:                    true,
+			SHA256:                     modelsSHA,
+			ModelsSHA256:               modelsSHA,
+			CredentialProjectionSHA256: emptyAuthSHA,
+		})
+		if err = writeFileAtomic(piModelsStatePath(dataDir), stateRaw, 0o600); err != nil {
+			return "managed", modelsChanged || authChanged, "", err
+		}
+		return "managed", modelsChanged || authChanged, "", nil
+	}
+
+	if !ok {
+		if kind == "managed" {
+			return writeLegacyManaged([]byte(`{"providers":{}}`))
 		}
 		return kind, false, "", nil
 	}
-	if kind == "managed" {
-		if existing, readErr := os.ReadFile(modelsPath); readErr == nil && string(existing) == string(desired) {
-			return "managed", false, "", nil
-		}
-	}
-	if err = os.MkdirAll(filepath.Join(dataDir, "pi"), 0o755); err != nil {
-		return kind, false, "", err
-	}
-	if err = os.WriteFile(modelsPath, desired, 0o600); err != nil {
-		return kind, false, "", err
-	}
-	stateRaw, _ := json.Marshal(piModelsManagedState{Version: 1, Managed: true, SHA256: modelsSHA256(desired)})
-	if err = os.WriteFile(piModelsStatePath(dataDir), stateRaw, 0o600); err != nil {
-		return "managed", true, "", err
-	}
-	return "managed", true, "", nil
+	return writeLegacyManaged(desired)
 }
 
 func newShortID() string {
@@ -1188,6 +1216,9 @@ func NewHandlerWithOptions(st *store.Store, opts Options) http.Handler {
 				if pErr != nil {
 					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "写入隔离 Pi 配置失败: " + pErr.Error()})
 					return
+				}
+				if updated && piCli != nil {
+					piCli.RetireAllWorkers()
 				}
 				piModelsConfig, piModelsUpdated, piModelsNotice = kind, updated, notice
 			}

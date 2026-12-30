@@ -211,15 +211,26 @@ def options(browser, selector):
     return browser.js(f"[...document.querySelector({json.dumps(selector)}).options].map(o=>o.value)")
 
 
+def press_escape(browser):
+    browser.call('Input.dispatchKeyEvent', type='keyDown', key='Escape', code='Escape', windowsVirtualKeyCode=27)
+    browser.call('Input.dispatchKeyEvent', type='keyUp', key='Escape', code='Escape', windowsVirtualKeyCode=27)
+
+
 def open_settings(browser):
     browser.js("document.querySelector('#btnOpenSettings').click()")
-    browser.until("!document.querySelector('#settingsModal').hidden && document.querySelector('#cfgBaseUrl')", 'settings open')
-    time.sleep(.25)
+    browser.until(
+        "!document.querySelector('#settingsModal').hidden"
+        " && document.querySelector('#settingsModal').open === true"
+        " && document.querySelector('#cfgBaseUrl')"
+        " && !document.querySelector('#btnSaveSettings').disabled",
+        'settings open and ready',
+    )
 
 
 def save_settings(browser):
     browser.js("document.querySelector('#btnSaveSettings').click()")
     browser.until("document.querySelector('#settingsModal').hidden", 'settings saved/closed', 30)
+    browser.until("document.querySelector('#btnSend')?.disabled === false && !document.querySelector('#composerInput').disabled", 'composer ready after settings save', 30)
 
 
 def send_message(browser, text, expected):
@@ -421,16 +432,17 @@ def run_late_load_settings(app, browser, upstream_url):
         assert browser.js("document.querySelector('#cfgApiKey').value") == 'SYNTH-LATE', 'late loadSettings reset draft key'
         assert browser.js("document.querySelector('#cfgUserName').value") == 'LateUser', 'late loadSettings reset draft user name'
         assert browser.js("document.querySelector('#btnModeDirect').classList.contains('is-active')"), 'late loadSettings reset draft mode'
-        browser.js("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))")
+        press_escape(browser)
         browser.until("document.querySelector('#settingsModal').hidden", 'late-load settings closed')
     finally:
         remove_delivery_gate(browser, gate_id)
 
 
 def run_pi(app, browser, upstream_url):
-    app.api('sessions', {'cardId': '__scratch__', 'title': 'Managed Pi Scope', 'ephemeral': False})
+    sess = app.api('sessions', {'cardId': '__scratch__', 'title': 'Managed Pi Scope', 'ephemeral': False})['session']
+    session_id = sess['id']
     browser.call('Page.navigate', url=app.base)
-    browser.until("document.querySelector('#messageList') && document.querySelector('#composerInput')", 'pi UI ready')
+    browser.until("document.querySelector('#messageList') && document.querySelector('#composerInput') && !document.querySelector('#composerInput').disabled", 'pi UI ready')
     open_settings(browser)
     browser.js("document.querySelector('#btnModePiRpc').click()")
     set_value(browser, '#cfgRuntimeSource', 'bundled', 'change')
@@ -443,40 +455,45 @@ def run_pi(app, browser, upstream_url):
     save_settings(browser)
     assert browser.js("document.querySelector('#modelSelect').value") == 'team-qa/model-a'
     send_message(browser, 'pi A', 'A_REPLY_OK')
+    browser.until("document.querySelector('#btnSend').textContent.includes('发送') && !document.querySelector('#btnSend').disabled", 'pi A turn finished', 30)
     assert Upstream.records['a_chat'][-1] == 'Bearer SYNTH-A'
     assert Upstream.records['a_chat_models'][-1] == 'team-qa/model-a', Upstream.records['a_chat_models']
+    db_a = app.api(f'sessions/detail?id={session_id}')
+    assert any(t.get('role') == 'assistant' and 'A_REPLY_OK' in (t.get('content') or '') for t in db_a.get('turns', [])), db_a
     managed_a = (app.root / 'data' / 'pi' / 'models.json').read_text(encoding='utf-8')
     assert 'SYNTH-A' in managed_a and 'team-qa/model-a' in managed_a and 'z-other/ns/model-b' in managed_a, managed_a
     assert 'tavern/team-qa' not in managed_a and 'tavern/z-other/ns' not in managed_a, managed_a
     # Re-save from the settings UI must preserve opaque namespace IDs and full IDs.
     open_settings(browser)
-    time.sleep(.3)
+    browser.until("document.querySelector('#cfgBaseUrl').value.endsWith('/a/v1')", 'pi A settings loaded for resave')
     save_settings(browser)
     send_message(browser, 'pi A resave', 'A_REPLY_OK')
+    browser.until("document.querySelector('#btnSend').textContent.includes('发送') && !document.querySelector('#btnSend').disabled", 'pi A resave turn finished', 30)
     assert Upstream.records['a_chat_models'][-1] == 'team-qa/model-a', Upstream.records['a_chat_models']
     managed_resave = (app.root / 'data' / 'pi' / 'models.json').read_text(encoding='utf-8')
     assert 'tavern/team-qa' not in managed_resave and 'tavern/z-other/ns' not in managed_resave, managed_resave
     check_thinking(app, browser)
     # Fetching B models is an unsaved draft: Escape/overlay close must not alter chat model/mode.
     open_settings(browser)
-    time.sleep(.3)
+    browser.until("document.querySelector('#cfgBaseUrl').value.endsWith('/a/v1')", 'pi A settings loaded before draft B')
     set_value(browser, '#cfgBaseUrl', upstream_url + '/b/v1')
     assert browser.js("document.querySelector('#cfgApiKey').value") == ''
     browser.js("document.querySelector('#btnFetchModels').click()")
     browser.until("document.querySelector('#settingsStatusText').textContent.includes('已拉取 1 个模型')", 'pi B draft fetched')
     assert options(browser, '#cfgDefaultModel') == ['model-b'], options(browser, '#cfgDefaultModel')
     assert browser.js("document.querySelector('#modelSelect').value") == 'team-qa/model-a', 'draft fetch polluted chat model'
-    browser.js("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))")
+    press_escape(browser)
     browser.until("document.querySelector('#settingsModal').hidden", 'escape closes settings')
     assert browser.js("document.querySelector('#modelSelect').value") == 'team-qa/model-a', 'escape close polluted chat model'
     assert browser.js("document.querySelector('#btnModePiRpc').classList.contains('is-active')"), 'escape close polluted draft mode'
     send_message(browser, 'pi A after draft close', 'A_REPLY_OK')
+    browser.until("document.querySelector('#btnSend').textContent.includes('发送') && !document.querySelector('#btnSend').disabled", 'pi A after draft close finished', 30)
     assert Upstream.records['a_chat'][-1] == 'Bearer SYNTH-A'
     assert Upstream.records['a_chat_models'][-1] == 'team-qa/model-a', Upstream.records['a_chat_models']
     assert 'SYNTH-B' not in (app.root / 'data' / 'pi' / 'models.json').read_text(encoding='utf-8')
     # Overlay close also discards the draft model list.
     open_settings(browser)
-    time.sleep(.3)
+    browser.until("document.querySelector('#cfgBaseUrl').value.endsWith('/a/v1')", 'pi A settings loaded before overlay draft')
     set_value(browser, '#cfgBaseUrl', upstream_url + '/b/v1')
     browser.js("document.querySelector('#btnFetchModels').click()")
     browser.until("document.querySelector('#settingsStatusText').textContent.includes('已拉取 1 个模型')", 'pi B overlay draft fetched')
@@ -485,7 +502,7 @@ def run_pi(app, browser, upstream_url):
     assert browser.js("document.querySelector('#modelSelect').value") == 'team-qa/model-a', 'overlay close polluted chat model'
     # Now actually configure B (blank key fetch must not receive A credentials).
     open_settings(browser)
-    time.sleep(.3)
+    browser.until("document.querySelector('#cfgBaseUrl').value.endsWith('/a/v1')", 'pi A settings loaded before switch B')
     assert browser.js("document.querySelector('#cfgBaseUrl').value").endswith('/a/v1')
     set_value(browser, '#cfgBaseUrl', upstream_url + '/b/v1')
     assert browser.js("document.querySelector('#cfgApiKey').value") == ''
@@ -498,16 +515,22 @@ def run_pi(app, browser, upstream_url):
     managed = (app.root / 'data' / 'pi' / 'models.json').read_text(encoding='utf-8')
     assert 'SYNTH-B' in managed and 'SYNTH-A' not in managed and '/b/v1' in managed and 'model-b' in managed, managed
     send_message(browser, 'pi B', 'B_REPLY_OK')
+    browser.until("document.querySelector('#btnSend').textContent.includes('发送') && !document.querySelector('#btnSend').disabled", 'pi B turn finished', 30)
     assert Upstream.records['b_chat'][-1] == 'Bearer SYNTH-B'
     assert Upstream.records['b_chat_models'][-1] == 'model-b', Upstream.records['b_chat_models']
+    db_b = app.api(f'sessions/detail?id={session_id}')
+    assert any(t.get('role') == 'assistant' and 'B_REPLY_OK' in (t.get('content') or '') for t in db_b.get('turns', [])), db_b
     app.close()
     restarted = App(app.binary, app.root, app.env)
     try:
         browser.call('Page.navigate', url=restarted.base)
-        browser.until("document.querySelector('#messageList') && document.querySelector('#composerInput')", 'restarted Pi UI ready')
+        browser.until("document.querySelector('#messageList') && document.querySelector('#composerInput') && !document.querySelector('#composerInput').disabled", 'restarted Pi UI ready')
         send_message(browser, 'pi B after restart', 'B_REPLY_OK')
+        browser.until("document.querySelector('#btnSend').textContent.includes('发送') && !document.querySelector('#btnSend').disabled", 'pi B restart turn finished', 30)
         assert Upstream.records['b_chat'][-1] == 'Bearer SYNTH-B'
         assert Upstream.records['b_chat_models'][-1] == 'model-b', Upstream.records['b_chat_models']
+        db_b_restart = restarted.api(f'sessions/detail?id={session_id}')
+        assert sum(1 for t in db_b_restart.get('turns', []) if t.get('role') == 'assistant' and 'B_REPLY_OK' in (t.get('content') or '')) >= 2, db_b_restart
     finally:
         restarted.close()
 
@@ -734,8 +757,7 @@ def run_p4_multi_route(app, browser, upstream_url, screenshot_dir=None):
 
     # Verify keyboard navigation (Tab/Escape inside settings modal closes modal cleanly).
     browser.js("document.querySelector('#settingsCloseBtn')?.focus()")
-    browser.call('Input.dispatchKeyEvent', type='keyDown', key='Escape', code='Escape', windowsVirtualKeyCode=27)
-    browser.call('Input.dispatchKeyEvent', type='keyUp', key='Escape', code='Escape', windowsVirtualKeyCode=27)
+    press_escape(browser)
     browser.until("document.querySelector('#settingsModal').hidden", 'Escape closed settings modal')
     beta_id = browser.js("""(() => {
       const opt = [...document.querySelector('#routeSelect').options].find(o => o.textContent.includes('Route Beta'));

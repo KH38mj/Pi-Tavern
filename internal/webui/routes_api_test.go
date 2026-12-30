@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -1852,4 +1853,386 @@ func TestColdStartEmptyDataDirPiModelsDoesNotPolluteAuthJSON(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLegacySettingsPiRPCSaveSyncFirstChatResaveRestartAndSwitchB(t *testing.T) {
+	t.Run("empty_dir_legacy_save_sync_first_chat_resave_restart_and_switch_b", func(t *testing.T) {
+		tmp := t.TempDir()
+		binDir := filepath.Join(tmp, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatalf("mkdir bin: %v", err)
+		}
+		mockPi := writeAuthPollutingMockPiBinary(t, binDir)
+		dataDir := filepath.Join(tmp, "data")
+		if err := os.MkdirAll(dataDir, 0o755); err != nil {
+			t.Fatalf("mkdir data: %v", err)
+		}
+
+		t.Setenv("PI_TAVERN_PI_RUNTIME", "")
+		t.Setenv("PI_TAVERN_PI_BIN", mockPi)
+		t.Setenv("PI_CODING_AGENT_DIR", filepath.Join(dataDir, "pi"))
+
+		var (
+			mu            sync.Mutex
+			aChatAuths    []string
+			aChatModels   []string
+			bModelAuths   []string
+			bChatAuths    []string
+			bChatModels   []string
+		)
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/a/v1/models":
+				_, _ = w.Write([]byte(`{"data":[{"id":"team-qa/model-a"},{"id":"z-other/ns/model-b"}]}`))
+			case r.Method == http.MethodPost && r.URL.Path == "/a/v1/chat/completions":
+				var body struct {
+					Model string `json:"model"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				mu.Lock()
+				aChatAuths = append(aChatAuths, r.Header.Get("Authorization"))
+				aChatModels = append(aChatModels, body.Model)
+				mu.Unlock()
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"LEGACY_A_OK"}}]}`))
+			case r.Method == http.MethodGet && r.URL.Path == "/b/v1/models":
+				mu.Lock()
+				bModelAuths = append(bModelAuths, r.Header.Get("Authorization"))
+				mu.Unlock()
+				_, _ = w.Write([]byte(`{"data":[{"id":"model-b"}]}`))
+			case r.Method == http.MethodPost && r.URL.Path == "/b/v1/chat/completions":
+				var body struct {
+					Model string `json:"model"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				mu.Lock()
+				bChatAuths = append(bChatAuths, r.Header.Get("Authorization"))
+				bChatModels = append(bChatModels, body.Model)
+				mu.Unlock()
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"LEGACY_B_OK"}}]}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer upstream.Close()
+
+		st, err := store.Open(filepath.Join(dataDir, "tavern.db"))
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		defer st.Close()
+
+		closeH := func(hh http.Handler) {
+			if c, ok := hh.(io.Closer); ok {
+				_ = c.Close()
+			}
+		}
+
+		h := NewHandlerWithOptions(st, Options{
+			DataDir:               dataDir,
+			AllowLoopbackUpstream: true,
+		})
+		closedH := false
+		defer func() {
+			if !closedH {
+				closeH(h)
+			}
+		}()
+
+		// 1. Empty dir startup -> missing, GET /api/pi/models stays missing.
+		rec := doJSONReq(t, h, http.MethodGet, "/api/settings?startup=1", nil, nil, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("startup settings status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		rec = doJSONReq(t, h, http.MethodGet, "/api/pi/models", nil, nil, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("startup pi/models status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		if got := inspectPiModelsConfig(dataDir); got != "missing" {
+			t.Fatalf("startup inspectPiModelsConfig=%q, want missing", got)
+		}
+
+		// 2. Legacy single-provider POST /api/settings (Bundled Pi / pi_rpc, A, team-qa/model-a).
+		saveA := map[string]any{
+			"runtimeMode":  "pi_rpc",
+			"providerType": "openai",
+			"baseUrl":      upstream.URL + "/a/v1",
+			"apiKey":       "SYNTH-LEGACY-A",
+			"defaultModel": "team-qa/model-a",
+			"models":       []string{"team-qa/model-a", "z-other/ns/model-b"},
+			"modelsSource": "upstream",
+		}
+		rec = doJSONReq(t, h, http.MethodPost, "/api/settings", saveA, nil, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /api/settings (A) status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var saveAResp map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &saveAResp)
+		if saveAResp["piModelsConfig"] != "managed" {
+			t.Fatalf("POST /api/settings (A) piModelsConfig=%v, want managed", saveAResp["piModelsConfig"])
+		}
+
+		// Verify models.json has tavern + team-qa/model-a and auth.json is tracked 2-byte {}.
+		modelsRaw, err := os.ReadFile(piModelsFilePath(dataDir))
+		if err != nil || !strings.Contains(string(modelsRaw), `"tavern"`) || !strings.Contains(string(modelsRaw), `"team-qa/model-a"`) {
+			t.Fatalf("models.json after legacy save = %q (err=%v)", string(modelsRaw), err)
+		}
+		authRaw, err := os.ReadFile(piAuthFilePath(dataDir))
+		if err != nil || string(authRaw) != `{}` {
+			t.Fatalf("auth.json after legacy save = %q (err=%v), want {}", string(authRaw), err)
+		}
+
+		// 3. Sync Pi model catalog (GET /api/pi/models) -> must discover tavern/team-qa/model-a and stay managed.
+		rec = doJSONReq(t, h, http.MethodGet, "/api/pi/models", nil, nil, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/pi/models after save A status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var piCatResp map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &piCatResp)
+		if piCatResp["piModelsConfig"] != "managed" {
+			t.Fatalf("GET /api/pi/models piModelsConfig=%v, want managed", piCatResp["piModelsConfig"])
+		}
+		if projState, _, pErr := InspectManagedProjection(context.Background(), st, dataDir); pErr != nil || projState != "legacy_managed" {
+			t.Fatalf("InspectManagedProjection after save+sync = (%q, %v), want (legacy_managed, nil)", projState, pErr)
+		}
+		rec = doJSONReq(t, h, http.MethodGet, "/api/routes", nil, nil, "")
+		var routesResp map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &routesResp)
+		if routesResp["piModelsConfig"] != "managed" {
+			t.Fatalf("GET /api/routes piModelsConfig=%v, want managed", routesResp["piModelsConfig"])
+		}
+
+		// 4. First chat turn -> projection gate MUST NOT overwrite models.json to {"providers":{}}!
+		rec = doJSONReq(t, h, http.MethodPost, "/api/sessions", map[string]any{
+			"cardId":    store.ScratchCardID,
+			"title":     "Legacy Pi First Turn",
+			"ephemeral": false,
+		}, nil, "")
+		var sessResp struct {
+			Session struct {
+				ID string `json:"id"`
+			} `json:"session"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &sessResp)
+		sid := sessResp.Session.ID
+
+		sendAndCheck := func(hh http.Handler, msg, wantReply string) {
+			t.Helper()
+			r := doJSONReq(t, hh, http.MethodPost, "/api/chat/stream", map[string]any{
+				"sessionId": sid,
+				"content":   msg,
+			}, nil, "")
+			if r.Code != http.StatusOK || !strings.Contains(r.Body.String(), wantReply) {
+				t.Fatalf("POST /api/chat/stream (%q) status=%d body=%s", msg, r.Code, r.Body.String())
+			}
+		}
+
+		sendAndCheck(h, "first legacy turn", "LEGACY_A_OK")
+		modelsAfterFirst, _ := os.ReadFile(piModelsFilePath(dataDir))
+		if !strings.Contains(string(modelsAfterFirst), `"team-qa/model-a"`) {
+			t.Fatalf("models.json clobbered on first chat: %s", string(modelsAfterFirst))
+		}
+		mu.Lock()
+		if len(aChatAuths) != 1 || aChatAuths[0] != "Bearer SYNTH-LEGACY-A" || aChatModels[0] != "team-qa/model-a" {
+			mu.Unlock()
+			t.Fatalf("first chat receiver mismatch: auths=%v models=%v", aChatAuths, aChatModels)
+		}
+		mu.Unlock()
+		turns, err := st.ListTurns(context.Background(), sid)
+		if err != nil || len(turns) < 2 || !strings.Contains(turns[len(turns)-1].Content, "LEGACY_A_OK") {
+			t.Fatalf("first turn not committed to SQLite: len=%d err=%v", len(turns), err)
+		}
+
+		// 5. Re-save legacy settings -> still managed, chat succeeds with full model ID.
+		saveAResave := map[string]any{
+			"runtimeMode":  "pi_rpc",
+			"providerType": "openai",
+			"baseUrl":      upstream.URL + "/a/v1",
+			"defaultModel": "team-qa/model-a",
+			"models":       []string{"team-qa/model-a", "z-other/ns/model-b"},
+			"modelsSource": "upstream",
+		}
+		rec = doJSONReq(t, h, http.MethodPost, "/api/settings", saveAResave, nil, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /api/settings (resave A) status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		sendAndCheck(h, "resave legacy turn", "LEGACY_A_OK")
+		mu.Lock()
+		if len(aChatAuths) != 2 || aChatAuths[1] != "Bearer SYNTH-LEGACY-A" || aChatModels[1] != "team-qa/model-a" {
+			mu.Unlock()
+			t.Fatalf("resave receiver mismatch: auths=%v models=%v", aChatAuths, aChatModels)
+		}
+		mu.Unlock()
+
+		// 6. Restart handler -> still managed, chat succeeds with A.
+		closeH(h)
+		closedH = true
+		h2 := NewHandlerWithOptions(st, Options{
+			DataDir:               dataDir,
+			AllowLoopbackUpstream: true,
+		})
+		defer closeH(h2)
+		rec = doJSONReq(t, h2, http.MethodGet, "/api/settings?startup=1", nil, nil, "")
+		var restartResp map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &restartResp)
+		if restartResp["piModelsConfig"] != "managed" {
+			t.Fatalf("restart piModelsConfig=%v, want managed", restartResp["piModelsConfig"])
+		}
+		sendAndCheck(h2, "restart legacy turn", "LEGACY_A_OK")
+		mu.Lock()
+		if len(aChatAuths) != 3 || aChatModels[2] != "team-qa/model-a" {
+			mu.Unlock()
+			t.Fatalf("restart receiver mismatch: auths=%v models=%v", aChatAuths, aChatModels)
+		}
+		mu.Unlock()
+
+		// 7. Switch to endpoint B (blank-key model fetch must NOT leak A's key; chat hits B with SYNTH-B, 0 packets to A).
+		rec = doJSONReq(t, h2, http.MethodPost, "/api/settings/models", map[string]any{
+			"providerType": "openai",
+			"baseUrl":      upstream.URL + "/b/v1",
+			"apiKey":       "",
+		}, nil, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /api/settings/models (B blank) status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		mu.Lock()
+		if len(bModelAuths) != 1 || bModelAuths[0] != "" {
+			mu.Unlock()
+			t.Fatalf("B blank model fetch leaked credential: %v", bModelAuths)
+		}
+		mu.Unlock()
+
+		saveB := map[string]any{
+			"runtimeMode":  "pi_rpc",
+			"providerType": "openai",
+			"baseUrl":      upstream.URL + "/b/v1",
+			"apiKey":       "SYNTH-LEGACY-B",
+			"defaultModel": "model-b",
+			"models":       []string{"model-b"},
+			"modelsSource": "upstream",
+		}
+		rec = doJSONReq(t, h2, http.MethodPost, "/api/settings", saveB, nil, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /api/settings (B) status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var saveBResp map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &saveBResp)
+		if saveBResp["piModelsConfig"] != "managed" || saveBResp["piModelsUpdated"] != true {
+			t.Fatalf("POST /api/settings (B) unexpected response: %s", rec.Body.String())
+		}
+		modelsB, _ := os.ReadFile(piModelsFilePath(dataDir))
+		if !strings.Contains(string(modelsB), "SYNTH-LEGACY-B") || strings.Contains(string(modelsB), "SYNTH-LEGACY-A") {
+			t.Fatalf("models.json after switch B leaked A or missing B: %s", string(modelsB))
+		}
+
+		sendAndCheck(h2, "switch B legacy turn", "LEGACY_B_OK")
+		mu.Lock()
+		if len(aChatAuths) != 3 {
+			mu.Unlock()
+			t.Fatalf("switch B unexpectedly sent packet to A: aChatAuths=%v", aChatAuths)
+		}
+		if len(bChatAuths) != 1 || bChatAuths[0] != "Bearer SYNTH-LEGACY-B" || bChatModels[0] != "model-b" {
+			mu.Unlock()
+			t.Fatalf("switch B receiver mismatch: auths=%v models=%v", bChatAuths, bChatModels)
+		}
+		mu.Unlock()
+		turnsAfterB, err := st.ListTurns(context.Background(), sid)
+		if err != nil || !strings.Contains(turnsAfterB[len(turnsAfterB)-1].Content, "LEGACY_B_OK") {
+			t.Fatalf("switch B turn not committed to SQLite: err=%v", err)
+		}
+	})
+
+	t.Run("never_infer_ownership_from_untracked_empty_auth_or_resurrect_deleted_routes", func(t *testing.T) {
+		ctx := context.Background()
+
+		// Case A: Old v1 marker WITHOUT credentialProjectionSha256 + untracked 2-byte {} auth.json
+		// MUST be classified as "manual" (never infer ownership from "{}"), and untouched.
+		dirA := t.TempDir()
+		stA, err := store.Open(filepath.Join(dirA, "tavern.db"))
+		if err != nil {
+			t.Fatalf("store.Open A: %v", err)
+		}
+		defer stA.Close()
+		modelsBytes := []byte(`{"providers":{"tavern":{"baseUrl":"http://127.0.0.1:9999/v1","api":"openai-completions","models":[{"id":"m1","name":"m1"}]}}}`)
+		if err := os.MkdirAll(filepath.Join(dirA, "pi"), 0o755); err != nil {
+			t.Fatalf("mkdir pi: %v", err)
+		}
+		if err := os.WriteFile(piModelsFilePath(dirA), modelsBytes, 0o600); err != nil {
+			t.Fatalf("write models.json: %v", err)
+		}
+		if err := os.WriteFile(piAuthFilePath(dirA), []byte(`{}`), 0o600); err != nil {
+			t.Fatalf("write untracked auth.json: %v", err)
+		}
+		v1MarkerNoAuth, _ := json.Marshal(piModelsManagedState{
+			Version: 1,
+			Managed: true,
+			SHA256:  modelsSHA256(modelsBytes),
+		})
+		if err := os.WriteFile(piModelsStatePath(dirA), v1MarkerNoAuth, 0o600); err != nil {
+			t.Fatalf("write v1 marker: %v", err)
+		}
+		if got := inspectPiModelsConfig(dirA); got != "manual" {
+			t.Fatalf("untracked {} auth.json inspectPiModelsConfig=%q, want manual", got)
+		}
+		if state, _, err := InspectManagedProjection(ctx, stA, dirA); err != nil || state != "manual" {
+			t.Fatalf("untracked {} auth.json InspectManagedProjection=(%q, %v), want (manual, nil)", state, err)
+		}
+		if kind, updated, _, err := ReconcileManagedPiProjection(ctx, stA, dirA, nil, true); err != nil || kind != "manual" || updated {
+			t.Fatalf("untracked {} auth.json Reconcile=(%q, %v, %v), want (manual, false, nil)", kind, updated, err)
+		}
+		if after, _ := os.ReadFile(piModelsFilePath(dirA)); !bytes.Equal(after, modelsBytes) {
+			t.Fatalf("manual models.json was modified: %q", string(after))
+		}
+
+		// Case B: Old v1 marker WITHOUT auth.json on disk (PR #34 legacy_managed path) is preserved.
+		if err := os.Remove(piAuthFilePath(dirA)); err != nil {
+			t.Fatalf("remove auth.json: %v", err)
+		}
+		if state, _, err := InspectManagedProjection(ctx, stA, dirA); err != nil || state != "legacy_managed" {
+			t.Fatalf("v1 marker without auth.json InspectManagedProjection=(%q, %v), want (legacy_managed, nil)", state, err)
+		}
+		if kind, updated, _, err := ReconcileManagedPiProjection(ctx, stA, dirA, nil, false); err != nil || kind != "managed" || updated {
+			t.Fatalf("v1 marker without auth.json Reconcile=(%q, %v, %v), want (managed, false, nil)", kind, updated, err)
+		}
+		if after, _ := os.ReadFile(piModelsFilePath(dirA)); !bytes.Equal(after, modelsBytes) {
+			t.Fatalf("legacy_managed models.json was overwritten: %q", string(after))
+		}
+
+		// Case C: Deleting all managed routes (configVer > 1, RouteCount == 0) MUST still purge
+		// models.json to {"providers":{}} and NEVER resurrect deleted routes.
+		dirC := t.TempDir()
+		stC, err := store.Open(filepath.Join(dirC, "tavern.db"))
+		if err != nil {
+			t.Fatalf("store.Open C: %v", err)
+		}
+		defer stC.Close()
+		created, _, err := stC.CreateRoute(ctx, store.CreateRouteInput{
+			ConfigVersion: 1,
+			Kind:          "custom",
+			DisplayName:   "Temp Route",
+			API:           "openai-completions",
+			AuthMode:      store.AuthModeRequired,
+			BaseURL:       "http://127.0.0.1:9999/v1",
+			APIKey:        "sk-temp-delete",
+			DefaultModel:  "m-del",
+		})
+		if err != nil {
+			t.Fatalf("CreateRoute: %v", err)
+		}
+		if kind, _, _, err := ReconcileManagedPiProjection(ctx, stC, dirC, nil, true); err != nil || kind != "managed" {
+			t.Fatalf("Reconcile after create = (%q, %v)", kind, err)
+		}
+		if _, err := stC.DeleteRoute(ctx, created.RouteID, created.Version); err != nil {
+			t.Fatalf("DeleteRoute: %v", err)
+		}
+		if state, _, err := InspectManagedProjection(ctx, stC, dirC); err != nil || state != "managed_stale" {
+			t.Fatalf("after deleting all routes InspectManagedProjection=(%q, %v), want (managed_stale, nil)", state, err)
+		}
+		if kind, updated, _, err := ReconcileManagedPiProjection(ctx, stC, dirC, nil, true); err != nil || kind != "managed" || !updated {
+			t.Fatalf("Reconcile after delete = (%q, %v, %v), want (managed, true, nil)", kind, updated, err)
+		}
+		if afterDel, _ := os.ReadFile(piModelsFilePath(dirC)); string(afterDel) != `{"providers":{}}` {
+			t.Fatalf("deleted routes not purged: models.json=%s", string(afterDel))
+		}
+	})
 }
