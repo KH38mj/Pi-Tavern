@@ -737,7 +737,7 @@ func (q *W9QuestionBudget) Reserve(ctx context.Context, req W9SendRequest) (*W9R
 	} else if req.DeclaredMaxOut > 0 {
 		resvOut = int64(req.DeclaredMaxOut)
 	}
-	if req.Protocol == "gemini" && q.bound != nil && q.bound.MaxThinkingTokens > 0 {
+	if (req.Protocol == "gemini" || (q.bound != nil && q.bound.FrozenProtocol == "google-generative-ai")) && q.bound != nil && q.bound.MaxThinkingTokens > 0 {
 		resvThink = q.bound.MaxThinkingTokens
 		resvOut += resvThink
 	}
@@ -990,6 +990,8 @@ func (r *W9Reservation) Settle(outcome W9SendOutcome) {
 		} else if r.thinkUpper > 0 {
 			heldOutTok = r.thinkUpper
 		}
+	} else if !eu.hasThinking && r.thinkUpper > 0 {
+		heldOutTok = r.thinkUpper
 	}
 
 	applySettle := func(s *W9AccountingSnapshot) {
@@ -1245,14 +1247,37 @@ func computeSyntheticCost(p W9SyntheticPriceTable, reserved w9CostUpperBreakdown
 				}
 			} else if thinkRate <= outRate {
 				// Thinking is cheaper than or equal to visible output, so charging all
-				// reported output tokens at outRate is a provable upper bound.
+				// reported output tokens at outRate covers any thinking already included in outTok.
 				res.settledUSD += (float64(eu.outTok) / 1e6) * outRate
+				// If thinking was separately budgeted (e.g. Pi RPC under google-generative-ai)
+				// and the breakdown is unavailable, conservatively hold reserved.thinkingUSD
+				// instead of releasing it early.
+				if reserved.thinkingUSD > 0 {
+					res.heldUSD += reserved.thinkingUSD
+					res.hasUnknown = true
+				}
 			} else {
 				// Thinking costs more than visible output and breakdown was omitted/indistinguishable:
-				// settle base output cost and hold worst-case thinking premium (never release early).
-				res.settledUSD += (float64(eu.outTok) / 1e6) * outRate
+				// settle base output cost and hold worst-case thinking premium (plus any separately
+				// budgeted thinking reserve, capped at the combined reserved output+thinking bound).
+				settledOut := (float64(eu.outTok) / 1e6) * outRate
+				res.settledUSD += settledOut
+				extraHeld := 0.0
 				if eu.outTok > 0 {
-					res.heldUSD += (float64(eu.outTok) / 1e6) * (thinkRate - outRate)
+					extraHeld += (float64(eu.outTok) / 1e6) * (thinkRate - outRate)
+				}
+				if reserved.thinkingUSD > 0 {
+					extraHeld += reserved.thinkingUSD
+					maxHold := reserved.outputUSD + reserved.thinkingUSD - settledOut
+					if maxHold < 0 {
+						maxHold = 0
+					}
+					if extraHeld > maxHold {
+						extraHeld = maxHold
+					}
+				}
+				if extraHeld > 0 {
+					res.heldUSD += extraHeld
 					res.hasUnknown = true
 				}
 			}

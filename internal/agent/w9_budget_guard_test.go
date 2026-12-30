@@ -1141,6 +1141,41 @@ func TestW9BudgetThinkingSplitPricingAndControls(t *testing.T) {
 				t.Fatalf("protocol=%s indistinguishable breakdown mismatch: %+v", proto, sInd)
 			}
 		}
+
+		// 3. Pi RPC under google-generative-ai with MaxThinkingTokens=1800 and Thinking==nil:
+		//    Must NOT release reserved.thinkingUSD ($0.18) early even when Pi only reports Output=10.
+		bPiGem := NewW9BatchBudget(W9BudgetCaps{MaxBatchSyntheticUSD: w9FloatPtr(0.455336)}, splitPrices, geminiBound)
+		qPiGem := bPiGem.NewQuestion(nil)
+		rPi, err := qPiGem.Reserve(ctx, W9SendRequest{Protocol: "pi", Model: "w9-6-pilot-synth", DeclaredMaxOut: 2048})
+		if err != nil {
+			t.Fatalf("reserve pi+gemini: %v", err)
+		}
+		rPi.Settle(W9SendOutcome{Usage: meter.Usage{Input: i64(100), Output: i64(10)}})
+		sPi := qPiGem.Snapshot().MockReported
+		// settled = (100+10)/1e6 * $1 = 0.00011; held = $0.18 + 10/1e6 * $99 = 0.18099
+		if math.Abs(sPi.SettledSyntheticUSD-0.00011) > 1e-12 || math.Abs(sPi.HeldUnknownSyntheticUSD-0.18099) > 1e-12 || sPi.UnknownSettlementCount != 1 || sPi.HeldUnknownOutputTokens != 1800 {
+			t.Fatalf("pi+gemini indistinguishable split mismatch: %+v", sPi)
+		}
+		// Remaining = 0.455336 - 0.18110 = 0.274236 < 0.450336 -> 2nd packet blocked before send.
+		if _, err := qPiGem.Reserve(ctx, W9SendRequest{Protocol: "pi", Model: "w9-6-pilot-synth", DeclaredMaxOut: 2048}); !errors.Is(err, ErrW9CostCapExceed) {
+			t.Fatalf("expected 2nd pi+gemini reserve to fail with ErrW9CostCapExceed, got %v", err)
+		}
+
+		// 4. Pi RPC under google-generative-ai with equal pricing ($1 vs $1) and MaxThinkingTokens=1800, Thinking==nil:
+		//    Still conservatively holds reserved.thinkingUSD ($0.0018) because Pi does not separate thinking.
+		equalPrices := splitPrices
+		equalPrices.ThinkingPerMillionUSD = w9FloatPtr(1.0)
+		bPiGemEq := NewW9BatchBudget(W9BudgetCaps{MaxBatchSyntheticUSD: w9FloatPtr(1.0)}, equalPrices, geminiBound)
+		qPiGemEq := bPiGemEq.NewQuestion(nil)
+		rPiEq, err := qPiGemEq.Reserve(ctx, W9SendRequest{Protocol: "pi", Model: "w9-6-pilot-synth", DeclaredMaxOut: 2048})
+		if err != nil {
+			t.Fatalf("reserve pi+gemini equal: %v", err)
+		}
+		rPiEq.Settle(W9SendOutcome{Usage: meter.Usage{Input: i64(100), Output: i64(10)}})
+		sPiEq := qPiGemEq.Snapshot().MockReported
+		if math.Abs(sPiEq.SettledSyntheticUSD-0.00011) > 1e-12 || math.Abs(sPiEq.HeldUnknownSyntheticUSD-0.0018) > 1e-12 || sPiEq.UnknownSettlementCount != 1 {
+			t.Fatalf("pi+gemini equal-rate indistinguishable mismatch: %+v", sPiEq)
+		}
 	})
 }
 
