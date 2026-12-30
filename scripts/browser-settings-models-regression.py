@@ -334,8 +334,9 @@ def check_thinking(app, browser):
         browser.until("btnSend.textContent.includes('发送') && !btnSend.disabled", 'thinking turn complete', 30)
         assert Upstream.records['efforts'][count:] == [expected], Upstream.records['efforts']
     assert app.api('settings')['settings']['thinkingLevel'] == 'xhigh'
+    browser.js("window.__beforeReload = true")
     browser.call('Page.reload')
-    browser.until("document.querySelector('#chatThinking')?.value==='xhigh'", 'restored saved level after reload')
+    browser.until("!window.__beforeReload && document.querySelector('#chatThinking')?.value==='xhigh' && !document.querySelector('#composerInput')?.disabled", 'restored saved level after reload')
     print('PASS thinking controls, upstream effort, reset and reload')
 
 

@@ -195,6 +195,9 @@ func buildManagedPiProjectionWithCatalog(records []store.ProjectionRouteRecord, 
 		if api == "" {
 			api = fallbackAPI
 		}
+		if r.RouteID == store.LegacyRouteID {
+			api = w9OverridePiAPI(api)
+		}
 		pDef := map[string]any{
 			"api":    api,
 			"models": modelEntries,
@@ -453,13 +456,23 @@ func InspectManagedProjection(ctx context.Context, st *store.Store, dataDir stri
 	markerHasAuthSHA := hasMarker && marker.Managed && marker.CredentialProjectionSHA256 != ""
 	authMatchesMarker := authExists && markerHasAuthSHA && diskAuthSHA == marker.CredentialProjectionSHA256
 	authMatchesExpected := authExists && hasMarker && marker.Managed && diskAuthSHA == expected.AuthSHA256
+	emptyAuthSHA := modelsSHA256([]byte(`{}`))
+	// expectedAuthIsProvable is true ONLY when SQLite's current managed projection
+	// produces a non-empty auth.json containing actual pt-rt-<routeId> credentials.
+	// A bare 2-byte "{}" is trivial and NEVER proves ownership without a matching
+	// marker.CredentialProjectionSHA256.
+	expectedAuthIsProvable := expected.RouteCount > 0 && expected.AuthSHA256 != emptyAuthSHA
+	authMatchesProvableExpected := authMatchesExpected && expectedAuthIsProvable
 	// auth.json may only be overwritten if it does not exist on disk OR its current bytes
 	// are provably owned by Pi-Tavern:
-	// - For BP-2 (models.json still at old marker): auth.json MUST be absent or match
-	//   marker.CredentialProjectionSHA256 (never infer ownership from "{}" matching empty expected auth).
-	// - For BP-3 (models.json already replaced with V_db before marker rename): auth.json may
-	//   also match expected.AuthSHA256 when the marker already tracks auth.json or routes exist.
-	authOwnedForStale := !authExists || authMatchesMarker
+	// - For BP-2 / downgrade-reupgrade (models.json still at old marker): auth.json MUST
+	//   be absent, match marker.CredentialProjectionSHA256, OR match a provably non-empty
+	//   expected.AuthSHA256 from SQLite (e.g. v2 -> old binary wrote v1 models.json + v1
+	//   marker without credentialProjectionSha256 while leaving v2 non-empty auth.json on
+	//   disk -> re-upgrade recovers cleanly). Never infer ownership from an untracked "{}".
+	// - For BP-3 (models.json already replaced with V_db before marker rename): auth.json
+	//   may also match expected.AuthSHA256 when the marker already tracks auth.json or routes exist.
+	authOwnedForStale := !authExists || authMatchesMarker || authMatchesProvableExpected
 	authOwnedForPending := !authExists || authMatchesMarker || (authMatchesExpected && (markerHasAuthSHA || expected.RouteCount > 0))
 
 	if !modelsExists {

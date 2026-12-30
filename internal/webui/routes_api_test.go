@@ -2236,3 +2236,291 @@ func TestLegacySettingsPiRPCSaveSyncFirstChatResaveRestartAndSwitchB(t *testing.
 		}
 	})
 }
+
+func TestDowngradeV1MarkerReUpgradeRecoveryAndManualProtection(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("downgrade_v1_marker_with_v2_nonempty_auth_recovers_to_v2_managed_and_routes_to_b", func(t *testing.T) {
+		tmp := t.TempDir()
+		binDir := filepath.Join(tmp, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatalf("mkdir bin: %v", err)
+		}
+		mockPi := writeAuthPollutingMockPiBinary(t, binDir)
+		dataDir := filepath.Join(tmp, "data")
+		if err := os.MkdirAll(dataDir, 0o755); err != nil {
+			t.Fatalf("mkdir data: %v", err)
+		}
+
+		t.Setenv("PI_TAVERN_PI_RUNTIME", "")
+		t.Setenv("PI_TAVERN_PI_BIN", mockPi)
+		t.Setenv("PI_CODING_AGENT_DIR", filepath.Join(dataDir, "pi"))
+
+		var (
+			mu       sync.Mutex
+			aAuths   []string
+			bAuths   []string
+			bModels  []string
+		)
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/a/v1/chat/completions":
+				mu.Lock()
+				aAuths = append(aAuths, r.Header.Get("Authorization"))
+				mu.Unlock()
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"UP_A_OK"}}]}`))
+			case r.Method == http.MethodPost && r.URL.Path == "/b/v1/chat/completions":
+				var body struct {
+					Model string `json:"model"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				mu.Lock()
+				bAuths = append(bAuths, r.Header.Get("Authorization"))
+				bModels = append(bModels, body.Model)
+				mu.Unlock()
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"REUP_B_OK"}}]}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer upstream.Close()
+
+		dbPath := filepath.Join(dataDir, "tavern.db")
+		st, err := store.Open(dbPath)
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		if _, err := st.SaveSettings(ctx, store.AppSettings{
+			RuntimeMode:  "pi_rpc",
+			ProviderType: "openai",
+			BaseURL:      upstream.URL + "/a/v1",
+			APIKey:       "SYNTH-LEGACY-G4-A",
+			DefaultModel: "legacy-model-a",
+			Models:       []string{"legacy-model-a"},
+		}); err != nil {
+			t.Fatalf("SaveSettings legacy: %v", err)
+		}
+		st.Close()
+
+		// Re-open to trigger v1 -> v2 migration of rt_legacy_v1, then add & rotate Route B.
+		st, err = store.Open(dbPath)
+		if err != nil {
+			t.Fatalf("store.Open 2: %v", err)
+		}
+		defer st.Close()
+
+		_, _, cfgVer, err := st.ListRoutesForProjection(ctx)
+		if err != nil {
+			t.Fatalf("ListRoutesForProjection: %v", err)
+		}
+		routeB, cfgVer, err := st.CreateRoute(ctx, store.CreateRouteInput{
+			ConfigVersion: cfgVer,
+			Kind:          "custom",
+			DisplayName:   "Route B",
+			API:           "openai-completions",
+			BaseURL:       upstream.URL + "/b/v1",
+			AuthMode:      store.AuthModeRequired,
+			DefaultModel:  "g4-model-b",
+			APIKey:        "SYNTH-G4-B-V1",
+		})
+		if err != nil {
+			t.Fatalf("CreateRoute B: %v", err)
+		}
+		credRes, err := st.SetRouteCredential(ctx, routeB.RouteID, routeB.Version, "SYNTH-G4-B-V2")
+		if err != nil {
+			t.Fatalf("SetRouteCredential rotate B: %v", err)
+		}
+		cfgVer = credRes.ConfigVersion
+		if _, err := st.SelectRoute(ctx, store.SelectRouteInput{
+			ConfigVersion: cfgVer,
+			RouteID:       routeB.RouteID,
+			ModelID:       "g4-model-b",
+		}); err != nil {
+			t.Fatalf("SelectRoute B: %v", err)
+		}
+		if kind, _, _, err := ReconcileManagedPiProjection(ctx, st, dataDir, nil, true); err != nil || kind != "managed" {
+			t.Fatalf("initial v2 reconcile = (%q, %v), want (managed, nil)", kind, err)
+		}
+
+		// Assert no Route B key leaked into legacy app_settings['main'].
+		legacyCfg, err := st.GetSettings(ctx, true)
+		if err != nil {
+			t.Fatalf("GetSettings: %v", err)
+		}
+		if legacyCfg.APIKey != "SYNTH-LEGACY-G4-A" || strings.Contains(legacyCfg.APIKey, "SYNTH-G4-B") {
+			t.Fatalf("legacy app_settings['main'] leaked Route B key or altered legacy key: %q", legacyCfg.APIKey)
+		}
+
+		// Simulate downgrade: old binary writes v1 models.json + v1 marker (no credentialProjectionSha256),
+		// leaving the v2 non-empty pi/auth.json untouched on disk.
+		v2AuthBytes, err := os.ReadFile(piAuthFilePath(dataDir))
+		if err != nil || len(v2AuthBytes) <= 2 {
+			t.Fatalf("expected non-empty v2 auth.json on disk, got len=%d err=%v", len(v2AuthBytes), err)
+		}
+		v1Models := []byte(`{"providers":{"tavern":{"api":"openai-completions","models":[{"id":"legacy-model-a"}]}}}`)
+		if err := os.WriteFile(piModelsFilePath(dataDir), v1Models, 0o600); err != nil {
+			t.Fatalf("write v1 models.json: %v", err)
+		}
+		v1Marker, _ := json.Marshal(piModelsManagedState{
+			Version: 1,
+			Managed: true,
+			SHA256:  modelsSHA256(v1Models),
+		})
+		if err := os.WriteFile(piModelsStatePath(dataDir), v1Marker, 0o600); err != nil {
+			t.Fatalf("write v1 marker: %v", err)
+		}
+
+		// InspectManagedProjection must classify as managed_stale (provably owned v2 auth.json).
+		if state, _, err := InspectManagedProjection(ctx, st, dataDir); err != nil || state != "managed_stale" {
+			t.Fatalf("InspectManagedProjection after downgrade = (%q, %v), want (managed_stale, nil)", state, err)
+		}
+
+		// Restart new binary handler -> auto-reconciles back to marker v2 / managed, sends to Route B with rotated key.
+		h := NewHandlerWithOptions(st, Options{
+			DataDir:               dataDir,
+			AllowLoopbackUpstream: true,
+		})
+		defer func() {
+			if c, ok := h.(io.Closer); ok {
+				_ = c.Close()
+			}
+		}()
+
+		rec := doJSONReq(t, h, http.MethodGet, "/api/routes", nil, nil, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/routes status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var routesResp map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &routesResp)
+		if routesResp["piModelsConfig"] != "managed" {
+			t.Fatalf("re-upgrade piModelsConfig=%v, want managed", routesResp["piModelsConfig"])
+		}
+		markerAfter, ok := readManagedMarker(dataDir)
+		if !ok || markerAfter.Version != 2 || markerAfter.CredentialProjectionSHA256 == "" {
+			t.Fatalf("marker after re-upgrade not restored to v2: %+v (ok=%v)", markerAfter, ok)
+		}
+
+		rec = doJSONReq(t, h, http.MethodPost, "/api/sessions", map[string]any{
+			"cardId":    store.ScratchCardID,
+			"title":     "ReUpgrade Route B",
+			"ephemeral": false,
+		}, nil, "")
+		var sessResp struct {
+			Session struct {
+				ID string `json:"id"`
+			} `json:"session"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &sessResp)
+		sid := sessResp.Session.ID
+
+		rec = doJSONReq(t, h, http.MethodPost, "/api/chat/stream", map[string]any{
+			"sessionId": sid,
+			"content":   "post re-upgrade turn",
+		}, nil, "")
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "REUP_B_OK") {
+			t.Fatalf("POST /api/chat/stream after re-upgrade status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		mu.Lock()
+		if len(aAuths) != 0 || len(bAuths) != 1 || bAuths[0] != "Bearer SYNTH-G4-B-V2" || bModels[0] != "g4-model-b" {
+			mu.Unlock()
+			t.Fatalf("re-upgrade outbound mismatch: aAuths=%v bAuths=%v bModels=%v", aAuths, bAuths, bModels)
+		}
+		mu.Unlock()
+		turns, err := st.ListTurns(ctx, sid)
+		if err != nil || len(turns) < 2 || !strings.Contains(turns[len(turns)-1].Content, "REUP_B_OK") {
+			t.Fatalf("re-upgrade turn not committed: len=%d err=%v", len(turns), err)
+		}
+	})
+
+	t.Run("negative_manual_auth_or_untracked_empty_auth_during_downgrade_stays_manual", func(t *testing.T) {
+		// Subcase 1: Hand-edited auth.json (extra key or re-indented) + v1 marker -> MUST stay manual, untouched.
+		dir1 := t.TempDir()
+		st1, err := store.Open(filepath.Join(dir1, "tavern.db"))
+		if err != nil {
+			t.Fatalf("store.Open 1: %v", err)
+		}
+		defer st1.Close()
+		if _, _, err := st1.CreateRoute(ctx, store.CreateRouteInput{
+			ConfigVersion: 1,
+			Kind:          "custom",
+			DisplayName:   "Route B",
+			API:           "openai-completions",
+			BaseURL:       "http://127.0.0.1:19991/v1",
+			AuthMode:      store.AuthModeRequired,
+			DefaultModel:  "g4-model-b",
+			APIKey:        "SYNTH-G4-B-V2",
+		}); err != nil {
+			t.Fatalf("CreateRoute 1: %v", err)
+		}
+		if kind, _, _, err := ReconcileManagedPiProjection(ctx, st1, dir1, nil, true); err != nil || kind != "managed" {
+			t.Fatalf("Reconcile 1 = (%q, %v)", kind, err)
+		}
+		v1Models := []byte(`{"providers":{"tavern":{"api":"openai-completions","models":[{"id":"legacy"}]}}}`)
+		if err := os.WriteFile(piModelsFilePath(dir1), v1Models, 0o600); err != nil {
+			t.Fatalf("write v1 models 1: %v", err)
+		}
+		v1Marker, _ := json.Marshal(piModelsManagedState{
+			Version: 1,
+			Managed: true,
+			SHA256:  modelsSHA256(v1Models),
+		})
+		if err := os.WriteFile(piModelsStatePath(dir1), v1Marker, 0o600); err != nil {
+			t.Fatalf("write v1 marker 1: %v", err)
+		}
+		manualAuth := []byte("{\n  \"custom-user\": {\"type\": \"api_key\", \"key\": \"sk-manual-keep\"}\n}\n")
+		if err := os.WriteFile(piAuthFilePath(dir1), manualAuth, 0o600); err != nil {
+			t.Fatalf("write manual auth 1: %v", err)
+		}
+		if state, _, err := InspectManagedProjection(ctx, st1, dir1); err != nil || state != "manual" {
+			t.Fatalf("hand-edited auth.json + v1 marker = (%q, %v), want (manual, nil)", state, err)
+		}
+		if kind, updated, _, err := ReconcileManagedPiProjection(ctx, st1, dir1, nil, true); err != nil || kind != "manual" || updated {
+			t.Fatalf("Reconcile hand-edited auth.json = (%q, %v, %v), want (manual, false, nil)", kind, updated, err)
+		}
+		if gotAuth, _ := os.ReadFile(piAuthFilePath(dir1)); !bytes.Equal(gotAuth, manualAuth) {
+			t.Fatalf("manual auth.json was overwritten: %q", string(gotAuth))
+		}
+		if gotModels, _ := os.ReadFile(piModelsFilePath(dir1)); !bytes.Equal(gotModels, v1Models) {
+			t.Fatalf("manual models.json was overwritten: %q", string(gotModels))
+		}
+
+		// Subcase 2: Route exists with auth_mode="none" (so expected.AuthBytes == "{}"),
+		// v1 marker has NO credentialProjectionSha256, disk has untracked "{}" auth.json -> MUST stay manual!
+		dir2 := t.TempDir()
+		st2, err := store.Open(filepath.Join(dir2, "tavern.db"))
+		if err != nil {
+			t.Fatalf("store.Open 2: %v", err)
+		}
+		defer st2.Close()
+		if _, _, err := st2.CreateRoute(ctx, store.CreateRouteInput{
+			ConfigVersion: 1,
+			Kind:          "custom",
+			DisplayName:   "Local No-Auth Route",
+			API:           "openai-completions",
+			BaseURL:       "http://127.0.0.1:19992/v1",
+			AuthMode:      store.AuthModeNone,
+			DefaultModel:  "local-m",
+		}); err != nil {
+			t.Fatalf("CreateRoute 2: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Join(dir2, "pi"), 0o755); err != nil {
+			t.Fatalf("mkdir pi 2: %v", err)
+		}
+		if err := os.WriteFile(piModelsFilePath(dir2), v1Models, 0o600); err != nil {
+			t.Fatalf("write v1 models 2: %v", err)
+		}
+		if err := os.WriteFile(piAuthFilePath(dir2), []byte(`{}`), 0o600); err != nil {
+			t.Fatalf("write untracked {} auth 2: %v", err)
+		}
+		if err := os.WriteFile(piModelsStatePath(dir2), v1Marker, 0o600); err != nil {
+			t.Fatalf("write v1 marker 2: %v", err)
+		}
+		if state, _, err := InspectManagedProjection(ctx, st2, dir2); err != nil || state != "manual" {
+			t.Fatalf("auth_mode=none + untracked {} + v1 marker = (%q, %v), want (manual, nil)", state, err)
+		}
+		if kind, updated, _, err := ReconcileManagedPiProjection(ctx, st2, dir2, nil, true); err != nil || kind != "manual" || updated {
+			t.Fatalf("Reconcile auth_mode=none + untracked {} = (%q, %v, %v), want (manual, false, nil)", kind, updated, err)
+		}
+	})
+}
