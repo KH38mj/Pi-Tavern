@@ -2809,6 +2809,416 @@ def test_p6_bundled_pi_4_protocols(binary: Path, tmp_root: Path, runtime: Path |
     return {"ok": True, "status": "verified", "protocols": out}
 
 
+def test_p6_gemini_thinking_split_price_repro_and_controls(binary: Path, tmp_root: Path) -> dict:
+    """Follow-up Item 2: Exact Gemini split thinking pricing repro + loopback positive/negative controls."""
+    facts = harbor.derive_seed_facts(harbor.DEFAULT_PILOT_SEED)
+    questions = harbor.build_five_paired_questions(facts, "s-main", "s-ctrl")
+    q_one = [questions[1]]  # Q2: group C performs tool call (packet 1) then final text (packet 2)
+
+    split_price = {
+        "version": "p6-gemini-split-repro-v1",
+        "pricing_mode": pmeter.PRICING_MODE_SYNTHETIC,
+        "metering_coverage": "verified",
+        "input_per_million_usd": 1.0,
+        "output_per_million_usd": 1.0,
+        "thinking_per_million_usd": 100.0,
+        "cache_read_per_million_usd": 1.0,
+        "cache_write_per_million_usd": 0.0,
+        "surcharge_max_usd": 0.0,
+    }
+    bound = {
+        "max_input_tokens": 65536,
+        "max_output_tokens": 2048,
+        "max_thinking_tokens": 1800,
+        "max_prefix_tokens": 0,
+        "has_inline_media": False,
+    }
+
+    # Verify exact provable upper bound: 65536*1 + 2048*100 + 1800*100 = 450336 / 1e6 = $0.450336
+    upper, blockers = pmeter.compute_provable_per_packet_upper_bound(split_price, bound, protocol="google-generative-ai")
+    _assert(not blockers and upper is not None and abs(upper - 0.450336) < 1e-12, f"unexpected upper bound: {upper} {blockers}")
+
+    # 1. Exact KH38mj repro: batch cap = $0.455336. Packet 1 usage (100/10/1800/0) settles $0.18011,
+    #    leaving $0.275226 < $0.450336 -> Packet 2 MUST be blocked BEFORE send (actual received packets == 1).
+    plan_repro = pmeter.build_frozen_plan(
+        mode="rehearsal",
+        seed=harbor.DEFAULT_PILOT_SEED,
+        question_order=questions,
+        model_version="w9-6-pilot-synth",
+        protocol="google-generative-ai",
+        runtime_path_kind="direct_http",
+        endpoint="http://127.0.0.1/loopback-rehearsal",
+        context_window=harbor.CONFIGURED_CONTEXT_WINDOW,
+        max_tool_steps=4,
+        max_question_http=4,
+        max_batch_http=60,
+        pricing_table=split_price,
+        upper_bound=bound,
+        max_question_usd=0.455336,
+        max_batch_usd=0.455336,
+    )
+    repro_usage = {
+        "promptTokenCount": 100,
+        "candidatesTokenCount": 10,
+        "thoughtsTokenCount": 1800,
+        "cachedContentTokenCount": 0,
+    }
+    with pilot.RehearsalMockUpstream() as mock_up:
+        orig_set_script = mock_up.set_script
+
+        def _inject_repro_script(script):
+            patched = []
+            for act in script:
+                a = dict(act)
+                a["usage"] = dict(repro_usage)
+                patched.append(a)
+            orig_set_script(patched)
+
+        mock_up.set_script = _inject_repro_script  # type: ignore[method-assign]
+        res_repro = pilot.run_pilot_execution(
+            mode="rehearsal",
+            binary=binary,
+            seed=harbor.DEFAULT_PILOT_SEED,
+            output_dir=tmp_root / "p6_gemini_split_repro",
+            frozen_plan=plan_repro,
+            target_upstream_url=mock_up.url,
+            api_key="sk-w9-6-gemini-split-repro",
+            rehearsal_upstream=mock_up,
+        )
+        repro_packets = len(mock_up.received_paths)
+        snap_repro = res_repro["summary"]["batch_meter_summary"]
+        _assert(repro_packets == 1, f"exact Gemini split repro must block packet 2 before send (want 1 packet, got {repro_packets})")
+        _assert(abs(float(snap_repro["settled_usd"]) - 0.18011) < 1e-9, f"exact Gemini split repro settled_usd={snap_repro['settled_usd']}, want 0.18011")
+        _assert(float(snap_repro["held_unknown_usd"]) == 0.0, f"exact Gemini split repro held_unknown_usd={snap_repro['held_unknown_usd']}, want 0.0")
+        _assert(int(snap_repro.get("thinking_tokens") or 0) == 1800, f"exact Gemini split repro thinking_tokens={snap_repro.get('thinking_tokens')}, want 1800")
+        _assert(res_repro["ok"] is False, f"exact Gemini split repro should abort on batch cap: {res_repro}")
+
+    # 2. Positive control: equal pricing (output=1, thinking=1) -> packet 1 settles $0.00191, packet 2 succeeds.
+    equal_price = dict(split_price, thinking_per_million_usd=1.0)
+    plan_equal = pmeter.build_frozen_plan(
+        mode="rehearsal",
+        seed=harbor.DEFAULT_PILOT_SEED,
+        question_order=questions,
+        model_version="w9-6-pilot-synth",
+        protocol="google-generative-ai",
+        runtime_path_kind="direct_http",
+        endpoint="http://127.0.0.1/loopback-rehearsal",
+        context_window=harbor.CONFIGURED_CONTEXT_WINDOW,
+        max_tool_steps=4,
+        max_question_http=4,
+        max_batch_http=60,
+        pricing_table=equal_price,
+        upper_bound=bound,
+        max_question_usd=0.455336,
+        max_batch_usd=0.455336,
+    )
+    with pilot.RehearsalMockUpstream() as mock_up:
+        orig_set_script = mock_up.set_script
+
+        def _inject_equal_script(script):
+            orig_set_script([dict(act, usage=dict(repro_usage)) for act in script])
+
+        mock_up.set_script = _inject_equal_script  # type: ignore[method-assign]
+        res_equal = pilot.run_pilot_execution(
+            mode="rehearsal",
+            binary=binary,
+            seed=harbor.DEFAULT_PILOT_SEED,
+            output_dir=tmp_root / "p6_gemini_equal_control",
+            frozen_plan=plan_equal,
+            target_upstream_url=mock_up.url,
+            api_key="sk-w9-6-gemini-equal-ctrl",
+            rehearsal_upstream=mock_up,
+        )
+        equal_packets = len(mock_up.received_paths)
+        snap_equal = res_equal["summary"]["batch_meter_summary"]
+        _assert(res_equal["ok"] is True and equal_packets >= 2, f"equal pricing control must complete all turns: ok={res_equal['ok']} packets={equal_packets}")
+        _assert(abs(float(snap_equal["settled_usd"]) - equal_packets * 0.00191) < 1e-9, f"equal pricing settled={snap_equal['settled_usd']} packets={equal_packets}")
+
+    # 3. Positive control: explicit thoughtsTokenCount=0 with thinking=$100 -> settles $0.00011, releases $0.18 reserve.
+    c_zero = pmeter.compute_protocol_usage_cost(
+        "google-generative-ai",
+        {"promptTokenCount": 100, "candidatesTokenCount": 10, "thoughtsTokenCount": 0, "cachedContentTokenCount": 0},
+        split_price, bound,
+    )
+    _assert(c_zero["ok"] and abs(c_zero["settled_usd"] - 0.00011) < 1e-12 and c_zero["held_unknown_usd"] == 0.0 and c_zero["has_unknown"] is False, f"explicit zero thoughts mismatch: {c_zero}")
+
+    # 4. Negative control: omitted thoughtsTokenCount with thinking=$100 -> settles $0.00011 and holds $0.18 conservatively.
+    c_omit = pmeter.compute_protocol_usage_cost(
+        "google-generative-ai",
+        {"promptTokenCount": 100, "candidatesTokenCount": 10, "cachedContentTokenCount": 0},
+        split_price, bound,
+    )
+    _assert(c_omit["ok"] and abs(c_omit["settled_usd"] - 0.00011) < 1e-12 and abs(c_omit["held_unknown_usd"] - 0.18) < 1e-12 and c_omit["has_unknown"] is True, f"omitted thoughts mismatch: {c_omit}")
+
+    # 5. Included-in-output controls (Chat/Responses): explicit reasoning_tokens vs indistinguishable omitted breakdown.
+    c_chat_split = pmeter.compute_protocol_usage_cost(
+        "openai-completions",
+        {"prompt_tokens": 100, "completion_tokens": 50, "completion_tokens_details": {"reasoning_tokens": 30}},
+        split_price, bound,
+    )
+    _assert(c_chat_split["ok"] and abs(c_chat_split["settled_usd"] - 0.00312) < 1e-12 and c_chat_split["held_unknown_usd"] == 0.0, f"chat split reasoning mismatch: {c_chat_split}")
+
+    c_chat_omit = pmeter.compute_protocol_usage_cost(
+        "openai-completions",
+        {"prompt_tokens": 100, "completion_tokens": 50},
+        split_price, bound,
+    )
+    _assert(c_chat_omit["ok"] and abs(c_chat_omit["settled_usd"] - 0.00015) < 1e-12 and abs(c_chat_omit["held_unknown_usd"] - 0.00495) < 1e-12 and c_chat_omit["has_unknown"] is True, f"chat omitted reasoning mismatch: {c_chat_omit}")
+
+    return {
+        "ok": True,
+        "gemini_repro_packets": repro_packets,
+        "gemini_repro_settled_usd": round(float(snap_repro["settled_usd"]), 6),
+        "gemini_equal_packets": equal_packets,
+        "controls_verified": ["split_repro_block_pkt2", "equal_pricing", "explicit_zero_thoughts", "omitted_thoughts_hold", "included_split_and_omitted_hold"],
+    }
+
+
+def _build_synthetic_pi_rpc_runtime(runtime_dir: Path, log_file: Path) -> Path:
+    """Build a valid isolated synthetic runtime manifest + mock Pi RPC worker (strictly for projection/worker-identity testing)."""
+    import hashlib
+    import platform
+    import stat
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        raise RuntimeError("node_not_found_for_synthetic_pi_rpc_test")
+    node_ver = subprocess.check_output([node_bin, "--version"], text=True).strip()
+
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    node_rel = "node/node"
+    entry_rel = "pi/dist/bundle/cli.js"
+    pkg_rel = "pi/package.json"
+    lic_rel = "licenses.json"
+
+    for rel in (node_rel, entry_rel, pkg_rel, lic_rel):
+        (runtime_dir / rel).parent.mkdir(parents=True, exist_ok=True)
+
+    # Wrapper script invoking local node binary so manifest SHA stays small & deterministic.
+    node_wrapper = f"#!/bin/sh\nexec {json.dumps(node_bin)} \"$@\"\n"
+    (runtime_dir / node_rel).write_text(node_wrapper, encoding="utf-8")
+    (runtime_dir / node_rel).chmod(stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
+
+    # Mock Pi RPC worker: reads PI_CODING_AGENT_DIR/models.json, implements get_available_models, set_model, prompt.
+    worker_js = f"""
+const fs = require("fs");
+const path = require("path");
+const readline = require("readline");
+
+const agentDir = process.env.PI_CODING_AGENT_DIR || "";
+const logFile = {json.dumps(str(log_file))};
+
+function loadModels() {{
+  const modelsPath = path.join(agentDir, "models.json");
+  if (!fs.existsSync(modelsPath)) return [];
+  const raw = JSON.parse(fs.readFileSync(modelsPath, "utf8"));
+  const out = [];
+  for (const [prov, cfg] of Object.entries(raw.providers || {{}})) {{
+    for (const m of (cfg.models || [])) {{
+      out.push({{
+        provider: prov,
+        id: m.id,
+        name: m.name || m.id,
+        api: cfg.api || "",
+        baseUrl: cfg.baseUrl || "",
+      }});
+    }}
+  }}
+  return out;
+}}
+
+let selected = null;
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+rl.on("line", (line) => {{
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  let cmd;
+  try {{ cmd = JSON.parse(trimmed); }} catch {{ return; }}
+  const id = cmd.id;
+  const type = cmd.type;
+  const ok = (data) => process.stdout.write(JSON.stringify({{ id, type: "response", command: type, success: true, data: data || {{}} }}) + "\\n");
+  const fail = (error) => process.stdout.write(JSON.stringify({{ id, type: "response", command: type, success: false, error }}) + "\\n");
+
+  if (type === "get_available_models") {{
+    return ok({{ models: loadModels() }});
+  }}
+  if (type === "set_model") {{
+    const models = loadModels();
+    const match = models.find((m) => m.provider === cmd.provider && m.id === cmd.modelId);
+    if (!match) return fail("Model not found: " + cmd.provider + "/" + cmd.modelId);
+    selected = match;
+    fs.appendFileSync(logFile, JSON.stringify({{ event: "set_model", provider: match.provider, id: match.id, api: match.api, baseUrl: match.baseUrl }}) + "\\n");
+    return ok({{ model: match }});
+  }}
+  if (type === "new_session" || type === "set_steering_mode" || type === "set_follow_up_mode" || type === "set_thinking_level" || type === "abort") {{
+    return ok({{}});
+  }}
+  if (type === "prompt") {{
+    if (!selected) return fail("no_model_selected");
+    ok({{}});
+    const replyText = "pi-rpc-mock-ok:" + selected.api;
+    const msg = {{ role: "assistant", content: [{{ type: "text", text: replyText }}], usage: {{ input: 20, output: 5, cacheRead: 0, cacheWrite: 0 }} }};
+    process.stdout.write(JSON.stringify({{ type: "message_update", assistantMessageEvent: {{ type: "text_delta", delta: replyText }} }}) + "\\n");
+    process.stdout.write(JSON.stringify({{ type: "message_end", message: msg }}) + "\\n");
+    process.stdout.write(JSON.stringify({{ type: "agent_end", messages: [msg] }}) + "\\n");
+    process.stdout.write(JSON.stringify({{ type: "agent_settled", aborted: false }}) + "\\n");
+    return;
+  }}
+  return ok({{}});
+}});
+""".lstrip()
+    (runtime_dir / entry_rel).write_text(worker_js, encoding="utf-8")
+    (runtime_dir / pkg_rel).write_text(json.dumps({"name": "@qa/pi-runtime-mock", "version": "1.3.0"}), encoding="utf-8")
+    (runtime_dir / lic_rel).write_text(json.dumps({"components": []}), encoding="utf-8")
+
+    def _finfo(rel: str) -> tuple[int, str]:
+        p = runtime_dir / rel
+        b = p.read_bytes()
+        return len(b), hashlib.sha256(b).hexdigest()
+
+    tree_entries = []
+    total_bytes = 0
+    for p in sorted(runtime_dir.rglob("*")):
+        if p.is_file():
+            rel = p.relative_to(runtime_dir).as_posix()
+            if rel == "manifest.json":
+                continue
+            b = p.read_bytes()
+            tree_entries.append((rel, len(b), hashlib.sha256(b).hexdigest()))
+            total_bytes += len(b)
+    tree_hash = hashlib.sha256("".join(f"{h}  {sz}  {rel}\n" for rel, sz, h in tree_entries).encode("utf-8")).hexdigest()
+
+    arch_map = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}
+    os_map = {"linux": "linux", "darwin": "darwin", "windows": "windows"}
+    node_sz, node_sha = _finfo(node_rel)
+    entry_sz, entry_sha = _finfo(entry_rel)
+    pkg_sz, pkg_sha = _finfo(pkg_rel)
+    lic_sz, lic_sha = _finfo(lic_rel)
+
+    manifest = {
+        "schema": 1,
+        "os": os_map.get(platform.system().lower(), platform.system().lower()),
+        "arch": arch_map.get(platform.machine().lower(), platform.machine().lower()),
+        "rpcProtocol": "jsonl-v1",
+        "adapterContractVersion": 1,
+        "node": {"version": node_ver, "path": node_rel, "size": node_sz, "sha256": node_sha},
+        "pi": {
+            "name": "@qa/pi-runtime-mock",
+            "version": "1.3.0",
+            "entryPath": entry_rel,
+            "size": entry_sz,
+            "sha256": entry_sha,
+            "packageJsonPath": pkg_rel,
+            "packageJsonSize": pkg_sz,
+            "packageJsonSha256": pkg_sha,
+            "declaredDependencies": {},
+        },
+        "trustedExtensions": [],
+        "licenses": {"path": lic_rel, "size": lic_sz, "sha256": lic_sha},
+        "runtimeTree": {"sha256": tree_hash, "fileCount": len(tree_entries), "totalBytes": total_bytes},
+    }
+    (runtime_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return runtime_dir
+
+
+def test_p6_bundled_pi_projection_and_worker_identity(binary: Path, tmp_root: Path) -> dict:
+    """Follow-up Item 1: Cloned baseline DB -> POST /api/settings (pi_rpc) -> projection gate -> Pi RPC worker model selection across all 4 protocols."""
+    if not shutil.which("node"):
+        return {"ok": True, "status": "unverified", "reason": "node_not_installed"}
+
+    work_dir = tmp_root / "p6_bundled_pi_proj"
+    log_file = work_dir / "worker_selections.jsonl"
+    runtime_dir = _build_synthetic_pi_rpc_runtime(work_dir / "synth_runtime", log_file)
+
+    # Create a baseline snapshot DB in direct mode (same path as W9 pilot).
+    base_dir = work_dir / "base_data"
+    baseline = harbor.generate_old_harbor_baseline(
+        binary,
+        base_dir,
+        seed=harbor.DEFAULT_PILOT_SEED,
+        context_window=harbor.CONFIGURED_CONTEXT_WINDOW,
+    )
+    q0 = baseline["questions"][0]
+    q0_snap = Path(baseline["snapshots"][q0["question_id"]])
+    sid = q0["session_id"]
+
+    proto_cases = [
+        ("openai-completions", "openai", "http://127.0.0.1:19901/v1"),
+        ("openai-responses", "openai-responses", "http://127.0.0.1:19901/v1"),
+        ("google-generative-ai", "gemini", "http://127.0.0.1:19901/v1beta"),
+        ("anthropic-messages", "anthropic", "http://127.0.0.1:19901"),
+    ]
+    verified: dict[str, dict] = {}
+    for api_name, prov_type, base_url in proto_cases:
+        clone_dir = work_dir / f"clone_{api_name}"
+        shutil.copytree(q0_snap, clone_dir)
+        with synth.IsolatedTavern(
+            binary,
+            clone_dir,
+            runtime=runtime_dir,
+            extra_env={
+                "PI_TAVERN_ALLOW_LOOPBACK_UPSTREAM": "1",
+            },
+        ) as app:
+            # 1. Save pi_rpc settings on cloned DB (legacy v1 projection path).
+            app.api(
+                "settings",
+                {
+                    "runtimeMode": "pi_rpc",
+                    "providerType": prov_type,
+                    "baseUrl": base_url,
+                    "apiKey": "sk-synth-pi-proj",
+                    "defaultModel": "w9-6-pilot-synth",
+                    "models": ["w9-6-pilot-synth"],
+                },
+            )
+
+            # 2. /api/pi/models must discover tavern/w9-6-pilot-synth.
+            m_resp = app.api("pi/models")
+            models = m_resp.get("models") or []
+            _assert(
+                any(
+                    (isinstance(m, str) and m in ("tavern/w9-6-pilot-synth", "w9-6-pilot-synth"))
+                    or (isinstance(m, dict) and m.get("provider") == "tavern" and m.get("id") == "w9-6-pilot-synth")
+                    for m in models
+                ),
+                f"{api_name} /api/pi/models missing tavern/w9-6-pilot-synth: {models}",
+            )
+
+            # 3. POST /api/chat/stream runs Engine.checkProjectionGate -> ReconcileManagedPiProjection -> piClient.RunTurn.
+            #    Before the fix, checkProjectionGate wiped models.json to {"providers":{}} and caused "Model not found: w9-6-pilot-synth".
+            stream_res = pilot._post_chat_stream(
+                app.origin,
+                {
+                    "sessionId": sid,
+                    "content": "请确认当前模型连接正常。",
+                    "model": "w9-6-pilot-synth",
+                },
+                {},
+                timeout=30,
+            )
+            _assert(
+                not stream_res.get("has_error") and f"pi-rpc-mock-ok:{api_name}" in str(stream_res.get("final_text") or ""),
+                f"{api_name} chat stream failed through projection gate / Pi RPC worker: {stream_res}",
+            )
+
+            # 4. Verify models.json on disk was NOT wiped by checkProjectionGate.
+            models_path = clone_dir / "data" / "pi" / "models.json"
+            if not models_path.is_file():
+                models_path = clone_dir / "pi" / "models.json"
+            models_on_disk = json.loads(models_path.read_text(encoding="utf-8"))
+            tavern_cfg = (models_on_disk.get("providers") or {}).get("tavern") or {}
+            _assert(
+                tavern_cfg.get("api") == api_name and any(m.get("id") == "w9-6-pilot-synth" for m in tavern_cfg.get("models") or []),
+                f"{api_name} models.json after chat turn was altered/wiped: {models_on_disk}",
+            )
+            verified[api_name] = {"ok": True, "provider_type": prov_type, "final_text": stream_res.get("final_text")}
+
+    selections = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    _assert(len(selections) == 4, f"expected 4 worker set_model events, got {selections}")
+    return {"ok": True, "status": "verified_synthetic_mock_pi_rpc", "protocols": verified}
+
+
 def main(argv: list[str] | None = None) -> int:
     import argparse
     parser = argparse.ArgumentParser(description="W9-6 & P6 Gated Recall Pilot self-test suite (0 external requests).")
@@ -2844,6 +3254,8 @@ def main(argv: list[str] | None = None) -> int:
             "p6_idless_gemini_unique_pairing_and_counterexamples": test_p6_idless_gemini_unique_pairing_and_counterexamples(),
             "p6_anthropic_and_gemini_protocol_checks_and_gateway": test_p6_anthropic_and_gemini_protocol_checks_and_gateway(),
             "p6_token_inclusion_and_billing_coverage_matrix": test_p6_token_inclusion_and_billing_coverage_matrix(),
+            "p6_gemini_thinking_split_price_repro_and_controls": test_p6_gemini_thinking_split_price_repro_and_controls(binary, tmp_root),
+            "p6_bundled_pi_projection_and_worker_identity": test_p6_bundled_pi_projection_and_worker_identity(binary, tmp_root),
             "p6_bundled_pi_4_protocols": test_p6_bundled_pi_4_protocols(binary, tmp_root, runtime_path),
         }
         print(json.dumps({"ok": True, "suite": "w9-6-gated-recall-pilot", "results": report}, ensure_ascii=False, indent=2))

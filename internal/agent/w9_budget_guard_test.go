@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pi-tavern/pi-tavern/internal/meter"
 	"github.com/pi-tavern/pi-tavern/internal/store"
 )
 
@@ -941,3 +942,205 @@ func TestW9BudgetThinkingCostUpperBoundParity(t *testing.T) {
 		}
 	})
 }
+
+func TestW9BudgetThinkingSplitPricingAndControls(t *testing.T) {
+	splitPrices := W9SyntheticPriceTable{
+		Version:                 "synthetic-gemini-split-v1",
+		InputPerMillionUSD:      w9FloatPtr(1.0),
+		OutputPerMillionUSD:     w9FloatPtr(1.0),
+		CacheReadPerMillionUSD:  w9FloatPtr(1.0),
+		CacheWritePerMillionUSD: w9FloatPtr(0.0),
+		ThinkingPerMillionUSD:   w9FloatPtr(100.0),
+		SurchargeMaxUSD:         w9FloatPtr(0.0),
+		RequireCostBound:        true,
+	}
+	geminiBound := &W9RequestUpperBound{
+		MaxInputTokens:    65536,
+		MaxOutputTokens:   2048,
+		MaxThinkingTokens: 1800,
+		MaxPrefixTokens:   0,
+		FrozenProtocol:    "google-generative-ai",
+	}
+
+	t.Run("gemini_exact_repro_split_pricing_blocks_packet_2_before_send", func(t *testing.T) {
+		wantUpper := 0.450336
+		gotUpper, err := geminiBound.CostUpperUSD(splitPrices)
+		if err != nil {
+			t.Fatalf("CostUpperUSD: %v", err)
+		}
+		if math.Abs(gotUpper-wantUpper) > 1e-12 {
+			t.Fatalf("CostUpperUSD = %.12f, want %.12f", gotUpper, wantUpper)
+		}
+
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := hits.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			if n == 1 {
+				fmt.Fprintln(w, `data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"card_lore","args":{"query":"北境档案"}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":10,"thoughtsTokenCount":1800,"cachedContentTokenCount":0}}`)
+				fmt.Fprintln(w)
+				return
+			}
+			fmt.Fprintln(w, `data: {"candidates":[{"content":{"parts":[{"text":"packet 2 should never be reached"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":10,"thoughtsTokenCount":1800,"cachedContentTokenCount":0}}`)
+			fmt.Fprintln(w)
+		}))
+		defer srv.Close()
+
+		env, sid := setupW9BudgetEnv(t, srv.URL, func(cfg *store.AppSettings) {
+			cfg.ProviderType = "gemini"
+			cfg.BaseURL = srv.URL + "/v1beta"
+			cfg.DefaultModel = "w9-6-pilot-synth"
+		})
+		batch := NewW9BatchBudget(W9BudgetCaps{
+			MaxBatchSyntheticUSD: w9FloatPtr(0.455336),
+		}, splitPrices, geminiBound)
+		q := batch.NewQuestion(nil)
+		err = env.eng.RunTurn(WithW9BudgetGuard(context.Background(), q), sid, "", false, func(StreamEvent) {})
+		if !errors.Is(err, ErrW9CostCapExceed) {
+			t.Fatalf("expected ErrW9CostCapExceed before packet 2, got %v", err)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("expected exactly 1 upstream packet before block, got %d", hits.Load())
+		}
+		snap := q.Snapshot()
+		if math.Abs(snap.MockReported.SettledSyntheticUSD-0.18011) > 1e-12 {
+			t.Fatalf("settled_usd = %.12f, want 0.18011", snap.MockReported.SettledSyntheticUSD)
+		}
+		if snap.MockReported.HeldUnknownSyntheticUSD != 0 || snap.MockReported.UnknownSettlementCount != 0 {
+			t.Fatalf("unexpected unknown hold: %+v", snap.MockReported)
+		}
+		if snap.MockReported.InputTokens != 100 || snap.MockReported.OutputTokens != 1810 || snap.MockReported.ThinkingTokens != 1800 {
+			t.Fatalf("unexpected token counts: in=%d out=%d think=%d",
+				snap.MockReported.InputTokens, snap.MockReported.OutputTokens, snap.MockReported.ThinkingTokens)
+		}
+		if snap.InterceptedBeforeSend != 1 {
+			t.Fatalf("expected 1 intercepted packet before send, got %d", snap.InterceptedBeforeSend)
+		}
+	})
+
+	t.Run("gemini_equal_pricing_allows_packet_2", func(t *testing.T) {
+		equalPrices := splitPrices
+		equalPrices.ThinkingPerMillionUSD = w9FloatPtr(1.0)
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := hits.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			if n == 1 {
+				fmt.Fprintln(w, `data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"card_lore","args":{"query":"北境档案"}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":10,"thoughtsTokenCount":1800,"cachedContentTokenCount":0}}`)
+				fmt.Fprintln(w)
+				return
+			}
+			fmt.Fprintln(w, `data: {"candidates":[{"content":{"parts":[{"text":"equal price completed"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":10,"thoughtsTokenCount":1800,"cachedContentTokenCount":0}}`)
+			fmt.Fprintln(w)
+		}))
+		defer srv.Close()
+
+		env, sid := setupW9BudgetEnv(t, srv.URL, func(cfg *store.AppSettings) {
+			cfg.ProviderType = "gemini"
+			cfg.BaseURL = srv.URL + "/v1beta"
+			cfg.DefaultModel = "w9-6-pilot-synth"
+		})
+		batch := NewW9BatchBudget(W9BudgetCaps{
+			MaxBatchSyntheticUSD: w9FloatPtr(0.10),
+		}, equalPrices, geminiBound)
+		q := batch.NewQuestion(nil)
+		if err := env.eng.RunTurn(WithW9BudgetGuard(context.Background(), q), sid, "", false, func(StreamEvent) {}); err != nil {
+			t.Fatalf("equal pricing expected success, got %v", err)
+		}
+		if hits.Load() != 2 {
+			t.Fatalf("equal pricing expected 2 packets, got %d", hits.Load())
+		}
+		snap := q.Snapshot()
+		wantSettled := 2 * 0.00191
+		if math.Abs(snap.MockReported.SettledSyntheticUSD-wantSettled) > 1e-12 {
+			t.Fatalf("equal pricing settled = %.12f, want %.12f", snap.MockReported.SettledSyntheticUSD, wantSettled)
+		}
+	})
+
+	t.Run("gemini_explicit_zero_vs_omitted_vs_missing_usage_and_rollback", func(t *testing.T) {
+		i64 := func(v int64) *int64 { return &v }
+		ctx := context.Background()
+		// 1. Explicit thoughtsTokenCount=0 releases thinking reserve cleanly.
+		bZero := NewW9BatchBudget(W9BudgetCaps{MaxBatchSyntheticUSD: w9FloatPtr(1.0)}, splitPrices, geminiBound)
+		qZero := bZero.NewQuestion(nil)
+		r1, err := qZero.Reserve(ctx, W9SendRequest{Protocol: "gemini", Model: "w9-6-pilot-synth", DeclaredMaxOut: 2048})
+		if err != nil {
+			t.Fatalf("reserve zero: %v", err)
+		}
+		r1.Settle(W9SendOutcome{Usage: meter.Usage{Input: i64(100), Output: i64(10), Thinking: i64(0)}})
+		sZero := qZero.Snapshot().MockReported
+		if math.Abs(sZero.SettledSyntheticUSD-0.00011) > 1e-12 || sZero.HeldUnknownSyntheticUSD != 0 || sZero.UnknownSettlementCount != 0 {
+			t.Fatalf("explicit zero thinking mismatch: %+v", sZero)
+		}
+
+		// 2. Omitted thoughtsTokenCount (nil) holds thinking upper ($0.18) conservatively.
+		bOmit := NewW9BatchBudget(W9BudgetCaps{MaxBatchSyntheticUSD: w9FloatPtr(0.455336)}, splitPrices, geminiBound)
+		qOmit := bOmit.NewQuestion(nil)
+		r2, err := qOmit.Reserve(ctx, W9SendRequest{Protocol: "gemini", Model: "w9-6-pilot-synth", DeclaredMaxOut: 2048})
+		if err != nil {
+			t.Fatalf("reserve omit: %v", err)
+		}
+		r2.Settle(W9SendOutcome{Usage: meter.Usage{Input: i64(100), Output: i64(10)}})
+		sOmit := qOmit.Snapshot().MockReported
+		if math.Abs(sOmit.SettledSyntheticUSD-0.00011) > 1e-12 || math.Abs(sOmit.HeldUnknownSyntheticUSD-0.18) > 1e-12 || sOmit.UnknownSettlementCount != 1 {
+			t.Fatalf("omitted thinking mismatch: %+v", sOmit)
+		}
+		// Remaining = 0.455336 - 0.18011 = 0.275226 < 0.450336 -> 2nd reserve must fail!
+		if _, err := qOmit.Reserve(ctx, W9SendRequest{Protocol: "gemini", Model: "w9-6-pilot-synth", DeclaredMaxOut: 2048}); !errors.Is(err, ErrW9CostCapExceed) {
+			t.Fatalf("expected 2nd reserve after omitted thinking hold to fail with ErrW9CostCapExceed, got %v", err)
+		}
+
+		// 3. Missing usage or failed attempt holds full packet upper ($0.450336).
+		bFail := NewW9BatchBudget(W9BudgetCaps{MaxBatchSyntheticUSD: w9FloatPtr(1.0)}, splitPrices, geminiBound)
+		qFail := bFail.NewQuestion(nil)
+		r3, err := qFail.Reserve(ctx, W9SendRequest{Protocol: "gemini", Model: "w9-6-pilot-synth", DeclaredMaxOut: 2048})
+		if err != nil {
+			t.Fatalf("reserve fail: %v", err)
+		}
+		r3.Settle(W9SendOutcome{Err: errors.New("upstream disconnect")})
+		sFail := qFail.Snapshot()
+		if sFail.MockReported.SettledSyntheticUSD != 0 || math.Abs(sFail.MockReported.HeldUnknownSyntheticUSD-0.450336) > 1e-12 || sFail.Failures != 1 {
+			t.Fatalf("failed attempt hold mismatch: %+v", sFail)
+		}
+	})
+
+	t.Run("included_in_output_split_and_indistinguishable_breakdown", func(t *testing.T) {
+		i64 := func(v int64) *int64 { return &v }
+		ctx := context.Background()
+		incBound := &W9RequestUpperBound{
+			MaxInputTokens:  1000,
+			MaxOutputTokens: 500,
+			FrozenProtocol:  "openai-completions",
+		}
+		// 1. Chat with explicit reasoning_tokens=30 out of completion_tokens=50:
+		//    input 100*$1 + visible 20*$1 + reasoning 30*$100 = 0.0001 + 0.00002 + 0.003 = 0.00312
+		bChat := NewW9BatchBudget(W9BudgetCaps{MaxBatchSyntheticUSD: w9FloatPtr(1.0)}, splitPrices, incBound)
+		qChat := bChat.NewQuestion(nil)
+		r1, err := qChat.Reserve(ctx, W9SendRequest{Protocol: "chat", Model: "w9-synth", DeclaredMaxOut: 500})
+		if err != nil {
+			t.Fatalf("reserve chat: %v", err)
+		}
+		r1.Settle(W9SendOutcome{Usage: meter.Usage{Input: i64(100), Output: i64(50), Thinking: i64(30)}})
+		sChat := qChat.Snapshot().MockReported
+		if math.Abs(sChat.SettledSyntheticUSD-0.00312) > 1e-12 || sChat.HeldUnknownSyntheticUSD != 0 || sChat.UnknownSettlementCount != 0 {
+			t.Fatalf("chat split thinking mismatch: %+v", sChat)
+		}
+
+		// 2. Chat / Pi RPC with indistinguishable breakdown (Thinking == nil) when Thinking rate ($100) > Output rate ($1):
+		//    settled = 150*$1 = 0.00015; held premium = 50*($100-$1) = 0.00495
+		for _, proto := range []string{"chat", "responses", "pi"} {
+			bInd := NewW9BatchBudget(W9BudgetCaps{MaxBatchSyntheticUSD: w9FloatPtr(1.0)}, splitPrices, incBound)
+			qInd := bInd.NewQuestion(nil)
+			r, err := qInd.Reserve(ctx, W9SendRequest{Protocol: proto, Model: "w9-synth", DeclaredMaxOut: 500})
+			if err != nil {
+				t.Fatalf("reserve %s: %v", proto, err)
+			}
+			r.Settle(W9SendOutcome{Usage: meter.Usage{Input: i64(100), Output: i64(50)}})
+			sInd := qInd.Snapshot().MockReported
+			if math.Abs(sInd.SettledSyntheticUSD-0.00015) > 1e-12 || math.Abs(sInd.HeldUnknownSyntheticUSD-0.00495) > 1e-12 || sInd.UnknownSettlementCount != 1 {
+				t.Fatalf("protocol=%s indistinguishable breakdown mismatch: %+v", proto, sInd)
+			}
+		}
+	})
+}
+

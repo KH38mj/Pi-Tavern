@@ -1644,10 +1644,11 @@ def score_turn_evidence(
                 up_uncached_in += int(norm_u["uncached_input_tokens"])
                 up_out += int(norm_u["billable_output_tokens"])
                 up_visible_out += int(norm_u["output_tokens"])
-                up_thinking += int(norm_u["thinking_tokens"])
+                if norm_u.get("thinking_reported") and norm_u.get("thinking_tokens") is not None:
+                    up_thinking += int(norm_u["thinking_tokens"])
+                    any_thinking = True
                 any_in = True
                 any_out = True
-                any_thinking = True
             else:
                 in_tok = u.get("prompt_tokens")
                 if not isinstance(in_tok, int) or isinstance(in_tok, bool):
@@ -2000,6 +2001,9 @@ def run_pilot_execution(
                             elif proto_str == "anthropic-messages":
                                 provider_type = "anthropic"
                                 base_url = gateway.url
+                            elif proto_str == "openai-responses":
+                                provider_type = "openai-responses"
+                                base_url = f"{gateway.url}/v1"
                             else:
                                 provider_type = "openai"
                                 base_url = f"{gateway.url}/v1"

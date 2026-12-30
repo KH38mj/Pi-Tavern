@@ -16,6 +16,7 @@ type decodeCase struct {
 	read     *int64
 	write    *int64
 	output   *int64
+	thinking *int64
 }
 
 func runDecodeCases(t *testing.T, cases []decodeCase) {
@@ -36,6 +37,7 @@ func runDecodeCases(t *testing.T, cases []decodeCase) {
 			assertCount(t, "read", got.Read, tc.read)
 			assertCount(t, "write", got.Write, tc.write)
 			assertCount(t, "output", got.Output, tc.output)
+			assertCount(t, "thinking", got.Thinking, tc.thinking)
 		})
 	}
 }
@@ -153,6 +155,24 @@ func TestDecodeChatCompletionsUsage(t *testing.T) {
 			wantOK:   false,
 		},
 		{
+			name:     "completion details reasoning tokens",
+			protocol: "chat",
+			data:     `{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":40,"completion_tokens_details":{"reasoning_tokens":25}}}`,
+			wantOK:   true,
+			input:    ptr(100),
+			output:   ptr(40),
+			thinking: ptr(25),
+		},
+		{
+			name:     "completion details explicit zero reasoning tokens",
+			protocol: "chat",
+			data:     `{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":40,"completion_tokens_details":{"reasoning_tokens":0}}}`,
+			wantOK:   true,
+			input:    ptr(100),
+			output:   ptr(40),
+			thinking: ptr(0),
+		},
+		{
 			name:     "done sentinel with prefix",
 			protocol: "chat",
 			data:     `data: [DONE]`,
@@ -205,6 +225,24 @@ func TestDecodeResponsesUsage(t *testing.T) {
 			wantOK:   false,
 		},
 		{
+			name:     "output details reasoning tokens",
+			protocol: "responses",
+			data:     `{"type":"response.completed","response":{"id":"resp_4","usage":{"input_tokens":100,"output_tokens":50,"output_tokens_details":{"reasoning_tokens":30}}}}`,
+			wantOK:   true,
+			input:    ptr(100),
+			output:   ptr(50),
+			thinking: ptr(30),
+		},
+		{
+			name:     "output details explicit zero reasoning tokens",
+			protocol: "responses",
+			data:     `{"type":"response.completed","response":{"id":"resp_5","usage":{"input_tokens":100,"output_tokens":50,"output_tokens_details":{"reasoning_tokens":0}}}}`,
+			wantOK:   true,
+			input:    ptr(100),
+			output:   ptr(50),
+			thinking: ptr(0),
+		},
+		{
 			name:     "completed with null usage",
 			protocol: "responses",
 			data:     `{"type":"response.completed","response":{"usage":null}}`,
@@ -242,13 +280,23 @@ func TestDecodeGeminiUsage(t *testing.T) {
 			output:   ptr(0),
 		},
 		{
-			name:     "stream usage metadata with thoughts token count",
+			name:     "stream usage metadata with thoughts token count kept separate",
 			protocol: "gemini",
 			data:     `{"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":77,"cachedContentTokenCount":33,"candidatesTokenCount":14,"thoughtsTokenCount":26,"totalTokenCount":117}}`,
 			wantOK:   true,
 			input:    ptr(77),
 			read:     ptr(33),
-			output:   ptr(40),
+			output:   ptr(14),
+			thinking: ptr(26),
+		},
+		{
+			name:     "stream usage metadata with explicit zero thoughts token count",
+			protocol: "gemini",
+			data:     `{"usageMetadata":{"promptTokenCount":77,"candidatesTokenCount":14,"thoughtsTokenCount":0}}`,
+			wantOK:   true,
+			input:    ptr(77),
+			output:   ptr(14),
+			thinking: ptr(0),
 		},
 		{
 			name:     "thoughts token count only",
@@ -256,7 +304,7 @@ func TestDecodeGeminiUsage(t *testing.T) {
 			data:     `{"usageMetadata":{"promptTokenCount":20,"thoughtsTokenCount":9}}`,
 			wantOK:   true,
 			input:    ptr(20),
-			output:   ptr(9),
+			thinking: ptr(9),
 		},
 		{
 			name:     "missing usage metadata",
@@ -344,9 +392,12 @@ func TestDecodeRejectsInvalidCounters(t *testing.T) {
 		{"gemini negative prompt", "gemini", `{"usageMetadata":{"promptTokenCount":-1,"candidatesTokenCount":2}}`},
 		{"gemini fractional candidates", "gemini", `{"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":2.5}}`},
 		{"gemini negative cached", "gemini", `{"usageMetadata":{"promptTokenCount":1,"cachedContentTokenCount":-2}}`},
+		{"chat negative detail reasoning", "chat", `{"usage":{"prompt_tokens":10,"completion_tokens":20,"completion_tokens_details":{"reasoning_tokens":-1}}}`},
+		{"chat fractional detail reasoning", "chat", `{"usage":{"prompt_tokens":10,"completion_tokens":20,"completion_tokens_details":{"reasoning_tokens":1.5}}}`},
+		{"responses negative detail reasoning", "responses", `{"response":{"usage":{"input_tokens":5,"output_tokens":20,"output_tokens_details":{"reasoning_tokens":-1}}}}`},
+		{"responses fractional detail reasoning", "responses", `{"response":{"usage":{"input_tokens":5,"output_tokens":20,"output_tokens_details":{"reasoning_tokens":1.5}}}}`},
 		{"gemini negative thoughts", "gemini", `{"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":2,"thoughtsTokenCount":-3}}`},
 		{"gemini fractional thoughts", "gemini", `{"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":2,"thoughtsTokenCount":1.5}}`},
-		{"gemini thoughts overflow", "gemini", `{"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":9223372036854775807,"thoughtsTokenCount":1}}`},
 		{"pi negative input", "pi", `{"input":-1,"output":2,"cacheRead":0,"cacheWrite":0}`},
 		{"pi fractional cache read", "pi", `{"input":1,"output":2,"cacheRead":0.5,"cacheWrite":0}`},
 		{"pi string cache write", "pi", `{"input":1,"output":2,"cacheRead":0,"cacheWrite":"0"}`},

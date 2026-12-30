@@ -10,10 +10,11 @@ import (
 // Usage is the protocol-neutral token usage record. A nil field means the
 // upstream did not report that counter; a pointer to 0 means it reported zero.
 type Usage struct {
-	Input  *int64 `json:"input"`
-	Read   *int64 `json:"read"`
-	Write  *int64 `json:"write"`
-	Output *int64 `json:"output"`
+	Input    *int64 `json:"input"`
+	Read     *int64 `json:"read"`
+	Write    *int64 `json:"write"`
+	Output   *int64 `json:"output"`
+	Thinking *int64 `json:"thinking,omitempty"`
 }
 
 // Decode parses a single SSE data payload or a single JSON response body for
@@ -55,6 +56,7 @@ func (u *Usage) Merge(next Usage) {
 	u.Read = mergeCount(u.Read, next.Read)
 	u.Write = mergeCount(u.Write, next.Write)
 	u.Output = mergeCount(u.Output, next.Output)
+	u.Thinking = mergeCount(u.Thinking, next.Thinking)
 }
 
 func mergeCount(current, next *int64) *int64 {
@@ -133,7 +135,7 @@ func firstCount(values ...*int64) *int64 {
 }
 
 func hasAny(u Usage) bool {
-	return u.Input != nil || u.Read != nil || u.Write != nil || u.Output != nil
+	return u.Input != nil || u.Read != nil || u.Write != nil || u.Output != nil || u.Thinking != nil
 }
 
 func childObject(o object, key string) (object, bool) {
@@ -157,6 +159,10 @@ func decodeChatUsage(obj object) (Usage, bool) {
 	if !ok {
 		return Usage{}, false
 	}
+	compDetails, ok := childObject(usageObj, "completion_tokens_details")
+	if !ok {
+		return Usage{}, false
+	}
 
 	var u Usage
 	var valid bool
@@ -164,6 +170,9 @@ func decodeChatUsage(obj object) (Usage, bool) {
 		return Usage{}, false
 	}
 	if u.Output, valid = usageObj.count("completion_tokens"); !valid {
+		return Usage{}, false
+	}
+	if u.Thinking, valid = compDetails.count("reasoning_tokens"); !valid {
 		return Usage{}, false
 	}
 	// Read cache: OpenAI detailed counter, DeepSeek hit counter, legacy top-level.
@@ -220,6 +229,10 @@ func decodeResponsesUsage(obj object) (Usage, bool) {
 	if !ok {
 		return Usage{}, false
 	}
+	outDetails, ok := childObject(usageObj, "output_tokens_details")
+	if !ok {
+		return Usage{}, false
+	}
 
 	var u Usage
 	var valid bool
@@ -227,6 +240,9 @@ func decodeResponsesUsage(obj object) (Usage, bool) {
 		return Usage{}, false
 	}
 	if u.Output, valid = usageObj.count("output_tokens"); !valid {
+		return Usage{}, false
+	}
+	if u.Thinking, valid = outDetails.count("reasoning_tokens"); !valid {
 		return Usage{}, false
 	}
 	if u.Read, valid = details.count("cached_tokens"); !valid {
@@ -258,24 +274,11 @@ func decodeGeminiUsage(obj object) (Usage, bool) {
 	if u.Read, valid = meta.count("cachedContentTokenCount"); !valid {
 		return Usage{}, false
 	}
-	candOut, valid := meta.count("candidatesTokenCount")
-	if !valid {
+	if u.Output, valid = meta.count("candidatesTokenCount"); !valid {
 		return Usage{}, false
 	}
-	thoughtsOut, valid := meta.count("thoughtsTokenCount")
-	if !valid {
+	if u.Thinking, valid = meta.count("thoughtsTokenCount"); !valid {
 		return Usage{}, false
-	}
-	if candOut != nil && thoughtsOut != nil {
-		totalOut, ok := sumNonNegative(*candOut, thoughtsOut)
-		if !ok {
-			return Usage{}, false
-		}
-		u.Output = &totalOut
-	} else if candOut != nil {
-		u.Output = candOut
-	} else if thoughtsOut != nil {
-		u.Output = thoughtsOut
 	}
 	if !hasAny(u) {
 		return Usage{}, false

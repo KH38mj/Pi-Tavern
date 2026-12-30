@@ -123,7 +123,7 @@ func (a *accounting) piFinish(ctx context.Context, err error) {
 		}
 		// Pi normalizes missing counters to all-zero. An entirely zero usage
 		// envelope is not evidence that a real prompt was free.
-		if countOrZero(p.Input) == 0 && countOrZero(p.Read) == 0 && countOrZero(p.Write) == 0 && countOrZero(p.Output) == 0 {
+		if countOrZero(p.Input) == 0 && countOrZero(p.Read) == 0 && countOrZero(p.Write) == 0 && countOrZero(p.Output) == 0 && countOrZero(p.Thinking) == 0 {
 			p.Usage = meter.Usage{}
 		}
 		a.save(p)

@@ -108,13 +108,15 @@ type W9ExternalSettleRequest struct {
 	OutputTokens    int64   `json:"output_tokens"`
 	HeldInputTokens int64   `json:"held_input_tokens"`
 	HeldOutputTokens int64  `json:"held_output_tokens"`
-	CacheReadTokens int64   `json:"cache_read_tokens"`
-	CacheWriteTokens int64  `json:"cache_write_tokens"`
-	HasInput        bool    `json:"has_input"`
-	HasOutput       bool    `json:"has_output"`
-	HasCacheRead    bool    `json:"has_cache_read"`
-	HasCacheWrite   bool    `json:"has_cache_write"`
-	SettledUSD      float64 `json:"settled_usd"`
+	CacheReadTokens  int64   `json:"cache_read_tokens"`
+	CacheWriteTokens int64   `json:"cache_write_tokens"`
+	ThinkingTokens   int64   `json:"thinking_tokens,omitempty"`
+	HasInput         bool    `json:"has_input"`
+	HasOutput        bool    `json:"has_output"`
+	HasCacheRead     bool    `json:"has_cache_read"`
+	HasCacheWrite    bool    `json:"has_cache_write"`
+	HasThinking      bool    `json:"has_thinking,omitempty"`
+	SettledUSD       float64 `json:"settled_usd"`
 	HeldUSD         float64 `json:"held_usd"`
 	HasCost         bool    `json:"has_cost"`
 	HasUnknown      bool    `json:"has_unknown"`
@@ -148,6 +150,7 @@ type W9RequestUpperBound struct {
 type w9CostUpperBreakdown struct {
 	inputUSD      float64
 	outputUSD     float64
+	thinkingUSD   float64
 	cacheWriteUSD float64
 	mediaUSD      float64
 	surchargeUSD  float64
@@ -195,12 +198,14 @@ func (b W9RequestUpperBound) costUpperBreakdown(p W9SyntheticPriceTable) (w9Cost
 		maxOutRate = thinkRate
 	}
 	outputUSD := (float64(b.MaxOutputTokens) / 1e6) * maxOutRate
+	var thinkingUSD float64
 	if b.FrozenProtocol == "google-generative-ai" {
-		outputUSD += (float64(b.MaxThinkingTokens) / 1e6) * thinkRate
+		thinkingUSD = (float64(b.MaxThinkingTokens) / 1e6) * thinkRate
 	}
 	bd := w9CostUpperBreakdown{
 		inputUSD:     (float64(b.MaxInputTokens) / 1e6) * inRate,
 		outputUSD:    outputUSD,
+		thinkingUSD:  thinkingUSD,
 		surchargeUSD: *p.SurchargeMaxUSD,
 	}
 	if b.MaxPrefixTokens > 0 {
@@ -209,7 +214,7 @@ func (b W9RequestUpperBound) costUpperBreakdown(p W9SyntheticPriceTable) (w9Cost
 	if b.HasInlineMedia && b.MediaSurcharge != nil {
 		bd.mediaUSD = *b.MediaSurcharge
 	}
-	bd.totalUSD = bd.inputUSD + bd.outputUSD + bd.cacheWriteUSD + bd.mediaUSD + bd.surchargeUSD
+	bd.totalUSD = bd.inputUSD + bd.outputUSD + bd.thinkingUSD + bd.cacheWriteUSD + bd.mediaUSD + bd.surchargeUSD
 	if math.IsNaN(bd.totalUSD) || math.IsInf(bd.totalUSD, 0) || bd.totalUSD < 0 {
 		return w9CostUpperBreakdown{}, fmt.Errorf("%w: %w: computed cost upper bound is invalid", ErrW9BudgetExceeded, ErrW9UnknownPriceOrBound)
 	}
@@ -263,6 +268,7 @@ type W9MockReportedAccounting struct {
 	PendingReservedOutputTokens int64   `json:"pending_reserved_output_tokens"`
 	CacheReadTokens             int64   `json:"cache_read_tokens"`
 	CacheWriteTokens            int64   `json:"cache_write_tokens"`
+	ThinkingTokens              int64   `json:"thinking_tokens,omitempty"`
 	SyntheticOKResponses        int     `json:"synthetic_ok_responses"`
 	SettledSyntheticUSD         float64 `json:"settled_synthetic_usd"`
 	HeldUnknownSyntheticUSD     float64 `json:"held_unknown_synthetic_usd"`
@@ -539,8 +545,10 @@ type W9SendOutcome struct {
 // W9Reservation represents one atomically reserved outbound request slot.
 type W9Reservation struct {
 	q             *W9QuestionBudget
+	protocol      string
 	inUpper       int64
 	outUpper      int64
+	thinkUpper    int64
 	costUpper     float64
 	costBound     w9CostUpperBreakdown
 	hasCost       bool
@@ -720,7 +728,7 @@ func (q *W9QuestionBudget) Reserve(ctx context.Context, req W9SendRequest) (*W9R
 
 	// 4. Input / output token caps (checked against already-consumed + held-unknown + pending-reserved
 	// tokens plus this request's verified bound / declared max_tokens).
-	var resvIn, resvOut int64
+	var resvIn, resvOut, resvThink int64
 	if q.bound != nil && q.bound.MaxInputTokens > 0 {
 		resvIn = q.bound.MaxInputTokens
 	}
@@ -728,6 +736,10 @@ func (q *W9QuestionBudget) Reserve(ctx context.Context, req W9SendRequest) (*W9R
 		resvOut = q.bound.MaxOutputTokens
 	} else if req.DeclaredMaxOut > 0 {
 		resvOut = int64(req.DeclaredMaxOut)
+	}
+	if req.Protocol == "gemini" && q.bound != nil && q.bound.MaxThinkingTokens > 0 {
+		resvThink = q.bound.MaxThinkingTokens
+		resvOut += resvThink
 	}
 	if q.caps.MaxInputTokens > 0 {
 		committedIn := q.snap.MockReported.InputTokens + q.snap.MockReported.HeldUnknownInputTokens + q.snap.MockReported.PendingReservedInputTokens
@@ -930,8 +942,10 @@ func (q *W9QuestionBudget) Reserve(ctx context.Context, req W9SendRequest) (*W9R
 
 	return &W9Reservation{
 		q:             q,
+		protocol:      req.Protocol,
 		inUpper:       resvIn,
 		outUpper:      resvOut,
+		thinkUpper:    resvThink,
 		costUpper:     costUpper,
 		costBound:     costBound,
 		hasCost:       needCostCheck,
@@ -959,10 +973,23 @@ func (r *W9Reservation) Settle(outcome W9SendOutcome) {
 	}
 	r.settled = true
 
+	thinkingSeparate := r.protocol == "gemini"
 	eu := extractKnownUsage(outcome.Usage)
 	var costSettlement w9SyntheticCostSettlement
 	if r.hasCost {
-		costSettlement = computeSyntheticCost(q.price, r.costBound, eu, outcome)
+		costSettlement = computeSyntheticCost(q.price, r.costBound, eu, outcome, thinkingSeparate)
+	}
+
+	billableOutTok := eu.outTok
+	heldOutTok := int64(0)
+	if !eu.hasOutput {
+		heldOutTok = r.outUpper
+	} else if thinkingSeparate {
+		if eu.hasThinking {
+			billableOutTok += eu.thinkTok
+		} else if r.thinkUpper > 0 {
+			heldOutTok = r.thinkUpper
+		}
 	}
 
 	applySettle := func(s *W9AccountingSnapshot) {
@@ -985,15 +1012,19 @@ func (r *W9Reservation) Settle(outcome W9SendOutcome) {
 			s.MockReported.HeldUnknownInputTokens += r.inUpper
 		}
 		if eu.hasOutput {
-			s.MockReported.OutputTokens += eu.outTok
-		} else {
-			s.MockReported.HeldUnknownOutputTokens += r.outUpper
+			s.MockReported.OutputTokens += billableOutTok
+		}
+		if heldOutTok > 0 {
+			s.MockReported.HeldUnknownOutputTokens += heldOutTok
 		}
 		if eu.hasRead && eu.readTok > 0 {
 			s.MockReported.CacheReadTokens += eu.readTok
 		}
 		if eu.hasWrite && eu.writeTok > 0 {
 			s.MockReported.CacheWriteTokens += eu.writeTok
+		}
+		if eu.hasThinking && eu.thinkTok > 0 {
+			s.MockReported.ThinkingTokens += eu.thinkTok
 		}
 		if r.hasCost {
 			s.MockReported.PendingReservedSyntheticUSD -= r.costUpper
@@ -1026,27 +1057,26 @@ func (r *W9Reservation) Settle(outcome W9SendOutcome) {
 	unlock()
 
 	if extMeter != nil && extID != "" {
-		var heldIn, heldOut int64
+		var heldIn int64
 		if !eu.hasInput {
 			heldIn = r.inUpper
-		}
-		if !eu.hasOutput {
-			heldOut = r.outUpper
 		}
 		_ = extMeter.Settle(W9ExternalSettleRequest{
 			BatchID:          extBatch,
 			ReservationID:    extID,
 			Failed:           outcome.Err != nil,
 			InputTokens:      eu.inTok,
-			OutputTokens:     eu.outTok,
+			OutputTokens:     billableOutTok,
 			HeldInputTokens:  heldIn,
-			HeldOutputTokens: heldOut,
+			HeldOutputTokens: heldOutTok,
 			CacheReadTokens:  eu.readTok,
 			CacheWriteTokens: eu.writeTok,
+			ThinkingTokens:   eu.thinkTok,
 			HasInput:         eu.hasInput,
 			HasOutput:        eu.hasOutput,
 			HasCacheRead:     eu.hasRead,
 			HasCacheWrite:    eu.hasWrite,
+			HasThinking:      eu.hasThinking,
 			SettledUSD:       costSettlement.settledUSD,
 			HeldUSD:          costSettlement.heldUSD,
 			HasCost:          r.hasCost,
@@ -1081,19 +1111,21 @@ func (r *W9Reservation) MarkFailed() {
 }
 
 type w9ExtractedUsage struct {
-	inTok     int64
-	outTok    int64
-	readTok   int64
-	writeTok  int64
-	hasInput  bool
-	hasOutput bool
-	hasRead   bool
-	hasWrite  bool
-	complete  bool
+	inTok       int64
+	outTok      int64
+	readTok     int64
+	writeTok    int64
+	thinkTok    int64
+	hasInput    bool
+	hasOutput   bool
+	hasRead     bool
+	hasWrite    bool
+	hasThinking bool
+	complete    bool
 }
 
 func extractKnownUsage(u meter.Usage) w9ExtractedUsage {
-	if u.Input == nil && u.Output == nil && u.Read == nil && u.Write == nil {
+	if u.Input == nil && u.Output == nil && u.Read == nil && u.Write == nil && u.Thinking == nil {
 		return w9ExtractedUsage{}
 	}
 	var out w9ExtractedUsage
@@ -1113,8 +1145,12 @@ func extractKnownUsage(u meter.Usage) w9ExtractedUsage {
 		out.writeTok = *u.Write
 		out.hasWrite = true
 	}
+	if u.Thinking != nil {
+		out.thinkTok = *u.Thinking
+		out.hasThinking = true
+	}
 	// All-zero envelope is not evidence that a request was free.
-	if out.inTok == 0 && out.outTok == 0 && out.readTok == 0 && out.writeTok == 0 {
+	if out.inTok == 0 && out.outTok == 0 && out.readTok == 0 && out.writeTok == 0 && out.thinkTok == 0 {
 		return w9ExtractedUsage{}
 	}
 	out.complete = out.hasInput && out.hasOutput
@@ -1130,7 +1166,7 @@ type w9SyntheticCostSettlement struct {
 // computeSyntheticCost reconciles every billing item against the reserved upper-bound
 // breakdown: known items settle once into settledUSD; any missing/unconfirmed or invalid
 // item keeps its reserved upper bound in heldUSD (never treated as free).
-func computeSyntheticCost(p W9SyntheticPriceTable, reserved w9CostUpperBreakdown, eu w9ExtractedUsage, outcome W9SendOutcome) w9SyntheticCostSettlement {
+func computeSyntheticCost(p W9SyntheticPriceTable, reserved w9CostUpperBreakdown, eu w9ExtractedUsage, outcome W9SendOutcome, thinkingSeparate bool) w9SyntheticCostSettlement {
 	var res w9SyntheticCostSettlement
 
 	// 1. Input + Cache Read tokens.
@@ -1163,12 +1199,64 @@ func computeSyntheticCost(p W9SyntheticPriceTable, reserved w9CostUpperBreakdown
 		}
 	}
 
-	// 2. Output tokens.
-	if !eu.hasOutput || !validNonNegFloat(p.OutputPerMillionUSD) {
-		res.heldUSD += reserved.outputUSD
+	// 2. Output + Thinking tokens.
+	if !validNonNegFloat(p.OutputPerMillionUSD) || (p.ThinkingPerMillionUSD != nil && !validNonNegFloat(p.ThinkingPerMillionUSD)) {
+		res.heldUSD += reserved.outputUSD + reserved.thinkingUSD
 		res.hasUnknown = true
 	} else {
-		res.settledUSD += (float64(eu.outTok) / 1e6) * (*p.OutputPerMillionUSD)
+		outRate := *p.OutputPerMillionUSD
+		thinkRate := outRate
+		if p.ThinkingPerMillionUSD != nil {
+			thinkRate = *p.ThinkingPerMillionUSD
+		}
+		if thinkingSeparate {
+			// Protocol reports candidate output and thinking tokens separately (e.g. Direct Gemini).
+			if !eu.hasOutput {
+				res.heldUSD += reserved.outputUSD
+				res.hasUnknown = true
+			} else {
+				res.settledUSD += (float64(eu.outTok) / 1e6) * outRate
+			}
+			if eu.hasThinking {
+				if eu.thinkTok < 0 {
+					res.heldUSD += reserved.thinkingUSD
+					res.hasUnknown = true
+				} else if eu.thinkTok > 0 {
+					res.settledUSD += (float64(eu.thinkTok) / 1e6) * thinkRate
+				}
+				// Explicit thinkTok == 0 settles as $0 (reserved thinkingUSD released).
+			} else if reserved.thinkingUSD > 0 {
+				// Omitted thoughtsTokenCount must never be treated as free when thinking was budgeted.
+				res.heldUSD += reserved.thinkingUSD
+				res.hasUnknown = true
+			}
+		} else {
+			// Protocol includes thinking tokens inside Output (OpenAI Chat/Responses, Anthropic, Pi RPC).
+			if !eu.hasOutput {
+				res.heldUSD += reserved.outputUSD + reserved.thinkingUSD
+				res.hasUnknown = true
+			} else if eu.hasThinking {
+				if eu.thinkTok < 0 || eu.thinkTok > eu.outTok {
+					res.heldUSD += reserved.outputUSD + reserved.thinkingUSD
+					res.hasUnknown = true
+				} else {
+					visibleOut := eu.outTok - eu.thinkTok
+					res.settledUSD += (float64(visibleOut)/1e6)*outRate + (float64(eu.thinkTok)/1e6)*thinkRate
+				}
+			} else if thinkRate <= outRate {
+				// Thinking is cheaper than or equal to visible output, so charging all
+				// reported output tokens at outRate is a provable upper bound.
+				res.settledUSD += (float64(eu.outTok) / 1e6) * outRate
+			} else {
+				// Thinking costs more than visible output and breakdown was omitted/indistinguishable:
+				// settle base output cost and hold worst-case thinking premium (never release early).
+				res.settledUSD += (float64(eu.outTok) / 1e6) * outRate
+				if eu.outTok > 0 {
+					res.heldUSD += (float64(eu.outTok) / 1e6) * (thinkRate - outRate)
+					res.hasUnknown = true
+				}
+			}
+		}
 	}
 
 	// 3. Cache Write tokens.

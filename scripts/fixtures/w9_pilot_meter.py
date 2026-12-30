@@ -235,6 +235,7 @@ def normalize_protocol_usage(protocol: str, raw_usage: dict | None) -> dict:
             "total_input_tokens": None,
             "output_tokens": None,
             "thinking_tokens": None,
+            "thinking_reported": False,
             "billable_output_tokens": None,
         }
 
@@ -251,6 +252,7 @@ def normalize_protocol_usage(protocol: str, raw_usage: dict | None) -> dict:
         "total_input_tokens": None,
         "output_tokens": None,
         "thinking_tokens": None,
+        "thinking_reported": False,
         "billable_output_tokens": None,
     }
     if not isinstance(raw_usage, dict) or not raw_usage:
@@ -264,17 +266,22 @@ def normalize_protocol_usage(protocol: str, raw_usage: dict | None) -> dict:
         c_det = raw_usage.get("completion_tokens_details") if isinstance(raw_usage.get("completion_tokens_details"), dict) else {}
         c_read, ok_cr = _req_nonneg_int(p_det.get("cached_tokens", 0))
         c_write, ok_cw = _req_nonneg_int(p_det.get("cache_creation_tokens", 0))
-        think, ok_th = _req_nonneg_int(c_det.get("reasoning_tokens", 0))
+        if "reasoning_tokens" in c_det and c_det.get("reasoning_tokens") is not None:
+            think, ok_th = _req_nonneg_int(c_det.get("reasoning_tokens"))
+            think_reported = True
+        else:
+            think, ok_th = None, True
+            think_reported = False
         if not (ok_in and ok_out and ok_cr and ok_cw and ok_th) or in_tok is None or out_tok is None:
             base["present"] = True
             base["error"] = "invalid_or_incomplete_usage"
             return base
-        assert c_read is not None and c_write is not None and think is not None
+        assert c_read is not None and c_write is not None
         if c_read > in_tok:
             base["present"] = True
             base["error"] = "cache_read_exceeds_input"
             return base
-        if think > out_tok:
+        if think is not None and think > out_tok:
             base["present"] = True
             base["error"] = "thinking_exceeds_output"
             return base
@@ -287,6 +294,7 @@ def normalize_protocol_usage(protocol: str, raw_usage: dict | None) -> dict:
             "total_input_tokens": in_tok,
             "output_tokens": out_tok,
             "thinking_tokens": think,
+            "thinking_reported": think_reported,
             "billable_output_tokens": out_tok,
         })
         return base
@@ -298,17 +306,22 @@ def normalize_protocol_usage(protocol: str, raw_usage: dict | None) -> dict:
         o_det = raw_usage.get("output_tokens_details") if isinstance(raw_usage.get("output_tokens_details"), dict) else {}
         c_read, ok_cr = _req_nonneg_int(i_det.get("cached_tokens", 0))
         c_write, ok_cw = _req_nonneg_int(i_det.get("cache_creation_tokens", 0))
-        think, ok_th = _req_nonneg_int(o_det.get("reasoning_tokens", 0))
+        if "reasoning_tokens" in o_det and o_det.get("reasoning_tokens") is not None:
+            think, ok_th = _req_nonneg_int(o_det.get("reasoning_tokens"))
+            think_reported = True
+        else:
+            think, ok_th = None, True
+            think_reported = False
         if not (ok_in and ok_out and ok_cr and ok_cw and ok_th) or in_tok is None or out_tok is None:
             base["present"] = True
             base["error"] = "invalid_or_incomplete_usage"
             return base
-        assert c_read is not None and c_write is not None and think is not None
+        assert c_read is not None and c_write is not None
         if c_read > in_tok:
             base["present"] = True
             base["error"] = "cache_read_exceeds_input"
             return base
-        if think > out_tok:
+        if think is not None and think > out_tok:
             base["present"] = True
             base["error"] = "thinking_exceeds_output"
             return base
@@ -321,6 +334,7 @@ def normalize_protocol_usage(protocol: str, raw_usage: dict | None) -> dict:
             "total_input_tokens": in_tok,
             "output_tokens": out_tok,
             "thinking_tokens": think,
+            "thinking_reported": think_reported,
             "billable_output_tokens": out_tok,
         })
         return base
@@ -329,12 +343,17 @@ def normalize_protocol_usage(protocol: str, raw_usage: dict | None) -> dict:
         in_tok, ok_in = _req_nonneg_int(raw_usage.get("promptTokenCount"))
         cand_tok, ok_out = _req_nonneg_int(raw_usage.get("candidatesTokenCount"))
         c_read, ok_cr = _req_nonneg_int(raw_usage.get("cachedContentTokenCount", 0))
-        think, ok_th = _req_nonneg_int(raw_usage.get("thoughtsTokenCount", 0))
+        if "thoughtsTokenCount" in raw_usage and raw_usage.get("thoughtsTokenCount") is not None:
+            think, ok_th = _req_nonneg_int(raw_usage.get("thoughtsTokenCount"))
+            think_reported = True
+        else:
+            think, ok_th = None, True
+            think_reported = False
         if not (ok_in and ok_out and ok_cr and ok_th) or in_tok is None or cand_tok is None:
             base["present"] = True
             base["error"] = "invalid_or_incomplete_usage"
             return base
-        assert c_read is not None and think is not None
+        assert c_read is not None
         if c_read > in_tok:
             base["present"] = True
             base["error"] = "cache_read_exceeds_input"
@@ -348,7 +367,8 @@ def normalize_protocol_usage(protocol: str, raw_usage: dict | None) -> dict:
             "total_input_tokens": in_tok,
             "output_tokens": cand_tok,
             "thinking_tokens": think,
-            "billable_output_tokens": cand_tok + think,
+            "thinking_reported": think_reported,
+            "billable_output_tokens": cand_tok + (think if think is not None else 0),
         })
         return base
 
@@ -357,13 +377,18 @@ def normalize_protocol_usage(protocol: str, raw_usage: dict | None) -> dict:
         out_tok, ok_out = _req_nonneg_int(raw_usage.get("output_tokens"))
         c_read, ok_cr = _req_nonneg_int(raw_usage.get("cache_read_input_tokens", 0))
         c_write, ok_cw = _req_nonneg_int(raw_usage.get("cache_creation_input_tokens", 0))
-        think, ok_th = _req_nonneg_int(raw_usage.get("thinking_tokens", 0))
+        if "thinking_tokens" in raw_usage and raw_usage.get("thinking_tokens") is not None:
+            think, ok_th = _req_nonneg_int(raw_usage.get("thinking_tokens"))
+            think_reported = True
+        else:
+            think, ok_th = None, True
+            think_reported = False
         if not (ok_in and ok_out and ok_cr and ok_cw and ok_th) or uncached_in is None or out_tok is None:
             base["present"] = True
             base["error"] = "invalid_or_incomplete_usage"
             return base
-        assert c_read is not None and c_write is not None and think is not None
-        if think > out_tok:
+        assert c_read is not None and c_write is not None
+        if think is not None and think > out_tok:
             base["present"] = True
             base["error"] = "thinking_exceeds_output"
             return base
@@ -376,6 +401,7 @@ def normalize_protocol_usage(protocol: str, raw_usage: dict | None) -> dict:
             "total_input_tokens": uncached_in + c_read + c_write,
             "output_tokens": out_tok,
             "thinking_tokens": think,
+            "thinking_reported": think_reported,
             "billable_output_tokens": out_tok,
         })
         return base
@@ -426,18 +452,34 @@ def compute_protocol_usage_cost(
     c_read = int(norm["cache_read_tokens"])
     c_write = int(norm["cache_write_tokens"])
     out_tok = int(norm["output_tokens"])
-    think_tok = int(norm["thinking_tokens"])
+    think_reported = bool(norm.get("thinking_reported"))
+    think_tok = norm.get("thinking_tokens")
+
+    held_unknown = 0.0
+    has_unknown = False
 
     in_usd = (uncached_in / 1e6) * p_in + (c_read / 1e6) * p_read + (c_write / 1e6) * p_write
     if norm["thinking_included_in_output"]:
-        visible_out = out_tok - think_tok
-        out_usd = (visible_out / 1e6) * p_out + (think_tok / 1e6) * p_think
+        if think_reported and think_tok is not None:
+            visible_out = out_tok - int(think_tok)
+            out_usd = (visible_out / 1e6) * p_out + (int(think_tok) / 1e6) * p_think
+        else:
+            out_usd = (out_tok / 1e6) * p_out
+            if p_think > p_out:
+                held_unknown += (out_tok / 1e6) * (p_think - p_out)
+                has_unknown = True
     else:
-        out_usd = (out_tok / 1e6) * p_out + (think_tok / 1e6) * p_think
+        if think_reported and think_tok is not None:
+            out_usd = (out_tok / 1e6) * p_out + (int(think_tok) / 1e6) * p_think
+        else:
+            out_usd = (out_tok / 1e6) * p_out
+            max_thinking = int(bound.get("max_thinking_tokens") or 0)
+            think_upper = (max_thinking / 1e6) * p_think
+            if think_upper > 0:
+                held_unknown += think_upper
+                has_unknown = True
 
     settled = in_usd + out_usd
-    held_unknown = 0.0
-    has_unknown = False
 
     if bool(bound.get("has_inline_media", False)):
         media_fee = float(bound.get("media_surcharge_usd") or 0.0)
@@ -985,6 +1027,7 @@ class CrossProcessMeterServer:
                 ):
                     raise ValueError(f"persistent_batch_config_mismatch:{batch_id}")
                 existing.setdefault("tool_returns", [])
+                existing.setdefault("thinking_tokens", 0)
                 return
             is_revoked = bool(data["revoked_batches"].get(batch_id, False))
             batches[batch_id] = {
@@ -1007,6 +1050,7 @@ class CrossProcessMeterServer:
                 "held_unknown_usd": 0.0,
                 "input_tokens": 0,
                 "output_tokens": 0,
+                "thinking_tokens": 0,
                 "held_input_tokens": 0,
                 "held_output_tokens": 0,
                 "pending_input_tokens": 0,
@@ -1386,6 +1430,8 @@ class CrossProcessMeterServer:
                     b["cache_read_tokens"] += int(req.get("cache_read_tokens") or 0)
                 if req.get("has_cache_write") and int(req.get("cache_write_tokens") or 0) > 0:
                     b["cache_write_tokens"] += int(req.get("cache_write_tokens") or 0)
+                if req.get("has_thinking") and int(req.get("thinking_tokens") or 0) > 0:
+                    b["thinking_tokens"] = int(b.get("thinking_tokens") or 0) + int(req.get("thinking_tokens") or 0)
                 if r["has_cost"]:
                     b["pending_reserved_usd"] = max(0.0, b["pending_reserved_usd"] - r["cost_upper"])
                     settled_usd = float(req.get("settled_usd") or 0.0)
