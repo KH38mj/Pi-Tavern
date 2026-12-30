@@ -120,3 +120,94 @@ func TestW9EvalGateBudgetAndNavigationCombined(t *testing.T) {
 		t.Fatalf("invalid budget JSON must fail closed with error, not silently degrade")
 	}
 }
+
+func TestW9EvalGateP6ProtocolAllowlist(t *testing.T) {
+	for _, proto := range []string{"openai-completions", "openai-responses", "google-generative-ai", "anthropic-messages"} {
+		if !isSupportedW9EvalProtocol(proto) {
+			t.Fatalf("expected P6 protocol %q to be supported", proto)
+		}
+		raw := `{"caps":{"max_question_http_attempts":4},"bound":{"max_input_tokens":1024,"max_output_tokens":256,"frozen_protocol":"` + proto + `"}}`
+		if _, err := parseW9EvalBudgetSpec(raw); err != nil {
+			t.Fatalf("expected frozen_protocol=%q to parse, got err=%v", proto, err)
+		}
+	}
+	for _, bad := range []string{"mistral-conversations", "unknown-api", "chat"} {
+		if isSupportedW9EvalProtocol(bad) {
+			t.Fatalf("expected unverified protocol %q to be rejected", bad)
+		}
+		raw := `{"caps":{"max_question_http_attempts":4},"bound":{"max_input_tokens":1024,"max_output_tokens":256,"frozen_protocol":"` + bad + `"}}`
+		if _, err := parseW9EvalBudgetSpec(raw); err == nil {
+			t.Fatalf("expected unsupported frozen_protocol=%q to fail closed", bad)
+		}
+	}
+}
+
+func TestW9EvalGateThinkingValidationAndBatchConflict(t *testing.T) {
+	t.Run("rejects_negative_thinking_price_and_max_thinking_tokens", func(t *testing.T) {
+		badPrice := `{"caps":{"max_question_http_attempts":4},"price":{"version":"v1","input_per_million_usd":1.0,"output_per_million_usd":2.0,"cache_read_per_million_usd":0.5,"surcharge_max_usd":0.0,"thinking_per_million_usd":-0.1,"require_cost_bound":true},"bound":{"max_input_tokens":1024,"max_output_tokens":256}}`
+		if _, err := parseW9EvalBudgetSpec(badPrice); err == nil {
+			t.Fatalf("expected negative thinking_per_million_usd to be rejected")
+		}
+
+		badTokens := `{"caps":{"max_question_http_attempts":4},"price":{"version":"v1","input_per_million_usd":1.0,"output_per_million_usd":2.0,"cache_read_per_million_usd":0.5,"surcharge_max_usd":0.0,"require_cost_bound":true},"bound":{"max_input_tokens":1024,"max_output_tokens":256,"max_thinking_tokens":-1}}`
+		if _, err := parseW9EvalBudgetSpec(badTokens); err == nil {
+			t.Fatalf("expected negative max_thinking_tokens to be rejected")
+		}
+	})
+
+	t.Run("rejects_conflicting_batch_specs_on_thinking_and_metering_fields", func(t *testing.T) {
+		const testTok = "w9-batch-thinking-conflict-token-0123456789"
+		t.Setenv("PI_TAVERN_W9_EVAL_TOKEN", testTok)
+		gate := newW9EvalGate()
+
+		baseRaw := `{"batch_id":"batch-p6-1","caps":{"max_batch_http_attempts":10,"max_question_http_attempts":4},"price":{"version":"v1","metering_coverage":"verified","input_per_million_usd":1.0,"output_per_million_usd":2.0,"cache_read_per_million_usd":0.5,"thinking_per_million_usd":4.0,"surcharge_max_usd":0.0,"require_cost_bound":true},"bound":{"max_input_tokens":1024,"max_output_tokens":256,"max_thinking_tokens":512,"frozen_protocol":"google-generative-ai"}}`
+		baseSpec, err := parseW9EvalBudgetSpec(baseRaw)
+		if err != nil {
+			t.Fatalf("parse baseSpec: %v", err)
+		}
+		if _, err := gate.acquireBudgetQuestion(baseSpec); err != nil {
+			t.Fatalf("acquire baseSpec: %v", err)
+		}
+
+		// Verify cloneW9EvalBudgetSpec deep-copied ThinkingPerMillionUSD so mutating
+		// the caller's pointer does not corrupt the stored batch spec.
+		*baseSpec.Price.ThinkingPerMillionUSD = 999.0
+
+		sameSpec, err := parseW9EvalBudgetSpec(baseRaw)
+		if err != nil {
+			t.Fatalf("parse sameSpec: %v", err)
+		}
+		if _, err := gate.acquireBudgetQuestion(sameSpec); err != nil {
+			t.Fatalf("expected matching batch spec to succeed after mutating original pointer, got %v", err)
+		}
+
+		conflicts := []struct {
+			name string
+			raw  string
+		}{
+			{
+				name: "different_thinking_price",
+				raw:  `{"batch_id":"batch-p6-1","caps":{"max_batch_http_attempts":10,"max_question_http_attempts":4},"price":{"version":"v1","metering_coverage":"verified","input_per_million_usd":1.0,"output_per_million_usd":2.0,"cache_read_per_million_usd":0.5,"thinking_per_million_usd":5.0,"surcharge_max_usd":0.0,"require_cost_bound":true},"bound":{"max_input_tokens":1024,"max_output_tokens":256,"max_thinking_tokens":512,"frozen_protocol":"google-generative-ai"}}`,
+			},
+			{
+				name: "different_max_thinking_tokens",
+				raw:  `{"batch_id":"batch-p6-1","caps":{"max_batch_http_attempts":10,"max_question_http_attempts":4},"price":{"version":"v1","metering_coverage":"verified","input_per_million_usd":1.0,"output_per_million_usd":2.0,"cache_read_per_million_usd":0.5,"thinking_per_million_usd":4.0,"surcharge_max_usd":0.0,"require_cost_bound":true},"bound":{"max_input_tokens":1024,"max_output_tokens":256,"max_thinking_tokens":1024,"frozen_protocol":"google-generative-ai"}}`,
+			},
+			{
+				name: "different_metering_coverage",
+				raw:  `{"batch_id":"batch-p6-1","caps":{"max_batch_http_attempts":10,"max_question_http_attempts":4},"price":{"version":"v1","metering_coverage":"partial","input_per_million_usd":1.0,"output_per_million_usd":2.0,"cache_read_per_million_usd":0.5,"thinking_per_million_usd":4.0,"surcharge_max_usd":0.0,"require_cost_bound":true},"bound":{"max_input_tokens":1024,"max_output_tokens":256,"max_thinking_tokens":512,"frozen_protocol":"google-generative-ai"}}`,
+			},
+		}
+		for _, tc := range conflicts {
+			t.Run(tc.name, func(t *testing.T) {
+				spec, err := parseW9EvalBudgetSpec(tc.raw)
+				if err != nil {
+					t.Fatalf("parse %s: %v", tc.name, err)
+				}
+				if _, err := gate.acquireBudgetQuestion(spec); err == nil {
+					t.Fatalf("%s: expected conflicting batch spec to be rejected", tc.name)
+				}
+			})
+		}
+	})
+}

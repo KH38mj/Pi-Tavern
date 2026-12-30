@@ -428,6 +428,92 @@ type stepContinuationState struct {
 	geminiParts   []geminiModelPart
 }
 
+type turnCallIDAllocator struct {
+	mu       sync.Mutex
+	seq      int64
+	usedWire map[string]struct{}
+}
+
+type turnCallIDAllocatorKey struct{}
+
+// resolvedToolCallID separates protocol-level wire identity from internal
+// idempotency identity. Explicit upstream IDs always map into the "upstream:"
+// idempotency namespace while omitted IDs always map into the disjoint
+// "synthetic:" namespace, so no real upstream ID can ever collide with or
+// impersonate a synthetic local ID (regardless of string value or ordering).
+type resolvedToolCallID struct {
+	wireID         string
+	idempotencyKey string
+	explicit       bool
+}
+
+func withTurnCallIDAllocator(ctx context.Context) context.Context {
+	return context.WithValue(ctx, turnCallIDAllocatorKey{}, &turnCallIDAllocator{
+		usedWire: make(map[string]struct{}),
+	})
+}
+
+func reserveExplicitWireCallID(ctx context.Context, upstreamID string) {
+	if upstreamID == "" {
+		return
+	}
+	alloc, _ := ctx.Value(turnCallIDAllocatorKey{}).(*turnCallIDAllocator)
+	if alloc == nil {
+		return
+	}
+	alloc.mu.Lock()
+	alloc.usedWire[upstreamID] = struct{}{}
+	alloc.mu.Unlock()
+}
+
+// resolveTurnCallID preserves any non-empty upstream call ID verbatim (in the
+// "upstream:" idempotency namespace so replay and duplicate-ID conflict checks
+// remain exact), and allocates a turn-wide unique synthetic idempotency key in
+// the disjoint "synthetic:" namespace (plus a non-colliding wire ID for
+// protocols that require one) when upstream omits id.
+func resolveTurnCallID(ctx context.Context, upstreamID, prefix string, fallbackIndex int) resolvedToolCallID {
+	alloc, _ := ctx.Value(turnCallIDAllocatorKey{}).(*turnCallIDAllocator)
+	if upstreamID != "" {
+		if alloc != nil {
+			alloc.mu.Lock()
+			alloc.usedWire[upstreamID] = struct{}{}
+			alloc.mu.Unlock()
+		}
+		return resolvedToolCallID{
+			wireID:         upstreamID,
+			idempotencyKey: "upstream:" + upstreamID,
+			explicit:       true,
+		}
+	}
+	if alloc == nil {
+		return resolvedToolCallID{
+			wireID:         fmt.Sprintf("%s_%d", prefix, fallbackIndex),
+			idempotencyKey: fmt.Sprintf("synthetic:%s:%d", prefix, fallbackIndex),
+			explicit:       false,
+		}
+	}
+	alloc.mu.Lock()
+	defer alloc.mu.Unlock()
+	alloc.seq++
+	idemKey := fmt.Sprintf("synthetic:%d", alloc.seq)
+	wireSeq := alloc.seq
+	var wireID string
+	for {
+		cand := fmt.Sprintf("%s_%d", prefix, wireSeq)
+		if _, exists := alloc.usedWire[cand]; !exists {
+			alloc.usedWire[cand] = struct{}{}
+			wireID = cand
+			break
+		}
+		wireSeq++
+	}
+	return resolvedToolCallID{
+		wireID:         wireID,
+		idempotencyKey: idemKey,
+		explicit:       false,
+	}
+}
+
 type chatMsg struct {
 	budgetTail    bool                    // host-created system message also carried by Pi TailContext
 	chatReasoning *gateway.ChatReasoning  // transient intra-turn Chat Completions reasoning (never persisted)
@@ -494,10 +580,27 @@ func serializeOpenAIMessagesForModel(msgs []chatMsg, targetModel string) []map[s
 }
 
 type toolCall struct {
-	rawGeminiID string       // explicit Gemini functionCall.id if upstream sent one; never serialized to OpenAI JSON
-	ID          string       `json:"id"`
-	Type        string       `json:"type"`
-	Function    toolFunction `json:"function"`
+	rawGeminiID    string       // explicit Gemini functionCall.id if upstream sent one; never serialized to OpenAI JSON
+	idempotencyKey string       // internal turn idempotency key (disjoint "upstream:<id>" vs "synthetic:<seq>"); never serialized
+	explicitID     bool         // true iff upstream provided an explicit non-empty call ID
+	omitHostCallID bool         // true for ID-less Gemini calls so host evidence does not expose synthetic IDs
+	ID             string       `json:"id"`
+	Type           string       `json:"type"`
+	Function       toolFunction `json:"function"`
+}
+
+func (tc toolCall) authCallID() string {
+	if tc.idempotencyKey != "" {
+		return tc.idempotencyKey
+	}
+	return tc.ID
+}
+
+func (tc toolCall) hostCallID() string {
+	if tc.omitHostCallID {
+		return ""
+	}
+	return tc.ID
 }
 
 type toolFunction struct {
@@ -1518,6 +1621,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 			baseURL   string
 			model     string
 		}
+		txCtx = withTurnCallIDAllocator(txCtx)
 		for step := 0; step < 4; step++ {
 			if step > 0 && ledger != nil {
 				ledger.purpose = "tool"
@@ -1730,7 +1834,7 @@ func (e *Engine) runPlannedTurn(ctx context.Context, sessionID string, modelOver
 				observeW9HostToolReturn(txCtx, W9HostToolReturnEvidence{
 					TurnID:   turnTx.RunID,
 					Step:     step,
-					CallID:   tc.ID,
+					CallID:   tc.hostCallID(),
 					ToolName: tc.Function.Name,
 					Output:   resText,
 				})
@@ -2762,7 +2866,7 @@ func (e *Engine) executeToolInner(ctx context.Context, sessionID, cardID string,
 		nextBytes, _ := json.Marshal(base)
 		nextStr := string(nextBytes)
 		if tx := store.TurnTransactionFromContext(ctx); tx != nil {
-			if err := e.store.StageTurnOperation(ctx, tx, tc.ID, "vars_patch", map[string]any{"before": currVarsJSON, "after": nextStr, "patch": args.Patch}); err != nil {
+			if err := e.store.StageTurnOperation(ctx, tx, tc.authCallID(), "vars_patch", map[string]any{"before": currVarsJSON, "after": nextStr, "patch": args.Patch}); err != nil {
 				return formatStagedStageError(err), TraceRecord{ToolName: name, Title: "暂存变量更新失败", Detail: err.Error()}, ""
 			}
 		}
@@ -2803,7 +2907,7 @@ func (e *Engine) executeToolInner(ctx context.Context, sessionID, cardID string,
 			}
 			if tx := store.TurnTransactionFromContext(ctx); tx != nil {
 				payload := store.StagedMemoryPayload{Category: args.Category, Content: strings.TrimSpace(args.Content), Importance: args.Importance, Confidence: args.Confidence, SourceSessionID: sessionID, SourceTurnID: sourceTurnID}
-				if err := e.store.StageTurnOperation(ctx, tx, tc.ID, "memory_save", payload); err != nil {
+				if err := e.store.StageTurnOperation(ctx, tx, tc.authCallID(), "memory_save", payload); err != nil {
 					return "暂存长期记忆失败: " + err.Error(), TraceRecord{ToolName: "memory_store", Title: "暂存长期记忆失败", Detail: err.Error()}, ""
 				}
 				return "已暂存长期记忆，将在本回合提交后生效。", TraceRecord{ToolName: "memory_store", Title: "暂存长期记忆（待提交）", Detail: payload.Content}, ""
@@ -2845,7 +2949,7 @@ func (e *Engine) executeToolInner(ctx context.Context, sessionID, cardID string,
 					return "该记忆已锁定或暂不可更改。", TraceRecord{ToolName: "memory_store", Title: "记忆受保护，未遗忘"}, ""
 				}
 				payload := store.StagedMemoryPayload{MemoryID: args.ID, SourceSessionID: sessionID}
-				if err := e.store.StageTurnOperation(ctx, tx, tc.ID, "memory_forget", payload); err != nil {
+				if err := e.store.StageTurnOperation(ctx, tx, tc.authCallID(), "memory_forget", payload); err != nil {
 					return "暂存遗忘失败: " + err.Error(), TraceRecord{ToolName: "memory_store", Title: "暂存遗忘长期记忆失败", Detail: err.Error()}, ""
 				}
 				return fmt.Sprintf("已暂存遗忘长期记忆 #%d，将在本回合提交后生效。", args.ID), TraceRecord{ToolName: "memory_store", Title: fmt.Sprintf("暂存遗忘长期记忆 #%d（待提交）", args.ID)}, ""
@@ -3301,19 +3405,23 @@ func (e *Engine) streamOpenAIOnceWithState(
 		indices = append(indices, idx)
 	}
 	sort.Ints(indices)
+	for _, idx := range indices {
+		if c := callMap[idx]; c != nil && c.name != "" && c.id != "" {
+			reserveExplicitWireCallID(ctx, c.id)
+		}
+	}
 	outCalls := make([]toolCall, 0, len(indices))
 	for i, idx := range indices {
 		c := callMap[idx]
 		if c.name == "" {
 			continue
 		}
-		id := c.id
-		if id == "" {
-			id = fmt.Sprintf("call_%d", i+1)
-		}
+		resolved := resolveTurnCallID(ctx, c.id, "call", i+1)
 		outCalls = append(outCalls, toolCall{
-			ID:   id,
-			Type: "function",
+			idempotencyKey: resolved.idempotencyKey,
+			explicitID:     resolved.explicit,
+			ID:             resolved.wireID,
+			Type:           "function",
 			Function: toolFunction{
 				Name:      c.name,
 				Arguments: c.args.String(),
@@ -3497,6 +3605,9 @@ func (e *Engine) streamGeminiOnceWithState(
 	if w9Err != nil {
 		return nil, stepContinuationState{}, 0, 0, w9Err
 	}
+	if resvID := w9Resv.ExternalReservationID(); resvID != "" {
+		req.Header.Set("X-Pi-Tavern-W9-Reservation-Id", resvID)
+	}
 	ledger := account(ctx)
 	defer ledger.direct(ctx, "gemini", &sendErr, &usedInput, &usedRead)()
 	defer func() {
@@ -3614,14 +3725,14 @@ func (e *Engine) streamGeminiOnceWithState(
 				onDelta(p.Text)
 			}
 			if p.FunctionCall != nil && p.FunctionCall.Name != "" {
-				callID := p.FunctionCall.ID
-				if callID == "" {
-					callID = fmt.Sprintf("gem_call_%d", len(outCalls)+1)
-				}
+				resolved := resolveTurnCallID(ctx, p.FunctionCall.ID, "gem_call", len(outCalls)+1)
 				outCalls = append(outCalls, toolCall{
-					rawGeminiID: p.FunctionCall.ID,
-					ID:          callID,
-					Type:        "function",
+					rawGeminiID:    p.FunctionCall.ID,
+					idempotencyKey: resolved.idempotencyKey,
+					explicitID:     resolved.explicit,
+					omitHostCallID: !resolved.explicit,
+					ID:             resolved.wireID,
+					Type:           "function",
 					Function: toolFunction{
 						Name:      p.FunctionCall.Name,
 						Arguments: string(p.FunctionCall.Args),
@@ -3877,12 +3988,8 @@ func (e *Engine) streamOpenAIResponsesOnce(
 			}
 		case "response.output_item.done":
 			if ev.Item != nil && ev.Item.Type == "function_call" && ev.Item.Name != "" {
-				cid := ev.Item.CallID
-				if cid == "" {
-					cid = fmt.Sprintf("resp_call_%d", len(outCalls)+1)
-				}
 				outCalls = append(outCalls, toolCall{
-					ID:   cid,
+					ID:   ev.Item.CallID,
 					Type: "function",
 					Function: toolFunction{
 						Name:      ev.Item.Name,
@@ -3906,6 +4013,17 @@ func (e *Engine) streamOpenAIResponsesOnce(
 	}
 	if !completed {
 		return nil, promptTok, cachedTok, fmt.Errorf("Responses 流意外结束：未收到 response.completed（连接提前关闭）")
+	}
+	for _, tc := range outCalls {
+		if tc.ID != "" {
+			reserveExplicitWireCallID(ctx, tc.ID)
+		}
+	}
+	for i := range outCalls {
+		resolved := resolveTurnCallID(ctx, outCalls[i].ID, "resp_call", i+1)
+		outCalls[i].ID = resolved.wireID
+		outCalls[i].idempotencyKey = resolved.idempotencyKey
+		outCalls[i].explicitID = resolved.explicit
 	}
 	return outCalls, promptTok, cachedTok, nil
 }

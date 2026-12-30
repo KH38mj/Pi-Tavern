@@ -38,11 +38,20 @@ var (
 	w9PiAPIOverride string
 )
 
+func isSupportedW9EvalProtocol(proto string) bool {
+	switch proto {
+	case "openai-completions", "openai-responses", "google-generative-ai", "anthropic-messages":
+		return true
+	default:
+		return false
+	}
+}
+
 func w9OverridePiAPI(defaultAPI string) string {
 	w9PiAPIMu.RLock()
 	ov := w9PiAPIOverride
 	w9PiAPIMu.RUnlock()
-	if ov == "openai-completions" || ov == "openai-responses" {
+	if isSupportedW9EvalProtocol(ov) {
 		return ov
 	}
 	return defaultAPI
@@ -105,7 +114,7 @@ func newW9EvalGate() w9EvalGate {
 	if piAPI != "" {
 		_ = os.Unsetenv(envW9PiAPI)
 	}
-	if piAPI == "openai-completions" || piAPI == "openai-responses" {
+	if isSupportedW9EvalProtocol(piAPI) {
 		w9PiAPIMu.Lock()
 		w9PiAPIOverride = piAPI
 		w9PiAPIMu.Unlock()
@@ -461,19 +470,20 @@ func validateW9EvalBudgetSpec(spec *w9EvalBudgetSpec) error {
 		!validOptionalNonNegFloat(p.OutputPerMillionUSD) ||
 		!validOptionalNonNegFloat(p.CacheReadPerMillionUSD) ||
 		!validOptionalNonNegFloat(p.CacheWritePerMillionUSD) ||
+		!validOptionalNonNegFloat(p.ThinkingPerMillionUSD) ||
 		!validOptionalNonNegFloat(p.SurchargeMaxUSD) {
 		return fmt.Errorf("w9_eval_budget_invalid: price table values must be finite and non-negative")
 	}
 
 	if spec.Bound != nil {
 		b := spec.Bound
-		if b.MaxInputTokens < 0 || b.MaxOutputTokens < 0 || b.MaxPrefixTokens < 0 {
+		if b.MaxInputTokens < 0 || b.MaxOutputTokens < 0 || b.MaxPrefixTokens < 0 || b.MaxThinkingTokens < 0 {
 			return fmt.Errorf("w9_eval_budget_invalid: bound token values must be non-negative")
 		}
 		if !validOptionalNonNegFloat(b.MediaSurcharge) {
 			return fmt.Errorf("w9_eval_budget_invalid: bound media_surcharge_usd must be finite and non-negative")
 		}
-		if b.FrozenProtocol != "" && b.FrozenProtocol != "openai-completions" && b.FrozenProtocol != "openai-responses" {
+		if b.FrozenProtocol != "" && !isSupportedW9EvalProtocol(b.FrozenProtocol) {
 			return fmt.Errorf("w9_eval_budget_invalid: unsupported bound frozen_protocol %q", b.FrozenProtocol)
 		}
 	}
@@ -564,6 +574,7 @@ func cloneW9EvalBudgetSpec(s w9EvalBudgetSpec) w9EvalBudgetSpec {
 	out.Price.OutputPerMillionUSD = cloneFloatPtr(s.Price.OutputPerMillionUSD)
 	out.Price.CacheReadPerMillionUSD = cloneFloatPtr(s.Price.CacheReadPerMillionUSD)
 	out.Price.CacheWritePerMillionUSD = cloneFloatPtr(s.Price.CacheWritePerMillionUSD)
+	out.Price.ThinkingPerMillionUSD = cloneFloatPtr(s.Price.ThinkingPerMillionUSD)
 	out.Price.SurchargeMaxUSD = cloneFloatPtr(s.Price.SurchargeMaxUSD)
 	if s.Bound != nil {
 		b := *s.Bound
@@ -581,11 +592,13 @@ func sameW9EvalBatchSpec(a, b w9EvalBudgetSpec) bool {
 		return false
 	}
 	if a.Price.Version != b.Price.Version ||
+		a.Price.MeteringCoverage != b.Price.MeteringCoverage ||
 		a.Price.RequireCostBound != b.Price.RequireCostBound ||
 		!equalFloatPtr(a.Price.InputPerMillionUSD, b.Price.InputPerMillionUSD) ||
 		!equalFloatPtr(a.Price.OutputPerMillionUSD, b.Price.OutputPerMillionUSD) ||
 		!equalFloatPtr(a.Price.CacheReadPerMillionUSD, b.Price.CacheReadPerMillionUSD) ||
 		!equalFloatPtr(a.Price.CacheWritePerMillionUSD, b.Price.CacheWritePerMillionUSD) ||
+		!equalFloatPtr(a.Price.ThinkingPerMillionUSD, b.Price.ThinkingPerMillionUSD) ||
 		!equalFloatPtr(a.Price.SurchargeMaxUSD, b.Price.SurchargeMaxUSD) {
 		return false
 	}
@@ -596,6 +609,7 @@ func sameW9EvalBatchSpec(a, b w9EvalBudgetSpec) bool {
 		if a.Bound.MaxInputTokens != b.Bound.MaxInputTokens ||
 			a.Bound.MaxOutputTokens != b.Bound.MaxOutputTokens ||
 			a.Bound.MaxPrefixTokens != b.Bound.MaxPrefixTokens ||
+			a.Bound.MaxThinkingTokens != b.Bound.MaxThinkingTokens ||
 			a.Bound.HasInlineMedia != b.Bound.HasInlineMedia ||
 			a.Bound.EnforcePayloadBounds != b.Bound.EnforcePayloadBounds ||
 			a.Bound.FrozenModel != b.Bound.FrozenModel ||

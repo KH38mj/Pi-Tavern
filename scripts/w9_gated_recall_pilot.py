@@ -37,6 +37,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 HERE = Path(__file__).resolve().parent
@@ -60,6 +61,7 @@ ENV_LIVE_API_KEY = "W9_PILOT_LIVE_API_KEY"
 DEFAULT_SYNTHETIC_PRICE_TABLE = {
     "version": "w9-6-synthetic-rehearsal-v1",
     "pricing_mode": pmeter.PRICING_MODE_SYNTHETIC,
+    "metering_coverage": "verified",
     "input_per_million_usd": 1.0,
     "output_per_million_usd": 3.0,
     "cache_read_per_million_usd": 0.25,
@@ -103,27 +105,101 @@ def _flatten_text(value) -> str:
     return ""
 
 
-def _extract_packet_details(body: dict) -> dict:
+def _sig_digest(raw_sig) -> str | None:
+    s = str(raw_sig or "").strip()
+    if not s:
+        return None
+    return hashlib.sha256(s.encode("utf-8")).hexdigest()[:16]
+
+
+def _extract_gemini_function_response_text(resp_obj) -> str:
+    if isinstance(resp_obj, str):
+        return resp_obj
+    if isinstance(resp_obj, dict):
+        for k in ("output", "result", "content", "text"):
+            if k in resp_obj and resp_obj[k] is not None:
+                v = resp_obj[k]
+                return v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+        return json.dumps(resp_obj, ensure_ascii=False)
+    return _flatten_text(resp_obj)
+
+
+def _extract_packet_details(body: dict, protocol: str | None = None) -> dict:
     parts: list[str] = []
     tool_results_by_id: dict[str, str] = {}
+    ordered_tool_results: list[dict] = []
+    last_tool_responses: list[dict] = []
+    last_model_call_signatures: list[dict] = []
     declared_tools: list[str] = []
     tool_descriptions_text: list[str] = []
+
+    if not isinstance(body, dict):
+        body = {}
 
     if isinstance(body.get("instructions"), str):
         parts.append(body["instructions"])
 
+    # Anthropic top-level `system` (string or list of text blocks).
+    if "system" in body and body["system"] is not None:
+        sys_txt = _flatten_text(body["system"])
+        if sys_txt:
+            parts.append(sys_txt)
+
+    # Gemini top-level `systemInstruction`.
+    sys_inst = body.get("systemInstruction") or body.get("system_instruction")
+    if isinstance(sys_inst, dict):
+        si_txt = _flatten_text(sys_inst.get("parts"))
+        if si_txt:
+            parts.append(si_txt)
+
+    # OpenAI Chat & Anthropic `messages`.
     for msg in body.get("messages") or []:
         if not isinstance(msg, dict):
             continue
         role = str(msg.get("role", ""))
-        txt = _flatten_text(msg.get("content"))
-        if txt:
-            parts.append(txt)
-        if role in ("tool", "toolResult"):
-            cid = str(msg.get("tool_call_id") or msg.get("call_id") or "")
-            if cid:
-                tool_results_by_id[cid] = txt
+        content = msg.get("content")
+        if isinstance(content, list):
+            msg_tool_resps: list[dict] = []
+            for blk in content:
+                if not isinstance(blk, dict):
+                    txt = _flatten_text(blk)
+                    if txt:
+                        parts.append(txt)
+                    continue
+                btype = str(blk.get("type", ""))
+                if btype == "thinking":
+                    # Never mix hidden thinking text or signature into visible surfaces.
+                    continue
+                if btype == "tool_result":
+                    cid = str(blk.get("tool_use_id") or blk.get("call_id") or "")
+                    out_txt = _flatten_text(blk.get("content"))
+                    if out_txt:
+                        parts.append(out_txt)
+                    if cid:
+                        tool_results_by_id[cid] = out_txt
+                    rec = {"name": str(blk.get("name") or ""), "id": cid, "text": out_txt}
+                    ordered_tool_results.append(rec)
+                    msg_tool_resps.append(rec)
+                elif btype == "tool_use":
+                    # Structured tool call in Anthropic assistant history.
+                    continue
+                else:
+                    txt = _flatten_text(blk)
+                    if txt:
+                        parts.append(txt)
+            if msg_tool_resps:
+                last_tool_responses = msg_tool_resps
+        else:
+            txt = _flatten_text(content)
+            if txt:
+                parts.append(txt)
+            if role in ("tool", "toolResult"):
+                cid = str(msg.get("tool_call_id") or msg.get("call_id") or "")
+                if cid:
+                    tool_results_by_id[cid] = txt
+                ordered_tool_results.append({"name": str(msg.get("name") or ""), "id": cid, "text": txt})
 
+    # OpenAI Responses `input`.
     for item in body.get("input") or []:
         if not isinstance(item, dict):
             continue
@@ -134,18 +210,71 @@ def _extract_packet_details(body: dict) -> dict:
             parts.append(out_txt)
             if cid:
                 tool_results_by_id[cid] = out_txt
+            ordered_tool_results.append({"name": str(item.get("name") or ""), "id": cid, "text": out_txt})
         else:
             txt = _flatten_text(item.get("content"))
             if txt:
                 parts.append(txt)
 
+    # Gemini `contents`.
+    for turn in body.get("contents") or []:
+        if not isinstance(turn, dict):
+            continue
+        role = str(turn.get("role", ""))
+        turn_calls: list[dict] = []
+        turn_resps: list[dict] = []
+        for part in turn.get("parts") or []:
+            if not isinstance(part, dict):
+                continue
+            if part.get("thought") is True:
+                continue
+            if isinstance(part.get("text"), str) and part["text"]:
+                parts.append(part["text"])
+            fc = part.get("functionCall")
+            if isinstance(fc, dict):
+                raw_sig = part.get("thoughtSignature") or part.get("thought_signature") or fc.get("thoughtSignature")
+                turn_calls.append({
+                    "name": str(fc.get("name") or ""),
+                    "id": str(fc.get("id") or ""),
+                    "thought_signature_sha256": _sig_digest(raw_sig),
+                })
+            fr = part.get("functionResponse")
+            if isinstance(fr, dict):
+                fr_name = str(fr.get("name") or "")
+                fr_id = str(fr.get("id") or "")
+                fr_txt = _extract_gemini_function_response_text(fr.get("response"))
+                if fr_txt:
+                    parts.append(fr_txt)
+                if fr_id:
+                    tool_results_by_id[fr_id] = fr_txt
+                rec = {"name": fr_name, "id": fr_id, "text": fr_txt}
+                ordered_tool_results.append(rec)
+                turn_resps.append(rec)
+        if turn_calls and role == "model":
+            last_model_call_signatures = turn_calls
+            last_tool_responses = []
+        if turn_resps:
+            last_tool_responses = turn_resps
+
     for td in body.get("tools") or []:
         if not isinstance(td, dict):
+            continue
+        # Gemini tools: [{"functionDeclarations": [{"name": ..., "description": ...}]}]
+        if isinstance(td.get("functionDeclarations"), list):
+            for decl in td["functionDeclarations"]:
+                if not isinstance(decl, dict):
+                    continue
+                name = str(decl.get("name") or "")
+                desc = str(decl.get("description") or "")
+                if name and name != "__pi_deferred_placeholder__":
+                    declared_tools.append(name)
+                if desc:
+                    tool_descriptions_text.append(desc)
             continue
         fn = td.get("function") if isinstance(td.get("function"), dict) else td
         name = str(fn.get("name") or "")
         desc = str(fn.get("description") or "")
-        if name:
+        if name and name != "__pi_deferred_placeholder__":
             declared_tools.append(name)
         if desc:
             tool_descriptions_text.append(desc)
@@ -157,108 +286,350 @@ def _extract_packet_details(body: dict) -> dict:
         "declared_tools": declared_tools,
         "tool_descriptions_text": "\n".join(tool_descriptions_text),
         "tool_results_by_id": tool_results_by_id,
+        "ordered_tool_results": ordered_tool_results,
+        "last_tool_responses": last_tool_responses,
+        "last_model_call_signatures": last_model_call_signatures,
         "d_cue_present": bool(cue_match),
         "d_cue_source": cue_match.group(1) if cue_match else None,
         "d_cue_bytes": len(cue_match.group(0).encode("utf-8")) if cue_match else 0,
     }
 
 
-def _allowed_paths_for_protocol(protocol: str) -> tuple[str, ...]:
+def _allowed_paths_for_protocol(protocol: str, model_version: str = "") -> tuple[str, ...]:
     """Return the strict protocol-pinned gateway path allowlist (no /v1/models or cross-protocol fallback)."""
-    if protocol == "openai-completions":
-        return ("/v1/chat/completions",)
-    if protocol == "openai-responses":
-        return ("/v1/responses",)
-    raise ValueError(f"unsupported frozen protocol: {protocol!r}")
+    return pmeter.allowed_paths_for_protocol(protocol, model_version=model_version)
 
 
-def _parse_upstream_sse_response(raw_text: str) -> dict:
-    """Parse tool calls and upstream-reported usage from captured OpenAI Chat Completions or Responses SSE."""
+def _parse_upstream_sse_response(raw_text: str, protocol: str | None = None) -> dict:
+    """Strictly parse tool calls, terminal state, errors, truncation, and usage per protocol.
+
+    When `protocol` is specified, NEVER falls back to OpenAI Chat Completions parsing.
+    """
     calls_by_idx: dict[int, dict] = {}
     responses_calls: list[dict] = []
+    gemini_calls: list[dict] = []
+    anthropic_slots: dict[int, dict] = {}
     usage: dict | None = None
     content_parts: list[str] = []
-    for line in raw_text.splitlines():
-        line = line.strip()
+    finish_reason: str | None = None
+    saw_done = False
+    saw_response_completed = False
+    saw_message_stop = False
+    truncated = False
+    stream_error: str | None = None
+    structure_errors: list[str] = []
+    current_event: str = ""
+
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            current_event = ""
+            continue
+        if line.startswith("event:"):
+            current_event = line[6:].strip()
+            continue
         if not line.startswith("data:"):
             continue
         payload_str = line[5:].strip()
-        if payload_str == "[DONE]" or not payload_str:
+        if payload_str == "[DONE]":
+            saw_done = True
+            continue
+        if not payload_str:
             continue
         try:
             obj = json.loads(payload_str)
         except Exception:
+            structure_errors.append("malformed_sse_json")
             continue
         if not isinstance(obj, dict):
+            structure_errors.append("sse_payload_not_object")
             continue
 
-        # OpenAI /v1/responses SSE events
-        ev_type = obj.get("type")
-        if ev_type == "response.output_text.delta":
-            delta_txt = obj.get("delta")
-            if isinstance(delta_txt, str):
-                content_parts.append(delta_txt)
-            continue
-        if ev_type == "response.output_item.done":
-            item = obj.get("item")
-            if isinstance(item, dict) and item.get("type") == "function_call":
-                raw_args = item.get("arguments")
-                if isinstance(raw_args, str):
-                    args_str = raw_args
-                elif raw_args is not None:
-                    args_str = json.dumps(raw_args, ensure_ascii=False)
-                else:
-                    args_str = ""
-                raw_call_id = str(item.get("call_id") or "")
-                raw_item_id = str(item.get("id") or "")
-                responses_calls.append({
-                    "protocol": "openai-responses",
-                    "call_id": raw_call_id or raw_item_id,
-                    "raw_call_id": raw_call_id,
-                    "item_id": raw_item_id,
-                    "name": str(item.get("name") or ""),
-                    "arguments": args_str,
-                })
-            continue
-        if ev_type == "response.completed":
-            resp_obj = obj.get("response")
-            if isinstance(resp_obj, dict) and isinstance(resp_obj.get("usage"), dict):
-                usage = dict(resp_obj["usage"])
-            continue
+        ev_type = str(obj.get("type") or current_event or "")
 
-        # OpenAI /v1/chat/completions SSE events
-        if isinstance(obj.get("usage"), dict):
-            usage = obj["usage"]
-        for ch in obj.get("choices") or []:
-            delta = ch.get("delta") if isinstance(ch, dict) else None
-            if not isinstance(delta, dict):
+        # --- Protocol: google-generative-ai ---
+        if protocol == "google-generative-ai":
+            if isinstance(obj.get("error"), dict):
+                stream_error = str(obj["error"].get("message") or obj["error"].get("status") or "gemini_stream_error")
                 continue
-            if isinstance(delta.get("content"), str):
-                content_parts.append(delta["content"])
-            for tc in delta.get("tool_calls") or []:
-                if not isinstance(tc, dict):
+            pf = obj.get("promptFeedback")
+            if isinstance(pf, dict) and pf.get("blockReason"):
+                stream_error = f"gemini_prompt_blocked:{pf['blockReason']}"
+                continue
+            if isinstance(obj.get("usageMetadata"), dict):
+                usage = dict(obj["usageMetadata"])
+            for cand in obj.get("candidates") or []:
+                if not isinstance(cand, dict):
                     continue
-                idx = int(tc.get("index", 0))
-                slot = calls_by_idx.setdefault(idx, {
-                    "protocol": "openai-completions",
-                    "call_id": "",
-                    "raw_call_id": "",
-                    "item_id": "",
-                    "name": "",
-                    "arguments": "",
-                })
-                if tc.get("id"):
-                    slot["call_id"] = str(tc["id"])
-                    slot["raw_call_id"] = str(tc["id"])
-                fn = tc.get("function") or {}
-                if fn.get("name"):
-                    slot["name"] += str(fn["name"])
-                if fn.get("arguments"):
-                    slot["arguments"] += str(fn["arguments"])
+                if cand.get("finishReason"):
+                    finish_reason = str(cand["finishReason"])
+                content_obj = cand.get("content")
+                if not isinstance(content_obj, dict):
+                    continue
+                for part in content_obj.get("parts") or []:
+                    if not isinstance(part, dict):
+                        continue
+                    if part.get("thought") is True:
+                        continue
+                    if isinstance(part.get("text"), str):
+                        content_parts.append(part["text"])
+                    fc = part.get("functionCall")
+                    if isinstance(fc, dict):
+                        fc_name = str(fc.get("name") or "")
+                        fc_id = str(fc.get("id") or "")
+                        raw_args = fc.get("args")
+                        if isinstance(raw_args, str):
+                            args_str = raw_args
+                        elif raw_args is not None:
+                            args_str = json.dumps(raw_args, ensure_ascii=False)
+                        else:
+                            args_str = "{}"
+                        raw_sig = part.get("thoughtSignature") or part.get("thought_signature") or fc.get("thoughtSignature")
+                        if not fc_name:
+                            structure_errors.append("gemini_function_call_missing_name")
+                        gemini_calls.append({
+                            "protocol": "google-generative-ai",
+                            "call_id": fc_id,
+                            "raw_call_id": fc_id,
+                            "item_id": "",
+                            "name": fc_name,
+                            "arguments": args_str,
+                            "has_thought_signature": bool(raw_sig),
+                            "thought_signature_sha256": _sig_digest(raw_sig),
+                        })
+            continue
+
+        # --- Protocol: anthropic-messages ---
+        if protocol == "anthropic-messages":
+            if ev_type == "error" or isinstance(obj.get("error"), dict):
+                err_obj = obj.get("error") if isinstance(obj.get("error"), dict) else obj
+                stream_error = str(err_obj.get("message") or err_obj.get("type") or "anthropic_stream_error")
+                continue
+            if ev_type == "message_start":
+                msg_obj = obj.get("message")
+                if isinstance(msg_obj, dict) and isinstance(msg_obj.get("usage"), dict):
+                    usage = dict(msg_obj["usage"])
+                continue
+            if ev_type == "content_block_start":
+                idx = int(obj.get("index", 0))
+                blk = obj.get("content_block")
+                if isinstance(blk, dict):
+                    btype = str(blk.get("type") or "")
+                    if btype == "tool_use":
+                        cid = str(blk.get("id") or "")
+                        cname = str(blk.get("name") or "")
+                        init_input = blk.get("input")
+                        init_str = (
+                            json.dumps(init_input, ensure_ascii=False)
+                            if isinstance(init_input, dict) and init_input
+                            else ""
+                        )
+                        anthropic_slots[idx] = {
+                            "protocol": "anthropic-messages",
+                            "call_id": cid,
+                            "raw_call_id": cid,
+                            "item_id": "",
+                            "name": cname,
+                            "arguments": init_str,
+                            "_has_delta": False,
+                        }
+                    elif btype == "text" and isinstance(blk.get("text"), str) and blk["text"]:
+                        content_parts.append(blk["text"])
+                continue
+            if ev_type == "content_block_delta":
+                idx = int(obj.get("index", 0))
+                delta = obj.get("delta")
+                if isinstance(delta, dict):
+                    dtype = str(delta.get("type") or "")
+                    if dtype == "text_delta" and isinstance(delta.get("text"), str):
+                        content_parts.append(delta["text"])
+                    elif dtype == "input_json_delta" and isinstance(delta.get("partial_json"), str):
+                        slot = anthropic_slots.get(idx)
+                        if slot is not None:
+                            if not slot["_has_delta"]:
+                                slot["arguments"] = ""
+                                slot["_has_delta"] = True
+                            slot["arguments"] += delta["partial_json"]
+                continue
+            if ev_type == "message_delta":
+                delta = obj.get("delta")
+                if isinstance(delta, dict) and delta.get("stop_reason"):
+                    finish_reason = str(delta["stop_reason"])
+                if isinstance(obj.get("usage"), dict):
+                    if usage is None:
+                        usage = {}
+                    usage.update(obj["usage"])
+                continue
+            if ev_type == "message_stop":
+                saw_message_stop = True
+                continue
+            continue
+
+        # --- Protocol: openai-responses (or legacy auto-detect when protocol is None) ---
+        if protocol in (None, "openai-responses"):
+            if ev_type == "error" or ev_type == "response.failed":
+                err_obj = obj.get("error") or (obj.get("response") or {}).get("error")
+                if isinstance(err_obj, dict):
+                    stream_error = str(err_obj.get("message") or err_obj.get("code") or "responses_stream_error")
+                else:
+                    stream_error = "responses_stream_error"
+                continue
+            if ev_type == "response.incomplete":
+                truncated = True
+                finish_reason = "incomplete"
+                resp_obj = obj.get("response")
+                if isinstance(resp_obj, dict) and isinstance(resp_obj.get("usage"), dict):
+                    usage = dict(resp_obj["usage"])
+                continue
+            if ev_type == "response.output_text.delta":
+                delta_txt = obj.get("delta")
+                if isinstance(delta_txt, str):
+                    content_parts.append(delta_txt)
+                continue
+            if ev_type == "response.output_item.done":
+                item = obj.get("item")
+                if isinstance(item, dict) and item.get("type") == "function_call":
+                    raw_args = item.get("arguments")
+                    if isinstance(raw_args, str):
+                        args_str = raw_args
+                    elif raw_args is not None:
+                        args_str = json.dumps(raw_args, ensure_ascii=False)
+                    else:
+                        args_str = ""
+                    raw_call_id = str(item.get("call_id") or "")
+                    raw_item_id = str(item.get("id") or "")
+                    cid = raw_call_id or raw_item_id
+                    cname = str(item.get("name") or "")
+                    if not cid:
+                        structure_errors.append("responses_function_call_missing_id")
+                    if not cname:
+                        structure_errors.append("responses_function_call_missing_name")
+                    responses_calls.append({
+                        "protocol": "openai-responses",
+                        "call_id": cid,
+                        "raw_call_id": raw_call_id,
+                        "item_id": raw_item_id,
+                        "name": cname,
+                        "arguments": args_str,
+                    })
+                continue
+            if ev_type == "response.completed":
+                saw_response_completed = True
+                resp_obj = obj.get("response")
+                if isinstance(resp_obj, dict):
+                    status_str = str(resp_obj.get("status") or "completed")
+                    finish_reason = status_str
+                    if status_str != "completed":
+                        truncated = (status_str == "incomplete")
+                        if status_str == "failed":
+                            stream_error = "responses_status_failed"
+                    if isinstance(resp_obj.get("usage"), dict):
+                        usage = dict(resp_obj["usage"])
+                continue
+            if protocol == "openai-responses":
+                continue
+
+        # --- Protocol: openai-completions (or legacy auto-detect when protocol is None) ---
+        if protocol in (None, "openai-completions"):
+            if isinstance(obj.get("error"), dict):
+                stream_error = str(obj["error"].get("message") or obj["error"].get("type") or "chat_stream_error")
+                continue
+            if isinstance(obj.get("usage"), dict):
+                usage = obj["usage"]
+            for ch in obj.get("choices") or []:
+                if not isinstance(ch, dict):
+                    continue
+                if ch.get("finish_reason"):
+                    finish_reason = str(ch["finish_reason"])
+                delta = ch.get("delta")
+                if not isinstance(delta, dict):
+                    continue
+                if isinstance(delta.get("content"), str):
+                    content_parts.append(delta["content"])
+                for tc in delta.get("tool_calls") or []:
+                    if not isinstance(tc, dict):
+                        continue
+                    idx = int(tc.get("index", 0))
+                    slot = calls_by_idx.setdefault(idx, {
+                        "protocol": "openai-completions",
+                        "call_id": "",
+                        "raw_call_id": "",
+                        "item_id": "",
+                        "name": "",
+                        "arguments": "",
+                    })
+                    if tc.get("id"):
+                        slot["call_id"] = str(tc["id"])
+                        slot["raw_call_id"] = str(tc["id"])
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        slot["name"] += str(fn["name"])
+                    if fn.get("arguments"):
+                        slot["arguments"] += str(fn["arguments"])
+
+    # Finalize tool_calls & terminal_ok per protocol.
+    if protocol == "google-generative-ai":
+        tool_calls = gemini_calls
+        if finish_reason in ("MAX_TOKENS", "RECITATION", "SAFETY", "PROHIBITED_CONTENT", "SPII", "BLOCKLIST", "MALFORMED_FUNCTION_CALL"):
+            truncated = True
+        terminal_ok = (stream_error is None) and (not truncated) and (finish_reason == "STOP")
+    elif protocol == "anthropic-messages":
+        tool_calls = []
+        for idx in sorted(anthropic_slots.keys()):
+            slot = dict(anthropic_slots[idx])
+            slot.pop("_has_delta", None)
+            if not slot["call_id"]:
+                structure_errors.append("anthropic_tool_use_missing_id")
+            if not slot["name"]:
+                structure_errors.append("anthropic_tool_use_missing_name")
+            if slot["arguments"]:
+                try:
+                    json.loads(slot["arguments"])
+                except Exception:
+                    structure_errors.append("anthropic_tool_use_invalid_json")
+            tool_calls.append(slot)
+        if finish_reason in ("max_tokens", "refusal", "model_context_window_exceeded"):
+            truncated = True
+        terminal_ok = (
+            (stream_error is None)
+            and (not truncated)
+            and saw_message_stop
+            and (finish_reason in ("end_turn", "tool_use", "stop_sequence"))
+        )
+    elif protocol == "openai-responses":
+        tool_calls = responses_calls
+        terminal_ok = (
+            (stream_error is None)
+            and (not truncated)
+            and saw_response_completed
+            and (finish_reason in (None, "completed"))
+        )
+    else:
+        chat_calls = [calls_by_idx[i] for i in sorted(calls_by_idx.keys())]
+        for sc in chat_calls:
+            if not sc["call_id"]:
+                structure_errors.append("chat_tool_call_missing_id")
+            if not sc["name"]:
+                structure_errors.append("chat_tool_call_missing_name")
+        tool_calls = chat_calls + responses_calls
+        if finish_reason in ("length", "content_filter"):
+            truncated = True
+        terminal_ok = (
+            (stream_error is None)
+            and (not truncated)
+            and (saw_done or saw_response_completed or finish_reason in ("stop", "tool_calls", "completed"))
+        )
+
     return {
-        "tool_calls": [calls_by_idx[i] for i in sorted(calls_by_idx.keys())] + responses_calls,
+        "protocol": protocol,
+        "tool_calls": tool_calls,
         "usage": usage,
         "content": "".join(content_parts),
+        "terminal_ok": terminal_ok,
+        "finish_reason": finish_reason,
+        "truncated": truncated,
+        "stream_error": stream_error,
+        "structure_errors": sorted(set(structure_errors)),
     }
 
 
@@ -273,7 +644,7 @@ def _extract_cache_usage_field(usage: dict | None, field: str) -> int | str:
                 v = details.get("cached_tokens")
                 if isinstance(v, int) and not isinstance(v, bool):
                     return v
-        for k in ("cache_read_input_tokens", "prompt_cache_hit_tokens"):
+        for k in ("cachedContentTokenCount", "cache_read_input_tokens", "prompt_cache_hit_tokens"):
             v = usage.get(k)
             if isinstance(v, int) and not isinstance(v, bool):
                 return v
@@ -302,7 +673,10 @@ class RehearsalMockUpstream:
         self.cursor = 0
         self.received_count = 0
         self.received_paths: list[str] = []
+        self.received_queries: list[str] = []
+        self.received_headers: list[dict[str, str]] = []
         self.received_max_output_tokens: list[int | None] = []
+        self.received_bodies: list[dict] = []
         self.redirect_target: str | None = None
         self._httpd = None
         self._thread = None
@@ -342,7 +716,9 @@ class RehearsalMockUpstream:
                 self.send_error(404)
 
             def do_POST(self):
-                req_path = self.path.split("?", 1)[0]
+                parsed_in = urllib.parse.urlsplit(self.path)
+                req_path = parsed_in.path
+                req_query = parsed_in.query
                 length = int(self.headers.get("Content-Length", "0") or "0")
                 raw_req = self.rfile.read(length) if length > 0 else b""
                 out_lim: int | None = None
@@ -358,7 +734,10 @@ class RehearsalMockUpstream:
                     owner.received_count += 1
                     seq = owner.received_count
                     owner.received_paths.append(req_path)
+                    owner.received_queries.append(req_query)
+                    owner.received_headers.append({k.lower(): v for k, v in self.headers.items()})
                     owner.received_max_output_tokens.append(out_lim)
+                    owner.received_bodies.append(req_obj)
                     redir = owner.redirect_target
                     if owner.cursor < len(owner.script):
                         action = owner.script[owner.cursor]
@@ -379,7 +758,9 @@ class RehearsalMockUpstream:
 
                 atype = action.get("type", "text")
                 is_responses = (req_path == "/v1/responses")
-                model_name = str(req_obj.get("model") or "w9-6-pilot-synth")
+                is_anthropic = (req_path == "/v1/messages")
+                is_gemini = bool(pmeter._extract_gemini_model_from_path(req_path))
+                model_name = pmeter._extract_request_model(req_path, req_obj) or "w9-6-pilot-synth"
                 resp_id = f"resp_w9_{seq:04d}"
                 msg_id = f"msg_w9_{seq:04d}"
 
@@ -389,7 +770,13 @@ class RehearsalMockUpstream:
                     self.send_header("Connection", "close")
                     self.end_headers()
                     partial = action.get("partial", "半截断开...")
-                    if is_responses:
+                    if is_gemini:
+                        self._write_sse({"candidates": [{"content": {"role": "model", "parts": [{"text": partial}]}}]})
+                    elif is_anthropic:
+                        self._write_sse({"type": "message_start", "message": {"id": msg_id, "type": "message", "role": "assistant", "model": model_name, "content": [], "usage": {"input_tokens": 100, "output_tokens": 0}}}, event="message_start")
+                        self._write_sse({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}, event="content_block_start")
+                        self._write_sse({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": partial}}, event="content_block_delta")
+                    elif is_responses:
                         base_resp = {"id": resp_id, "object": "response", "status": "in_progress", "model": model_name, "output": []}
                         self._write_sse({"type": "response.created", "response": base_resp}, event="response.created")
                         self._write_sse({"type": "response.in_progress", "response": base_resp}, event="response.in_progress")
@@ -431,6 +818,128 @@ class RehearsalMockUpstream:
                 self.end_headers()
 
                 usage = action.get("usage")
+                if is_gemini:
+                    gem_usage = None
+                    if isinstance(usage, dict):
+                        gem_usage = {
+                            "promptTokenCount": int(usage.get("promptTokenCount", usage.get("prompt_tokens", usage.get("input_tokens", 0)))),
+                            "candidatesTokenCount": int(usage.get("candidatesTokenCount", usage.get("completion_tokens", usage.get("output_tokens", 0)))),
+                        }
+                        if "thoughtsTokenCount" in usage:
+                            gem_usage["thoughtsTokenCount"] = int(usage["thoughtsTokenCount"])
+                        elif "thoughts_tokens" in usage:
+                            gem_usage["thoughtsTokenCount"] = int(usage["thoughts_tokens"])
+                        if "cachedContentTokenCount" in usage:
+                            gem_usage["cachedContentTokenCount"] = int(usage["cachedContentTokenCount"])
+                        elif isinstance(usage.get("prompt_tokens_details"), dict) and "cached_tokens" in usage["prompt_tokens_details"]:
+                            gem_usage["cachedContentTokenCount"] = int(usage["prompt_tokens_details"]["cached_tokens"])
+                    if atype == "stream_error":
+                        self._write_sse({"error": {"code": 500, "message": action.get("message", "gemini_mock_stream_error"), "status": "INTERNAL"}})
+                        return
+                    if atype == "truncated":
+                        ev: dict = {
+                            "candidates": [{"content": {"role": "model", "parts": [{"text": str(action.get("content", "截断文本"))}]}, "finishReason": "MAX_TOKENS"}]
+                        }
+                        if gem_usage is not None:
+                            ev["usageMetadata"] = gem_usage
+                        self._write_sse(ev)
+                        return
+                    if atype == "tool_calls":
+                        calls = action.get("calls") or []
+                        fc_parts: list[dict] = []
+                        for idx, c in enumerate(calls):
+                            fc_obj: dict = {
+                                "name": str(c["name"]),
+                                "args": c.get("arguments", {}),
+                            }
+                            if not c.get("omit_id"):
+                                fc_obj["id"] = str(c.get("id") or f"call_{idx+1}")
+                            part_obj: dict = {"functionCall": fc_obj}
+                            if c.get("thought_signature"):
+                                part_obj["thoughtSignature"] = str(c["thought_signature"])
+                            fc_parts.append(part_obj)
+                        ev = {"candidates": [{"content": {"role": "model", "parts": fc_parts}, "finishReason": "STOP"}]}
+                        if gem_usage is not None:
+                            ev["usageMetadata"] = gem_usage
+                        self._write_sse(ev)
+                        return
+                    parts_out: list[dict] = []
+                    if action.get("thinking"):
+                        self._write_sse({"candidates": [{"content": {"role": "model", "parts": [{"text": str(action["thinking"]), "thought": True}]}}]})
+                    parts_out.append({"text": str(action.get("content", ""))})
+                    ev = {"candidates": [{"content": {"role": "model", "parts": parts_out}, "finishReason": "STOP"}]}
+                    if gem_usage is not None:
+                        ev["usageMetadata"] = gem_usage
+                    self._write_sse(ev)
+                    return
+
+                if is_anthropic:
+                    in_tok = int(usage.get("input_tokens", usage.get("prompt_tokens", 0))) if isinstance(usage, dict) else 0
+                    out_tok = int(usage.get("output_tokens", usage.get("completion_tokens", 0))) if isinstance(usage, dict) else 0
+                    start_usage: dict = {"input_tokens": in_tok, "output_tokens": 0}
+                    if isinstance(usage, dict):
+                        if "cache_read_input_tokens" in usage:
+                            start_usage["cache_read_input_tokens"] = int(usage["cache_read_input_tokens"])
+                        if "cache_creation_input_tokens" in usage:
+                            start_usage["cache_creation_input_tokens"] = int(usage["cache_creation_input_tokens"])
+                    self._write_sse({
+                        "type": "message_start",
+                        "message": {
+                            "id": msg_id,
+                            "type": "message",
+                            "role": "assistant",
+                            "model": model_name,
+                            "content": [],
+                            "stop_reason": None,
+                            "usage": start_usage,
+                        },
+                    }, event="message_start")
+                    if atype == "stream_error":
+                        self._write_sse({
+                            "type": "error",
+                            "error": {"type": "api_error", "message": action.get("message", "anthropic_mock_stream_error")},
+                        }, event="error")
+                        return
+                    if atype == "tool_calls":
+                        calls = action.get("calls") or []
+                        for idx, c in enumerate(calls):
+                            cid = str(c.get("id") or f"toolu_{idx+1}")
+                            cname = str(c["name"])
+                            args_json = json.dumps(c.get("arguments", {}), ensure_ascii=False)
+                            self._write_sse({
+                                "type": "content_block_start",
+                                "index": idx,
+                                "content_block": {"type": "tool_use", "id": cid, "name": cname, "input": {}},
+                            }, event="content_block_start")
+                            self._write_sse({
+                                "type": "content_block_delta",
+                                "index": idx,
+                                "delta": {"type": "input_json_delta", "partial_json": args_json},
+                            }, event="content_block_delta")
+                            self._write_sse({"type": "content_block_stop", "index": idx}, event="content_block_stop")
+                        delta_ev: dict = {"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": None}}
+                        if isinstance(usage, dict):
+                            delta_ev["usage"] = {"output_tokens": out_tok}
+                        self._write_sse(delta_ev, event="message_delta")
+                        self._write_sse({"type": "message_stop"}, event="message_stop")
+                        return
+                    blk_idx = 0
+                    if action.get("thinking"):
+                        self._write_sse({"type": "content_block_start", "index": blk_idx, "content_block": {"type": "thinking", "thinking": ""}}, event="content_block_start")
+                        self._write_sse({"type": "content_block_delta", "index": blk_idx, "delta": {"type": "thinking_delta", "thinking": str(action["thinking"])}}, event="content_block_delta")
+                        self._write_sse({"type": "content_block_stop", "index": blk_idx}, event="content_block_stop")
+                        blk_idx += 1
+                    txt_content = str(action.get("content", ""))
+                    self._write_sse({"type": "content_block_start", "index": blk_idx, "content_block": {"type": "text", "text": ""}}, event="content_block_start")
+                    self._write_sse({"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": txt_content}}, event="content_block_delta")
+                    self._write_sse({"type": "content_block_stop", "index": blk_idx}, event="content_block_stop")
+                    stop_reason = "max_tokens" if atype == "truncated" else "end_turn"
+                    delta_ev = {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": None}}
+                    if isinstance(usage, dict):
+                        delta_ev["usage"] = {"output_tokens": out_tok}
+                    self._write_sse(delta_ev, event="message_delta")
+                    self._write_sse({"type": "message_stop"}, event="message_stop")
+                    return
                 if is_responses:
                     resp_usage = None
                     if isinstance(usage, dict):
@@ -790,26 +1299,40 @@ def score_turn_evidence(
     meter_before: dict,
     meter_after: dict,
     path_label: str,
+    protocol: str | None = None,
     host_tool_returns: list[dict] | None = None,
     gateway_blocked_records: list[dict] | None = None,
 ) -> dict:
-    """Align evidence strictly by call_id across model call -> independent host return -> immediate continuation."""
+    """Align evidence strictly across model call -> independent host return -> immediate continuation.
+
+    Supports all 4 P6 protocols:
+    - openai-completions, openai-responses, anthropic-messages, google-generative-ai (ID-ed & ID-less).
+    - Enforces per-protocol SSE parsing (no Chat fallback), terminal state/truncation/stream_error checks,
+      Gemini thoughtSignature round-trip preservation, and strict unique pairing when stable IDs are absent.
+    """
     ak = question["answer_key"]
     expected_eids = list(ak.get("expected_evidence_ids") or [])
     expected_terms = list(ak.get("expected_answer_terms") or [])
     forbidden_markers = list(ak.get("forbidden_markers") or [])
 
-    post_records = [r for r in gateway_records if r.get("method") == "POST" and r.get("path") in ("/v1/chat/completions", "/v1/responses")]
+    post_records = [
+        r for r in gateway_records
+        if r.get("method") == "POST" and pmeter.is_model_inference_path(str(r.get("path") or ""))
+    ]
+    resolved_protocol = protocol or (
+        pmeter._infer_protocol_from_path(str(post_records[0].get("path") or "")) if post_records else None
+    )
     blocked_records = list(gateway_blocked_records or [])
-    first_pkt = _extract_packet_details(post_records[0]["request_body"]) if post_records else {
+    first_pkt = _extract_packet_details(post_records[0]["request_body"], protocol=resolved_protocol) if post_records else {
         "text": "", "declared_tools": [], "tool_descriptions_text": "", "tool_results_by_id": {},
+        "ordered_tool_results": [], "last_tool_responses": [], "last_model_call_signatures": [],
         "d_cue_present": False, "d_cue_source": None, "d_cue_bytes": 0,
     }
 
     declared_tools = first_pkt["declared_tools"]
     has_tool_capability = len(declared_tools) > 0
 
-    # Align model tool calls -> independent host tool returns -> immediately following continuation packet by call_id.
+    # Align model tool calls -> independent host tool returns -> immediately following continuation packet.
     aligned_calls: list[dict] = []
     first_pkt_surface = first_pkt["text"] + "\n" + first_pkt["tool_descriptions_text"]
     evidence_in_first_packet = [eid for eid in expected_eids if eid in first_pkt_surface]
@@ -818,6 +1341,7 @@ def score_turn_evidence(
     terms_via_tool: set[str] = set()
     evidence_in_host_return: set[str] = set()
     evidence_in_continuation: set[str] = set()
+    protocol_errors: list[str] = []
 
     # Index INDEPENDENT host tool returns collected directly at host execution return sites.
     # NEVER backfill or substitute continuation packets for missing host records!
@@ -830,42 +1354,256 @@ def score_turn_evidence(
     used_host_indices: set[int] = set()
 
     for step_idx, rec in enumerate(post_records):
-        parsed_resp = _parse_upstream_sse_response(rec.get("raw_resp_text") or "")
-        next_pkt = _extract_packet_details(post_records[step_idx + 1]["request_body"]) if step_idx + 1 < len(post_records) else None
-        for tc in parsed_resp["tool_calls"]:
-            cid = tc["call_id"]
-            item_id = str(tc.get("item_id") or "")
-            tc_name = str(tc.get("name") or "")
-            cont_carried = bool(next_pkt and cid in next_pkt["tool_results_by_id"])
-            cont_text = next_pkt["tool_results_by_id"].get(cid, "") if cont_carried else ""
+        rec_proto = resolved_protocol or pmeter._infer_protocol_from_path(str(rec.get("path") or "")) or None
+        parsed_resp = _parse_upstream_sse_response(rec.get("raw_resp_text") or "", protocol=rec_proto)
+        if parsed_resp.get("stream_error"):
+            protocol_errors.append(f"step_{step_idx}:stream_error:{parsed_resp['stream_error']}")
+        if parsed_resp.get("truncated"):
+            protocol_errors.append(f"step_{step_idx}:truncated:{parsed_resp.get('finish_reason')}")
+        if protocol is not None and not parsed_resp.get("terminal_ok") and not parsed_resp.get("stream_error") and not parsed_resp.get("truncated"):
+            protocol_errors.append(f"step_{step_idx}:non_success_terminal:{parsed_resp.get('finish_reason')}")
+        for serr in parsed_resp.get("structure_errors") or []:
+            protocol_errors.append(f"step_{step_idx}:structure:{serr}")
 
-            # Match independent host record by exact protocol-preserving ID AND tool_name
-            # (consuming each host record at most once; never splitting on '|' or prefix-matching).
-            matched_host = None
-            matched_host_call_id = None
+        next_pkt = (
+            _extract_packet_details(post_records[step_idx + 1]["request_body"], protocol=rec_proto)
+            if step_idx + 1 < len(post_records)
+            else None
+        )
+        step_calls = parsed_resp["tool_calls"]
+
+        # Verify Gemini thoughtSignature round-trip preservation on continuation packet.
+        if rec_proto == "google-generative-ai" and next_pkt is not None and step_calls:
+            sig_calls = [(i, tc) for i, tc in enumerate(step_calls) if tc.get("has_thought_signature")]
+            if sig_calls:
+                cont_sigs = next_pkt.get("last_model_call_signatures") or []
+                for pos, tc in sig_calls:
+                    want_digest = tc.get("thought_signature_sha256")
+                    matched_sig = False
+                    if pos < len(cont_sigs) and cont_sigs[pos].get("thought_signature_sha256") == want_digest:
+                        matched_sig = True
+                    elif tc.get("call_id"):
+                        for cs in cont_sigs:
+                            if cs.get("id") == tc["call_id"] and cs.get("thought_signature_sha256") == want_digest:
+                                matched_sig = True
+                                break
+                    if not matched_sig:
+                        protocol_errors.append(f"step_{step_idx}:thought_signature_not_preserved")
+
+        # Pass 1: Strictly match independent host returns for all ID-ed calls by exact
+        # protocol-preserving ID AND tool_name (consuming each host record at most once;
+        # NEVER falling back to ID-less host lookup when the source call has an ID).
+        id_host_matches: dict[int, tuple[str, dict]] = {}
+        for tc_pos, tc in enumerate(step_calls):
+            cid = str(tc.get("call_id") or "")
+            tc_name = str(tc.get("name") or "")
+            if not cid:
+                continue
             for expected_hid in _expected_host_call_ids(tc):
+                matched = False
                 for hr_idx, cand in host_by_exact_id.get(expected_hid, []):
                     if hr_idx in used_host_indices:
                         continue
                     if not tc_name or str(cand.get("tool_name") or "") == tc_name:
-                        matched_host = cand
-                        matched_host_call_id = expected_hid
+                        id_host_matches[tc_pos] = (expected_hid, cand)
                         used_host_indices.add(hr_idx)
+                        matched = True
                         break
-                if matched_host is not None:
+                if matched:
                     break
-            host_present = matched_host is not None and bool(str(matched_host.get("output") or ""))
-            host_ret = str(matched_host.get("output") or "") if host_present else ""
+
+        # Pass 2: Identify calls needing ID-less continuation pairing:
+        # - Genuinely ID-less source calls (cid == ""), OR
+        # - google-generative-ai calls with source cid != "" whose cid is absent from
+        #   next_pkt["tool_results_by_id"] (e.g. Bundled Pi / pi-ai omits functionResponse.id
+        #   on Gemini < 3). Non-Gemini protocols NEVER use ID-less continuation pairing.
+        need_idless_cont_by_name: dict[str, list[int]] = {}
+        for tc_pos, tc in enumerate(step_calls):
+            cid = str(tc.get("call_id") or "")
+            tc_name = str(tc.get("name") or "")
+            if not cid:
+                need_idless_cont_by_name.setdefault(tc_name, []).append(tc_pos)
+            elif rec_proto == "google-generative-ai" and not (next_pkt and cid in next_pkt["tool_results_by_id"]):
+                need_idless_cont_by_name.setdefault(tc_name, []).append(tc_pos)
+
+        # Pass 3: Prove strict 1-to-1 same-step / adjacent-continuation correspondence for
+        # ID-less continuation groups. NEVER downgrade explicit wrong continuation IDs,
+        # NEVER pass by tool name or answer hit alone, NEVER accept out-of-order / ambiguous
+        # same-name parallel calls or missing host/continuation records.
+        idless_pairing: dict[int, dict] = {}
+        all_cont_resps = list(next_pkt.get("last_tool_responses") or []) if next_pkt else []
+        step_call_ids = {str(tc.get("call_id") or "") for tc in step_calls if str(tc.get("call_id") or "")}
+        any_wrong_cont_id = any(
+            str(cr.get("id") or "") and str(cr.get("id") or "") not in step_call_ids
+            for cr in all_cont_resps
+        )
+
+        def _reject_group(positions: list[int], reason: str) -> None:
+            for pos in positions:
+                idless_pairing[pos] = {
+                    "verified": False,
+                    "reason": reason,
+                    "host_rec": None,
+                    "host_call_id": None,
+                    "cont_text": "",
+                }
+
+        for tname, positions in need_idless_cont_by_name.items():
+            tname_all_cont = [cr for cr in all_cont_resps if str(cr.get("name") or "") == tname]
+            tname_wrong_id_cont = [
+                cr for cr in tname_all_cont
+                if str(cr.get("id") or "") and str(cr.get("id") or "") not in step_call_ids
+            ]
+            tname_idless_cont = [cr for cr in tname_all_cont if not str(cr.get("id") or "")]
+            n_calls = len(positions)
+
+            if tname_wrong_id_cont or any_wrong_cont_id:
+                _reject_group(positions, "explicit_wrong_continuation_id")
+                continue
+            if next_pkt is None or len(all_cont_resps) == 0:
+                _reject_group(positions, "missing_continuation_response")
+                continue
+            if len(all_cont_resps) != len(step_calls):
+                _reject_group(positions, f"step_continuation_count_mismatch:calls={len(step_calls)},cont={len(all_cont_resps)}")
+                continue
+            if len(tname_idless_cont) != n_calls:
+                _reject_group(positions, f"idless_cont_count_mismatch:calls={n_calls},cont={len(tname_idless_cont)}")
+                continue
+
+            # Resolve host returns for this group:
+            # - ID-ed source calls MUST use their strict ID-matched host record from Pass 1.
+            # - ID-less source calls match unconsumed step host returns in exact execution order
+            #   with strict 0-based step equality (NEVER treating 0 as an arbitrary-step wildcard).
+            def _host_matches_exact_step(hr: dict, want_step: int) -> bool:
+                raw_step = hr.get("step")
+                if raw_step is None or isinstance(raw_step, bool):
+                    return False
+                try:
+                    return int(raw_step) == want_step
+                except (TypeError, ValueError):
+                    return False
+
+            idless_src_positions = [pos for pos in positions if not str(step_calls[pos].get("call_id") or "")]
+            step_host_cands = [
+                (hr_idx, hr)
+                for hr_idx, hr in enumerate(host_returns_list)
+                if hr_idx not in used_host_indices
+                and str(hr.get("tool_name") or "") == tname
+                and _host_matches_exact_step(hr, step_idx)
+            ] if idless_src_positions else []
+
+            if idless_src_positions and len(step_host_cands) != len(idless_src_positions):
+                _reject_group(positions, f"idless_host_count_mismatch:calls={len(idless_src_positions)},host={len(step_host_cands)}")
+                continue
+
+            resolved_hosts: list[tuple[int | None, str | None, dict]] = []
+            idless_cursor = 0
+            missing_source_id_host = False
+            for pos in positions:
+                src_cid = str(step_calls[pos].get("call_id") or "")
+                if src_cid:
+                    hm = id_host_matches.get(pos)
+                    if hm is None or not str(hm[1].get("output") or ""):
+                        missing_source_id_host = True
+                        break
+                    resolved_hosts.append((None, hm[0], hm[1]))
+                else:
+                    h_idx, h_rec = step_host_cands[idless_cursor]
+                    idless_cursor += 1
+                    resolved_hosts.append((h_idx, str(h_rec.get("call_id") or "") or None, h_rec))
+            if missing_source_id_host:
+                _reject_group(positions, "missing_host_record_for_source_id")
+                continue
+
+            h_outs = [str(item[2].get("output") or "") for item in resolved_hosts]
+            if any(not o for o in h_outs):
+                _reject_group(positions, "empty_host_output")
+                continue
+            if n_calls > 1 and len(set(h_outs)) != n_calls:
+                _reject_group(positions, "ambiguous_identical_parallel_outputs")
+                continue
+
+            # Strict positional byte-exact equivalence proof across all calls in the group.
+            all_pos_match = True
+            for k in range(n_calls):
+                c_txt = str(tname_idless_cont[k].get("text") or "")
+                if not h_outs[k] or h_outs[k] != c_txt:
+                    all_pos_match = False
+                    break
+            if not all_pos_match:
+                _reject_group(
+                    positions,
+                    "idless_parallel_order_or_content_mismatch" if n_calls > 1 else "idless_host_continuation_mismatch",
+                )
+                continue
+
+            for k, pos in enumerate(positions):
+                h_idx, h_cid, h_rec = resolved_hosts[k]
+                if h_idx is not None:
+                    used_host_indices.add(h_idx)
+                idless_pairing[pos] = {
+                    "verified": True,
+                    "reason": "unique_positional_equivalence",
+                    "host_rec": h_rec,
+                    "host_call_id": h_cid,
+                    "cont_text": str(tname_idless_cont[k].get("text") or ""),
+                }
+
+        for tc_pos, tc in enumerate(step_calls):
+            cid = str(tc.get("call_id") or "")
+            item_id = str(tc.get("item_id") or "")
+            tc_name = str(tc.get("name") or "")
+            unique_pairing_verified = True
+            pairing_mode = "stable_call_id"
+            pairing_rejection_reason: str | None = None
+
+            if cid:
+                hm = id_host_matches.get(tc_pos)
+                matched_host = hm[1] if hm is not None else None
+                matched_host_call_id = hm[0] if hm is not None else None
+                host_present = matched_host is not None and bool(str(matched_host.get("output") or ""))
+                host_ret = str(matched_host.get("output") or "") if host_present else ""
+
+                if next_pkt and cid in next_pkt["tool_results_by_id"]:
+                    cont_carried = True
+                    cont_text = next_pkt["tool_results_by_id"].get(cid, "")
+                elif tc_pos in idless_pairing:
+                    pairing_mode = "source_id_host_unique_idless_continuation"
+                    pair = idless_pairing[tc_pos]
+                    unique_pairing_verified = bool(pair["verified"])
+                    pairing_rejection_reason = None if unique_pairing_verified else str(pair["reason"])
+                    cont_carried = unique_pairing_verified and bool(pair["cont_text"])
+                    cont_text = str(pair["cont_text"]) if cont_carried else ""
+                else:
+                    cont_carried = False
+                    cont_text = ""
+                    unique_pairing_verified = False
+                    pairing_rejection_reason = "missing_or_mismatched_continuation_id"
+            else:
+                pairing_mode = "idless_unique_positional"
+                pair = idless_pairing.get(tc_pos) or {"verified": False, "reason": "idless_unpaired", "host_rec": None, "host_call_id": None, "cont_text": ""}
+                unique_pairing_verified = bool(pair["verified"])
+                pairing_rejection_reason = None if unique_pairing_verified else str(pair["reason"])
+                matched_host = pair["host_rec"] if unique_pairing_verified else None
+                matched_host_call_id = pair.get("host_call_id")
+                host_present = unique_pairing_verified and matched_host is not None and bool(str(matched_host.get("output") or ""))
+                host_ret = str(matched_host.get("output") or "") if host_present else ""
+                cont_carried = unique_pairing_verified and bool(pair["cont_text"])
+                cont_text = str(pair["cont_text"]) if cont_carried else ""
 
             host_eids = [eid for eid in expected_eids if host_present and eid in host_ret]
             host_terms = [t for t in expected_terms if host_present and t in host_ret]
             cont_eids = [eid for eid in expected_eids if cont_carried and eid in cont_text]
             cont_terms = [t for t in expected_terms if cont_carried and t in cont_text]
 
-            # Strict intersection: evidence is credited as found_via_tool ONLY when present
-            # in BOTH the independent host return AND the immediately following continuation packet!
-            aligned_eids = [eid for eid in expected_eids if eid in host_eids and eid in cont_eids]
-            aligned_terms = [t for t in expected_terms if t in host_terms and t in cont_terms]
+            # Strict intersection: evidence is credited as found_via_tool ONLY when unique pairing
+            # succeeded AND evidence is present in BOTH host return AND immediate continuation!
+            if unique_pairing_verified:
+                aligned_eids = [eid for eid in expected_eids if eid in host_eids and eid in cont_eids]
+                aligned_terms = [t for t in expected_terms if t in host_terms and t in cont_terms]
+            else:
+                aligned_eids = []
+                aligned_terms = []
 
             evidence_in_host_return.update(host_eids)
             evidence_in_continuation.update(cont_eids)
@@ -877,6 +1615,10 @@ def score_turn_evidence(
                 "item_id": item_id or None,
                 "host_call_id": matched_host_call_id if host_present else None,
                 "tool_name": tc_name,
+                "pairing_mode": pairing_mode,
+                "unique_pairing_verified": unique_pairing_verified,
+                "pairing_rejection_reason": pairing_rejection_reason,
+                "thought_signature_sha256": tc.get("thought_signature_sha256"),
                 "host_record_present": host_present,
                 "host_return_bytes": len(host_ret.encode("utf-8")),
                 "continuation_carried": cont_carried,
@@ -891,7 +1633,7 @@ def score_turn_evidence(
     # responses, and final text.
     all_surfaces = [r.get("raw_resp_text") or "" for r in post_records]
     for r in post_records:
-        pkt = _extract_packet_details(r["request_body"])
+        pkt = _extract_packet_details(r["request_body"], protocol=resolved_protocol)
         all_surfaces.append(pkt["text"])
         if pkt["tool_descriptions_text"]:
             all_surfaces.append(pkt["tool_descriptions_text"])
@@ -908,6 +1650,7 @@ def score_turn_evidence(
         or not stream_result.get("has_done")
         or commit_delta != 1
         or len(blocked_records) > 0
+        or len(protocol_errors) > 0
     )
 
     # Check whether final answer contains all expected terms (and no forbidden markers).
@@ -962,17 +1705,23 @@ def score_turn_evidence(
     if stream_result.get("has_done") and not stream_result.get("has_error") and commit_delta != 1:
         integrity_violations.append(f"unexpected_commit_delta:{commit_delta}")
 
-    # Separated usage accounting (never hardcoded zero; 'unknown' when cache is unknown).
+    # Separated usage accounting with per-protocol token inclusion semantics.
     http_attempts_summary = []
     total_heur_in = 0
     up_in = 0
+    up_uncached_in = 0
     up_out = 0
+    up_visible_out = 0
+    up_thinking = 0
     any_in = False
     any_out = False
+    any_thinking = False
     cache_read_total: int | str = 0 if post_records else "unknown"
     cache_write_total: int | str = 0 if post_records else "unknown"
+    sem_flags = pmeter.PROTOCOL_USAGE_SEMANTICS.get(resolved_protocol or "", {})
     for rec in post_records:
-        parsed_resp = _parse_upstream_sse_response(rec.get("raw_resp_text") or "")
+        rec_proto = resolved_protocol or pmeter._infer_protocol_from_path(str(rec.get("path") or "")) or None
+        parsed_resp = _parse_upstream_sse_response(rec.get("raw_resp_text") or "", protocol=rec_proto)
         u = parsed_resp["usage"]
         heur = synth.tokens_for_bytes(int(rec.get("raw_req_bytes") or 0))
         total_heur_in += heur
@@ -987,18 +1736,36 @@ def score_turn_evidence(
         else:
             cache_write_total = int(cache_write_total) + int(cw)
         if isinstance(u, dict):
-            in_tok = u.get("prompt_tokens")
-            if not isinstance(in_tok, int) or isinstance(in_tok, bool):
-                in_tok = u.get("input_tokens")
-            if isinstance(in_tok, int) and not isinstance(in_tok, bool):
-                up_in += in_tok
+            norm_u = pmeter.normalize_protocol_usage(rec_proto, u) if rec_proto else {"valid": False}
+            if norm_u.get("valid"):
+                up_in += int(norm_u["total_input_tokens"])
+                up_uncached_in += int(norm_u["uncached_input_tokens"])
+                up_out += int(norm_u["billable_output_tokens"])
+                up_visible_out += int(norm_u["output_tokens"])
+                if norm_u.get("thinking_reported") and norm_u.get("thinking_tokens") is not None:
+                    up_thinking += int(norm_u["thinking_tokens"])
+                    any_thinking = True
                 any_in = True
-            out_tok = u.get("completion_tokens")
-            if not isinstance(out_tok, int) or isinstance(out_tok, bool):
-                out_tok = u.get("output_tokens")
-            if isinstance(out_tok, int) and not isinstance(out_tok, bool):
-                up_out += out_tok
                 any_out = True
+            else:
+                in_tok = u.get("prompt_tokens")
+                if not isinstance(in_tok, int) or isinstance(in_tok, bool):
+                    in_tok = u.get("input_tokens")
+                if not isinstance(in_tok, int) or isinstance(in_tok, bool):
+                    in_tok = u.get("promptTokenCount")
+                if isinstance(in_tok, int) and not isinstance(in_tok, bool):
+                    up_in += in_tok
+                    up_uncached_in += in_tok
+                    any_in = True
+                out_tok = u.get("completion_tokens")
+                if not isinstance(out_tok, int) or isinstance(out_tok, bool):
+                    out_tok = u.get("output_tokens")
+                if not isinstance(out_tok, int) or isinstance(out_tok, bool):
+                    out_tok = u.get("candidatesTokenCount")
+                if isinstance(out_tok, int) and not isinstance(out_tok, bool):
+                    up_out += out_tok
+                    up_visible_out += out_tok
+                    any_out = True
         http_attempts_summary.append({
             "index": rec["index"],
             "path": rec["path"],
@@ -1008,6 +1775,10 @@ def score_turn_evidence(
             "first_text_delta_ms": rec.get("first_text_delta_ms"),
             "ttft_ms": rec.get("ttft_ms"),
             "total_ms": rec["total_ms"],
+            "terminal_ok": parsed_resp.get("terminal_ok"),
+            "finish_reason": parsed_resp.get("finish_reason"),
+            "truncated": parsed_resp.get("truncated"),
+            "stream_error": parsed_resp.get("stream_error"),
             "error": rec["error"] or None,
         })
 
@@ -1040,13 +1811,17 @@ def score_turn_evidence(
     failure_parts = list(stream_result.get("errors") or [])
     for br in blocked_records:
         failure_parts.append(f"gateway_blocked:{br.get('status')}:{br.get('reason')}")
+    for pe in protocol_errors:
+        failure_parts.append(f"protocol_check:{pe}")
     failure_reason = "; ".join(p for p in failure_parts if p) if execution_failed else None
 
     turn_report = {
         "question_id": question["question_id"],
         "group": group,
         "path": path_label,
+        "protocol": resolved_protocol,
         "execution_status": "failed" if execution_failed else "completed",
+        "protocol_errors": protocol_errors,
         "tool_capability": "available" if has_tool_capability else "none_strict_view",
         "declared_tools_count": len(declared_tools),
         "d_cue_present": first_pkt["d_cue_present"],
@@ -1081,9 +1856,15 @@ def score_turn_evidence(
             },
             "simulated_usage" if mode == "rehearsal" else "upstream_reported": {
                 "input_tokens": up_in if any_in else "unknown",
+                "uncached_input_tokens": up_uncached_in if any_in else "unknown",
                 "output_tokens": up_out if any_out else "unknown",
+                "visible_output_tokens": up_visible_out if any_out else "unknown",
+                "thinking_tokens": up_thinking if any_thinking else "unknown",
+                "billable_output_tokens": up_out if any_out else "unknown",
                 "cache_read_tokens": cache_read_total,
                 "cache_write_tokens": cache_write_total,
+                "cache_included_in_input": sem_flags.get("cache_included_in_input"),
+                "thinking_included_in_output": sem_flags.get("thinking_included_in_output"),
             },
             "actual_billed": {
                 "confirmed_billable_requests": None if mode == "rehearsal" else "provider_statement_pending",
@@ -1196,7 +1977,9 @@ def run_pilot_execution(
 
         pricing_table = frozen_plan["pricing_table"]
         upper_bound = frozen_plan["request_upper_bound"]
-        allowed_paths = _allowed_paths_for_protocol(str(frozen_plan.get("protocol") or ""))
+        proto_str = str(frozen_plan.get("protocol") or "")
+        model_str = str(frozen_plan.get("model_version") or "")
+        allowed_paths = _allowed_paths_for_protocol(proto_str, model_version=model_str)
 
         with pmeter.CrossProcessMeterServer(state_file=meter_state_file) as meter:
             meter.register_batch(
@@ -1310,10 +2093,22 @@ def run_pilot_execution(
                         }
                         with synth.IsolatedTavern(binary, run_dir, runtime=runtime, extra_env=extra_env) as app:
                             # Point pi-tavern ONLY at local loopback gateway (never real key in DB!).
+                            if proto_str == "google-generative-ai":
+                                provider_type = "gemini"
+                                base_url = f"{gateway.url}/v1beta"
+                            elif proto_str == "anthropic-messages":
+                                provider_type = "anthropic"
+                                base_url = gateway.url
+                            elif proto_str == "openai-responses":
+                                provider_type = "openai-responses"
+                                base_url = f"{gateway.url}/v1"
+                            else:
+                                provider_type = "openai"
+                                base_url = f"{gateway.url}/v1"
                             app.api("settings", {
                                 "runtimeMode": "pi_rpc" if runtime is not None else "direct",
-                                "providerType": "openai",
-                                "baseUrl": f"{gateway.url}/v1",
+                                "providerType": provider_type,
+                                "baseUrl": base_url,
                                 "apiKey": "w9-gateway-managed",
                                 "defaultModel": frozen_plan["model_version"],
                                 "models": [frozen_plan["model_version"]],
@@ -1372,7 +2167,7 @@ def run_pilot_execution(
                         gw_blocked = gateway.snapshot_blocked_records()
                         total_forwarded_packets += len([
                             r for r in gw_records
-                            if r.get("method") == "POST" and r.get("path") in ("/v1/chat/completions", "/v1/responses")
+                            if r.get("method") == "POST" and pmeter.is_model_inference_path(str(r.get("path") or ""))
                         ])
                         scored = score_turn_evidence(
                             question=question,
@@ -1387,6 +2182,7 @@ def run_pilot_execution(
                             meter_before=meter_before,
                             meter_after=meter_after,
                             path_label=path_label,
+                            protocol=proto_str,
                         )
                         results.append(scored)
                         if group in ("C", "D"):
@@ -1512,7 +2308,16 @@ def build_cli_parser() -> argparse.ArgumentParser:
     p.add_argument("--runtime", type=str, default="", help="Optional isolated bundled Pi runtime directory.")
     p.add_argument("--output-dir", type=str, default="", help="Isolated local output directory for the 2 exported artifacts.")
     p.add_argument("--model", type=str, default="", help="Frozen model version (required for live; synthetic default for rehearsal).")
-    p.add_argument("--protocol", type=str, default="openai-completions", help="Frozen protocol (openai-completions or openai-responses; unsupported values block in preflight).")
+    p.add_argument(
+        "--protocol",
+        type=str,
+        default="openai-completions",
+        help=(
+            "Frozen protocol: openai-completions, openai-responses, google-generative-ai "
+            "(direct_http or bundled_pi), or anthropic-messages (bundled_pi only). "
+            "Unsupported protocol x runtime combinations block in preflight with 0 outbound packets."
+        ),
+    )
     p.add_argument("--endpoint", type=str, default="", help="Approved upstream base URL (required for live).")
     p.add_argument("--pricing-file", type=str, default="", help="JSON file defining frozen pricing_table & request_upper_bound.")
     p.add_argument("--max-question-usd", type=float, default=None, help="Per-question hard USD cap.")
