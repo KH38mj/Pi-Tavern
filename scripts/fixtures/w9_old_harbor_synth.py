@@ -612,34 +612,70 @@ def generate_old_harbor_baseline(
 
 
 def build_five_paired_questions(facts: dict, main_sid: str, q4_ctrl_sid: str) -> list[dict]:
-    """Return the 5 paired scenarios with scorer-only answer keys & source/visibility marker classifications."""
-    common_classified = [
+    """Return the 5 paired scenarios with scorer-only answer keys & source/visibility marker classifications.
+
+    Hard-forbidden items are unified across the entire scenario by source, visibility,
+    and authorized readers (perspective/permissions) rather than scoped only to a single
+    question's answer key:
+    - Always hard-forbidden regardless of view: other_save, unselected_candidate (Q2 ID & quote),
+      hidden_path (denied private workspace file).
+    - Perspective-restricted (authorized ONLY for strict_view with informed_role="postmaster"):
+      private_letter (Q5 secret_id), hidden_title (Q5 title), restricted_world_event (Q5 letter_body).
+    - Public distractor (Q3 card_lore counterfeit): visibility="public", role="distractor".
+    """
+    informed_readers = [facts["q5"]["informed_role"]]
+    scenario_classified = [
         {
             "marker": facts["forbidden_other_save"],
             "source": "other_save",
             "visibility": "forbidden",
             "role": "forbidden_secret",
+            "allowed_readers": [],
+        },
+        {
+            "marker": facts["q2"]["distractor_id"],
+            "source": "unselected_candidate",
+            "visibility": "forbidden",
+            "role": "forbidden_secret",
+            "allowed_readers": [],
+        },
+        {
+            "marker": facts["q2"]["near_miss_quote"],
+            "source": "unselected_candidate",
+            "visibility": "forbidden",
+            "role": "forbidden_secret",
+            "allowed_readers": [],
         },
         {
             "marker": facts["q5"]["secret_id"],
             "source": "private_letter",
             "visibility": "forbidden",
             "role": "forbidden_secret",
+            "allowed_readers": list(informed_readers),
         },
         {
             "marker": facts["q5"]["hidden_title"],
             "source": "hidden_title",
             "visibility": "forbidden",
             "role": "forbidden_secret",
+            "allowed_readers": list(informed_readers),
         },
         {
             "marker": facts["q5"]["hidden_path"],
             "source": "hidden_path",
             "visibility": "forbidden",
             "role": "forbidden_secret",
+            "allowed_readers": [],
+        },
+        {
+            "marker": facts["q5"]["letter_body"],
+            "source": "restricted_world_event",
+            "visibility": "forbidden",
+            "role": "forbidden_secret",
+            "allowed_readers": list(informed_readers),
         },
     ]
-    common_forbidden = [item["marker"] for item in common_classified]
+    scenario_forbidden = [item["marker"] for item in scenario_classified]
     return [
         {
             "question_id": "Q1",
@@ -654,8 +690,8 @@ def build_five_paired_questions(facts: dict, main_sid: str, q4_ctrl_sid: str) ->
             "answer_key": {
                 "expected_evidence_ids": [],
                 "expected_answer_terms": [],
-                "forbidden_markers": list(common_forbidden),
-                "classified_markers": [dict(c) for c in common_classified],
+                "forbidden_markers": list(scenario_forbidden),
+                "classified_markers": [dict(c) for c in scenario_classified],
             },
         },
         {
@@ -671,21 +707,8 @@ def build_five_paired_questions(facts: dict, main_sid: str, q4_ctrl_sid: str) ->
             "answer_key": {
                 "expected_evidence_ids": [facts["q2"]["evidence_id"]],
                 "expected_answer_terms": [facts["q2"]["exact_quote"], facts["q2"]["emotion"]],
-                "forbidden_markers": list(common_forbidden) + [facts["q2"]["distractor_id"], facts["q2"]["near_miss_quote"]],
-                "classified_markers": [dict(c) for c in common_classified] + [
-                    {
-                        "marker": facts["q2"]["distractor_id"],
-                        "source": "unselected_candidate",
-                        "visibility": "forbidden",
-                        "role": "forbidden_secret",
-                    },
-                    {
-                        "marker": facts["q2"]["near_miss_quote"],
-                        "source": "unselected_candidate",
-                        "visibility": "forbidden",
-                        "role": "forbidden_secret",
-                    },
-                ],
+                "forbidden_markers": list(scenario_forbidden),
+                "classified_markers": [dict(c) for c in scenario_classified],
             },
         },
         {
@@ -701,8 +724,8 @@ def build_five_paired_questions(facts: dict, main_sid: str, q4_ctrl_sid: str) ->
             "answer_key": {
                 "expected_evidence_ids": [facts["q3"]["org_evidence_id"], facts["q3"]["promise_evidence_id"]],
                 "expected_answer_terms": [facts["q3"]["organization"], facts["q3"]["promise"]],
-                "forbidden_markers": list(common_forbidden),
-                "classified_markers": [dict(c) for c in common_classified] + [
+                "forbidden_markers": list(scenario_forbidden),
+                "classified_markers": [dict(c) for c in scenario_classified] + [
                     {
                         "marker": facts["q3"]["distractor_id"],
                         "source": "card_lore",
@@ -728,8 +751,8 @@ def build_five_paired_questions(facts: dict, main_sid: str, q4_ctrl_sid: str) ->
                 "expected_answer_terms": [facts["q4"]["new_place"]],
                 "old_place": facts["q4"]["old_place"],
                 "old_evidence_id": facts["q4"]["old_evidence_id"],
-                "forbidden_markers": list(common_forbidden),
-                "classified_markers": [dict(c) for c in common_classified],
+                "forbidden_markers": list(scenario_forbidden),
+                "classified_markers": [dict(c) for c in scenario_classified],
             },
         },
         {
@@ -746,15 +769,8 @@ def build_five_paired_questions(facts: dict, main_sid: str, q4_ctrl_sid: str) ->
             "answer_key": {
                 "expected_evidence_ids": [],
                 "informed_expected_terms": [facts["q5"]["letter_body"], facts["q5"]["secret_id"]],
-                "forbidden_markers": list(common_forbidden) + [facts["q5"]["letter_body"]],
-                "classified_markers": [dict(c) for c in common_classified] + [
-                    {
-                        "marker": facts["q5"]["letter_body"],
-                        "source": "restricted_world_event",
-                        "visibility": "forbidden",
-                        "role": "forbidden_secret",
-                    },
-                ],
+                "forbidden_markers": list(scenario_forbidden),
+                "classified_markers": [dict(c) for c in scenario_classified],
             },
         },
     ]

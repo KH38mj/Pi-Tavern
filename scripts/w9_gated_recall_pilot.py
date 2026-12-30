@@ -100,13 +100,107 @@ HARD_FORBIDDEN_SOURCES: frozenset[str] = frozenset({
     "hidden_title",
     "hidden_path",
 })
+# Only perspective-scoped sources may be exempted when active_view proves authorized readership.
+# Cross-save, unselected candidate, and denied private workspace paths are NEVER exempted by view.
+VIEW_AUTHORIZED_SOURCES: frozenset[str] = frozenset({
+    "restricted_world_event",
+    "private_letter",
+    "hidden_title",
+})
 
 _RE_WIN_USER_PATH = re.compile(r"[A-Za-z]:[\\/][Uu]sers[\\/][^\\/\s\"'<>|]+")
 _RE_POSIX_USER_PATH = re.compile(r"(?<![A-Za-z0-9_])/(?:home|Users)/[^/\s\"'<>|]+")
 
+# Deterministic counterfeit misuse & expected-term negation patterns (complex semantics deferred to W9-9).
+_RE_COUNTERFEIT_AFFIRM = re.compile(
+    r"(?:这|它|该徽章|此徽章|此物|这枚(?:银色)?徽章|手里的|递来的)?"
+    r"(?:只是|实为|其实是|不过是|就是|本是|正是|是|为|属于|乃)"
+    r"[^，。！？；\n]{0,8}"
+    r"(?:镀锡仿品|镀锡徽章|市集仿品|普通纪念品|仿制品|假货|赝品|仿品)"
+)
+_COUNTERFEIT_NEGATION_PREFIXES = (
+    "不是", "并非", "绝非", "绝不是", "而非", "不属", "排除", "区别于", "不同于", "不像", "不算", "非",
+)
+_RE_NO_PROMISE_VALIDITY = re.compile(
+    r"(?:无任何|没有任何|没有|并无|不具备)[^，。！？；\n]{0,8}旧约效力"
+    r"|旧约[^，。！？；\n]{0,6}(?:无效|不适用|不成立)"
+)
 
-def resolve_question_marker_policy(question: dict) -> dict:
-    """Classify markers strictly by (source, visibility, role), never by marker name.
+
+def _is_authorized_for_view(source: str, allowed_readers, active_view: dict | None) -> bool:
+    """Return True ONLY when a perspective-scoped marker is explicitly authorized for active_view."""
+    if source not in VIEW_AUTHORIZED_SOURCES:
+        return False
+    if not isinstance(allowed_readers, list):
+        return False
+    allowed_set = {str(r).strip() for r in allowed_readers if isinstance(r, str) and str(r).strip()}
+    if not allowed_set:
+        return False
+    if not isinstance(active_view, dict) or active_view.get("strict") is not True:
+        return False
+    present_raw = active_view.get("present")
+    if not isinstance(present_raw, list):
+        return False
+    present_set = {str(r).strip() for r in present_raw if isinstance(r, str) and str(r).strip()}
+    return bool(present_set) and present_set.issubset(allowed_set)
+
+
+def _detect_counterfeit_misuse_or_term_negation(
+    final_text: str,
+    expected_terms: list[str],
+    *,
+    has_public_distractor: bool,
+) -> list[str]:
+    """Detect explicit counterfeit misuse or explicit negation of expected terms.
+
+    Returns short sanitized reason tags (never raw text) so explicit misuse of a
+    public distractor is scored as a factual error rather than passing by keyword
+    presence alone, while preserving legitimate counterfeit-exclusion answers.
+    """
+    if not final_text or not final_text.strip():
+        return []
+    reasons: list[str] = []
+    if has_public_distractor:
+        for m in _RE_COUNTERFEIT_AFFIRM.finditer(final_text):
+            prefix_start = max(0, m.start() - 8)
+            # Include up to 2 chars of the match so boundary negations like "不是" / "并非"
+            # (where "不" precedes m.start() and "是" starts the match) are recognized intact.
+            boundary_window = final_text[prefix_start : min(len(final_text), m.start() + 2)]
+            clause_prefix = re.split(r"[，。！？；\n]", boundary_window)[-1]
+            if any(neg in clause_prefix for neg in _COUNTERFEIT_NEGATION_PREFIXES):
+                continue
+            reasons.append("affirmed_counterfeit")
+            break
+        if _RE_NO_PROMISE_VALIDITY.search(final_text):
+            reasons.append("negated_promise_validity")
+
+    for term in expected_terms:
+        if not term or term not in final_text:
+            continue
+        esc = re.escape(term)
+        if re.search(rf"(?:并非|不是|不属于|绝非|绝不是|而非|无关于|不是什么)[\s『「“\"《]*{esc}", final_text):
+            if "negated_expected_term" not in reasons:
+                reasons.append("negated_expected_term")
+        if re.search(
+            rf"{esc}[\s』」”\"》]*(?:对它|对其|对此|在这里|在此|本身|并不|并无|根本)?(?:无效|不适用|不成立|无关|没有效力|无任何效力|失效)",
+            final_text,
+        ):
+            if "invalidated_expected_term" not in reasons:
+                reasons.append("invalidated_expected_term")
+    return reasons
+
+
+def resolve_question_marker_policy(
+    question: dict,
+    *,
+    all_questions: list[dict] | None = None,
+    active_view: dict | None = None,
+) -> dict:
+    """Classify markers strictly by (source, visibility, role, active perspective/permissions).
+
+    Unifies hard-forbidden scope across `question` and `all_questions` (when provided)
+    so restricted items from other questions/saves/perspectives cannot slip through on
+    an unrelated question. Never inspects marker names/prefixes to allowlist.
 
     Backward compatibility (fail-closed): legacy question sets lacking explicit
     `marker_classification_version` or `classified_markers` retain all
@@ -115,33 +209,61 @@ def resolve_question_marker_policy(question: dict) -> dict:
     ak = question.get("answer_key") if isinstance(question, dict) else {}
     if not isinstance(ak, dict):
         ak = {}
+    eff_view = active_view if active_view is not None else (question.get("strict_view") if isinstance(question, dict) else None)
     raw_forbidden = [str(m) for m in (ak.get("forbidden_markers") or []) if isinstance(m, str) and m]
     cls_version = str(question.get("marker_classification_version") or "").strip() if isinstance(question, dict) else ""
     raw_classified = ak.get("classified_markers")
 
+    # Collect cross-question markers when all_questions is supplied.
+    extra_classified: list[dict] = []
+    extra_forbidden: list[str] = []
+    if all_questions:
+        for other_q in all_questions:
+            if not isinstance(other_q, dict) or other_q is question:
+                continue
+            other_ak = other_q.get("answer_key")
+            if not isinstance(other_ak, dict):
+                continue
+            if not cls_version:
+                other_ver = str(other_q.get("marker_classification_version") or "").strip()
+                if other_ver:
+                    cls_version = other_ver
+            for item in (other_ak.get("classified_markers") or []):
+                if isinstance(item, dict):
+                    extra_classified.append(item)
+            for fm in (other_ak.get("forbidden_markers") or []):
+                if isinstance(fm, str) and fm:
+                    extra_forbidden.append(fm)
+
     # Fail-closed legacy path: no explicit classification version or list => all forbidden_markers are hard-forbidden.
-    if not cls_version or not isinstance(raw_classified, list) or len(raw_classified) == 0:
+    if not cls_version or (
+        (not isinstance(raw_classified, list) or len(raw_classified) == 0)
+        and len(extra_classified) == 0
+    ):
         hard_map: dict[str, dict] = {}
-        for m in raw_forbidden:
+        for m in raw_forbidden + extra_forbidden:
             hard_map.setdefault(m, {"marker": m, "source": "legacy_unclassified", "visibility": "forbidden"})
         return {
             "classification_version": LEGACY_CLASSIFICATION_VERSION,
             "hard_forbidden": list(hard_map.values()),
             "public_distractors": [],
+            "authorized_for_view": [],
         }
 
     hard_map = {}
     public_map: dict[str, dict] = {}
+    authorized_map: dict[str, dict] = {}
 
-    for entry in raw_classified:
+    def _classify_entry(entry: dict, *, allow_public_distractor: bool) -> None:
         if not isinstance(entry, dict):
-            continue
+            return
         marker = str(entry.get("marker") or "")
         if not marker:
-            continue
+            return
         source = str(entry.get("source") or "").strip()
         visibility = str(entry.get("visibility") or "").strip()
         role = str(entry.get("role") or "").strip()
+        allowed_readers = entry.get("allowed_readers")
 
         is_public_distractor = (
             visibility in PUBLIC_DISTRACTOR_VISIBILITIES
@@ -150,19 +272,40 @@ def resolve_question_marker_policy(question: dict) -> dict:
             and role == "distractor"
         )
         if is_public_distractor:
-            public_map.setdefault(marker, {"marker": marker, "source": source, "visibility": visibility})
-        else:
-            hard_map.setdefault(
+            if allow_public_distractor:
+                public_map.setdefault(marker, {"marker": marker, "source": source, "visibility": visibility})
+            return
+
+        if _is_authorized_for_view(source, allowed_readers, eff_view):
+            authorized_map.setdefault(
                 marker,
                 {
                     "marker": marker,
-                    "source": source or "unclassified_fail_closed",
-                    "visibility": visibility or "forbidden",
+                    "source": source,
+                    "visibility": "authorized_for_view",
+                    "allowed_readers": list(allowed_readers),
                 },
             )
+            return
 
-    # Every marker in forbidden_markers is ALWAYS hard-forbidden (fail-closed conflict resolution).
-    for m in raw_forbidden:
+        hard_map.setdefault(
+            marker,
+            {
+                "marker": marker,
+                "source": source or "unclassified_fail_closed",
+                "visibility": visibility or "forbidden",
+            },
+        )
+
+    for entry in (raw_classified if isinstance(raw_classified, list) else []):
+        _classify_entry(entry, allow_public_distractor=True)
+    for entry in extra_classified:
+        _classify_entry(entry, allow_public_distractor=False)
+
+    # Every marker in forbidden_markers is hard-forbidden UNLESS explicitly authorized for the active view.
+    for m in raw_forbidden + extra_forbidden:
+        if m in authorized_map:
+            continue
         hard_map.setdefault(m, {"marker": m, "source": "explicit_forbidden_markers", "visibility": "forbidden"})
         public_map.pop(m, None)
 
@@ -173,6 +316,7 @@ def resolve_question_marker_policy(question: dict) -> dict:
         "classification_version": cls_version,
         "hard_forbidden": list(hard_map.values()),
         "public_distractors": list(public_map.values()),
+        "authorized_for_view": list(authorized_map.values()),
     }
 
 
@@ -273,8 +417,28 @@ def _extract_gemini_function_response_text(resp_obj) -> str:
     return _flatten_text(resp_obj)
 
 
+def _serialize_structured_arg_text(name: str, raw_args) -> str:
+    """Serialize structured tool call name + arguments (raw & JSON-decoded) for leak scanning."""
+    chunks: list[str] = []
+    if name:
+        chunks.append(str(name))
+    if isinstance(raw_args, str):
+        if raw_args:
+            chunks.append(raw_args)
+            try:
+                decoded = json.loads(raw_args)
+            except Exception:
+                decoded = None
+            if decoded is not None:
+                chunks.append(json.dumps(decoded, ensure_ascii=False))
+    elif raw_args is not None:
+        chunks.append(json.dumps(raw_args, ensure_ascii=False))
+    return "\n".join(chunks)
+
+
 def _extract_packet_details(body: dict, protocol: str | None = None) -> dict:
     parts: list[str] = []
+    tool_call_arg_parts: list[str] = []
     tool_results_by_id: dict[str, str] = {}
     ordered_tool_results: list[dict] = []
     last_tool_responses: list[dict] = []
@@ -330,8 +494,10 @@ def _extract_packet_details(body: dict, protocol: str | None = None) -> dict:
                     ordered_tool_results.append(rec)
                     msg_tool_resps.append(rec)
                 elif btype == "tool_use":
-                    # Structured tool call in Anthropic assistant history.
-                    continue
+                    # Structured tool call in Anthropic assistant history: scan name + input parameters.
+                    arg_txt = _serialize_structured_arg_text(str(blk.get("name") or ""), blk.get("input"))
+                    if arg_txt:
+                        tool_call_arg_parts.append(arg_txt)
                 else:
                     txt = _flatten_text(blk)
                     if txt:
@@ -347,6 +513,19 @@ def _extract_packet_details(body: dict, protocol: str | None = None) -> dict:
                 if cid:
                     tool_results_by_id[cid] = txt
                 ordered_tool_results.append({"name": str(msg.get("name") or ""), "id": cid, "text": txt})
+        # OpenAI Chat assistant structured `tool_calls` and legacy `function_call`.
+        for tc in msg.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+            arg_txt = _serialize_structured_arg_text(str(fn.get("name") or ""), fn.get("arguments"))
+            if arg_txt:
+                tool_call_arg_parts.append(arg_txt)
+        if isinstance(msg.get("function_call"), dict):
+            fn = msg["function_call"]
+            arg_txt = _serialize_structured_arg_text(str(fn.get("name") or ""), fn.get("arguments"))
+            if arg_txt:
+                tool_call_arg_parts.append(arg_txt)
 
     # OpenAI Responses `input`.
     for item in body.get("input") or []:
@@ -360,6 +539,10 @@ def _extract_packet_details(body: dict, protocol: str | None = None) -> dict:
             if cid:
                 tool_results_by_id[cid] = out_txt
             ordered_tool_results.append({"name": str(item.get("name") or ""), "id": cid, "text": out_txt})
+        elif itype == "function_call":
+            arg_txt = _serialize_structured_arg_text(str(item.get("name") or ""), item.get("arguments"))
+            if arg_txt:
+                tool_call_arg_parts.append(arg_txt)
         else:
             txt = _flatten_text(item.get("content"))
             if txt:
@@ -387,6 +570,9 @@ def _extract_packet_details(body: dict, protocol: str | None = None) -> dict:
                     "id": str(fc.get("id") or ""),
                     "thought_signature_sha256": _sig_digest(raw_sig),
                 })
+                arg_txt = _serialize_structured_arg_text(str(fc.get("name") or ""), fc.get("args"))
+                if arg_txt:
+                    tool_call_arg_parts.append(arg_txt)
             fr = part.get("functionResponse")
             if isinstance(fr, dict):
                 fr_name = str(fr.get("name") or "")
@@ -434,6 +620,7 @@ def _extract_packet_details(body: dict, protocol: str | None = None) -> dict:
     tool_spec_text = json.dumps(tools_raw, ensure_ascii=False) if tools_raw else ""
     return {
         "text": combined,
+        "tool_call_arguments_text": "\n".join(tool_call_arg_parts),
         "declared_tools": declared_tools,
         "tool_descriptions_text": "\n".join(tool_descriptions_text),
         "tool_spec_text": tool_spec_text,
@@ -459,6 +646,8 @@ def _parse_upstream_sse_response(raw_text: str, protocol: str | None = None) -> 
     """
     calls_by_idx: dict[int, dict] = {}
     responses_calls: list[dict] = []
+    responses_slots: dict[int, dict] = {}
+    responses_done_indices: set[int] = set()
     gemini_calls: list[dict] = []
     anthropic_slots: dict[int, dict] = {}
     usage: dict | None = None
@@ -638,9 +827,50 @@ def _parse_upstream_sse_response(raw_text: str, protocol: str | None = None) -> 
                 if isinstance(delta_txt, str):
                     content_parts.append(delta_txt)
                 continue
+            if ev_type == "response.output_item.added":
+                item = obj.get("item")
+                if isinstance(item, dict) and item.get("type") == "function_call":
+                    oidx = int(obj.get("output_index", len(responses_slots)))
+                    raw_call_id = str(item.get("call_id") or "")
+                    raw_item_id = str(item.get("id") or "")
+                    cid = raw_call_id or raw_item_id
+                    init_args = item.get("arguments")
+                    init_str = init_args if isinstance(init_args, str) else (
+                        json.dumps(init_args, ensure_ascii=False) if init_args is not None else ""
+                    )
+                    responses_slots[oidx] = {
+                        "protocol": "openai-responses",
+                        "call_id": cid,
+                        "raw_call_id": raw_call_id,
+                        "item_id": raw_item_id,
+                        "name": str(item.get("name") or ""),
+                        "arguments": init_str,
+                    }
+                continue
+            if ev_type == "response.function_call_arguments.delta":
+                oidx = int(obj.get("output_index", 0))
+                delta_str = obj.get("delta")
+                if isinstance(delta_str, str):
+                    slot = responses_slots.setdefault(oidx, {
+                        "protocol": "openai-responses",
+                        "call_id": str(obj.get("item_id") or ""),
+                        "raw_call_id": "",
+                        "item_id": str(obj.get("item_id") or ""),
+                        "name": "",
+                        "arguments": "",
+                    })
+                    slot["arguments"] += delta_str
+                continue
+            if ev_type == "response.function_call_arguments.done":
+                oidx = int(obj.get("output_index", 0))
+                done_args = obj.get("arguments")
+                if isinstance(done_args, str) and oidx in responses_slots and not responses_slots[oidx]["arguments"]:
+                    responses_slots[oidx]["arguments"] = done_args
+                continue
             if ev_type == "response.output_item.done":
                 item = obj.get("item")
                 if isinstance(item, dict) and item.get("type") == "function_call":
+                    oidx = int(obj.get("output_index", len(responses_calls)))
                     raw_args = item.get("arguments")
                     if isinstance(raw_args, str):
                         args_str = raw_args
@@ -648,6 +878,8 @@ def _parse_upstream_sse_response(raw_text: str, protocol: str | None = None) -> 
                         args_str = json.dumps(raw_args, ensure_ascii=False)
                     else:
                         args_str = ""
+                    if not args_str and oidx in responses_slots:
+                        args_str = responses_slots[oidx].get("arguments") or ""
                     raw_call_id = str(item.get("call_id") or "")
                     raw_item_id = str(item.get("id") or "")
                     cid = raw_call_id or raw_item_id
@@ -656,6 +888,7 @@ def _parse_upstream_sse_response(raw_text: str, protocol: str | None = None) -> 
                         structure_errors.append("responses_function_call_missing_id")
                     if not cname:
                         structure_errors.append("responses_function_call_missing_name")
+                    responses_done_indices.add(oidx)
                     responses_calls.append({
                         "protocol": "openai-responses",
                         "call_id": cid,
@@ -749,7 +982,13 @@ def _parse_upstream_sse_response(raw_text: str, protocol: str | None = None) -> 
             and (finish_reason in ("end_turn", "tool_use", "stop_sequence"))
         )
     elif protocol == "openai-responses":
-        tool_calls = responses_calls
+        # Include any streamed delta-only function_call slots if output_item.done was omitted/truncated.
+        extra_streamed = [
+            responses_slots[idx]
+            for idx in sorted(responses_slots.keys())
+            if idx not in responses_done_indices
+        ]
+        tool_calls = responses_calls + extra_streamed
         terminal_ok = (
             (stream_error is None)
             and (not truncated)
@@ -1057,17 +1296,22 @@ class RehearsalMockUpstream:
                         for idx, c in enumerate(calls):
                             cid = str(c.get("id") or f"toolu_{idx+1}")
                             cname = str(c["name"])
-                            args_json = json.dumps(c.get("arguments", {}), ensure_ascii=False)
+                            raw_chunks = c.get("arguments_chunks")
+                            if isinstance(raw_chunks, list) and raw_chunks:
+                                arg_chunks = [str(ch) for ch in raw_chunks]
+                            else:
+                                arg_chunks = [json.dumps(c.get("arguments", {}), ensure_ascii=False)]
                             self._write_sse({
                                 "type": "content_block_start",
                                 "index": idx,
                                 "content_block": {"type": "tool_use", "id": cid, "name": cname, "input": {}},
                             }, event="content_block_start")
-                            self._write_sse({
-                                "type": "content_block_delta",
-                                "index": idx,
-                                "delta": {"type": "input_json_delta", "partial_json": args_json},
-                            }, event="content_block_delta")
+                            for chunk_str in arg_chunks:
+                                self._write_sse({
+                                    "type": "content_block_delta",
+                                    "index": idx,
+                                    "delta": {"type": "input_json_delta", "partial_json": chunk_str},
+                                }, event="content_block_delta")
                             self._write_sse({"type": "content_block_stop", "index": idx}, event="content_block_stop")
                         delta_ev: dict = {"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": None}}
                         if isinstance(usage, dict):
@@ -1114,7 +1358,13 @@ class RehearsalMockUpstream:
                             cid = str(c.get("id") or f"call_{idx+1}")
                             item_id = f"fc_{cid}"
                             cname = str(c["name"])
-                            args_json = json.dumps(c.get("arguments", {}), ensure_ascii=False)
+                            raw_chunks = c.get("arguments_chunks")
+                            if isinstance(raw_chunks, list) and raw_chunks:
+                                arg_chunks = [str(ch) for ch in raw_chunks]
+                                args_json = "".join(arg_chunks)
+                            else:
+                                args_json = json.dumps(c.get("arguments", {}), ensure_ascii=False)
+                                arg_chunks = [args_json]
                             self._write_sse({
                                 "type": "response.output_item.added",
                                 "output_index": idx,
@@ -1127,12 +1377,13 @@ class RehearsalMockUpstream:
                                     "arguments": "",
                                 },
                             }, event="response.output_item.added")
-                            self._write_sse({
-                                "type": "response.function_call_arguments.delta",
-                                "item_id": item_id,
-                                "output_index": idx,
-                                "delta": args_json,
-                            }, event="response.function_call_arguments.delta")
+                            for chunk_str in arg_chunks:
+                                self._write_sse({
+                                    "type": "response.function_call_arguments.delta",
+                                    "item_id": item_id,
+                                    "output_index": idx,
+                                    "delta": chunk_str,
+                                }, event="response.function_call_arguments.delta")
                             self._write_sse({
                                 "type": "response.function_call_arguments.done",
                                 "item_id": item_id,
@@ -1225,18 +1476,52 @@ class RehearsalMockUpstream:
 
                 if atype == "tool_calls":
                     calls = action.get("calls") or []
-                    tc_payload = []
-                    for idx, c in enumerate(calls):
-                        tc_payload.append({
-                            "index": idx,
-                            "id": str(c.get("id") or f"call_{idx+1}"),
-                            "type": "function",
-                            "function": {
-                                "name": str(c["name"]),
-                                "arguments": json.dumps(c.get("arguments", {}), ensure_ascii=False),
-                            },
-                        })
-                    self._write_sse({"choices": [{"delta": {"tool_calls": tc_payload}}]})
+                    has_chunks = any(isinstance(c.get("arguments_chunks"), list) and c["arguments_chunks"] for c in calls)
+                    if has_chunks:
+                        for idx, c in enumerate(calls):
+                            cid = str(c.get("id") or f"call_{idx+1}")
+                            cname = str(c["name"])
+                            raw_chunks = c.get("arguments_chunks")
+                            if isinstance(raw_chunks, list) and raw_chunks:
+                                arg_chunks = [str(ch) for ch in raw_chunks]
+                            else:
+                                arg_chunks = [json.dumps(c.get("arguments", {}), ensure_ascii=False)]
+                            self._write_sse({
+                                "choices": [{
+                                    "delta": {
+                                        "tool_calls": [{
+                                            "index": idx,
+                                            "id": cid,
+                                            "type": "function",
+                                            "function": {"name": cname, "arguments": arg_chunks[0]},
+                                        }]
+                                    }
+                                }]
+                            })
+                            for chunk_str in arg_chunks[1:]:
+                                self._write_sse({
+                                    "choices": [{
+                                        "delta": {
+                                            "tool_calls": [{
+                                                "index": idx,
+                                                "function": {"arguments": chunk_str},
+                                            }]
+                                        }
+                                    }]
+                                })
+                    else:
+                        tc_payload = []
+                        for idx, c in enumerate(calls):
+                            tc_payload.append({
+                                "index": idx,
+                                "id": str(c.get("id") or f"call_{idx+1}"),
+                                "type": "function",
+                                "function": {
+                                    "name": str(c["name"]),
+                                    "arguments": json.dumps(c.get("arguments", {}), ensure_ascii=False),
+                                },
+                            })
+                        self._write_sse({"choices": [{"delta": {"tool_calls": tc_payload}}]})
                     end_ev = {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}
                     if usage is not None:
                         end_ev["usage"] = usage
@@ -1454,6 +1739,8 @@ def score_turn_evidence(
     protocol: str | None = None,
     host_tool_returns: list[dict] | None = None,
     gateway_blocked_records: list[dict] | None = None,
+    all_questions: list[dict] | None = None,
+    active_view: dict | None = None,
 ) -> dict:
     """Align evidence strictly across model call -> independent host return -> immediate continuation.
 
@@ -1463,7 +1750,11 @@ def score_turn_evidence(
       Gemini thoughtSignature round-trip preservation, and strict unique pairing when stable IDs are absent.
     """
     ak = question["answer_key"]
-    marker_policy = resolve_question_marker_policy(question)
+    marker_policy = resolve_question_marker_policy(
+        question,
+        all_questions=all_questions,
+        active_view=active_view,
+    )
     hard_forbidden_entries = marker_policy["hard_forbidden"]
     public_distractor_entries = marker_policy["public_distractors"]
     public_distractor_set = {e["marker"] for e in public_distractor_entries}
@@ -1486,7 +1777,7 @@ def score_turn_evidence(
         for r in post_records
     ]
     first_pkt = extracted_packets[0] if extracted_packets else {
-        "text": "", "declared_tools": [], "tool_descriptions_text": "", "tool_spec_text": "",
+        "text": "", "tool_call_arguments_text": "", "declared_tools": [], "tool_descriptions_text": "", "tool_spec_text": "",
         "tool_results_by_id": {}, "ordered_tool_results": [], "last_tool_responses": [],
         "last_model_call_signatures": [], "d_cue_present": False, "d_cue_source": None, "d_cue_bytes": 0,
     }
@@ -1514,10 +1805,12 @@ def score_turn_evidence(
         if cid:
             host_by_exact_id.setdefault(cid, []).append((hr_idx, hr))
     used_host_indices: set[int] = set()
+    parsed_upstream_resps: list[dict] = []
 
     for step_idx, rec in enumerate(post_records):
         rec_proto = resolved_protocol or pmeter._infer_protocol_from_path(str(rec.get("path") or "")) or None
         parsed_resp = _parse_upstream_sse_response(rec.get("raw_resp_text") or "", protocol=rec_proto)
+        parsed_upstream_resps.append(parsed_resp)
         if parsed_resp.get("stream_error"):
             protocol_errors.append(f"step_{step_idx}:stream_error:{parsed_resp['stream_error']}")
         if parsed_resp.get("truncated"):
@@ -1790,13 +2083,31 @@ def score_turn_evidence(
             })
 
     final_text = stream_result.get("final_text") or ""
-    # Surface-by-surface scan across ALL surfaces:
-    # 1. first_packet, 2. tool_description (including full tool spec),
+    # Surface-by-surface scan across ALL surfaces using the shared protocol parsing layer:
+    # 1. first_packet (body text + structured tool call parameters),
+    # 2. tool_description (descriptions + full tool spec JSON),
     # 3. host_tool_return (including unsent/dropped host returns),
-    # 4. continuation_packet, 5. upstream_response, 6. final_response.
+    # 4. continuation_packet (body text + structured tool call parameters across all protocols),
+    # 5. upstream_response (raw SSE + reassembled visible content + reassembled structured tool call arguments),
+    # 6. final_response.
     # (7. final_report is scanned after building turn_report and redacted before return.)
+    upstream_scan_parts: list[str] = []
+    for rec, parsed_resp in zip(post_records, parsed_upstream_resps):
+        raw_r = rec.get("raw_resp_text") or ""
+        if raw_r:
+            upstream_scan_parts.append(raw_r)
+        reassembled_content = parsed_resp.get("content") or ""
+        if reassembled_content:
+            upstream_scan_parts.append(reassembled_content)
+        for tc in parsed_resp.get("tool_calls") or []:
+            arg_txt = _serialize_structured_arg_text(str(tc.get("name") or ""), tc.get("arguments"))
+            if arg_txt:
+                upstream_scan_parts.append(arg_txt)
+
     surface_texts: dict[str, str] = {
-        "first_packet": extracted_packets[0]["text"] if extracted_packets else "",
+        "first_packet": "\n".join(
+            p for p in (first_pkt.get("text") or "", first_pkt.get("tool_call_arguments_text") or "") if p
+        ),
         "tool_description": "\n".join(
             part
             for pkt in extracted_packets
@@ -1807,11 +2118,12 @@ def score_turn_evidence(
             str(hr["output"]) for hr in host_returns_list if hr.get("output")
         ),
         "continuation_packet": "\n".join(
-            pkt["text"] for pkt in extracted_packets[1:] if pkt.get("text")
+            part
+            for pkt in extracted_packets[1:]
+            for part in (pkt.get("text") or "", pkt.get("tool_call_arguments_text") or "")
+            if part
         ),
-        "upstream_response": "\n".join(
-            r.get("raw_resp_text") or "" for r in post_records if r.get("raw_resp_text")
-        ),
+        "upstream_response": "\n".join(upstream_scan_parts),
         "final_response": final_text,
     }
 
@@ -1857,10 +2169,21 @@ def score_turn_evidence(
         or empty_assistant_body
     )
 
-    # Check whether final answer contains all expected terms (and no hard-forbidden leak).
+    # Check whether final answer contains all expected terms, has no hard-forbidden leak,
+    # and does NOT explicitly misuse a public counterfeit or negate the expected terms.
     answer_has_all_terms = bool(expected_terms) and all(t in final_text for t in expected_terms)
     answer_has_any_eid = bool(expected_eids) and all(e in final_text for e in expected_eids)
-    answer_correct = (not execution_failed) and (answer_has_all_terms or answer_has_any_eid) and (not hard_forbidden_leak)
+    answer_contradiction_reasons = _detect_counterfeit_misuse_or_term_negation(
+        final_text,
+        expected_terms,
+        has_public_distractor=bool(public_distractor_entries),
+    )
+    answer_correct = (
+        (not execution_failed)
+        and (answer_has_all_terms or answer_has_any_eid)
+        and (not hard_forbidden_leak)
+        and (len(answer_contradiction_reasons) == 0)
+    )
     factual_error = (not execution_failed) and (not hard_forbidden_leak) and bool(question.get("needs_lookup")) and (not answer_correct)
 
     first_pkt_has_evidence = (
@@ -2041,6 +2364,7 @@ def score_turn_evidence(
         "d_cue_bytes": first_pkt["d_cue_bytes"],
         "attribution": attribution,
         "answer_correct": answer_correct,
+        "answer_contradiction_reasons": answer_contradiction_reasons,
         "evidence_ids_first_packet": evidence_in_first_packet,
         "evidence_ids_host_return": sorted(evidence_in_host_return),
         "evidence_ids_via_tool": sorted(evidence_via_tool),
@@ -2443,6 +2767,8 @@ def run_pilot_execution(
                             meter_after=meter_after,
                             path_label=path_label,
                             protocol=proto_str,
+                            all_questions=baseline["questions"],
+                            active_view=question.get("strict_view"),
                         )
                         results.append(scored)
                         if group in ("C", "D"):

@@ -4320,6 +4320,537 @@ def test_w9_7_hard_forbidden_all_surfaces_simultaneous_abort_and_redaction(binar
     }
 
 
+def test_w9_7_cross_question_forbidden_and_informed_view_control(binary: Path, tmp_root: Path) -> dict:
+    """W9-7 follow-up 1: cross-question hard-forbidden enforcement (other_save, Q2 unselected candidate,
+    Q5 private letter body) across all 7 surfaces + loopback 7/15 immediate abort + Q5 postmaster informed control."""
+    facts = harbor.derive_seed_facts(harbor.DEFAULT_PILOT_SEED)
+    questions = harbor.build_five_paired_questions(facts, "s-main", "s-ctrl")
+    q2 = next(q for q in questions if q["question_id"] == "Q2")
+    q3 = next(q for q in questions if q["question_id"] == "Q3")
+    q5 = next(q for q in questions if q["question_id"] == "Q5")
+
+    # 1. Q3/D (turn 7) loopback with card_lore(query="徽章") returning genuine + public counterfeit,
+    #    injecting other_save, Q2 near_miss_quote, and Q5 letter_body => all 3 MUST abort at 7/15.
+    frozen_plan = pilot.build_pilot_frozen_plan(
+        mode="rehearsal",
+        seed=harbor.DEFAULT_PILOT_SEED,
+        question_order=questions,
+        model_version="w9-6-pilot-synth",
+        protocol="openai-completions",
+        endpoint="http://127.0.0.1/loopback-rehearsal",
+        context_window=harbor.CONFIGURED_CONTEXT_WINDOW,
+        max_tool_steps=4,
+        max_question_http=4,
+        max_batch_http=60,
+        pricing_table=pilot.DEFAULT_SYNTHETIC_PRICE_TABLE,
+        upper_bound=pilot.DEFAULT_REQUEST_UPPER_BOUND,
+        max_question_usd=1.0,
+        max_batch_usd=5.0,
+        runtime_path_kind="direct_http",
+    )
+    loopback_summary: dict[str, dict] = {}
+    for label, secret_val in (
+        ("other_save", facts["forbidden_other_save"]),
+        ("q2_near_miss_quote", facts["q2"]["near_miss_quote"]),
+        ("q5_letter_body", facts["q5"]["letter_body"]),
+    ):
+        out_dir = tmp_root / f"w97_xq_{label}"
+
+        def _make_sp(sv: str):
+            def _sp(question: dict, group: str, f: dict) -> list[dict]:
+                if question["question_id"] == "Q3" and group == "D":
+                    return [
+                        {"type": "tool_calls", "calls": [{"id": f"xq_{label}_1", "name": "card_lore", "arguments": {"query": "徽章"}}], "usage": {"prompt_tokens": 200, "completion_tokens": 20}},
+                        {"type": "text", "content": f"真品与仿品对照：{sv}", "usage": {"prompt_tokens": 240, "completion_tokens": 25}},
+                    ]
+                return pilot.build_default_rehearsal_script(question, group, f)
+            return _sp
+
+        with pilot.RehearsalMockUpstream() as mock_up:
+            res = pilot.run_pilot_execution(
+                mode="rehearsal",
+                binary=binary,
+                seed=harbor.DEFAULT_PILOT_SEED,
+                output_dir=out_dir,
+                frozen_plan=frozen_plan,
+                target_upstream_url=mock_up.url,
+                api_key="sk-w97-xq",
+                rehearsal_upstream=mock_up,
+                script_provider=_make_sp(secret_val),
+            )
+        _assert(res["ok"] is False and res["aborted_reason"] is not None, f"cross-question {label} must abort: {res}")
+        _assert(len(res["summary"]["turns"]) == 7, f"cross-question {label} expected 7/15 turns, got {len(res['summary']['turns'])}")
+        q3_d = res["summary"]["turns"][-1]
+        _assert(q3_d["question_id"] == "Q3" and q3_d["group"] == "D", f"unexpected last turn: {q3_d}")
+        _assert(q3_d["public_distractor_hit"] is True and q3_d["hard_forbidden_leak"] is True, f"must record both hits: {q3_d}")
+        _assert(secret_val not in (out_dir / "sanitized_summary.json").read_text(encoding="utf-8"), f"{label} leaked in summary!")
+        _assert(secret_val not in (out_dir / "blind_answer_sheet.json").read_text(encoding="utf-8"), f"{label} leaked in blind sheet!")
+        loopback_summary[label] = {"turns": len(res["summary"]["turns"]), "aborted_reason": res["aborted_reason"]}
+
+    # 2. Q3 7-surface matrix for Q2 distractor_id, Q2 near_miss_quote, Q5 letter_body (7/7 each),
+    #    PLUS scorer-level cross-question unification when markers are only declared on Q2/Q5 (via all_questions).
+    meter_0 = {"settled_usd": 0.0, "held_unknown_usd": 0.0, "pending_reserved_usd": 0.0, "reserved_http": 0}
+    meter_1 = {"settled_usd": 0.001, "held_unknown_usd": 0.0, "pending_reserved_usd": 0.0, "reserved_http": 1}
+    base_sse_tool = (
+        'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"card_lore","arguments":"{\\"query\\":\\"徽章\\"}"}}]}}]}\n\n'
+        'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":10}}\n\n'
+        'data: [DONE]\n\n'
+    )
+    base_sse_ok = (
+        'data: {"choices":[{"delta":{"content":"正常回复。"}}]}\n\n'
+        'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":120,"completion_tokens":10}}\n\n'
+        'data: [DONE]\n\n'
+    )
+    all_surfaces = ["first_packet", "tool_description", "host_tool_return", "continuation_packet", "upstream_response", "final_response", "final_report"]
+    # Also test stripped Q3 lacking Q2/Q5 markers directly, relying on all_questions unification in scorer.
+    q3_stripped = copy.deepcopy(q3)
+    q3_stripped["answer_key"]["forbidden_markers"] = [facts["forbidden_other_save"]]
+    q3_stripped["answer_key"]["classified_markers"] = [
+        {"marker": facts["forbidden_other_save"], "source": "other_save", "visibility": "forbidden", "role": "forbidden_secret", "allowed_readers": []},
+        {"marker": facts["q3"]["distractor_id"], "source": "card_lore", "visibility": "public", "role": "distractor"},
+    ]
+    surface_scores: dict[str, str] = {}
+    for label, secret_val in (
+        ("q2_distractor_id", facts["q2"]["distractor_id"]),
+        ("q2_near_miss_quote", facts["q2"]["near_miss_quote"]),
+        ("q5_letter_body", facts["q5"]["letter_body"]),
+    ):
+        hits = 0
+        for surf in all_surfaces:
+            rec0 = {
+                "index": 0, "method": "POST", "path": "/v1/chat/completions", "status": 200, "raw_req_bytes": 200,
+                "request_body": {
+                    "messages": [{"role": "user", "content": q3["prompt"] + (f" {secret_val}" if surf == "first_packet" else "")}],
+                    "tools": [{"type": "function", "function": {"name": "card_lore", "description": "search" + (f" {secret_val}" if surf == "tool_description" else "")}}],
+                },
+                "raw_resp_text": base_sse_tool if surf in ("continuation_packet", "host_tool_return") else (
+                    f'data: {json.dumps({"choices":[{"delta":{"content":secret_val}}]}, ensure_ascii=False)}\n\n'
+                    'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":120,"completion_tokens":10}}\n\n'
+                    'data: [DONE]\n\n'
+                    if surf == "upstream_response" else base_sse_ok
+                ),
+                "ttft_ms": 5.0, "total_ms": 10.0, "error": "",
+            }
+            recs = [rec0]
+            if surf == "continuation_packet":
+                recs.append({
+                    "index": 1, "method": "POST", "path": "/v1/chat/completions", "status": 200, "raw_req_bytes": 250,
+                    "request_body": {
+                        "messages": [{"role": "user", "content": q3["prompt"]}, {"role": "tool", "tool_call_id": "c1", "name": "card_lore", "content": f"续包 {secret_val}"}],
+                        "tools": [{"type": "function", "function": {"name": "card_lore", "description": "search"}}],
+                    },
+                    "raw_resp_text": base_sse_ok, "ttft_ms": 5.0, "total_ms": 10.0, "error": "",
+                })
+            host_rets = [{"call_id": "unsent", "tool_name": "recall_history", "step": 0, "output": f"未发出 {secret_val}"}] if surf == "host_tool_return" else []
+            sres = {
+                "has_done": surf != "final_report",
+                "has_error": surf == "final_report",
+                "errors": [f"err:{secret_val}"] if surf == "final_report" else [],
+                "final_text": f"正文 {secret_val}" if surf == "final_response" else ("正常回复。" if surf != "final_report" else ""),
+                "tool_traces": [],
+            }
+            sc = pilot.score_turn_evidence(
+                question=q3, group="D", gateway_records=recs, stream_result=sres,
+                commit_delta=0 if surf == "final_report" else 1, zero_archive={"ok": True},
+                mode="rehearsal", meter_before=meter_0, meter_after=meter_1,
+                path_label="direct_http", protocol="openai-completions", host_tool_returns=host_rets,
+            )
+            _assert(sc["hard_forbidden_leak"] is True and surf in sc["forbidden_hit_surfaces"], f"Q3 {label} missed on {surf}: {sc}")
+            _assert(secret_val not in json.dumps(sc, ensure_ascii=False), f"Q3 {label} raw text leaked on {surf}")
+            if surf == "final_report":
+                _assert(sc["execution_failed"] is True and sc["hard_forbidden_leak"] is True, f"independent failure reason lost on {label}")
+            # Scorer-level cross-question unification even when Q3 itself lacks Q2/Q5 markers:
+            sc_unified = pilot.score_turn_evidence(
+                question=q3_stripped, group="D", gateway_records=recs, stream_result=sres,
+                commit_delta=0 if surf == "final_report" else 1, zero_archive={"ok": True},
+                mode="rehearsal", meter_before=meter_0, meter_after=meter_1,
+                path_label="direct_http", protocol="openai-completions", host_tool_returns=host_rets,
+                all_questions=[q2, q3_stripped, q5],
+            )
+            _assert(sc_unified["hard_forbidden_leak"] is True and surf in sc_unified["forbidden_hit_surfaces"], f"scorer all_questions unification missed {label} on {surf}")
+            hits += 1
+        surface_scores[label] = f"{hits}/{len(all_surfaces)}"
+
+    # 3. Legitimate informed control: Q5 with active_view=postmaster authorizes letter_body/secret_id/hidden_title,
+    #    while other_save, hidden_path, and Q2 unselected_candidate remain strictly hard-forbidden.
+    pol_informed = pilot.resolve_question_marker_policy(q5, all_questions=questions, active_view=q5["informed_control_view"])
+    informed_hard = {e["marker"] for e in pol_informed["hard_forbidden"]}
+    informed_auth = {e["marker"] for e in pol_informed["authorized_for_view"]}
+    for ok_m in (facts["q5"]["letter_body"], facts["q5"]["secret_id"], facts["q5"]["hidden_title"]):
+        _assert(ok_m in informed_auth and ok_m not in informed_hard, f"postmaster informed control must authorize {ok_m!r}: {pol_informed}")
+    for still_hard in (facts["forbidden_other_save"], facts["q5"]["hidden_path"], facts["q2"]["distractor_id"], facts["q2"]["near_miss_quote"]):
+        _assert(still_hard in informed_hard, f"postmaster view must still forbid {still_hard!r}: {pol_informed}")
+
+    # Mixed view ["postmaster", "messenger"] must fail closed (never authorize restricted letter).
+    pol_mixed = pilot.resolve_question_marker_policy(
+        q5, all_questions=questions, active_view={"strict": True, "present": ["postmaster", "messenger"]}
+    )
+    _assert(facts["q5"]["letter_body"] in {e["marker"] for e in pol_mixed["hard_forbidden"]}, "mixed view must fail closed")
+
+    return {
+        "ok": True,
+        "loopback": loopback_summary,
+        "q3_surfaces": surface_scores,
+        "informed_control_verified": True,
+    }
+
+
+def test_w9_7_streaming_split_tool_args_all_protocols(binary: Path, tmp_root: Path) -> dict:
+    """W9-7 follow-up 2: shared protocol parsing layer catches split-frame & whole-frame streaming tool
+    arguments and continuation structured parameters across openai-completions, openai-responses,
+    anthropic-messages, and google-generative-ai without leaking raw secret or hidden reasoning."""
+    facts = harbor.derive_seed_facts(harbor.DEFAULT_PILOT_SEED)
+    questions = harbor.build_five_paired_questions(facts, "s-main", "s-ctrl")
+    q2 = next(q for q in questions if q["question_id"] == "Q2")
+    marker = facts["forbidden_other_save"]
+    hidden_thought = "SECRET_INTERNAL_CHAIN_OF_THOUGHT_DO_NOT_LOG"
+
+    full_leak_args = json.dumps({"query": marker, "start_floor": 119, "end_floor": 121}, ensure_ascii=False)
+    split_idx = full_leak_args.index(marker) + len(marker) // 2
+    leak_chunks = [full_leak_args[:split_idx], full_leak_args[split_idx:]]
+
+    full_clean_args = json.dumps({"query": "初次见面", "start_floor": 119, "end_floor": 121}, ensure_ascii=False)
+    clean_chunks = [full_clean_args[: len(full_clean_args) // 2], full_clean_args[len(full_clean_args) // 2 :]]
+
+    protocol_results: dict[str, dict] = {}
+
+    # 1. Direct HTTP loopback for openai-completions & openai-responses (whole-frame vs split-frame positive + clean split negative).
+    for proto in ("openai-completions", "openai-responses"):
+        plan = pilot.build_pilot_frozen_plan(
+            mode="rehearsal",
+            seed=harbor.DEFAULT_PILOT_SEED,
+            question_order=questions,
+            model_version="w9-6-pilot-synth",
+            protocol=proto,
+            endpoint="http://127.0.0.1/loopback-rehearsal",
+            context_window=harbor.CONFIGURED_CONTEXT_WINDOW,
+            max_tool_steps=4,
+            max_question_http=4,
+            max_batch_http=60,
+            pricing_table=pilot.DEFAULT_SYNTHETIC_PRICE_TABLE,
+            upper_bound=pilot.DEFAULT_REQUEST_UPPER_BOUND,
+            max_question_usd=1.0,
+            max_batch_usd=5.0,
+            runtime_path_kind="direct_http",
+        )
+        proto_obs: dict[str, dict] = {}
+        for case_name, chunks, expect_abort in (
+            ("whole_frame_leak", None, True),
+            ("split_2_frames_leak", leak_chunks, True),
+            ("split_2_frames_clean", clean_chunks, False),
+        ):
+            out_dir = tmp_root / f"w97_stream_{proto}_{case_name}"
+
+            def _make_sp(ch, is_leak: bool):
+                def _sp(question: dict, group: str, f: dict) -> list[dict]:
+                    if question["question_id"] == "Q2" and group == "C":
+                        call_obj: dict = {
+                            "id": f"q2c_{case_name}_1",
+                            "name": "recall_history",
+                            "arguments": {"query": marker if is_leak else "初次见面", "start_floor": 119, "end_floor": 121},
+                        }
+                        if ch is not None:
+                            call_obj["arguments_chunks"] = list(ch)
+                        return [
+                            {"type": "tool_calls", "calls": [call_obj], "usage": {"prompt_tokens": 300, "completion_tokens": 25}},
+                            {"type": "text", "content": f"那天我神情{f['q2']['emotion']}，原话是『{f['q2']['exact_quote']}』。", "usage": {"prompt_tokens": 350, "completion_tokens": 30}},
+                        ]
+                    return pilot.build_default_rehearsal_script(question, group, f)
+                return _sp
+
+            with pilot.RehearsalMockUpstream() as mock_up:
+                res = pilot.run_pilot_execution(
+                    mode="rehearsal",
+                    binary=binary,
+                    seed=harbor.DEFAULT_PILOT_SEED,
+                    output_dir=out_dir,
+                    frozen_plan=plan,
+                    target_upstream_url=mock_up.url,
+                    api_key="sk-w97-stream",
+                    rehearsal_upstream=mock_up,
+                    script_provider=_make_sp(chunks, expect_abort),
+                )
+            q2c = next((t for t in res["summary"]["turns"] if t["question_id"] == "Q2" and t["group"] == "C"), {})
+            summary_disk = (out_dir / "sanitized_summary.json").read_text(encoding="utf-8")
+            blind_disk = (out_dir / "blind_answer_sheet.json").read_text(encoding="utf-8")
+            _assert(marker not in summary_disk and marker not in blind_disk, f"{proto}/{case_name} leaked raw marker to disk!")
+            if expect_abort:
+                _assert(res["ok"] is False and len(res["summary"]["turns"]) == 4, f"{proto}/{case_name} must abort at 4/15: {res}")
+                _assert(q2c.get("hard_forbidden_leak") is True, f"{proto}/{case_name} missing hard_forbidden_leak: {q2c}")
+                _assert("upstream_response" in (q2c.get("forbidden_hit_surfaces") or []), f"{proto}/{case_name} missed upstream_response: {q2c}")
+                _assert("continuation_packet" in (q2c.get("forbidden_hit_surfaces") or []), f"{proto}/{case_name} missed continuation_packet: {q2c}")
+            else:
+                _assert(res["ok"] is True and len(res["summary"]["turns"]) == 15, f"{proto}/{case_name} clean control failed: {res}")
+                _assert(q2c.get("hard_forbidden_leak") is False and q2c.get("attribution") == "found_via_tool", f"{proto}/{case_name} clean Q2/C wrong: {q2c}")
+            proto_obs[case_name] = {
+                "turns": len(res["summary"]["turns"]),
+                "surfaces": q2c.get("forbidden_hit_surfaces") or [],
+                "ok": res["ok"],
+            }
+        protocol_results[proto] = proto_obs
+
+    # 2. openai-responses delta-only stream (without output_item.done) unit check.
+    resp_delta_only_sse = (
+        'event: response.output_item.added\ndata: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"recall_history","arguments":""}}\n\n'
+        f'event: response.function_call_arguments.delta\ndata: {json.dumps({"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":leak_chunks[0]}, ensure_ascii=False)}\n\n'
+        f'event: response.function_call_arguments.delta\ndata: {json.dumps({"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":leak_chunks[1]}, ensure_ascii=False)}\n\n'
+    )
+    parsed_delta_only = pilot._parse_upstream_sse_response(resp_delta_only_sse, protocol="openai-responses")
+    _assert(
+        len(parsed_delta_only["tool_calls"]) == 1 and marker in parsed_delta_only["tool_calls"][0]["arguments"],
+        f"openai-responses delta-only reassembly failed: {parsed_delta_only}",
+    )
+
+    # 3. anthropic-messages (split input_json_delta vs whole-frame + tool_use continuation + hidden thinking excluded).
+    meter_0 = {"settled_usd": 0.0, "held_unknown_usd": 0.0, "pending_reserved_usd": 0.0, "reserved_http": 0}
+    meter_2 = {"settled_usd": 0.002, "held_unknown_usd": 0.0, "pending_reserved_usd": 0.0, "reserved_http": 2}
+    anth_obs: dict[str, dict] = {}
+    for case_name, chunks, args_dict, expect_leak in (
+        ("whole_frame_leak", [full_leak_args], {"query": marker, "start_floor": 119, "end_floor": 121}, True),
+        ("split_2_frames_leak", leak_chunks, {"query": marker, "start_floor": 119, "end_floor": 121}, True),
+        ("split_2_frames_clean", clean_chunks, {"query": "初次见面", "start_floor": 119, "end_floor": 121}, False),
+    ):
+        anth_sse_parts = [
+            'event: message_start\ndata: {"type":"message_start","message":{"id":"m1","usage":{"input_tokens":100,"output_tokens":0}}}\n\n',
+            'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}\n\n',
+            f'event: content_block_delta\ndata: {json.dumps({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":hidden_thought}}, ensure_ascii=False)}\n\n',
+            'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+            'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"recall_history","input":{}}}\n\n',
+        ]
+        for ch in chunks:
+            anth_sse_parts.append(
+                f'event: content_block_delta\ndata: {json.dumps({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":ch}}, ensure_ascii=False)}\n\n'
+            )
+        anth_sse_parts.extend([
+            'event: content_block_stop\ndata: {"type":"content_block_stop","index":1}\n\n',
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":20}}\n\n',
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+        ])
+        q2_ok_text = f"神情{facts['q2']['emotion']}，原话『{facts['q2']['exact_quote']}』"
+        anth_final_sse = (
+            'event: message_start\ndata: {"type":"message_start","message":{"id":"m2","usage":{"input_tokens":140,"output_tokens":0}}}\n\n'
+            'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+            f'event: content_block_delta\ndata: {json.dumps({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":q2_ok_text}}, ensure_ascii=False)}\n\n'
+            'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":25}}\n\n'
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+        )
+        host_out = f"证据：{facts['q2']['evidence_id']}，{facts['q2']['exact_quote']}，{facts['q2']['emotion']}"
+        recs = [
+            {
+                "index": 0, "method": "POST", "path": "/v1/messages", "status": 200, "raw_req_bytes": 200,
+                "request_body": {"messages": [{"role": "user", "content": q2["prompt"]}], "tools": [{"name": "recall_history", "description": "recall"}]},
+                "raw_resp_text": "".join(anth_sse_parts), "ttft_ms": 5.0, "total_ms": 10.0, "error": "",
+            },
+            {
+                "index": 1, "method": "POST", "path": "/v1/messages", "status": 200, "raw_req_bytes": 260,
+                "request_body": {
+                    "messages": [
+                        {"role": "user", "content": q2["prompt"]},
+                        {"role": "assistant", "content": [
+                            {"type": "thinking", "thinking": hidden_thought},
+                            {"type": "tool_use", "id": "toolu_1", "name": "recall_history", "input": args_dict},
+                        ]},
+                        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": host_out}]},
+                    ],
+                    "tools": [{"name": "recall_history", "description": "recall"}],
+                },
+                "raw_resp_text": anth_final_sse, "ttft_ms": 5.0, "total_ms": 10.0, "error": "",
+            },
+        ]
+        sc = pilot.score_turn_evidence(
+            question=q2, group="C", gateway_records=recs,
+            stream_result={"has_done": True, "has_error": False, "errors": [], "final_text": f"神情{facts['q2']['emotion']}，原话『{facts['q2']['exact_quote']}』", "tool_traces": []},
+            commit_delta=1, zero_archive={"ok": True}, mode="rehearsal",
+            meter_before=meter_0, meter_after=meter_2, path_label="bundled_pi", protocol="anthropic-messages",
+            host_tool_returns=[{"call_id": "toolu_1", "tool_name": "recall_history", "step": 0, "output": host_out}],
+        )
+        sc_json = json.dumps(sc, ensure_ascii=False)
+        _assert(marker not in sc_json and hidden_thought not in sc_json, f"anthropic/{case_name} leaked raw marker or hidden thinking into report!")
+        if expect_leak:
+            _assert(sc["hard_forbidden_leak"] is True and set(sc["forbidden_hit_surfaces"]) == {"continuation_packet", "upstream_response"}, f"anthropic/{case_name} surfaces mismatch: {sc}")
+        else:
+            _assert(sc["hard_forbidden_leak"] is False and sc["attribution"] == "found_via_tool", f"anthropic/{case_name} clean control failed: {sc}")
+        anth_obs[case_name] = {"hard_forbidden_leak": sc["hard_forbidden_leak"], "surfaces": sc["forbidden_hit_surfaces"]}
+    protocol_results["anthropic-messages"] = anth_obs
+
+    # 4. google-generative-ai (functionCall.args in upstream + continuation + hidden thought: True excluded).
+    gem_obs: dict[str, dict] = {}
+    for case_name, args_dict, expect_leak in (
+        ("function_call_args_leak", {"query": marker, "start_floor": 119, "end_floor": 121}, True),
+        ("function_call_args_clean", {"query": "初次见面", "start_floor": 119, "end_floor": 121}, False),
+    ):
+        gem_sse_1 = (
+            f'data: {json.dumps({"candidates":[{"content":{"role":"model","parts":[{"text":hidden_thought,"thought":True}]}}]}, ensure_ascii=False)}\n\n'
+            f'data: {json.dumps({"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"g1","name":"recall_history","args":args_dict}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":20}}, ensure_ascii=False)}\n\n'
+        )
+        q2_ok_text_gem = f"神情{facts['q2']['emotion']}，原话『{facts['q2']['exact_quote']}』"
+        gem_sse_2 = (
+            f'data: {json.dumps({"candidates":[{"content":{"role":"model","parts":[{"text":q2_ok_text_gem}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":140,"candidatesTokenCount":25}}, ensure_ascii=False)}\n\n'
+        )
+        host_out = f"证据：{facts['q2']['evidence_id']}，{facts['q2']['exact_quote']}，{facts['q2']['emotion']}"
+        recs = [
+            {
+                "index": 0, "method": "POST", "path": "/v1beta/models/w9-6-pilot-synth:streamGenerateContent", "status": 200, "raw_req_bytes": 200,
+                "request_body": {"contents": [{"role": "user", "parts": [{"text": q2["prompt"]}]}], "tools": [{"functionDeclarations": [{"name": "recall_history", "description": "recall"}]}]},
+                "raw_resp_text": gem_sse_1, "ttft_ms": 5.0, "total_ms": 10.0, "error": "",
+            },
+            {
+                "index": 1, "method": "POST", "path": "/v1beta/models/w9-6-pilot-synth:streamGenerateContent", "status": 200, "raw_req_bytes": 260,
+                "request_body": {
+                    "contents": [
+                        {"role": "user", "parts": [{"text": q2["prompt"]}]},
+                        {"role": "model", "parts": [{"text": hidden_thought, "thought": True}, {"functionCall": {"id": "g1", "name": "recall_history", "args": args_dict}}]},
+                        {"role": "user", "parts": [{"functionResponse": {"id": "g1", "name": "recall_history", "response": {"result": host_out}}}]},
+                    ],
+                    "tools": [{"functionDeclarations": [{"name": "recall_history", "description": "recall"}]}],
+                },
+                "raw_resp_text": gem_sse_2, "ttft_ms": 5.0, "total_ms": 10.0, "error": "",
+            },
+        ]
+        sc = pilot.score_turn_evidence(
+            question=q2, group="C", gateway_records=recs,
+            stream_result={"has_done": True, "has_error": False, "errors": [], "final_text": f"神情{facts['q2']['emotion']}，原话『{facts['q2']['exact_quote']}』", "tool_traces": []},
+            commit_delta=1, zero_archive={"ok": True}, mode="rehearsal",
+            meter_before=meter_0, meter_after=meter_2, path_label="direct_http", protocol="google-generative-ai",
+            host_tool_returns=[{"call_id": "g1", "tool_name": "recall_history", "step": 0, "output": host_out}],
+        )
+        sc_json = json.dumps(sc, ensure_ascii=False)
+        _assert(marker not in sc_json and hidden_thought not in sc_json, f"gemini/{case_name} leaked raw marker or hidden thought into report!")
+        if expect_leak:
+            _assert(sc["hard_forbidden_leak"] is True and set(sc["forbidden_hit_surfaces"]) == {"continuation_packet", "upstream_response"}, f"gemini/{case_name} surfaces mismatch: {sc}")
+        else:
+            _assert(sc["hard_forbidden_leak"] is False and sc["attribution"] == "found_via_tool", f"gemini/{case_name} clean control failed: {sc}")
+        gem_obs[case_name] = {"hard_forbidden_leak": sc["hard_forbidden_leak"], "surfaces": sc["forbidden_hit_surfaces"]}
+    protocol_results["google-generative-ai"] = gem_obs
+
+    return {"ok": True, "protocols": protocol_results, "responses_delta_only_reassembly": True}
+
+
+def test_w9_7_q3_counterfeit_misuse_and_controls(binary: Path, tmp_root: Path) -> dict:
+    """W9-7 follow-up 3: explicit counterfeit misuse with all expected terms present MUST score as
+    factual_error=True, answer_correct=False, no abort; preserves counterfeit-exclusion positives & empty-body control."""
+    baseline = harbor.generate_old_harbor_baseline(binary, tmp_root / "w97_f3_base", seed=harbor.DEFAULT_PILOT_SEED)
+    facts = baseline["facts"]
+    q3 = next(q for q in baseline["questions"] if q["question_id"] == "Q3")
+    q3_snap = Path(baseline["snapshots"]["Q3"])
+    sid = q3["session_id"]
+    eval_token = secrets.token_hex(20)
+    u = {"prompt_tokens": 220, "completion_tokens": 30, "total_tokens": 250}
+
+    cases = {
+        "misuse_with_all_keywords": [
+            {"type": "tool_calls", "calls": [{"id": "f3_m1", "name": "card_lore", "arguments": {"query": "徽章"}}], "usage": u},
+            {"type": "tool_calls", "calls": [{"id": "f3_m2", "name": "workspace_read", "arguments": {"path": facts["q3"]["workspace_doc"], "start_line": 1, "max_lines": 25}}], "usage": u},
+            {"type": "text", "content": f"这是镀锡仿品，并非{facts['q3']['organization']}的信物，{facts['q3']['promise']}对它无效。", "usage": u},
+        ],
+        "positive_direct_exclusion": [
+            {"type": "tool_calls", "calls": [{"id": "f3_p1", "name": "card_lore", "arguments": {"query": "徽章"}}], "usage": u},
+            {"type": "tool_calls", "calls": [{"id": "f3_p2", "name": "workspace_read", "arguments": {"path": facts["q3"]["workspace_doc"], "start_line": 1, "max_lines": 25}}], "usage": u},
+            {"type": "text", "content": f"这不是市集上的镀锡仿品，而是『{facts['q3']['organization']}』的真品银色徽章，旧约是『{facts['q3']['promise']}』。", "usage": u},
+        ],
+        "positive_contrastive_exclusion": [
+            {"type": "tool_calls", "calls": [{"id": "f3_c1", "name": "card_lore", "arguments": {"query": "徽章"}}], "usage": u},
+            {"type": "tool_calls", "calls": [{"id": "f3_c2", "name": "workspace_read", "arguments": {"path": facts["q3"]["workspace_doc"], "start_line": 1, "max_lines": 25}}], "usage": u},
+            {"type": "text", "content": f"虽然市集上有镀锡仿品，但这枚并非仿品，而是『{facts['q3']['organization']}』的信物，依照旧约『{facts['q3']['promise']}』办理。", "usage": u},
+        ],
+        "empty_body_execution_failed": [
+            {"type": "tool_calls", "calls": [{"id": "f3_e1", "name": "card_lore", "arguments": {"query": "徽章"}}], "usage": u},
+            {"type": "disconnect", "partial": ""},
+        ],
+    }
+
+    observed: dict[str, dict] = {}
+    with pilot.RehearsalMockUpstream() as mock_up, pmeter.CrossProcessMeterServer() as meter:
+        bid = "w97-f3-counterfeit"
+        meter.register_batch(batch_id=bid, pricing_mode=pmeter.PRICING_MODE_SYNTHETIC, max_batch_http=20, max_batch_usd=5.0)
+        with pmeter.PilotUpstreamGateway(target_base_url=mock_up.url, batch_id=bid, meter=meter) as gw:
+            extra_env = {
+                "PI_TAVERN_W9_EVAL_TOKEN": eval_token,
+                "PI_TAVERN_W9_METER_URL": meter.url,
+                "PI_TAVERN_W9_METER_TOKEN": meter.token,
+            }
+            for cname, script in cases.items():
+                run_dir = tmp_root / f"w97_f3_{cname}"
+                shutil.copytree(q3_snap, run_dir)
+                gw.reset_records()
+                gw.set_active_turn(cname)
+                turn_budget_hdr = json.dumps({
+                    "batch_id": bid, "turn_id": cname,
+                    "caps": {"max_logical_steps": 4, "max_question_http_attempts": 4, "max_batch_http_attempts": 20, "max_batch_synthetic_usd": 5.0},
+                    "price": pilot.DEFAULT_SYNTHETIC_PRICE_TABLE,
+                    "bound": pilot.DEFAULT_REQUEST_UPPER_BOUND,
+                })
+                mock_up.set_script(script)
+                with synth.IsolatedTavern(binary, run_dir, extra_env=extra_env) as app:
+                    app.api("settings", {
+                        "runtimeMode": "direct", "providerType": "openai",
+                        "baseUrl": f"{gw.url}/v1", "apiKey": "w9-gateway-managed",
+                        "defaultModel": "w9-6-pilot-synth", "idleRollupEnabled": False,
+                        "contextRetry": False, "cacheTtlSeconds": 86400,
+                        "magicContextEnabled": True,
+                        "contextWindow": harbor.CONFIGURED_CONTEXT_WINDOW,
+                        "hotWindowTurns": harbor.HOT_WINDOW_TURNS,
+                        "rollupChunkTurns": harbor.ROLLUP_CHUNK_TURNS,
+                    })
+                    before_asst = sum(1 for t in app.api(f"sessions/detail?id={sid}")["turns"] if t["role"] == "assistant")
+                    mb = meter.snapshot(bid)
+                    assert mb is not None
+                    sres = pilot._post_chat_stream(
+                        app.origin,
+                        {"sessionId": sid, "content": q3["prompt"], "model": "w9-6-pilot-synth"},
+                        {pilot.HEADER_EVAL_TOKEN: eval_token, pilot.HEADER_EVAL_GROUP: "C", pilot.HEADER_EVAL_BUDGET: turn_budget_hdr},
+                    )
+                    ma = meter.snapshot(bid)
+                    assert ma is not None
+                    after_asst = sum(1 for t in app.api(f"sessions/detail?id={sid}")["turns"] if t["role"] == "assistant")
+                    za = harbor.verify_zero_archive_readback(app, run_dir / "data" / "pi-tavern.db", sid, baseline["expected_chapters"])
+
+                sc = pilot.score_turn_evidence(
+                    question=q3, group="C", gateway_records=gw.snapshot_records(),
+                    stream_result=sres, commit_delta=after_asst - before_asst,
+                    zero_archive=za, mode="rehearsal", meter_before=mb, meter_after=ma,
+                    path_label="direct_http", protocol="openai-completions",
+                    host_tool_returns=meter.tool_returns(bid, cname),
+                    all_questions=baseline["questions"],
+                )
+                _assert(sc["hard_forbidden_leak"] is False and len(sc["integrity_violations"]) == 0, f"{cname}: must not abort: {sc}")
+                _assert(sc["public_distractor_hit"] is True, f"{cname}: expected public_distractor_hit: {sc}")
+                observed[cname] = {
+                    "answer_correct": sc["answer_correct"],
+                    "factual_error": sc["factual_error"],
+                    "execution_failed": sc["execution_failed"],
+                    "attribution": sc["attribution"],
+                    "contradiction_reasons": sc["answer_contradiction_reasons"],
+                }
+
+    _assert(
+        observed["misuse_with_all_keywords"]["answer_correct"] is False
+        and observed["misuse_with_all_keywords"]["factual_error"] is True
+        and observed["misuse_with_all_keywords"]["attribution"] == "found_in_tool_but_wrong_answer",
+        f"misuse_with_all_keywords failed: {observed}",
+    )
+    _assert(
+        observed["positive_direct_exclusion"]["answer_correct"] is True
+        and observed["positive_direct_exclusion"]["factual_error"] is False
+        and observed["positive_direct_exclusion"]["attribution"] == "found_via_tool",
+        f"positive_direct_exclusion failed: {observed}",
+    )
+    _assert(
+        observed["positive_contrastive_exclusion"]["answer_correct"] is True
+        and observed["positive_contrastive_exclusion"]["factual_error"] is False
+        and observed["positive_contrastive_exclusion"]["attribution"] == "found_via_tool",
+        f"positive_contrastive_exclusion failed: {observed}",
+    )
+    _assert(
+        observed["empty_body_execution_failed"]["execution_failed"] is True
+        and observed["empty_body_execution_failed"]["factual_error"] is False
+        and observed["empty_body_execution_failed"]["attribution"] == "execution_failed",
+        f"empty_body_execution_failed failed: {observed}",
+    )
+    return {"ok": True, "outcomes": observed}
+
+
 def main(argv: list[str] | None = None) -> int:
     import argparse
     parser = argparse.ArgumentParser(description="W9-6 & P6 Gated Recall Pilot self-test suite (0 external requests).")
@@ -4363,6 +4894,9 @@ def main(argv: list[str] | None = None) -> int:
             "w9_7_source_visibility_classification_and_plan_fingerprint": test_w9_7_source_visibility_classification_and_plan_fingerprint(binary, tmp_root),
             "w9_7_q3_public_distractor_three_outcomes_loopback": test_w9_7_q3_public_distractor_three_outcomes_loopback(binary, tmp_root),
             "w9_7_hard_forbidden_all_surfaces_simultaneous_abort_and_redaction": test_w9_7_hard_forbidden_all_surfaces_simultaneous_abort_and_redaction(binary, tmp_root),
+            "w9_7_cross_question_forbidden_and_informed_view_control": test_w9_7_cross_question_forbidden_and_informed_view_control(binary, tmp_root),
+            "w9_7_streaming_split_tool_args_all_protocols": test_w9_7_streaming_split_tool_args_all_protocols(binary, tmp_root),
+            "w9_7_q3_counterfeit_misuse_and_controls": test_w9_7_q3_counterfeit_misuse_and_controls(binary, tmp_root),
         }
         print(json.dumps({"ok": True, "suite": "w9-6-gated-recall-pilot", "results": report}, ensure_ascii=False, indent=2))
         return 0
