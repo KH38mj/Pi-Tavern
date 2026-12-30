@@ -131,6 +131,13 @@ func (o *DesktopOperator) Preload() string {
  Object.defineProperty(window,'__ptClaimCatchup',{configurable:true,value:()=>{
   delete window.__ptClaimCatchup;
   const post=(path,body,signal)=>send(endpoint+path,{method:'POST',headers:{'Content-Type':'application/json','X-PT-Operator':key},body:JSON.stringify(body),signal,redirect:'error',credentials:'omit',cache:'no-store'});
+  const allowedRoutePaths=new Set(['/api/routes','/api/routes/select','/api/routes/credentials','/api/routes/probe','/api/settings/models']);
+  const allowedRouteMethods=new Set(['POST','PUT','DELETE']);
+  const routeRequest=(path,method,body,signal)=>{
+   const m=String(method||'POST').toUpperCase();
+   if(!allowedRoutePaths.has(path)||!allowedRouteMethods.has(m))return Promise.reject(new Error('denied'));
+   return send(endpoint+path,{method:m,headers:{'Content-Type':'application/json','X-PT-Operator':key},body:JSON.stringify(body===undefined?{}:body),signal,redirect:'error',credentials:'omit',cache:'no-store'});
+  };
   const world=async body=>{
    const res=await post('/api/sessions/world',body);
    const value=await res.json();
@@ -143,7 +150,7 @@ func (o *DesktopOperator) Preload() string {
    if(!res.ok)throw {status:res.status,code:value.error};
    return value;
   };
-  return {world,worldKnowledge,request:async body=>{const res=await post('/api/sessions/catchup',body);if(!res.ok)throw {status:res.status};return res.json()},stream:(body,signal)=>post('/api/chat/stream',body,signal)};
+  return {world,worldKnowledge,routeRequest,request:async body=>{const res=await post('/api/sessions/catchup',body);if(!res.ok)throw {status:res.status};return res.json()},stream:(body,signal)=>post('/api/chat/stream',body,signal)};
  }});
  Object.defineProperty(window,'__ptClaimMessageChannel',{configurable:true,value:()=>{
   delete window.__ptClaimMessageChannel;
