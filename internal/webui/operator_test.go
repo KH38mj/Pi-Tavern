@@ -114,3 +114,30 @@ func TestDesktopOperatorAllowsRejects(t *testing.T) {
 		}
 	}
 }
+
+func TestDesktopOperatorPreloadRouteRequestAllowlist(t *testing.T) {
+	d, err := NewDesktopOperator("http://127.0.0.1:4329")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := d.Preload()
+	for _, want := range []string{
+		"routeRequest",
+		"'/api/routes'",
+		"'/api/routes/select'",
+		"'/api/routes/credentials'",
+		"'/api/routes/probe'",
+		"'/api/settings/models'",
+		"redirect:'error'",
+		"credentials:'omit'",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("preload script missing %q", want)
+		}
+	}
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete} {
+		if !d.AllowsMethod(operatorRequest(d, method, "/api/routes"), method, true) {
+			t.Fatalf("AllowsMethod(%s) must accept valid operator request", method)
+		}
+	}
+}

@@ -1550,9 +1550,77 @@ func (c *Client) readLoop(stdout io.Reader, cmd *exec.Cmd, stderrBuf *boundedBuf
 	})
 }
 
+// isUninitializedManagedPiDir reports whether agentDir is the tavern-managed
+// <data-dir>/pi directory and neither models.json nor auth.json exists yet.
+// In this "missing" cold-start state, spawning Pi with PI_CODING_AGENT_DIR set
+// to <data-dir>/pi would cause Pi's AuthStorage to create a 2-byte `{}` auth.json,
+// polluting the empty directory into "manual" state before routes are created.
+func isUninitializedManagedPiDir(dataDir, agentDir string) bool {
+	if strings.TrimSpace(dataDir) == "" || strings.TrimSpace(agentDir) == "" {
+		return false
+	}
+	managedPiDir := filepath.Clean(filepath.Join(dataDir, "pi"))
+	if filepath.Clean(agentDir) != managedPiDir {
+		return false
+	}
+	_, mErr := os.Stat(filepath.Join(managedPiDir, "models.json"))
+	_, aErr := os.Stat(filepath.Join(managedPiDir, "auth.json"))
+	return os.IsNotExist(mErr) && os.IsNotExist(aErr)
+}
+
+func (c *Client) listModelsIsolated(ctx context.Context, src PiSource, agentDir string) ([]ModelInfo, string, error) {
+	resources, _, err := loadRuntimeResourcesForScope(agentDir, ResourceScope{}, time.Now())
+	if err != nil {
+		c.setLastErr(err.Error())
+		return nil, "", err
+	}
+	c.updateStatusMeta(src, agentDir, resources, nil)
+
+	c.poolMu.Lock()
+	if c.closed {
+		c.poolMu.Unlock()
+		return nil, "", errors.New("pi rpc client closed")
+	}
+	epoch := c.policyEpoch
+	c.spawnWG.Add(1)
+	c.poolMu.Unlock()
+	defer c.spawnWG.Done()
+
+	tmpAgentDir, err := os.MkdirTemp("", "pi-tavern-listmodels-*")
+	if err != nil {
+		c.setLastErr(err.Error())
+		return nil, "", err
+	}
+	defer os.RemoveAll(tmpAgentDir)
+
+	w, err := c.spawnWorker(ctx, src, tmpAgentDir, resources, "", epoch, ResourceScope{})
+	if err != nil {
+		c.setLastErr(err.Error())
+		return nil, "", err
+	}
+	defer func() {
+		c.unregisterWorkerToken(w)
+		w.close("read-only catalog query completed")
+	}()
+	c.setLastErr("")
+
+	models, active, err := w.listModels(ctx, c)
+	if err == nil && active != "" {
+		c.recordActiveModel(active)
+	}
+	return models, active, err
+}
+
 // ListModels returns the union of all models registered in `pi --mode rpc` AND all profile
 // groups stored in `~/.pi/agent/provider-profiles.json` (read-only), formatted as `<provider>/<modelId>`.
 func (c *Client) ListModels(ctx context.Context) ([]ModelInfo, string, error) {
+	if src, err := c.resolveSource(); err == nil {
+		agentDir := resolvePiAgentDir(c.dataDir, src)
+		if isUninitializedManagedPiDir(c.dataDir, agentDir) {
+			return c.listModelsIsolated(ctx, src, agentDir)
+		}
+	}
+
 	w, err := c.acquireWorker(ctx, ResourceScope{}, nil)
 	if err != nil {
 		return nil, "", err
