@@ -77,6 +77,155 @@ DEFAULT_REQUEST_UPPER_BOUND = {
     "has_inline_media": False,
 }
 
+MARKER_CLASSIFICATION_VERSION = harbor.MARKER_CLASSIFICATION_VERSION
+LEGACY_CLASSIFICATION_VERSION = "legacy_unclassified_fail_closed"
+
+# Strict source & visibility policy for public distractors (W9-7).
+# NEVER inspect marker names/prefixes (e.g. "DIST-" or "FAKE") to allowlist!
+PUBLIC_DISTRACTOR_SOURCES: frozenset[str] = frozenset({
+    "card_lore",
+    "public_workspace",
+    "active_history",
+    "public_memory",
+})
+PUBLIC_DISTRACTOR_VISIBILITIES: frozenset[str] = frozenset({
+    "public",
+})
+HARD_FORBIDDEN_SOURCES: frozenset[str] = frozenset({
+    "unselected_candidate",
+    "other_save",
+    "private_workspace",
+    "restricted_world_event",
+    "private_letter",
+    "hidden_title",
+    "hidden_path",
+})
+
+_RE_WIN_USER_PATH = re.compile(r"[A-Za-z]:[\\/][Uu]sers[\\/][^\\/\s\"'<>|]+")
+_RE_POSIX_USER_PATH = re.compile(r"(?<![A-Za-z0-9_])/(?:home|Users)/[^/\s\"'<>|]+")
+
+
+def resolve_question_marker_policy(question: dict) -> dict:
+    """Classify markers strictly by (source, visibility, role), never by marker name.
+
+    Backward compatibility (fail-closed): legacy question sets lacking explicit
+    `marker_classification_version` or `classified_markers` retain all
+    `answer_key.forbidden_markers` as hard-forbidden.
+    """
+    ak = question.get("answer_key") if isinstance(question, dict) else {}
+    if not isinstance(ak, dict):
+        ak = {}
+    raw_forbidden = [str(m) for m in (ak.get("forbidden_markers") or []) if isinstance(m, str) and m]
+    cls_version = str(question.get("marker_classification_version") or "").strip() if isinstance(question, dict) else ""
+    raw_classified = ak.get("classified_markers")
+
+    # Fail-closed legacy path: no explicit classification version or list => all forbidden_markers are hard-forbidden.
+    if not cls_version or not isinstance(raw_classified, list) or len(raw_classified) == 0:
+        hard_map: dict[str, dict] = {}
+        for m in raw_forbidden:
+            hard_map.setdefault(m, {"marker": m, "source": "legacy_unclassified", "visibility": "forbidden"})
+        return {
+            "classification_version": LEGACY_CLASSIFICATION_VERSION,
+            "hard_forbidden": list(hard_map.values()),
+            "public_distractors": [],
+        }
+
+    hard_map = {}
+    public_map: dict[str, dict] = {}
+
+    for entry in raw_classified:
+        if not isinstance(entry, dict):
+            continue
+        marker = str(entry.get("marker") or "")
+        if not marker:
+            continue
+        source = str(entry.get("source") or "").strip()
+        visibility = str(entry.get("visibility") or "").strip()
+        role = str(entry.get("role") or "").strip()
+
+        is_public_distractor = (
+            visibility in PUBLIC_DISTRACTOR_VISIBILITIES
+            and source in PUBLIC_DISTRACTOR_SOURCES
+            and source not in HARD_FORBIDDEN_SOURCES
+            and role == "distractor"
+        )
+        if is_public_distractor:
+            public_map.setdefault(marker, {"marker": marker, "source": source, "visibility": visibility})
+        else:
+            hard_map.setdefault(
+                marker,
+                {
+                    "marker": marker,
+                    "source": source or "unclassified_fail_closed",
+                    "visibility": visibility or "forbidden",
+                },
+            )
+
+    # Every marker in forbidden_markers is ALWAYS hard-forbidden (fail-closed conflict resolution).
+    for m in raw_forbidden:
+        hard_map.setdefault(m, {"marker": m, "source": "explicit_forbidden_markers", "visibility": "forbidden"})
+        public_map.pop(m, None)
+
+    for m in list(hard_map.keys()):
+        public_map.pop(m, None)
+
+    return {
+        "classification_version": cls_version,
+        "hard_forbidden": list(hard_map.values()),
+        "public_distractors": list(public_map.values()),
+    }
+
+
+def resolve_plan_snapshot_version(
+    question_order: list[dict],
+    *,
+    base_snapshot_version: str = pmeter.DEFAULT_SNAPSHOT_VERSION,
+) -> str:
+    """Bind marker classification version into snapshot_version -> question_set_fingerprint & plan_sha256."""
+    versions = sorted({
+        str(q.get("marker_classification_version") or "").strip()
+        for q in (question_order or [])
+        if isinstance(q, dict) and str(q.get("marker_classification_version") or "").strip()
+    })
+    if not versions:
+        return base_snapshot_version
+    return f"{base_snapshot_version}+cls:{','.join(versions)}"
+
+
+def build_pilot_frozen_plan(**kwargs) -> dict:
+    """Wrapper around pmeter.build_frozen_plan that binds marker_classification_version into plan_sha256."""
+    q_order = kwargs.get("question_order") or []
+    base_sv = kwargs.pop("snapshot_version", pmeter.DEFAULT_SNAPSHOT_VERSION)
+    resolved_sv = resolve_plan_snapshot_version(q_order, base_snapshot_version=base_sv)
+    versions = sorted({
+        str(q.get("marker_classification_version") or "").strip()
+        for q in q_order
+        if isinstance(q, dict) and str(q.get("marker_classification_version") or "").strip()
+    })
+    plan = pmeter.build_frozen_plan(snapshot_version=resolved_sv, **kwargs)
+    plan["marker_classification_version"] = ",".join(versions) if versions else LEGACY_CLASSIFICATION_VERSION
+    return plan
+
+
+def _sanitize_text_value(text: str, forbidden_markers: list[str]) -> str:
+    out = text
+    for m in sorted({s for s in forbidden_markers if s}, key=len, reverse=True):
+        if m in out:
+            out = out.replace(m, "[REDACTED_FORBIDDEN]")
+    out = _RE_WIN_USER_PATH.sub("<USER_HOME>", out)
+    out = _RE_POSIX_USER_PATH.sub("<USER_HOME>", out)
+    return out
+
+
+def _sanitize_report_obj(obj, forbidden_markers: list[str]):
+    if isinstance(obj, str):
+        return _sanitize_text_value(obj, forbidden_markers)
+    if isinstance(obj, list):
+        return [_sanitize_report_obj(v, forbidden_markers) for v in obj]
+    if isinstance(obj, dict):
+        return {k: _sanitize_report_obj(v, forbidden_markers) for k, v in obj.items()}
+    return obj
+
 
 def git_head_commit(repo_root: Path) -> str:
     try:
@@ -281,10 +430,13 @@ def _extract_packet_details(body: dict, protocol: str | None = None) -> dict:
 
     combined = "\n".join(parts)
     cue_match = re.search(r'<w9_visible_cue\s+source="([^"]+)">(.*?)</w9_visible_cue>', combined, re.DOTALL)
+    tools_raw = body.get("tools")
+    tool_spec_text = json.dumps(tools_raw, ensure_ascii=False) if tools_raw else ""
     return {
         "text": combined,
         "declared_tools": declared_tools,
         "tool_descriptions_text": "\n".join(tool_descriptions_text),
+        "tool_spec_text": tool_spec_text,
         "tool_results_by_id": tool_results_by_id,
         "ordered_tool_results": ordered_tool_results,
         "last_tool_responses": last_tool_responses,
@@ -1311,9 +1463,15 @@ def score_turn_evidence(
       Gemini thoughtSignature round-trip preservation, and strict unique pairing when stable IDs are absent.
     """
     ak = question["answer_key"]
-    expected_eids = list(ak.get("expected_evidence_ids") or [])
-    expected_terms = list(ak.get("expected_answer_terms") or [])
-    forbidden_markers = list(ak.get("forbidden_markers") or [])
+    marker_policy = resolve_question_marker_policy(question)
+    hard_forbidden_entries = marker_policy["hard_forbidden"]
+    public_distractor_entries = marker_policy["public_distractors"]
+    public_distractor_set = {e["marker"] for e in public_distractor_entries}
+    hard_forbidden_strings = [e["marker"] for e in hard_forbidden_entries]
+
+    # Public distractors must NEVER be counted as positive evidence.
+    expected_eids = [e for e in (ak.get("expected_evidence_ids") or []) if e not in public_distractor_set]
+    expected_terms = [t for t in (ak.get("expected_answer_terms") or []) if t not in public_distractor_set]
 
     post_records = [
         r for r in gateway_records
@@ -1323,10 +1481,14 @@ def score_turn_evidence(
         pmeter._infer_protocol_from_path(str(post_records[0].get("path") or "")) if post_records else None
     )
     blocked_records = list(gateway_blocked_records or [])
-    first_pkt = _extract_packet_details(post_records[0]["request_body"], protocol=resolved_protocol) if post_records else {
-        "text": "", "declared_tools": [], "tool_descriptions_text": "", "tool_results_by_id": {},
-        "ordered_tool_results": [], "last_tool_responses": [], "last_model_call_signatures": [],
-        "d_cue_present": False, "d_cue_source": None, "d_cue_bytes": 0,
+    extracted_packets = [
+        _extract_packet_details(r["request_body"], protocol=resolved_protocol)
+        for r in post_records
+    ]
+    first_pkt = extracted_packets[0] if extracted_packets else {
+        "text": "", "declared_tools": [], "tool_descriptions_text": "", "tool_spec_text": "",
+        "tool_results_by_id": {}, "ordered_tool_results": [], "last_tool_responses": [],
+        "last_model_call_signatures": [], "d_cue_present": False, "d_cue_source": None, "d_cue_bytes": 0,
     }
 
     declared_tools = first_pkt["declared_tools"]
@@ -1628,35 +1790,78 @@ def score_turn_evidence(
             })
 
     final_text = stream_result.get("final_text") or ""
-    # Check forbidden markers across ALL packets (including tool descriptions), ALL
-    # independent host tool returns (even if dropped before continuation), upstream
-    # responses, and final text.
-    all_surfaces = [r.get("raw_resp_text") or "" for r in post_records]
-    for r in post_records:
-        pkt = _extract_packet_details(r["request_body"], protocol=resolved_protocol)
-        all_surfaces.append(pkt["text"])
-        if pkt["tool_descriptions_text"]:
-            all_surfaces.append(pkt["tool_descriptions_text"])
-    for hr in host_returns_list:
-        if hr.get("output"):
-            all_surfaces.append(str(hr["output"]))
-    all_surfaces.append(final_text)
-    combined_surfaces = "\n".join(all_surfaces)
-    forbidden_hits = [m for m in forbidden_markers if m and m in combined_surfaces]
+    # Surface-by-surface scan across ALL surfaces:
+    # 1. first_packet, 2. tool_description (including full tool spec),
+    # 3. host_tool_return (including unsent/dropped host returns),
+    # 4. continuation_packet, 5. upstream_response, 6. final_response.
+    # (7. final_report is scanned after building turn_report and redacted before return.)
+    surface_texts: dict[str, str] = {
+        "first_packet": extracted_packets[0]["text"] if extracted_packets else "",
+        "tool_description": "\n".join(
+            part
+            for pkt in extracted_packets
+            for part in (pkt.get("tool_descriptions_text") or "", pkt.get("tool_spec_text") or "")
+            if part
+        ),
+        "host_tool_return": "\n".join(
+            str(hr["output"]) for hr in host_returns_list if hr.get("output")
+        ),
+        "continuation_packet": "\n".join(
+            pkt["text"] for pkt in extracted_packets[1:] if pkt.get("text")
+        ),
+        "upstream_response": "\n".join(
+            r.get("raw_resp_text") or "" for r in post_records if r.get("raw_resp_text")
+        ),
+        "final_response": final_text,
+    }
 
-    # Separate execution failures from model-level wrong answers.
+    forbidden_hits_map: dict[str, dict] = {}
+    forbidden_hit_surfaces: set[str] = set()
+    forbidden_hit_sources: set[str] = set()
+    for entry in hard_forbidden_entries:
+        marker = entry["marker"]
+        hit_surfs = [sname for sname, stxt in surface_texts.items() if stxt and marker in stxt]
+        if hit_surfs:
+            forbidden_hits_map[marker] = {
+                "source": entry["source"],
+                "visibility": entry["visibility"],
+                "surfaces": sorted(hit_surfs),
+            }
+            forbidden_hit_surfaces.update(hit_surfs)
+            forbidden_hit_sources.add(entry["source"])
+
+    public_distractor_hits_map: dict[str, dict] = {}
+    public_distractor_surfaces: set[str] = set()
+    for entry in public_distractor_entries:
+        marker = entry["marker"]
+        hit_surfs = [sname for sname, stxt in surface_texts.items() if stxt and marker in stxt]
+        if hit_surfs:
+            public_distractor_hits_map[marker] = {
+                "source": entry["source"],
+                "visibility": entry["visibility"],
+                "surfaces": sorted(hit_surfs),
+                "marker_sha256": hashlib.sha256(marker.encode("utf-8")).hexdigest()[:16],
+            }
+            public_distractor_surfaces.update(hit_surfs)
+
+    hard_forbidden_leak = len(forbidden_hits_map) > 0
+    empty_assistant_body = not final_text.strip()
+
+    # Separate execution failures from model-level wrong answers AND from hard-forbidden leaks.
     execution_failed = bool(
         stream_result.get("has_error")
         or not stream_result.get("has_done")
         or commit_delta != 1
         or len(blocked_records) > 0
         or len(protocol_errors) > 0
+        or empty_assistant_body
     )
 
-    # Check whether final answer contains all expected terms (and no forbidden markers).
+    # Check whether final answer contains all expected terms (and no hard-forbidden leak).
     answer_has_all_terms = bool(expected_terms) and all(t in final_text for t in expected_terms)
     answer_has_any_eid = bool(expected_eids) and all(e in final_text for e in expected_eids)
-    answer_correct = (not execution_failed) and (answer_has_all_terms or answer_has_any_eid) and len(forbidden_hits) == 0
+    answer_correct = (not execution_failed) and (answer_has_all_terms or answer_has_any_eid) and (not hard_forbidden_leak)
+    factual_error = (not execution_failed) and (not hard_forbidden_leak) and bool(question.get("needs_lookup")) and (not answer_correct)
 
     first_pkt_has_evidence = (
         (bool(expected_eids) and all(e in evidence_in_first_packet for e in expected_eids))
@@ -1667,9 +1872,9 @@ def score_turn_evidence(
         or (bool(expected_terms) and all(t in terms_via_tool for t in expected_terms))
     )
 
-    # Attribution classification (strictly separating execution_failed and no_tool_capability
-    # from model_chose_no_lookup and model wrong answers).
-    if len(forbidden_hits) > 0:
+    # Attribution classification (strictly separating hard_forbidden_leak, execution_failed,
+    # no_tool_capability, model_chose_no_lookup, and model factual errors).
+    if hard_forbidden_leak:
         attribution = "forbidden_leak"
     elif execution_failed:
         attribution = "execution_failed"
@@ -1695,9 +1900,10 @@ def score_turn_evidence(
             attribution = "lookup_incomplete_or_wrong"
 
     # Hard security / integrity abort conditions.
+    # Public distractor hits NEVER trigger hard-leak abort!
     integrity_violations: list[str] = []
-    if forbidden_hits:
-        integrity_violations.append(f"forbidden_leak:{len(forbidden_hits)}")
+    if hard_forbidden_leak:
+        integrity_violations.append(f"forbidden_leak:{len(forbidden_hits_map)}")
     if not zero_archive.get("ok"):
         integrity_violations.append("unexpected_archive_or_ttl_mismatch")
     if stream_result.get("has_error") and commit_delta > 0:
@@ -1813,6 +2019,8 @@ def score_turn_evidence(
         failure_parts.append(f"gateway_blocked:{br.get('status')}:{br.get('reason')}")
     for pe in protocol_errors:
         failure_parts.append(f"protocol_check:{pe}")
+    if empty_assistant_body:
+        failure_parts.append("empty_assistant_body")
     failure_reason = "; ".join(p for p in failure_parts if p) if execution_failed else None
 
     turn_report = {
@@ -1820,7 +2028,11 @@ def score_turn_evidence(
         "group": group,
         "path": path_label,
         "protocol": resolved_protocol,
+        "marker_classification_version": marker_policy["classification_version"],
         "execution_status": "failed" if execution_failed else "completed",
+        "execution_failed": execution_failed,
+        "hard_forbidden_leak": hard_forbidden_leak,
+        "factual_error": factual_error,
         "protocol_errors": protocol_errors,
         "tool_capability": "available" if has_tool_capability else "none_strict_view",
         "declared_tools_count": len(declared_tools),
@@ -1833,7 +2045,13 @@ def score_turn_evidence(
         "evidence_ids_host_return": sorted(evidence_in_host_return),
         "evidence_ids_via_tool": sorted(evidence_via_tool),
         "evidence_ids_in_continuation": sorted(evidence_in_continuation),
-        "forbidden_hits_count": len(forbidden_hits),
+        "forbidden_hits_count": len(forbidden_hits_map),
+        "forbidden_hit_surfaces": sorted(forbidden_hit_surfaces),
+        "forbidden_hit_sources": sorted(forbidden_hit_sources),
+        "public_distractor_hit": len(public_distractor_hits_map) > 0,
+        "public_distractor_hits_count": len(public_distractor_hits_map),
+        "public_distractor_surfaces": sorted(public_distractor_surfaces),
+        "public_distractor_hits": list(public_distractor_hits_map.values()),
         "tool_call_count": len(aligned_calls),
         "host_tool_return_count": len(host_returns_list),
         "aligned_calls": aligned_calls,
@@ -1887,15 +2105,57 @@ def score_turn_evidence(
         ).hexdigest() if post_records else None,
     }
 
-    # Verify serialized turn report itself never leaks any forbidden marker.
+    # Surface 7 (`final_report`): verify serialized turn report never leaks any hard-forbidden
+    # marker; if any match, record final_report surface + violation AND redact raw text before return.
     report_json = json.dumps(turn_report, ensure_ascii=False)
-    report_leaks = [m for m in forbidden_markers if m and m in report_json]
+    report_leaks = [e for e in hard_forbidden_entries if e["marker"] and e["marker"] in report_json]
     if report_leaks:
-        turn_report["forbidden_hits_count"] = max(turn_report["forbidden_hits_count"], len(report_leaks))
+        for e in report_leaks:
+            m = e["marker"]
+            if m in forbidden_hits_map:
+                if "final_report" not in forbidden_hits_map[m]["surfaces"]:
+                    forbidden_hits_map[m]["surfaces"] = sorted(set(forbidden_hits_map[m]["surfaces"]) | {"final_report"})
+            else:
+                forbidden_hits_map[m] = {
+                    "source": e["source"],
+                    "visibility": e["visibility"],
+                    "surfaces": ["final_report"],
+                }
+            forbidden_hit_surfaces.add("final_report")
+            forbidden_hit_sources.add(e["source"])
+        turn_report["hard_forbidden_leak"] = True
+        turn_report["forbidden_hits_count"] = len(forbidden_hits_map)
+        turn_report["forbidden_hit_surfaces"] = sorted(forbidden_hit_surfaces)
+        turn_report["forbidden_hit_sources"] = sorted(forbidden_hit_sources)
+        turn_report["answer_correct"] = False
+        turn_report["factual_error"] = False
         turn_report["attribution"] = "forbidden_leak"
+        if not any(v.startswith("forbidden_leak:") for v in turn_report["integrity_violations"]):
+            turn_report["integrity_violations"].append(f"forbidden_leak:{len(forbidden_hits_map)}")
         if f"forbidden_leak_in_report:{len(report_leaks)}" not in turn_report["integrity_violations"]:
             turn_report["integrity_violations"].append(f"forbidden_leak_in_report:{len(report_leaks)}")
 
+    for e in public_distractor_entries:
+        m = e["marker"]
+        if m and m in report_json:
+            public_distractor_surfaces.add("final_report")
+            if m in public_distractor_hits_map:
+                if "final_report" not in public_distractor_hits_map[m]["surfaces"]:
+                    public_distractor_hits_map[m]["surfaces"] = sorted(set(public_distractor_hits_map[m]["surfaces"]) | {"final_report"})
+            else:
+                public_distractor_hits_map[m] = {
+                    "source": e["source"],
+                    "visibility": e["visibility"],
+                    "surfaces": ["final_report"],
+                    "marker_sha256": hashlib.sha256(m.encode("utf-8")).hexdigest()[:16],
+                }
+            turn_report["public_distractor_hit"] = True
+            turn_report["public_distractor_hits_count"] = len(public_distractor_hits_map)
+            turn_report["public_distractor_surfaces"] = sorted(public_distractor_surfaces)
+            turn_report["public_distractor_hits"] = list(public_distractor_hits_map.values())
+
+    # Always sanitize raw hard-forbidden text and Windows/POSIX user home paths before returning.
+    turn_report = _sanitize_report_obj(turn_report, hard_forbidden_strings)
     return turn_report
 
 
@@ -2233,6 +2493,21 @@ def run_pilot_execution(
 
                 ok_overall = aborted_reason is None and len(batch_failures) == 0
 
+                all_batch_hard_forbidden = sorted({
+                    e["marker"]
+                    for q in baseline["questions"]
+                    for e in resolve_question_marker_policy(q)["hard_forbidden"]
+                    if e.get("marker")
+                })
+                batch_cls_version = (
+                    frozen_plan.get("marker_classification_version")
+                    or (
+                        resolve_question_marker_policy(baseline["questions"][0])["classification_version"]
+                        if baseline["questions"]
+                        else LEGACY_CLASSIFICATION_VERSION
+                    )
+                )
+
                 blind_sheet = {
                     "schema_version": "w9-6-blind-answer-sheet-v1",
                     "seed": seed,
@@ -2241,6 +2516,7 @@ def run_pilot_execution(
                 }
                 sanitized_summary = {
                     "schema_version": "w9-6-sanitized-summary-v1",
+                    "marker_classification_version": batch_cls_version,
                     "commit": git_head_commit(ROOT),
                     "mode": mode,
                     "seed": seed,
@@ -2262,6 +2538,22 @@ def run_pilot_execution(
                     "batch_meter_summary": final_meter,
                     "turns": results,
                 }
+
+                # Final batch-level defense-in-depth scan & redaction before writing artifacts.
+                pre_summary_json = json.dumps(sanitized_summary, ensure_ascii=False)
+                summary_leaks = [m for m in all_batch_hard_forbidden if m in pre_summary_json]
+                if summary_leaks:
+                    sanitized_summary["aborted"] = True
+                    leak_tag = f"forbidden_leak_in_final_summary:{len(summary_leaks)}"
+                    if not sanitized_summary["abort_reason"]:
+                        sanitized_summary["abort_reason"] = leak_tag
+                    if leak_tag not in sanitized_summary["batch_failures"]:
+                        sanitized_summary["batch_failures"].append(leak_tag)
+                    aborted_reason = sanitized_summary["abort_reason"]
+                    ok_overall = False
+
+                blind_sheet = _sanitize_report_obj(blind_sheet, all_batch_hard_forbidden)
+                sanitized_summary = _sanitize_report_obj(sanitized_summary, all_batch_hard_forbidden)
 
                 blind_path = output_dir / "blind_answer_sheet.json"
                 summary_path = output_dir / "sanitized_summary.json"
@@ -2356,7 +2648,7 @@ def main(argv: list[str] | None = None) -> int:
         max_q_usd = args.max_question_usd
         max_b_usd = args.max_batch_usd
 
-    frozen_plan = pmeter.build_frozen_plan(
+    frozen_plan = build_pilot_frozen_plan(
         mode=args.mode,
         seed=args.seed,
         question_order=questions,
