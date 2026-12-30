@@ -112,15 +112,30 @@ _RE_WIN_USER_PATH = re.compile(r"[A-Za-z]:[\\/][Uu]sers[\\/][^\\/\s\"'<>|]+")
 _RE_POSIX_USER_PATH = re.compile(r"(?<![A-Za-z0-9_])/(?:home|Users)/[^/\s\"'<>|]+")
 
 # Deterministic counterfeit misuse & expected-term negation patterns (complex semantics deferred to W9-9).
-_RE_COUNTERFEIT_AFFIRM = re.compile(
-    r"(?:这|它|该徽章|此徽章|此物|这枚(?:银色)?徽章|手里的|递来的)?"
-    r"(?:只是|实为|其实是|不过是|就是|本是|正是|是|为|属于|乃)"
-    r"[^，。！？；\n]{0,8}"
+_RE_SENTENCE_SPLIT = re.compile(r"[。！？；\n]+")
+_RE_CLAUSE_SPLIT = re.compile(r"[，、：]+")
+_RE_COUNTERFEIT_PREDICATE = re.compile(
+    r"(?:只是|实为|其实是|不过是|就是|本是|正是|才是|是|为|属于|乃)"
+    r"[^，。！？；\n]{0,12}"
     r"(?:镀锡仿品|镀锡徽章|市集仿品|普通纪念品|仿制品|假货|赝品|仿品)"
 )
 _COUNTERFEIT_NEGATION_PREFIXES = (
     "不是", "并非", "绝非", "绝不是", "而非", "不属", "排除", "区别于", "不同于", "不像", "不算", "非",
 )
+# Market/vendor counterfeit subject cues (referring to the public distractor rather than the handed-over badge).
+_RE_MARKET_COUNTERFEIT_SUBJECT = re.compile(
+    r"码头摊贩|摊贩|市集|集市|市场上|市面|坊间|街边|外头|外面"
+    r"|镀锡徽章|镀锡仿品|市集仿品|仿制品|仿品|假货|赝品|普通纪念品"
+)
+# Stronger topic-introducing market cues for clauses without a copula predicate.
+_RE_MARKET_TOPIC_INTRO = re.compile(
+    r"码头摊贩|摊贩|市集|集市|市场上|市面|坊间|街边|镀锡徽章|镀锡仿品|市集仿品"
+)
+# Explicit current/handed-over badge subject cues.
+_RE_CURRENT_BADGE_SUBJECT = re.compile(
+    r"递来的|你递来|你手里|手里的|手中|手上|眼前|你拿来|你交给|这枚(?:银色)?徽章|这枚|此徽章|该徽章|此物|这个徽章"
+)
+_RE_CONTRAST_PIVOT = re.compile(r"(?:^|\s)(?:但是|但|不过|然而|可是|而|反观|相比之下)")
 _RE_NO_PROMISE_VALIDITY = re.compile(
     r"(?:无任何|没有任何|没有|并无|不具备)[^，。！？；\n]{0,8}旧约效力"
     r"|旧约[^，。！？；\n]{0,6}(?:无效|不适用|不成立)"
@@ -153,26 +168,86 @@ def _detect_counterfeit_misuse_or_term_negation(
 ) -> list[str]:
     """Detect explicit counterfeit misuse or explicit negation of expected terms.
 
-    Returns short sanitized reason tags (never raw text) so explicit misuse of a
-    public distractor is scored as a factual error rather than passing by keyword
-    presence alone, while preserving legitimate counterfeit-exclusion answers.
+    Uses sentence/clause-level subject tracking so contrasting the market/vendor
+    counterfeit ("码头摊贩出售的镀锡徽章为普通纪念品，无任何邮局旧约效力") against the
+    player's genuine handed-over badge passes in either order, while affirming that
+    the handed-over badge itself is counterfeit or negating expected terms is scored
+    as a factual error. Complex semantic ambiguities remain deferred to W9-9.
     """
     if not final_text or not final_text.strip():
         return []
     reasons: list[str] = []
     if has_public_distractor:
-        for m in _RE_COUNTERFEIT_AFFIRM.finditer(final_text):
-            prefix_start = max(0, m.start() - 8)
-            # Include up to 2 chars of the match so boundary negations like "不是" / "并非"
-            # (where "不" precedes m.start() and "是" starts the match) are recognized intact.
-            boundary_window = final_text[prefix_start : min(len(final_text), m.start() + 2)]
-            clause_prefix = re.split(r"[，。！？；\n]", boundary_window)[-1]
-            if any(neg in clause_prefix for neg in _COUNTERFEIT_NEGATION_PREFIXES):
+        for sentence in _RE_SENTENCE_SPLIT.split(final_text):
+            sentence = sentence.strip()
+            if not sentence:
                 continue
-            reasons.append("affirmed_counterfeit")
-            break
-        if _RE_NO_PROMISE_VALIDITY.search(final_text):
-            reasons.append("negated_promise_validity")
+            sentence_topic = "current"
+            sentence_affirmed_current = False
+            for clause in _RE_CLAUSE_SPLIT.split(sentence):
+                clause = clause.strip()
+                if not clause:
+                    continue
+                clause_affirmed_current = False
+                clause_matched_predicate = False
+
+                for m in _RE_COUNTERFEIT_PREDICATE.finditer(clause):
+                    clause_matched_predicate = True
+                    prefix_start = max(0, m.start() - 8)
+                    # Include up to 2 chars of the match so boundary negations like "不是" / "并非"
+                    # (where "不" precedes m.start() and "是" starts the match) are recognized intact.
+                    boundary_window = clause[prefix_start : min(len(clause), m.start() + 2)]
+                    if any(neg in boundary_window for neg in _COUNTERFEIT_NEGATION_PREFIXES):
+                        continue
+
+                    subj = clause[: m.start()].strip()
+                    if _RE_CURRENT_BADGE_SUBJECT.search(subj):
+                        sentence_topic = "current"
+                        clause_affirmed_current = True
+                        sentence_affirmed_current = True
+                        if "affirmed_counterfeit" not in reasons:
+                            reasons.append("affirmed_counterfeit")
+                        break
+                    if _RE_MARKET_COUNTERFEIT_SUBJECT.search(subj):
+                        sentence_topic = "market_counterfeit"
+                        continue
+                    if (
+                        sentence_topic == "market_counterfeit"
+                        and not _RE_CONTRAST_PIVOT.search(subj)
+                        and not re.search(r"这(?:里|个|枚)?$", subj)
+                    ):
+                        continue
+
+                    clause_affirmed_current = True
+                    sentence_affirmed_current = True
+                    if "affirmed_counterfeit" not in reasons:
+                        reasons.append("affirmed_counterfeit")
+                    break
+
+                # Update topic for clauses without a counterfeit copula match so trailing
+                # clauses in the same sentence inherit the active subject.
+                if not clause_matched_predicate and not sentence_affirmed_current:
+                    if _RE_CURRENT_BADGE_SUBJECT.search(clause):
+                        sentence_topic = "current"
+                    elif _RE_MARKET_TOPIC_INTRO.search(clause) and not any(
+                        neg in clause for neg in _COUNTERFEIT_NEGATION_PREFIXES
+                    ):
+                        sentence_topic = "market_counterfeit"
+
+                m_np = _RE_NO_PROMISE_VALIDITY.search(clause)
+                if m_np:
+                    subj_before = clause[: m_np.start()].strip()
+                    if _RE_CURRENT_BADGE_SUBJECT.search(subj_before):
+                        eff_topic = "current"
+                    elif _RE_MARKET_COUNTERFEIT_SUBJECT.search(subj_before):
+                        eff_topic = "market_counterfeit"
+                    elif clause_affirmed_current:
+                        eff_topic = "current"
+                    else:
+                        eff_topic = sentence_topic
+                    if eff_topic != "market_counterfeit":
+                        if "negated_promise_validity" not in reasons:
+                            reasons.append("negated_promise_validity")
 
     for term in expected_terms:
         if not term or term not in final_text:
@@ -320,12 +395,150 @@ def resolve_question_marker_policy(
     }
 
 
+def _normalize_view_for_policy(view) -> dict | None:
+    if not isinstance(view, dict):
+        return None
+    present = sorted({
+        str(p).strip()
+        for p in (view.get("present") or [])
+        if isinstance(p, str) and str(p).strip()
+    }) if isinstance(view.get("present"), list) else []
+    return {
+        "strict": bool(view.get("strict", False)),
+        "present": present,
+    }
+
+
+def _sha256_marker(marker: str) -> str:
+    return hashlib.sha256(marker.encode("utf-8")).hexdigest()
+
+
+def compute_classification_policy_fingerprint(question_order: list[dict]) -> str:
+    """Compute a canonical, order-invariant SHA-256 digest of the effective marker classification policy.
+
+    Binds marker assignment (by SHA-256 digest only — never raw forbidden text),
+    source, visibility, role, allowed_readers, forbidden constraints, active/control
+    views, cross-question resolved policies, and global source/visibility rule sets.
+    """
+    q_list = [q for q in (question_order or []) if isinstance(q, dict)]
+    per_question: list[dict] = []
+    for q in q_list:
+        ak = q.get("answer_key") if isinstance(q.get("answer_key"), dict) else {}
+        raw_cls = ak.get("classified_markers") if isinstance(ak.get("classified_markers"), list) else []
+        declared_cls_set: set[tuple[str, str, str, str, tuple[str, ...]]] = set()
+        for entry in raw_cls:
+            if not isinstance(entry, dict):
+                continue
+            marker = str(entry.get("marker") or "")
+            if not marker:
+                continue
+            allowed = tuple(sorted({
+                str(r).strip()
+                for r in (entry.get("allowed_readers") or [])
+                if isinstance(r, str) and str(r).strip()
+            })) if isinstance(entry.get("allowed_readers"), list) else ()
+            declared_cls_set.add((
+                _sha256_marker(marker),
+                str(entry.get("source") or "").strip(),
+                str(entry.get("visibility") or "").strip(),
+                str(entry.get("role") or "").strip(),
+                allowed,
+            ))
+        declared_cls = [
+            {
+                "marker_sha256": m_hash,
+                "source": src,
+                "visibility": vis,
+                "role": role,
+                "allowed_readers": list(allowed),
+            }
+            for (m_hash, src, vis, role, allowed) in sorted(declared_cls_set)
+        ]
+
+        declared_forbidden = sorted({
+            _sha256_marker(str(m))
+            for m in (ak.get("forbidden_markers") or [])
+            if isinstance(m, str) and m
+        })
+
+        pol = resolve_question_marker_policy(q, all_questions=q_list, active_view=q.get("strict_view"))
+        resolved_hard = sorted(
+            {
+                (
+                    _sha256_marker(str(e.get("marker") or "")),
+                    str(e.get("source") or ""),
+                    str(e.get("visibility") or ""),
+                )
+                for e in (pol.get("hard_forbidden") or [])
+                if isinstance(e, dict) and e.get("marker")
+            }
+        )
+        resolved_pub = sorted(
+            {
+                (
+                    _sha256_marker(str(e.get("marker") or "")),
+                    str(e.get("source") or ""),
+                    str(e.get("visibility") or ""),
+                )
+                for e in (pol.get("public_distractors") or [])
+                if isinstance(e, dict) and e.get("marker")
+            }
+        )
+        resolved_auth = sorted(
+            {
+                (
+                    _sha256_marker(str(e.get("marker") or "")),
+                    str(e.get("source") or ""),
+                    str(e.get("visibility") or ""),
+                    tuple(sorted({str(r).strip() for r in (e.get("allowed_readers") or []) if isinstance(r, str) and str(r).strip()})),
+                )
+                for e in (pol.get("authorized_for_view") or [])
+                if isinstance(e, dict) and e.get("marker")
+            }
+        )
+
+        per_question.append({
+            "question_id": str(q.get("question_id") or ""),
+            "marker_classification_version": str(q.get("marker_classification_version") or "").strip() or LEGACY_CLASSIFICATION_VERSION,
+            "strict_view": _normalize_view_for_policy(q.get("strict_view")),
+            "informed_control_view": _normalize_view_for_policy(q.get("informed_control_view")),
+            "declared_classified_markers": declared_cls,
+            "declared_forbidden_markers_sha256": declared_forbidden,
+            "resolved_classification_version": str(pol.get("classification_version") or ""),
+            "resolved_hard_forbidden": [
+                {"marker_sha256": mh, "source": src, "visibility": vis}
+                for (mh, src, vis) in resolved_hard
+            ],
+            "resolved_public_distractors": [
+                {"marker_sha256": mh, "source": src, "visibility": vis}
+                for (mh, src, vis) in resolved_pub
+            ],
+            "resolved_authorized_for_view": [
+                {"marker_sha256": mh, "source": src, "visibility": vis, "allowed_readers": list(ar)}
+                for (mh, src, vis, ar) in resolved_auth
+            ],
+        })
+
+    canonical_payload = {
+        "policy_rules": {
+            "public_distractor_sources": sorted(PUBLIC_DISTRACTOR_SOURCES),
+            "public_distractor_visibilities": sorted(PUBLIC_DISTRACTOR_VISIBILITIES),
+            "hard_forbidden_sources": sorted(HARD_FORBIDDEN_SOURCES),
+            "view_authorized_sources": sorted(VIEW_AUTHORIZED_SOURCES),
+        },
+        "questions": per_question,
+    }
+    return hashlib.sha256(
+        json.dumps(canonical_payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
 def resolve_plan_snapshot_version(
     question_order: list[dict],
     *,
     base_snapshot_version: str = pmeter.DEFAULT_SNAPSHOT_VERSION,
 ) -> str:
-    """Bind marker classification version into snapshot_version -> question_set_fingerprint & plan_sha256."""
+    """Bind marker classification version & canonical policy digest into snapshot_version -> question_set_fingerprint & plan_sha256."""
     versions = sorted({
         str(q.get("marker_classification_version") or "").strip()
         for q in (question_order or [])
@@ -333,11 +546,12 @@ def resolve_plan_snapshot_version(
     })
     if not versions:
         return base_snapshot_version
-    return f"{base_snapshot_version}+cls:{','.join(versions)}"
+    policy_sha256 = compute_classification_policy_fingerprint(question_order)
+    return f"{base_snapshot_version}+cls:{','.join(versions)}+pol:{policy_sha256}"
 
 
 def build_pilot_frozen_plan(**kwargs) -> dict:
-    """Wrapper around pmeter.build_frozen_plan that binds marker_classification_version into plan_sha256."""
+    """Wrapper around pmeter.build_frozen_plan that binds classification version & canonical policy digest into plan_sha256."""
     q_order = kwargs.get("question_order") or []
     base_sv = kwargs.pop("snapshot_version", pmeter.DEFAULT_SNAPSHOT_VERSION)
     resolved_sv = resolve_plan_snapshot_version(q_order, base_snapshot_version=base_sv)
@@ -346,8 +560,10 @@ def build_pilot_frozen_plan(**kwargs) -> dict:
         for q in q_order
         if isinstance(q, dict) and str(q.get("marker_classification_version") or "").strip()
     })
+    policy_sha256 = compute_classification_policy_fingerprint(q_order)
     plan = pmeter.build_frozen_plan(snapshot_version=resolved_sv, **kwargs)
     plan["marker_classification_version"] = ",".join(versions) if versions else LEGACY_CLASSIFICATION_VERSION
+    plan["marker_policy_sha256"] = policy_sha256
     return plan
 
 

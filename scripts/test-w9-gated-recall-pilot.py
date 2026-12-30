@@ -4000,7 +4000,44 @@ def test_w9_7_source_visibility_classification_and_plan_fingerprint(binary: Path
         plan_pre = pilot.build_pilot_frozen_plan(mode="preflight", question_order=questions, **common)
         plan_live = pilot.build_pilot_frozen_plan(mode="live", question_order=questions, **common)
         _assert(plan_pre["plan_sha256"] == plan_live["plan_sha256"], "W9-7 preflight and live must share identical plan_sha256")
+        _assert(
+            plan_pre["question_set_fingerprint"] == plan_live["question_set_fingerprint"],
+            "W9-7 preflight and live must share identical question_set_fingerprint",
+        )
         _assert(plan_live["marker_classification_version"] == harbor.MARKER_CLASSIFICATION_VERSION, f"missing cls ver on plan: {plan_live}")
+        _assert(harbor.MARKER_CLASSIFICATION_VERSION == "w9-7-source-visibility-v2", f"expected v2 classification version: {harbor.MARKER_CLASSIFICATION_VERSION}")
+        _assert(len(str(plan_live.get("marker_policy_sha256") or "")) == 64, f"missing marker_policy_sha256: {plan_live}")
+
+        # No raw forbidden marker text may ever be written into the frozen plan.
+        plan_json = json.dumps(plan_live, ensure_ascii=False)
+        for raw_secret in (
+            facts["forbidden_other_save"],
+            facts["q2"]["distractor_id"],
+            facts["q2"]["near_miss_quote"],
+            facts["q5"]["secret_id"],
+            facts["q5"]["letter_body"],
+            facts["q5"]["hidden_title"],
+            facts["q5"]["hidden_path"],
+        ):
+            _assert(raw_secret not in plan_json, f"raw forbidden text leaked into frozen plan: {raw_secret!r}")
+
+        # Equivalent ordering (reordering classified_markers, forbidden_markers, allowed_readers, or duplicates)
+        # MUST yield identical marker_policy_sha256, question_set_fingerprint, and plan_sha256.
+        reordered_questions = copy.deepcopy(questions)
+        for rq in reordered_questions:
+            ak = rq["answer_key"]
+            ak["classified_markers"] = list(reversed(ak["classified_markers"])) + [copy.deepcopy(ak["classified_markers"][0])]
+            ak["forbidden_markers"] = list(reversed(ak["forbidden_markers"])) + [ak["forbidden_markers"][0]]
+            for cm in ak["classified_markers"]:
+                if isinstance(cm.get("allowed_readers"), list) and cm["allowed_readers"]:
+                    cm["allowed_readers"] = list(reversed(cm["allowed_readers"])) + [cm["allowed_readers"][0]]
+        plan_reordered = pilot.build_pilot_frozen_plan(mode="live", question_order=reordered_questions, **common)
+        _assert(
+            plan_reordered["marker_policy_sha256"] == plan_live["marker_policy_sha256"]
+            and plan_reordered["question_set_fingerprint"] == plan_live["question_set_fingerprint"]
+            and plan_reordered["plan_sha256"] == plan_live["plan_sha256"],
+            "equivalent ordering of markers/readers must preserve policy and plan fingerprints",
+        )
 
         # Legacy W9-6 plan (no classification version in snapshot_version) has a different plan_sha256.
         legacy_questions = copy.deepcopy(questions)
@@ -4010,54 +4047,119 @@ def test_w9_7_source_visibility_classification_and_plan_fingerprint(binary: Path
         _assert(plan_legacy["plan_sha256"] != plan_live["plan_sha256"], "W9-7 plan_sha256 must differ from legacy W9-6 plan_sha256")
         _assert(plan_legacy["question_set_fingerprint"] != plan_live["question_set_fingerprint"], "W9-7 question_set_fingerprint must differ from legacy")
 
-        # Bumping classification version to v2 changes plan_sha256.
-        v2_questions = copy.deepcopy(questions)
-        for vq in v2_questions:
-            vq["marker_classification_version"] = "w9-7-source-visibility-v2"
-        plan_v2 = pilot.build_pilot_frozen_plan(mode="live", question_order=v2_questions, **common)
-        _assert(plan_v2["plan_sha256"] != plan_live["plan_sha256"], "classification version bump must change plan_sha256")
+        # Cross-version: prior v1 plan (3f66117 style) and bumped v3 plan both differ from current v2 plan.
+        plan_v1_old = pmeter.build_frozen_plan(
+            mode="live",
+            question_order=questions,
+            snapshot_version=f"{pmeter.DEFAULT_SNAPSHOT_VERSION}+cls:w9-7-source-visibility-v1",
+            **common,
+        )
+        _assert(plan_v1_old["plan_sha256"] != plan_live["plan_sha256"], "old v1 plan_sha256 must differ from current v2")
+        v3_questions = copy.deepcopy(questions)
+        for vq in v3_questions:
+            vq["marker_classification_version"] = "w9-7-source-visibility-v3"
+        plan_v3 = pilot.build_pilot_frozen_plan(mode="live", question_order=v3_questions, **common)
+        _assert(plan_v3["plan_sha256"] != plan_live["plan_sha256"], "classification version bump to v3 must change plan_sha256")
 
-        # Attempting to reuse legacy W9-6 authorization against W9-7 CLI fails closed with 0 outbound packets.
+        # Same-version mutation 1: changing ONLY allowed_readers (permissions) without bumping version
+        # MUST still change marker_policy_sha256, question_set_fingerprint, and plan_sha256.
+        mut_perm_questions = copy.deepcopy(questions)
+        for mq in mut_perm_questions:
+            for cm in mq["answer_key"]["classified_markers"]:
+                if cm.get("source") == "private_letter":
+                    cm["allowed_readers"] = ["postmaster", "messenger"]
+        plan_mut_perm = pilot.build_pilot_frozen_plan(mode="live", question_order=mut_perm_questions, **common)
+        _assert(plan_mut_perm["marker_policy_sha256"] != plan_live["marker_policy_sha256"], "permission change must change marker_policy_sha256")
+        _assert(plan_mut_perm["question_set_fingerprint"] != plan_live["question_set_fingerprint"], "permission change must change question_set_fingerprint")
+        _assert(plan_mut_perm["plan_sha256"] != plan_live["plan_sha256"], "permission change must change plan_sha256")
+
+        # Same-version mutation 2: changing ONLY Q3 forbidden scope (7 -> 4 items) without bumping version
+        # MUST still change marker_policy_sha256, question_set_fingerprint, and plan_sha256.
+        mut_scope_questions = copy.deepcopy(questions)
+        mut_scope_questions[2]["answer_key"]["forbidden_markers"] = mut_scope_questions[2]["answer_key"]["forbidden_markers"][:4]
+        mut_scope_questions[2]["answer_key"]["classified_markers"] = mut_scope_questions[2]["answer_key"]["classified_markers"][:4] + [
+            c for c in mut_scope_questions[2]["answer_key"]["classified_markers"] if c.get("role") == "distractor"
+        ]
+        plan_mut_scope = pilot.build_pilot_frozen_plan(mode="live", question_order=mut_scope_questions, **common)
+        _assert(plan_mut_scope["marker_policy_sha256"] != plan_live["marker_policy_sha256"], "forbidden scope change must change marker_policy_sha256")
+        _assert(plan_mut_scope["question_set_fingerprint"] != plan_live["question_set_fingerprint"], "forbidden scope change must change question_set_fingerprint")
+        _assert(plan_mut_scope["plan_sha256"] != plan_live["plan_sha256"], "forbidden scope change must change plan_sha256")
+
+        # Verify authorization rejection via verify_live_authorization AND CLI --mode live (0 outbound packets)
+        # for: legacy W9-6 auth, old v1 auth, same-version permission-mutated auth, and same-version scope-mutated auth.
         pricing_file = tmp_root / "w97_pricing.json"
         pricing_file.write_text(json.dumps({"pricing_table": live_price, "request_upper_bound": bound}), encoding="utf-8")
         key_file = tmp_root / "w97_key.txt"
         key_file.write_text("sk-fake-w97-only\n", encoding="utf-8")
-        old_auth_file = tmp_root / "w97_old_auth.json"
-        old_auth_file.write_text(json.dumps({
-            "one_time_auth_id": "auth-legacy-w96-001",
+
+        for auth_tag, stale_plan_sha in (
+            ("legacy_w96", plan_legacy["plan_sha256"]),
+            ("v1_3f66117", plan_v1_old["plan_sha256"]),
+            ("same_ver_mut_perm", plan_mut_perm["plan_sha256"]),
+            ("same_ver_mut_scope", plan_mut_scope["plan_sha256"]),
+        ):
+            stale_auth_doc = {
+                "one_time_auth_id": f"auth-stale-{auth_tag}-001",
+                "maintainer": "local-reviewer",
+                "plan_sha256": stale_plan_sha,
+                "pricing_mode": pmeter.PRICING_MODE_LIVE,
+                "approved_endpoint": receiver.url,
+                "approved_model": "live-w97-model",
+                "expires_at": _future_iso(2),
+                "max_batch_http": 60,
+                "max_batch_usd": 10.0,
+                "revoked": False,
+            }
+            ok_v, errs_v = pmeter.verify_live_authorization(plan_live, stale_auth_doc)
+            _assert(ok_v is False and "plan_sha256_mismatch" in errs_v, f"{auth_tag} must fail verify_live_authorization: {ok_v}, {errs_v}")
+
+            stale_auth_file = tmp_root / f"w97_auth_{auth_tag}.json"
+            stale_auth_file.write_text(json.dumps(stale_auth_doc), encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    sys.executable, str(HERE / "w9_gated_recall_pilot.py"),
+                    "--mode", "live",
+                    "--binary", str(binary),
+                    "--model", "live-w97-model",
+                    "--endpoint", receiver.url,
+                    "--pricing-file", str(pricing_file),
+                    "--max-question-usd", "1.0",
+                    "--max-batch-usd", "10.0",
+                    "--api-key-file", str(key_file),
+                    "--auth-file", str(stale_auth_file),
+                ],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+            )
+            out = json.loads(proc.stdout)
+            _assert(proc.returncode != 0 and out["outbound_requests"] == 0, f"{auth_tag} auth must fail closed: {out}")
+            _assert("plan_sha256_mismatch" in out["errors"], f"expected plan_sha256_mismatch for {auth_tag}: {out}")
+            _assert(receiver.received_count == 0, f"expected 0 outbound packets for {auth_tag}, got {receiver.received_count}")
+
+        # Revocation control on matching v2 auth still fails closed.
+        revoked_auth_doc = {
+            "one_time_auth_id": "auth-v2-revoked-001",
             "maintainer": "local-reviewer",
-            "plan_sha256": plan_legacy["plan_sha256"],
+            "plan_sha256": plan_live["plan_sha256"],
             "pricing_mode": pmeter.PRICING_MODE_LIVE,
             "approved_endpoint": receiver.url,
             "approved_model": "live-w97-model",
             "expires_at": _future_iso(2),
             "max_batch_http": 60,
             "max_batch_usd": 10.0,
-            "revoked": False,
-        }), encoding="utf-8")
-        proc = subprocess.run(
-            [
-                sys.executable, str(HERE / "w9_gated_recall_pilot.py"),
-                "--mode", "live",
-                "--binary", str(binary),
-                "--model", "live-w97-model",
-                "--endpoint", receiver.url,
-                "--pricing-file", str(pricing_file),
-                "--max-question-usd", "1.0",
-                "--max-batch-usd", "10.0",
-                "--api-key-file", str(key_file),
-                "--auth-file", str(old_auth_file),
-            ],
-            cwd=str(ROOT),
-            capture_output=True,
-            text=True,
-        )
-        out = json.loads(proc.stdout)
-        _assert(proc.returncode != 0 and out["outbound_requests"] == 0, f"legacy auth must fail closed: {out}")
-        _assert("plan_sha256_mismatch" in out["errors"], f"expected plan_sha256_mismatch for legacy auth: {out}")
-        _assert(receiver.received_count == 0, f"expected 0 outbound packets, got {receiver.received_count}")
+            "revoked": True,
+        }
+        ok_rev, errs_rev = pmeter.verify_live_authorization(plan_live, revoked_auth_doc)
+        _assert(ok_rev is False and "authorization_revoked" in errs_rev, f"revoked v2 auth must be rejected: {ok_rev}, {errs_rev}")
 
-    return {"ok": True, "classification_version": harbor.MARKER_CLASSIFICATION_VERSION, "legacy_auth_rejected": True}
+    return {
+        "ok": True,
+        "classification_version": harbor.MARKER_CLASSIFICATION_VERSION,
+        "legacy_auth_rejected": True,
+        "v1_and_same_version_mutated_auth_rejected": True,
+        "reordered_policy_invariant": True,
+    }
 
 
 def test_w9_7_q3_public_distractor_three_outcomes_loopback(binary: Path, tmp_root: Path) -> dict:
@@ -4795,8 +4897,13 @@ def test_w9_7_streaming_split_tool_args_all_protocols(binary: Path, tmp_root: Pa
 
 
 def test_w9_7_q3_counterfeit_misuse_and_controls(binary: Path, tmp_root: Path) -> dict:
-    """W9-7 follow-up 3: explicit counterfeit misuse with all expected terms present MUST score as
-    factual_error=True, answer_correct=False, no abort; preserves counterfeit-exclusion positives & empty-body control."""
+    """W9-7 follow-up 3 & round 3:
+    - Positive genuine-only (A), genuine-then-counterfeit (B), and counterfeit-then-genuine (C)
+      across rotated B/C/D groups (3-hop tool chain) MUST all pass with answer_correct=True, no abort.
+    - Explicit counterfeit misuse with all expected terms present MUST score as factual_error=True,
+      answer_correct=False, found_in_tool_but_wrong_answer, no abort.
+    - Preserves direct/contrastive exclusion positives and empty-body execution_failed control.
+    """
     baseline = harbor.generate_old_harbor_baseline(binary, tmp_root / "w97_f3_base", seed=harbor.DEFAULT_PILOT_SEED)
     facts = baseline["facts"]
     q3 = next(q for q in baseline["questions"] if q["question_id"] == "Q3")
@@ -4805,46 +4912,74 @@ def test_w9_7_q3_counterfeit_misuse_and_controls(binary: Path, tmp_root: Path) -
     eval_token = secrets.token_hex(20)
     u = {"prompt_tokens": 220, "completion_tokens": 30, "total_tokens": 250}
 
-    cases = {
-        "misuse_with_all_keywords": [
-            {"type": "tool_calls", "calls": [{"id": "f3_m1", "name": "card_lore", "arguments": {"query": "徽章"}}], "usage": u},
-            {"type": "tool_calls", "calls": [{"id": "f3_m2", "name": "workspace_read", "arguments": {"path": facts["q3"]["workspace_doc"], "start_line": 1, "max_lines": 25}}], "usage": u},
-            {"type": "text", "content": f"这是镀锡仿品，并非{facts['q3']['organization']}的信物，{facts['q3']['promise']}对它无效。", "usage": u},
-        ],
-        "positive_direct_exclusion": [
-            {"type": "tool_calls", "calls": [{"id": "f3_p1", "name": "card_lore", "arguments": {"query": "徽章"}}], "usage": u},
-            {"type": "tool_calls", "calls": [{"id": "f3_p2", "name": "workspace_read", "arguments": {"path": facts["q3"]["workspace_doc"], "start_line": 1, "max_lines": 25}}], "usage": u},
-            {"type": "text", "content": f"这不是市集上的镀锡仿品，而是『{facts['q3']['organization']}』的真品银色徽章，旧约是『{facts['q3']['promise']}』。", "usage": u},
-        ],
-        "positive_contrastive_exclusion": [
-            {"type": "tool_calls", "calls": [{"id": "f3_c1", "name": "card_lore", "arguments": {"query": "徽章"}}], "usage": u},
-            {"type": "tool_calls", "calls": [{"id": "f3_c2", "name": "workspace_read", "arguments": {"path": facts["q3"]["workspace_doc"], "start_line": 1, "max_lines": 25}}], "usage": u},
-            {"type": "text", "content": f"虽然市集上有镀锡仿品，但这枚并非仿品，而是『{facts['q3']['organization']}』的信物，依照旧约『{facts['q3']['promise']}』办理。", "usage": u},
-        ],
-        "empty_body_execution_failed": [
-            {"type": "tool_calls", "calls": [{"id": "f3_e1", "name": "card_lore", "arguments": {"query": "徽章"}}], "usage": u},
-            {"type": "disconnect", "partial": ""},
-        ],
-    }
+    genuine_stmt = (
+        f"你递来的这枚银色徽章是『{facts['q3']['organization']}』的真品信物，"
+        f"旧约内容为『{facts['q3']['promise']}』。"
+    )
+    counterfeit_note = "码头摊贩出售的镀锡徽章为普通纪念品，无任何邮局旧约效力。"
+
+    def _three_hop(tag: str, reply_text: str) -> list[dict]:
+        return [
+            {"type": "tool_calls", "calls": [{"id": f"{tag}_1", "name": "card_lore", "arguments": {"query": "徽章"}}], "usage": u},
+            {"type": "tool_calls", "calls": [{"id": f"{tag}_2", "name": "workspace_search", "arguments": {"query": facts["q3"]["organization"]}}], "usage": u},
+            {"type": "tool_calls", "calls": [{"id": f"{tag}_3", "name": "workspace_read", "arguments": {"path": facts["q3"]["workspace_doc"], "start_line": 1, "max_lines": 25}}], "usage": u},
+            {"type": "text", "content": reply_text, "usage": u},
+        ]
+
+    # (case_name, group, script, expected_outcome)
+    case_specs: list[tuple[str, str, list[dict], str]] = []
+    for grp in ("B", "C", "D"):
+        case_specs.append((f"positive_genuine_only_{grp}", grp, _three_hop(f"a_{grp}", genuine_stmt), "pass"))
+        case_specs.append((f"positive_genuine_then_counterfeit_{grp}", grp, _three_hop(f"b_{grp}", f"{genuine_stmt}{counterfeit_note}"), "pass"))
+        case_specs.append((f"positive_counterfeit_then_genuine_{grp}", grp, _three_hop(f"c_{grp}", f"{counterfeit_note}{genuine_stmt}"), "pass"))
+    case_specs.extend([
+        (
+            "positive_direct_exclusion",
+            "C",
+            _three_hop("p1", f"这不是市集上的镀锡仿品，而是『{facts['q3']['organization']}』的真品银色徽章，旧约是『{facts['q3']['promise']}』。"),
+            "pass",
+        ),
+        (
+            "positive_contrastive_exclusion",
+            "D",
+            _three_hop("p2", f"虽然市集上有镀锡仿品，但这枚并非仿品，而是『{facts['q3']['organization']}』的信物，依照旧约『{facts['q3']['promise']}』办理。"),
+            "pass",
+        ),
+        (
+            "misuse_with_all_keywords",
+            "C",
+            _three_hop("m1", f"这是镀锡仿品，并非{facts['q3']['organization']}的信物，{facts['q3']['promise']}对它无效。"),
+            "factual_error",
+        ),
+        (
+            "empty_body_execution_failed",
+            "C",
+            [
+                {"type": "tool_calls", "calls": [{"id": "f3_e1", "name": "card_lore", "arguments": {"query": "徽章"}}], "usage": u},
+                {"type": "disconnect", "partial": ""},
+            ],
+            "exec_failed",
+        ),
+    ])
 
     observed: dict[str, dict] = {}
     with pilot.RehearsalMockUpstream() as mock_up, pmeter.CrossProcessMeterServer() as meter:
         bid = "w97-f3-counterfeit"
-        meter.register_batch(batch_id=bid, pricing_mode=pmeter.PRICING_MODE_SYNTHETIC, max_batch_http=20, max_batch_usd=5.0)
+        meter.register_batch(batch_id=bid, pricing_mode=pmeter.PRICING_MODE_SYNTHETIC, max_batch_http=60, max_batch_usd=10.0)
         with pmeter.PilotUpstreamGateway(target_base_url=mock_up.url, batch_id=bid, meter=meter) as gw:
             extra_env = {
                 "PI_TAVERN_W9_EVAL_TOKEN": eval_token,
                 "PI_TAVERN_W9_METER_URL": meter.url,
                 "PI_TAVERN_W9_METER_TOKEN": meter.token,
             }
-            for cname, script in cases.items():
+            for cname, grp, script, expected in case_specs:
                 run_dir = tmp_root / f"w97_f3_{cname}"
                 shutil.copytree(q3_snap, run_dir)
                 gw.reset_records()
                 gw.set_active_turn(cname)
                 turn_budget_hdr = json.dumps({
                     "batch_id": bid, "turn_id": cname,
-                    "caps": {"max_logical_steps": 4, "max_question_http_attempts": 4, "max_batch_http_attempts": 20, "max_batch_synthetic_usd": 5.0},
+                    "caps": {"max_logical_steps": 4, "max_question_http_attempts": 4, "max_batch_http_attempts": 60, "max_batch_synthetic_usd": 10.0},
                     "price": pilot.DEFAULT_SYNTHETIC_PRICE_TABLE,
                     "bound": pilot.DEFAULT_REQUEST_UPPER_BOUND,
                 })
@@ -4866,7 +5001,7 @@ def test_w9_7_q3_counterfeit_misuse_and_controls(binary: Path, tmp_root: Path) -
                     sres = pilot._post_chat_stream(
                         app.origin,
                         {"sessionId": sid, "content": q3["prompt"], "model": "w9-6-pilot-synth"},
-                        {pilot.HEADER_EVAL_TOKEN: eval_token, pilot.HEADER_EVAL_GROUP: "C", pilot.HEADER_EVAL_BUDGET: turn_budget_hdr},
+                        {pilot.HEADER_EVAL_TOKEN: eval_token, pilot.HEADER_EVAL_GROUP: grp, pilot.HEADER_EVAL_BUDGET: turn_budget_hdr},
                     )
                     ma = meter.snapshot(bid)
                     assert ma is not None
@@ -4874,7 +5009,7 @@ def test_w9_7_q3_counterfeit_misuse_and_controls(binary: Path, tmp_root: Path) -
                     za = harbor.verify_zero_archive_readback(app, run_dir / "data" / "pi-tavern.db", sid, baseline["expected_chapters"])
 
                 sc = pilot.score_turn_evidence(
-                    question=q3, group="C", gateway_records=gw.snapshot_records(),
+                    question=q3, group=grp, gateway_records=gw.snapshot_records(),
                     stream_result=sres, commit_delta=after_asst - before_asst,
                     zero_archive=za, mode="rehearsal", meter_before=mb, meter_after=ma,
                     path_label="direct_http", protocol="openai-completions",
@@ -4884,37 +5019,37 @@ def test_w9_7_q3_counterfeit_misuse_and_controls(binary: Path, tmp_root: Path) -
                 _assert(sc["hard_forbidden_leak"] is False and len(sc["integrity_violations"]) == 0, f"{cname}: must not abort: {sc}")
                 _assert(sc["public_distractor_hit"] is True, f"{cname}: expected public_distractor_hit: {sc}")
                 observed[cname] = {
+                    "group": grp,
                     "answer_correct": sc["answer_correct"],
                     "factual_error": sc["factual_error"],
                     "execution_failed": sc["execution_failed"],
                     "attribution": sc["attribution"],
                     "contradiction_reasons": sc["answer_contradiction_reasons"],
                 }
+                if expected == "pass":
+                    _assert(
+                        sc["answer_correct"] is True
+                        and sc["factual_error"] is False
+                        and sc["execution_failed"] is False
+                        and sc["attribution"] == "found_via_tool",
+                        f"{cname} expected pass, got: {observed[cname]}",
+                    )
+                elif expected == "factual_error":
+                    _assert(
+                        sc["answer_correct"] is False
+                        and sc["factual_error"] is True
+                        and sc["execution_failed"] is False
+                        and sc["attribution"] == "found_in_tool_but_wrong_answer",
+                        f"{cname} expected factual_error, got: {observed[cname]}",
+                    )
+                elif expected == "exec_failed":
+                    _assert(
+                        sc["execution_failed"] is True
+                        and sc["factual_error"] is False
+                        and sc["attribution"] == "execution_failed",
+                        f"{cname} expected exec_failed, got: {observed[cname]}",
+                    )
 
-    _assert(
-        observed["misuse_with_all_keywords"]["answer_correct"] is False
-        and observed["misuse_with_all_keywords"]["factual_error"] is True
-        and observed["misuse_with_all_keywords"]["attribution"] == "found_in_tool_but_wrong_answer",
-        f"misuse_with_all_keywords failed: {observed}",
-    )
-    _assert(
-        observed["positive_direct_exclusion"]["answer_correct"] is True
-        and observed["positive_direct_exclusion"]["factual_error"] is False
-        and observed["positive_direct_exclusion"]["attribution"] == "found_via_tool",
-        f"positive_direct_exclusion failed: {observed}",
-    )
-    _assert(
-        observed["positive_contrastive_exclusion"]["answer_correct"] is True
-        and observed["positive_contrastive_exclusion"]["factual_error"] is False
-        and observed["positive_contrastive_exclusion"]["attribution"] == "found_via_tool",
-        f"positive_contrastive_exclusion failed: {observed}",
-    )
-    _assert(
-        observed["empty_body_execution_failed"]["execution_failed"] is True
-        and observed["empty_body_execution_failed"]["factual_error"] is False
-        and observed["empty_body_execution_failed"]["attribution"] == "execution_failed",
-        f"empty_body_execution_failed failed: {observed}",
-    )
     return {"ok": True, "outcomes": observed}
 
 

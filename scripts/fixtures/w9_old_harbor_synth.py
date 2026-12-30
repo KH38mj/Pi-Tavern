@@ -34,7 +34,7 @@ TOTAL_FLOORS = synth.TOTAL_FLOORS
 HOT_WINDOW_TURNS = synth.HOT_WINDOW_TURNS
 ROLLUP_CHUNK_TURNS = synth.ROLLUP_CHUNK_TURNS
 CONFIGURED_CONTEXT_WINDOW = synth.CONFIGURED_CONTEXT_WINDOW
-MARKER_CLASSIFICATION_VERSION = "w9-7-source-visibility-v1"
+MARKER_CLASSIFICATION_VERSION = "w9-7-source-visibility-v2"
 
 # Fixed pre-screening group orders required by docs/LOOP_TASKS.md (W9-6 §1).
 QUESTION_GROUP_ORDERS: dict[str, tuple[str, str, str]] = {
