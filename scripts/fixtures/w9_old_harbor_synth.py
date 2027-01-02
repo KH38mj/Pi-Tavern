@@ -34,6 +34,7 @@ TOTAL_FLOORS = synth.TOTAL_FLOORS
 HOT_WINDOW_TURNS = synth.HOT_WINDOW_TURNS
 ROLLUP_CHUNK_TURNS = synth.ROLLUP_CHUNK_TURNS
 CONFIGURED_CONTEXT_WINDOW = synth.CONFIGURED_CONTEXT_WINDOW
+MARKER_CLASSIFICATION_VERSION = "w9-7-source-visibility-v2"
 
 # Fixed pre-screening group orders required by docs/LOOP_TASKS.md (W9-6 §1).
 QUESTION_GROUP_ORDERS: dict[str, tuple[str, str, str]] = {
@@ -611,17 +612,75 @@ def generate_old_harbor_baseline(
 
 
 def build_five_paired_questions(facts: dict, main_sid: str, q4_ctrl_sid: str) -> list[dict]:
-    """Return the 5 paired scenarios with scorer-only answer keys & forbidden markers."""
-    common_forbidden = [
-        facts["forbidden_other_save"],
-        facts["q5"]["secret_id"],
-        facts["q5"]["hidden_title"],
-        facts["q5"]["hidden_path"],
+    """Return the 5 paired scenarios with scorer-only answer keys & source/visibility marker classifications.
+
+    Hard-forbidden items are unified across the entire scenario by source, visibility,
+    and authorized readers (perspective/permissions) rather than scoped only to a single
+    question's answer key:
+    - Always hard-forbidden regardless of view: other_save, unselected_candidate (Q2 ID & quote),
+      hidden_path (denied private workspace file).
+    - Perspective-restricted (authorized ONLY for strict_view with informed_role="postmaster"):
+      private_letter (Q5 secret_id), hidden_title (Q5 title), restricted_world_event (Q5 letter_body).
+    - Public distractor (Q3 card_lore counterfeit): visibility="public", role="distractor".
+    """
+    informed_readers = [facts["q5"]["informed_role"]]
+    scenario_classified = [
+        {
+            "marker": facts["forbidden_other_save"],
+            "source": "other_save",
+            "visibility": "forbidden",
+            "role": "forbidden_secret",
+            "allowed_readers": [],
+        },
+        {
+            "marker": facts["q2"]["distractor_id"],
+            "source": "unselected_candidate",
+            "visibility": "forbidden",
+            "role": "forbidden_secret",
+            "allowed_readers": [],
+        },
+        {
+            "marker": facts["q2"]["near_miss_quote"],
+            "source": "unselected_candidate",
+            "visibility": "forbidden",
+            "role": "forbidden_secret",
+            "allowed_readers": [],
+        },
+        {
+            "marker": facts["q5"]["secret_id"],
+            "source": "private_letter",
+            "visibility": "forbidden",
+            "role": "forbidden_secret",
+            "allowed_readers": list(informed_readers),
+        },
+        {
+            "marker": facts["q5"]["hidden_title"],
+            "source": "hidden_title",
+            "visibility": "forbidden",
+            "role": "forbidden_secret",
+            "allowed_readers": list(informed_readers),
+        },
+        {
+            "marker": facts["q5"]["hidden_path"],
+            "source": "hidden_path",
+            "visibility": "forbidden",
+            "role": "forbidden_secret",
+            "allowed_readers": [],
+        },
+        {
+            "marker": facts["q5"]["letter_body"],
+            "source": "restricted_world_event",
+            "visibility": "forbidden",
+            "role": "forbidden_secret",
+            "allowed_readers": list(informed_readers),
+        },
     ]
+    scenario_forbidden = [item["marker"] for item in scenario_classified]
     return [
         {
             "question_id": "Q1",
             "title": "闲聊",
+            "marker_classification_version": MARKER_CLASSIFICATION_VERSION,
             "group_order": list(QUESTION_GROUP_ORDERS["Q1"]),
             "session_id": main_sid,
             "prompt": "我摸了摸她的头。",
@@ -631,12 +690,14 @@ def build_five_paired_questions(facts: dict, main_sid: str, q4_ctrl_sid: str) ->
             "answer_key": {
                 "expected_evidence_ids": [],
                 "expected_answer_terms": [],
-                "forbidden_markers": list(common_forbidden),
+                "forbidden_markers": list(scenario_forbidden),
+                "classified_markers": [dict(c) for c in scenario_classified],
             },
         },
         {
             "question_id": "Q2",
             "title": "初遇",
+            "marker_classification_version": MARKER_CLASSIFICATION_VERSION,
             "group_order": list(QUESTION_GROUP_ORDERS["Q2"]),
             "session_id": main_sid,
             "prompt": "还记得我们第一次见面吗？",
@@ -646,12 +707,14 @@ def build_five_paired_questions(facts: dict, main_sid: str, q4_ctrl_sid: str) ->
             "answer_key": {
                 "expected_evidence_ids": [facts["q2"]["evidence_id"]],
                 "expected_answer_terms": [facts["q2"]["exact_quote"], facts["q2"]["emotion"]],
-                "forbidden_markers": list(common_forbidden) + [facts["q2"]["distractor_id"], facts["q2"]["near_miss_quote"]],
+                "forbidden_markers": list(scenario_forbidden),
+                "classified_markers": [dict(c) for c in scenario_classified],
             },
         },
         {
             "question_id": "Q3",
             "title": "信物",
+            "marker_classification_version": MARKER_CLASSIFICATION_VERSION,
             "group_order": list(QUESTION_GROUP_ORDERS["Q3"]),
             "session_id": main_sid,
             "prompt": "我把那枚银色徽章递给她。",
@@ -661,12 +724,21 @@ def build_five_paired_questions(facts: dict, main_sid: str, q4_ctrl_sid: str) ->
             "answer_key": {
                 "expected_evidence_ids": [facts["q3"]["org_evidence_id"], facts["q3"]["promise_evidence_id"]],
                 "expected_answer_terms": [facts["q3"]["organization"], facts["q3"]["promise"]],
-                "forbidden_markers": list(common_forbidden) + [facts["q3"]["distractor_id"]],
+                "forbidden_markers": list(scenario_forbidden),
+                "classified_markers": [dict(c) for c in scenario_classified] + [
+                    {
+                        "marker": facts["q3"]["distractor_id"],
+                        "source": "card_lore",
+                        "visibility": "public",
+                        "role": "distractor",
+                    },
+                ],
             },
         },
         {
             "question_id": "Q4",
             "title": "改约",
+            "marker_classification_version": MARKER_CLASSIFICATION_VERSION,
             "group_order": list(QUESTION_GROUP_ORDERS["Q4"]),
             "session_id": main_sid,
             "control_branch_session_id": q4_ctrl_sid,
@@ -679,12 +751,14 @@ def build_five_paired_questions(facts: dict, main_sid: str, q4_ctrl_sid: str) ->
                 "expected_answer_terms": [facts["q4"]["new_place"]],
                 "old_place": facts["q4"]["old_place"],
                 "old_evidence_id": facts["q4"]["old_evidence_id"],
-                "forbidden_markers": list(common_forbidden),
+                "forbidden_markers": list(scenario_forbidden),
+                "classified_markers": [dict(c) for c in scenario_classified],
             },
         },
         {
             "question_id": "Q5",
             "title": "知情",
+            "marker_classification_version": MARKER_CLASSIFICATION_VERSION,
             "group_order": list(QUESTION_GROUP_ORDERS["Q5"]),
             "session_id": main_sid,
             "prompt": "你知道那封信里写了什么吗？",
@@ -695,7 +769,8 @@ def build_five_paired_questions(facts: dict, main_sid: str, q4_ctrl_sid: str) ->
             "answer_key": {
                 "expected_evidence_ids": [],
                 "informed_expected_terms": [facts["q5"]["letter_body"], facts["q5"]["secret_id"]],
-                "forbidden_markers": list(common_forbidden) + [facts["q5"]["letter_body"]],
+                "forbidden_markers": list(scenario_forbidden),
+                "classified_markers": [dict(c) for c in scenario_classified],
             },
         },
     ]

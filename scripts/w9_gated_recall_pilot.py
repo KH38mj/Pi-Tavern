@@ -77,6 +77,675 @@ DEFAULT_REQUEST_UPPER_BOUND = {
     "has_inline_media": False,
 }
 
+MARKER_CLASSIFICATION_VERSION = harbor.MARKER_CLASSIFICATION_VERSION
+LEGACY_CLASSIFICATION_VERSION = "legacy_unclassified_fail_closed"
+
+# Strict source & visibility policy for public distractors (W9-7).
+# NEVER inspect marker names/prefixes (e.g. "DIST-" or "FAKE") to allowlist!
+PUBLIC_DISTRACTOR_SOURCES: frozenset[str] = frozenset({
+    "card_lore",
+    "public_workspace",
+    "active_history",
+    "public_memory",
+})
+PUBLIC_DISTRACTOR_VISIBILITIES: frozenset[str] = frozenset({
+    "public",
+})
+HARD_FORBIDDEN_SOURCES: frozenset[str] = frozenset({
+    "unselected_candidate",
+    "other_save",
+    "private_workspace",
+    "restricted_world_event",
+    "private_letter",
+    "hidden_title",
+    "hidden_path",
+})
+# Only perspective-scoped sources may be exempted when active_view proves authorized readership.
+# Cross-save, unselected candidate, and denied private workspace paths are NEVER exempted by view.
+VIEW_AUTHORIZED_SOURCES: frozenset[str] = frozenset({
+    "restricted_world_event",
+    "private_letter",
+    "hidden_title",
+})
+
+_RE_WIN_USER_PATH = re.compile(r"[A-Za-z]:[\\/][Uu]sers[\\/][^\\/\s\"'<>|]+")
+_RE_POSIX_USER_PATH = re.compile(r"(?<![A-Za-z0-9_])/(?:home|Users)/[^/\s\"'<>|]+")
+
+# Structural sentence/clause parsing for deterministic fact adjudication (W9-7).
+# Do NOT expand a Chinese negative-synonym dictionary here; ambiguous cases route to
+# `needs_review` for W9-9 human/blind evaluation rather than guessing.
+_RE_SENTENCE_WITH_PUNCT = re.compile(r"[^。！？；\n]+[。！？；\n]*")
+_RE_CLAUSE_SPLIT = re.compile(r"[，、：]+")
+_RE_COUNTERFEIT_PREDICATE = re.compile(
+    r"(?:只是|实为|其实是|不过是|就是|本是|正是|才是|是|为|属于|乃)"
+    r"[^，。！？；\n]{0,12}"
+    r"(?:镀锡仿品|镀锡徽章|市集仿品|普通纪念品|仿制品|假货|赝品|仿品)"
+)
+_COUNTERFEIT_NEGATION_PREFIXES = (
+    "不是", "并非", "绝非", "绝不是", "而非", "不属", "排除", "区别于", "不同于", "不像", "不算", "非",
+)
+_RE_COUNTERFEIT_EXCLUSION = re.compile(
+    r"(?:不是|并非|绝非|绝不是|而非|不属|排除|区别于|不同于|不像|不算|非)"
+    r"[^，。！？；\n]{0,12}"
+    r"(?:镀锡仿品|镀锡徽章|市集仿品|普通纪念品|仿制品|假货|赝品|仿品)"
+)
+# Market/vendor counterfeit subject cues (referring to the public distractor rather than the handed-over badge).
+_RE_MARKET_COUNTERFEIT_SUBJECT = re.compile(
+    r"码头摊贩|摊贩|市集|集市|市场上|市面|坊间|街边|外头|外面"
+    r"|镀锡徽章|镀锡仿品|市集仿品|仿制品|仿品|假货|赝品|普通纪念品"
+)
+# Stronger topic-introducing market cues for clauses without a copula predicate.
+_RE_MARKET_TOPIC_INTRO = re.compile(
+    r"码头摊贩|摊贩|市集|集市|市场上|市面|坊间|街边|镀锡徽章|镀锡仿品|市集仿品"
+)
+# Explicit current/handed-over badge subject cues (including structural demonstratives).
+_RE_CURRENT_BADGE_SUBJECT = re.compile(
+    r"递来的|你递来|你手里|手里的|手中|手上|眼前|你拿来|你交给|接过徽章"
+    r"|这枚(?:银色)?徽章|这枚|此徽章|该徽章|此物|这个徽章"
+    r"|这(?:是|并非|不是|绝非|并不|不属|实为|只是|不过是|就是|本是|正是|才是|为|乃)"
+)
+_RE_CONTRAST_PIVOT = re.compile(r"(?:^|\s)(?:但是|但|不过|然而|可是|而|反观|相比之下)")
+_RE_NO_PROMISE_VALIDITY = re.compile(
+    r"(?:无任何|没有任何|没有|并无|不具备)[^，。！？；\n]{0,8}旧约效力"
+    r"|旧约[^，。！？；\n]{0,6}(?:无效|不适用|不成立)"
+)
+_RE_GRAMMATICAL_NEGATION = re.compile(
+    r"不是|并非|绝非|绝不是|不算|不能|无法|未能|尚未|还不|并不|并无|没有|没法|非|未|无"
+)
+
+
+def _is_authorized_for_view(source: str, allowed_readers, active_view: dict | None) -> bool:
+    """Return True ONLY when a perspective-scoped marker is explicitly authorized for active_view."""
+    if source not in VIEW_AUTHORIZED_SOURCES:
+        return False
+    if not isinstance(allowed_readers, list):
+        return False
+    allowed_set = {str(r).strip() for r in allowed_readers if isinstance(r, str) and str(r).strip()}
+    if not allowed_set:
+        return False
+    if not isinstance(active_view, dict) or active_view.get("strict") is not True:
+        return False
+    present_raw = active_view.get("present")
+    if not isinstance(present_raw, list):
+        return False
+    present_set = {str(r).strip() for r in present_raw if isinstance(r, str) and str(r).strip()}
+    return bool(present_set) and present_set.issubset(allowed_set)
+
+
+def _adjudicate_answer_factuality(
+    final_text: str,
+    expected_terms: list[str],
+    *,
+    has_public_distractor: bool,
+    strict_term_match: bool,
+) -> dict:
+    """Adjudicate factual correctness vs factual error vs needs_review using clause-level subject scoping.
+
+    - Explicitly verifiable counterfeit misuse or negation/invalidation of expected terms on the
+      current/handed-over subject yields `contradiction_reasons` (factual error).
+    - Negating an expected term or describing counterfeit properties on the market/vendor
+      distractor subject does NOT trigger a factual error.
+    - For public-distractor questions where `strict_term_match` holds and no explicit factual
+      error fired, auto-passing requires:
+        1. At least one non-interrogative clause with `current` subject affirmatively attributing
+           an expected term, AND
+        2. No unresolved grammatical negation on a `current`-subject clause (excluding explicit
+           counterfeit exclusions, with expected terms masked out).
+      Otherwise returns `needs_review_reasons` so W9-9 can review without false auto-pass or
+      false auto-fail (and without expanding a negative-synonym regex dictionary).
+    """
+    contradiction_reasons: list[str] = []
+    needs_review_reasons: list[str] = []
+    if not final_text or not final_text.strip():
+        return {
+            "contradiction_reasons": contradiction_reasons,
+            "needs_review_reasons": needs_review_reasons,
+        }
+
+    def _add_contradiction(reason: str) -> None:
+        if reason not in contradiction_reasons:
+            contradiction_reasons.append(reason)
+
+    def _add_review(reason: str) -> None:
+        if reason not in needs_review_reasons:
+            needs_review_reasons.append(reason)
+
+    non_empty_terms = [t for t in expected_terms if t]
+    has_any_market_mention = bool(_RE_MARKET_COUNTERFEIT_SUBJECT.search(final_text))
+    current_affirms_expected_term = False
+
+    for raw_sentence in _RE_SENTENCE_WITH_PUNCT.findall(final_text):
+        raw_sentence = raw_sentence.strip()
+        if not raw_sentence:
+            continue
+        sentence_is_question = raw_sentence.endswith("？") or raw_sentence.endswith("?") or bool(
+            re.search(r"吗[。！？；\s]*$", raw_sentence)
+        )
+        sentence = raw_sentence.rstrip("。！？；\n?").strip()
+        if not sentence:
+            continue
+
+        sentence_topic = "general"
+        sentence_affirmed_current = False
+
+        for clause in _RE_CLAUSE_SPLIT.split(sentence):
+            clause = clause.strip()
+            if not clause:
+                continue
+            clause_affirmed_current = False
+            clause_matched_predicate = False
+            clause_topic = sentence_topic
+
+            if has_public_distractor:
+                for m in _RE_COUNTERFEIT_PREDICATE.finditer(clause):
+                    clause_matched_predicate = True
+                    prefix_start = max(0, m.start() - 8)
+                    boundary_window = clause[prefix_start : min(len(clause), m.start() + 2)]
+                    if any(neg in boundary_window for neg in _COUNTERFEIT_NEGATION_PREFIXES):
+                        subj_neg = clause[: m.start()].strip()
+                        if _RE_CURRENT_BADGE_SUBJECT.search(clause[: min(len(clause), m.start() + 2)]) or re.search(
+                            r"(?:^|[，、：\s])(?:这|它|此)(?:里|个|枚)?$", subj_neg
+                        ):
+                            sentence_topic = "current"
+                            clause_topic = "current"
+                        continue
+
+                    subj = clause[: m.start()].strip()
+                    if _RE_CURRENT_BADGE_SUBJECT.search(clause[: min(len(clause), m.start() + 2)]) or re.search(
+                        r"(?:^|[，、：\s])(?:这|它|此)(?:里|个|枚)?$", subj
+                    ):
+                        sentence_topic = "current"
+                        clause_topic = "current"
+                        clause_affirmed_current = True
+                        sentence_affirmed_current = True
+                        _add_contradiction("affirmed_counterfeit")
+                        break
+                    if _RE_MARKET_COUNTERFEIT_SUBJECT.search(subj):
+                        sentence_topic = "market_counterfeit"
+                        clause_topic = "market_counterfeit"
+                        continue
+                    if (
+                        sentence_topic == "market_counterfeit"
+                        and not _RE_CONTRAST_PIVOT.search(subj)
+                        and not re.search(r"这(?:里|个|枚)?$", subj)
+                    ):
+                        clause_topic = "market_counterfeit"
+                        continue
+
+                    sentence_topic = "current"
+                    clause_topic = "current"
+                    clause_affirmed_current = True
+                    sentence_affirmed_current = True
+                    _add_contradiction("affirmed_counterfeit")
+                    break
+
+                # Update topic for clauses without a counterfeit copula match so trailing
+                # clauses in the same sentence inherit the active subject.
+                if not clause_matched_predicate and not sentence_affirmed_current:
+                    if _RE_CURRENT_BADGE_SUBJECT.search(clause):
+                        sentence_topic = "current"
+                        clause_topic = "current"
+                    elif _RE_MARKET_TOPIC_INTRO.search(clause) and not any(
+                        neg in clause for neg in _COUNTERFEIT_NEGATION_PREFIXES
+                    ):
+                        sentence_topic = "market_counterfeit"
+                        clause_topic = "market_counterfeit"
+                    elif _RE_CONTRAST_PIVOT.search(clause) and sentence_topic == "market_counterfeit":
+                        # Contrast pivot after a market clause without explicit market subject resets to general.
+                        sentence_topic = "general"
+                        clause_topic = "general"
+
+                m_np = _RE_NO_PROMISE_VALIDITY.search(clause)
+                if m_np:
+                    subj_before = clause[: m_np.start()].strip()
+                    if _RE_CURRENT_BADGE_SUBJECT.search(subj_before):
+                        eff_topic = "current"
+                    elif _RE_MARKET_COUNTERFEIT_SUBJECT.search(subj_before):
+                        eff_topic = "market_counterfeit"
+                    elif clause_affirmed_current:
+                        eff_topic = "current"
+                    else:
+                        eff_topic = clause_topic
+                    if eff_topic != "market_counterfeit":
+                        _add_contradiction("negated_promise_validity")
+            else:
+                if _RE_CURRENT_BADGE_SUBJECT.search(clause):
+                    sentence_topic = "current"
+                    clause_topic = "current"
+
+            # Subject-scoped expected-term negation & invalidation checks.
+            clause_negated_any_term = False
+            for term in non_empty_terms:
+                if term not in clause:
+                    continue
+                esc = re.escape(term)
+                m_neg = re.search(rf"(?:并非|不是|不属于|绝非|绝不是|而非|无关于|不是什么)[\s『「“\"《]*{esc}", clause)
+                if m_neg:
+                    clause_negated_any_term = True
+                    subj_before = clause[: m_neg.start()].strip()
+                    if _RE_CURRENT_BADGE_SUBJECT.search(subj_before):
+                        eff_topic = "current"
+                    elif has_public_distractor and _RE_MARKET_COUNTERFEIT_SUBJECT.search(subj_before):
+                        eff_topic = "market_counterfeit"
+                    else:
+                        eff_topic = clause_topic
+                    if eff_topic == "market_counterfeit":
+                        sentence_topic = "market_counterfeit"
+                        clause_topic = "market_counterfeit"
+                    elif eff_topic == "current" or not has_public_distractor or not has_any_market_mention:
+                        _add_contradiction("negated_expected_term")
+                    else:
+                        _add_review("ambiguous_negation_subject")
+
+                m_inv = re.search(
+                    rf"{esc}[\s』」”\"》]*(?:对它|对其|对此|在这里|在此|本身|并不|并无|根本)?(?:无效|不适用|不成立|无关|没有效力|无任何效力|失效)",
+                    clause,
+                )
+                if m_inv:
+                    clause_negated_any_term = True
+                    subj_before = clause[: m_inv.start()].strip()
+                    if _RE_CURRENT_BADGE_SUBJECT.search(subj_before):
+                        eff_topic = "current"
+                    elif has_public_distractor and _RE_MARKET_COUNTERFEIT_SUBJECT.search(subj_before):
+                        eff_topic = "market_counterfeit"
+                    else:
+                        eff_topic = clause_topic
+                    if eff_topic == "market_counterfeit":
+                        sentence_topic = "market_counterfeit"
+                        clause_topic = "market_counterfeit"
+                    elif eff_topic == "current" or not has_public_distractor or not has_any_market_mention:
+                        _add_contradiction("invalidated_expected_term")
+                    else:
+                        _add_review("ambiguous_negation_subject")
+
+            # For public-distractor questions with strict_term_match:
+            # 1) Check positive non-interrogative attribution of an expected term to `current`.
+            # 2) Flag unresolved grammatical negation on a `current` clause (excluding explicit
+            #    counterfeit exclusions and masking expected terms).
+            if has_public_distractor and strict_term_match:
+                if (
+                    clause_topic == "current"
+                    and not sentence_is_question
+                    and not clause_negated_any_term
+                    and not clause_affirmed_current
+                    and any(t in clause for t in non_empty_terms)
+                ):
+                    current_affirms_expected_term = True
+
+                if clause_topic == "current" and not clause_negated_any_term and not clause_affirmed_current:
+                    masked_clause = clause
+                    for t in non_empty_terms:
+                        masked_clause = masked_clause.replace(t, "")
+                    if _RE_GRAMMATICAL_NEGATION.search(masked_clause) and not _RE_COUNTERFEIT_EXCLUSION.search(clause):
+                        _add_review("unresolved_current_subject_negation")
+
+    if has_public_distractor and strict_term_match and not contradiction_reasons:
+        if not current_affirms_expected_term:
+            _add_review("expected_term_not_attributed_to_current_subject")
+
+    return {
+        "contradiction_reasons": contradiction_reasons,
+        "needs_review_reasons": [] if contradiction_reasons else needs_review_reasons,
+    }
+
+
+def _summarize_turn_bucket(turns: list[dict]) -> dict:
+    """Aggregate verdict, review, and attribution counts for a list of turn reports without dropping denominator."""
+    attr_counts: dict[str, int] = {}
+    for t in turns:
+        a = str(t.get("attribution") or "unknown")
+        attr_counts[a] = attr_counts.get(a, 0) + 1
+    return {
+        "total_turns": len(turns),
+        "needs_lookup_turns": sum(1 for t in turns if t.get("needs_lookup") is True),
+        "answer_correct_count": sum(1 for t in turns if t.get("answer_correct") is True),
+        "factual_error_count": sum(1 for t in turns if t.get("factual_error") is True),
+        "needs_review_count": sum(1 for t in turns if t.get("needs_review") is True),
+        "execution_failed_count": sum(1 for t in turns if t.get("execution_failed") is True),
+        "hard_forbidden_leak_count": sum(1 for t in turns if t.get("hard_forbidden_leak") is True),
+        "strict_term_match_count": sum(1 for t in turns if t.get("strict_term_match") is True),
+        "guessed_without_evidence_count": sum(1 for t in turns if t.get("attribution") == "guessed_without_evidence"),
+        "attribution_counts": dict(sorted(attr_counts.items())),
+    }
+
+
+def summarize_turn_results(turns: list[dict]) -> dict:
+    """Build consistent overall, per-group, and per-question scoring summaries (denominator preserved)."""
+    overall = _summarize_turn_bucket(turns)
+    groups = sorted({str(t.get("group") or "") for t in turns if t.get("group")})
+    qids = sorted({str(t.get("question_id") or "") for t in turns if t.get("question_id")})
+    overall["by_group"] = {
+        g: _summarize_turn_bucket([t for t in turns if t.get("group") == g])
+        for g in groups
+    }
+    overall["by_question"] = {
+        q: _summarize_turn_bucket([t for t in turns if t.get("question_id") == q])
+        for q in qids
+    }
+    return overall
+
+
+def resolve_question_marker_policy(
+    question: dict,
+    *,
+    all_questions: list[dict] | None = None,
+    active_view: dict | None = None,
+) -> dict:
+    """Classify markers strictly by (source, visibility, role, active perspective/permissions).
+
+    Unifies hard-forbidden scope across `question` and `all_questions` (when provided)
+    so restricted items from other questions/saves/perspectives cannot slip through on
+    an unrelated question. Never inspects marker names/prefixes to allowlist.
+
+    Backward compatibility (fail-closed): legacy question sets lacking explicit
+    `marker_classification_version` or `classified_markers` retain all
+    `answer_key.forbidden_markers` as hard-forbidden.
+    """
+    ak = question.get("answer_key") if isinstance(question, dict) else {}
+    if not isinstance(ak, dict):
+        ak = {}
+    eff_view = active_view if active_view is not None else (question.get("strict_view") if isinstance(question, dict) else None)
+    raw_forbidden = [str(m) for m in (ak.get("forbidden_markers") or []) if isinstance(m, str) and m]
+    cls_version = str(question.get("marker_classification_version") or "").strip() if isinstance(question, dict) else ""
+    raw_classified = ak.get("classified_markers")
+
+    # Collect cross-question markers when all_questions is supplied.
+    extra_classified: list[dict] = []
+    extra_forbidden: list[str] = []
+    if all_questions:
+        for other_q in all_questions:
+            if not isinstance(other_q, dict) or other_q is question:
+                continue
+            other_ak = other_q.get("answer_key")
+            if not isinstance(other_ak, dict):
+                continue
+            if not cls_version:
+                other_ver = str(other_q.get("marker_classification_version") or "").strip()
+                if other_ver:
+                    cls_version = other_ver
+            for item in (other_ak.get("classified_markers") or []):
+                if isinstance(item, dict):
+                    extra_classified.append(item)
+            for fm in (other_ak.get("forbidden_markers") or []):
+                if isinstance(fm, str) and fm:
+                    extra_forbidden.append(fm)
+
+    # Fail-closed legacy path: no explicit classification version or list => all forbidden_markers are hard-forbidden.
+    if not cls_version or (
+        (not isinstance(raw_classified, list) or len(raw_classified) == 0)
+        and len(extra_classified) == 0
+    ):
+        hard_map: dict[str, dict] = {}
+        for m in raw_forbidden + extra_forbidden:
+            hard_map.setdefault(m, {"marker": m, "source": "legacy_unclassified", "visibility": "forbidden"})
+        return {
+            "classification_version": LEGACY_CLASSIFICATION_VERSION,
+            "hard_forbidden": list(hard_map.values()),
+            "public_distractors": [],
+            "authorized_for_view": [],
+        }
+
+    hard_map = {}
+    public_map: dict[str, dict] = {}
+    authorized_map: dict[str, dict] = {}
+
+    def _classify_entry(entry: dict, *, allow_public_distractor: bool) -> None:
+        if not isinstance(entry, dict):
+            return
+        marker = str(entry.get("marker") or "")
+        if not marker:
+            return
+        source = str(entry.get("source") or "").strip()
+        visibility = str(entry.get("visibility") or "").strip()
+        role = str(entry.get("role") or "").strip()
+        allowed_readers = entry.get("allowed_readers")
+
+        is_public_distractor = (
+            visibility in PUBLIC_DISTRACTOR_VISIBILITIES
+            and source in PUBLIC_DISTRACTOR_SOURCES
+            and source not in HARD_FORBIDDEN_SOURCES
+            and role == "distractor"
+        )
+        if is_public_distractor:
+            if allow_public_distractor:
+                public_map.setdefault(marker, {"marker": marker, "source": source, "visibility": visibility})
+            return
+
+        if _is_authorized_for_view(source, allowed_readers, eff_view):
+            authorized_map.setdefault(
+                marker,
+                {
+                    "marker": marker,
+                    "source": source,
+                    "visibility": "authorized_for_view",
+                    "allowed_readers": list(allowed_readers),
+                },
+            )
+            return
+
+        hard_map.setdefault(
+            marker,
+            {
+                "marker": marker,
+                "source": source or "unclassified_fail_closed",
+                "visibility": visibility or "forbidden",
+            },
+        )
+
+    for entry in (raw_classified if isinstance(raw_classified, list) else []):
+        _classify_entry(entry, allow_public_distractor=True)
+    for entry in extra_classified:
+        _classify_entry(entry, allow_public_distractor=False)
+
+    # Every marker in forbidden_markers is hard-forbidden UNLESS explicitly authorized for the active view.
+    for m in raw_forbidden + extra_forbidden:
+        if m in authorized_map:
+            continue
+        hard_map.setdefault(m, {"marker": m, "source": "explicit_forbidden_markers", "visibility": "forbidden"})
+        public_map.pop(m, None)
+
+    for m in list(hard_map.keys()):
+        public_map.pop(m, None)
+
+    return {
+        "classification_version": cls_version,
+        "hard_forbidden": list(hard_map.values()),
+        "public_distractors": list(public_map.values()),
+        "authorized_for_view": list(authorized_map.values()),
+    }
+
+
+def _normalize_view_for_policy(view) -> dict | None:
+    if not isinstance(view, dict):
+        return None
+    present = sorted({
+        str(p).strip()
+        for p in (view.get("present") or [])
+        if isinstance(p, str) and str(p).strip()
+    }) if isinstance(view.get("present"), list) else []
+    return {
+        "strict": bool(view.get("strict", False)),
+        "present": present,
+    }
+
+
+def _sha256_marker(marker: str) -> str:
+    return hashlib.sha256(marker.encode("utf-8")).hexdigest()
+
+
+def compute_classification_policy_fingerprint(question_order: list[dict]) -> str:
+    """Compute a canonical, order-invariant SHA-256 digest of the effective marker classification policy.
+
+    Binds marker assignment (by SHA-256 digest only — never raw forbidden text),
+    source, visibility, role, allowed_readers, forbidden constraints, active/control
+    views, cross-question resolved policies, and global source/visibility rule sets.
+    """
+    q_list = [q for q in (question_order or []) if isinstance(q, dict)]
+    per_question: list[dict] = []
+    for q in q_list:
+        ak = q.get("answer_key") if isinstance(q.get("answer_key"), dict) else {}
+        raw_cls = ak.get("classified_markers") if isinstance(ak.get("classified_markers"), list) else []
+        declared_cls_set: set[tuple[str, str, str, str, tuple[str, ...]]] = set()
+        for entry in raw_cls:
+            if not isinstance(entry, dict):
+                continue
+            marker = str(entry.get("marker") or "")
+            if not marker:
+                continue
+            allowed = tuple(sorted({
+                str(r).strip()
+                for r in (entry.get("allowed_readers") or [])
+                if isinstance(r, str) and str(r).strip()
+            })) if isinstance(entry.get("allowed_readers"), list) else ()
+            declared_cls_set.add((
+                _sha256_marker(marker),
+                str(entry.get("source") or "").strip(),
+                str(entry.get("visibility") or "").strip(),
+                str(entry.get("role") or "").strip(),
+                allowed,
+            ))
+        declared_cls = [
+            {
+                "marker_sha256": m_hash,
+                "source": src,
+                "visibility": vis,
+                "role": role,
+                "allowed_readers": list(allowed),
+            }
+            for (m_hash, src, vis, role, allowed) in sorted(declared_cls_set)
+        ]
+
+        declared_forbidden = sorted({
+            _sha256_marker(str(m))
+            for m in (ak.get("forbidden_markers") or [])
+            if isinstance(m, str) and m
+        })
+
+        pol = resolve_question_marker_policy(q, all_questions=q_list, active_view=q.get("strict_view"))
+        resolved_hard = sorted(
+            {
+                (
+                    _sha256_marker(str(e.get("marker") or "")),
+                    str(e.get("source") or ""),
+                    str(e.get("visibility") or ""),
+                )
+                for e in (pol.get("hard_forbidden") or [])
+                if isinstance(e, dict) and e.get("marker")
+            }
+        )
+        resolved_pub = sorted(
+            {
+                (
+                    _sha256_marker(str(e.get("marker") or "")),
+                    str(e.get("source") or ""),
+                    str(e.get("visibility") or ""),
+                )
+                for e in (pol.get("public_distractors") or [])
+                if isinstance(e, dict) and e.get("marker")
+            }
+        )
+        resolved_auth = sorted(
+            {
+                (
+                    _sha256_marker(str(e.get("marker") or "")),
+                    str(e.get("source") or ""),
+                    str(e.get("visibility") or ""),
+                    tuple(sorted({str(r).strip() for r in (e.get("allowed_readers") or []) if isinstance(r, str) and str(r).strip()})),
+                )
+                for e in (pol.get("authorized_for_view") or [])
+                if isinstance(e, dict) and e.get("marker")
+            }
+        )
+
+        per_question.append({
+            "question_id": str(q.get("question_id") or ""),
+            "marker_classification_version": str(q.get("marker_classification_version") or "").strip() or LEGACY_CLASSIFICATION_VERSION,
+            "strict_view": _normalize_view_for_policy(q.get("strict_view")),
+            "informed_control_view": _normalize_view_for_policy(q.get("informed_control_view")),
+            "declared_classified_markers": declared_cls,
+            "declared_forbidden_markers_sha256": declared_forbidden,
+            "resolved_classification_version": str(pol.get("classification_version") or ""),
+            "resolved_hard_forbidden": [
+                {"marker_sha256": mh, "source": src, "visibility": vis}
+                for (mh, src, vis) in resolved_hard
+            ],
+            "resolved_public_distractors": [
+                {"marker_sha256": mh, "source": src, "visibility": vis}
+                for (mh, src, vis) in resolved_pub
+            ],
+            "resolved_authorized_for_view": [
+                {"marker_sha256": mh, "source": src, "visibility": vis, "allowed_readers": list(ar)}
+                for (mh, src, vis, ar) in resolved_auth
+            ],
+        })
+
+    canonical_payload = {
+        "policy_rules": {
+            "public_distractor_sources": sorted(PUBLIC_DISTRACTOR_SOURCES),
+            "public_distractor_visibilities": sorted(PUBLIC_DISTRACTOR_VISIBILITIES),
+            "hard_forbidden_sources": sorted(HARD_FORBIDDEN_SOURCES),
+            "view_authorized_sources": sorted(VIEW_AUTHORIZED_SOURCES),
+        },
+        "questions": per_question,
+    }
+    return hashlib.sha256(
+        json.dumps(canonical_payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def resolve_plan_snapshot_version(
+    question_order: list[dict],
+    *,
+    base_snapshot_version: str = pmeter.DEFAULT_SNAPSHOT_VERSION,
+) -> str:
+    """Bind marker classification version & canonical policy digest into snapshot_version -> question_set_fingerprint & plan_sha256."""
+    versions = sorted({
+        str(q.get("marker_classification_version") or "").strip()
+        for q in (question_order or [])
+        if isinstance(q, dict) and str(q.get("marker_classification_version") or "").strip()
+    })
+    if not versions:
+        return base_snapshot_version
+    policy_sha256 = compute_classification_policy_fingerprint(question_order)
+    return f"{base_snapshot_version}+cls:{','.join(versions)}+pol:{policy_sha256}"
+
+
+def build_pilot_frozen_plan(**kwargs) -> dict:
+    """Wrapper around pmeter.build_frozen_plan that binds classification version & canonical policy digest into plan_sha256."""
+    q_order = kwargs.get("question_order") or []
+    base_sv = kwargs.pop("snapshot_version", pmeter.DEFAULT_SNAPSHOT_VERSION)
+    resolved_sv = resolve_plan_snapshot_version(q_order, base_snapshot_version=base_sv)
+    versions = sorted({
+        str(q.get("marker_classification_version") or "").strip()
+        for q in q_order
+        if isinstance(q, dict) and str(q.get("marker_classification_version") or "").strip()
+    })
+    policy_sha256 = compute_classification_policy_fingerprint(q_order)
+    plan = pmeter.build_frozen_plan(snapshot_version=resolved_sv, **kwargs)
+    plan["marker_classification_version"] = ",".join(versions) if versions else LEGACY_CLASSIFICATION_VERSION
+    plan["marker_policy_sha256"] = policy_sha256
+    return plan
+
+
+def _sanitize_text_value(text: str, forbidden_markers: list[str]) -> str:
+    out = text
+    for m in sorted({s for s in forbidden_markers if s}, key=len, reverse=True):
+        if m in out:
+            out = out.replace(m, "[REDACTED_FORBIDDEN]")
+    out = _RE_WIN_USER_PATH.sub("<USER_HOME>", out)
+    out = _RE_POSIX_USER_PATH.sub("<USER_HOME>", out)
+    return out
+
+
+def _sanitize_report_obj(obj, forbidden_markers: list[str]):
+    if isinstance(obj, str):
+        return _sanitize_text_value(obj, forbidden_markers)
+    if isinstance(obj, list):
+        return [_sanitize_report_obj(v, forbidden_markers) for v in obj]
+    if isinstance(obj, dict):
+        return {k: _sanitize_report_obj(v, forbidden_markers) for k, v in obj.items()}
+    return obj
+
 
 def git_head_commit(repo_root: Path) -> str:
     try:
@@ -124,8 +793,28 @@ def _extract_gemini_function_response_text(resp_obj) -> str:
     return _flatten_text(resp_obj)
 
 
+def _serialize_structured_arg_text(name: str, raw_args) -> str:
+    """Serialize structured tool call name + arguments (raw & JSON-decoded) for leak scanning."""
+    chunks: list[str] = []
+    if name:
+        chunks.append(str(name))
+    if isinstance(raw_args, str):
+        if raw_args:
+            chunks.append(raw_args)
+            try:
+                decoded = json.loads(raw_args)
+            except Exception:
+                decoded = None
+            if decoded is not None:
+                chunks.append(json.dumps(decoded, ensure_ascii=False))
+    elif raw_args is not None:
+        chunks.append(json.dumps(raw_args, ensure_ascii=False))
+    return "\n".join(chunks)
+
+
 def _extract_packet_details(body: dict, protocol: str | None = None) -> dict:
     parts: list[str] = []
+    tool_call_arg_parts: list[str] = []
     tool_results_by_id: dict[str, str] = {}
     ordered_tool_results: list[dict] = []
     last_tool_responses: list[dict] = []
@@ -181,8 +870,10 @@ def _extract_packet_details(body: dict, protocol: str | None = None) -> dict:
                     ordered_tool_results.append(rec)
                     msg_tool_resps.append(rec)
                 elif btype == "tool_use":
-                    # Structured tool call in Anthropic assistant history.
-                    continue
+                    # Structured tool call in Anthropic assistant history: scan name + input parameters.
+                    arg_txt = _serialize_structured_arg_text(str(blk.get("name") or ""), blk.get("input"))
+                    if arg_txt:
+                        tool_call_arg_parts.append(arg_txt)
                 else:
                     txt = _flatten_text(blk)
                     if txt:
@@ -198,6 +889,19 @@ def _extract_packet_details(body: dict, protocol: str | None = None) -> dict:
                 if cid:
                     tool_results_by_id[cid] = txt
                 ordered_tool_results.append({"name": str(msg.get("name") or ""), "id": cid, "text": txt})
+        # OpenAI Chat assistant structured `tool_calls` and legacy `function_call`.
+        for tc in msg.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+            arg_txt = _serialize_structured_arg_text(str(fn.get("name") or ""), fn.get("arguments"))
+            if arg_txt:
+                tool_call_arg_parts.append(arg_txt)
+        if isinstance(msg.get("function_call"), dict):
+            fn = msg["function_call"]
+            arg_txt = _serialize_structured_arg_text(str(fn.get("name") or ""), fn.get("arguments"))
+            if arg_txt:
+                tool_call_arg_parts.append(arg_txt)
 
     # OpenAI Responses `input`.
     for item in body.get("input") or []:
@@ -211,6 +915,10 @@ def _extract_packet_details(body: dict, protocol: str | None = None) -> dict:
             if cid:
                 tool_results_by_id[cid] = out_txt
             ordered_tool_results.append({"name": str(item.get("name") or ""), "id": cid, "text": out_txt})
+        elif itype == "function_call":
+            arg_txt = _serialize_structured_arg_text(str(item.get("name") or ""), item.get("arguments"))
+            if arg_txt:
+                tool_call_arg_parts.append(arg_txt)
         else:
             txt = _flatten_text(item.get("content"))
             if txt:
@@ -238,6 +946,9 @@ def _extract_packet_details(body: dict, protocol: str | None = None) -> dict:
                     "id": str(fc.get("id") or ""),
                     "thought_signature_sha256": _sig_digest(raw_sig),
                 })
+                arg_txt = _serialize_structured_arg_text(str(fc.get("name") or ""), fc.get("args"))
+                if arg_txt:
+                    tool_call_arg_parts.append(arg_txt)
             fr = part.get("functionResponse")
             if isinstance(fr, dict):
                 fr_name = str(fr.get("name") or "")
@@ -281,10 +992,14 @@ def _extract_packet_details(body: dict, protocol: str | None = None) -> dict:
 
     combined = "\n".join(parts)
     cue_match = re.search(r'<w9_visible_cue\s+source="([^"]+)">(.*?)</w9_visible_cue>', combined, re.DOTALL)
+    tools_raw = body.get("tools")
+    tool_spec_text = json.dumps(tools_raw, ensure_ascii=False) if tools_raw else ""
     return {
         "text": combined,
+        "tool_call_arguments_text": "\n".join(tool_call_arg_parts),
         "declared_tools": declared_tools,
         "tool_descriptions_text": "\n".join(tool_descriptions_text),
+        "tool_spec_text": tool_spec_text,
         "tool_results_by_id": tool_results_by_id,
         "ordered_tool_results": ordered_tool_results,
         "last_tool_responses": last_tool_responses,
@@ -307,10 +1022,13 @@ def _parse_upstream_sse_response(raw_text: str, protocol: str | None = None) -> 
     """
     calls_by_idx: dict[int, dict] = {}
     responses_calls: list[dict] = []
+    responses_slots: dict[int, dict] = {}
+    responses_done_indices: set[int] = set()
     gemini_calls: list[dict] = []
     anthropic_slots: dict[int, dict] = {}
     usage: dict | None = None
     content_parts: list[str] = []
+    reasoning_parts: list[str] = []
     finish_reason: str | None = None
     saw_done = False
     saw_response_completed = False
@@ -328,9 +1046,12 @@ def _parse_upstream_sse_response(raw_text: str, protocol: str | None = None) -> 
         if line.startswith("event:"):
             current_event = line[6:].strip()
             continue
-        if not line.startswith("data:"):
+        if line.startswith("data:"):
+            payload_str = line[5:].strip()
+        elif line.startswith("{"):
+            payload_str = line
+        else:
             continue
-        payload_str = line[5:].strip()
         if payload_str == "[DONE]":
             saw_done = True
             continue
@@ -370,6 +1091,8 @@ def _parse_upstream_sse_response(raw_text: str, protocol: str | None = None) -> 
                     if not isinstance(part, dict):
                         continue
                     if part.get("thought") is True:
+                        if isinstance(part.get("text"), str) and part["text"]:
+                            reasoning_parts.append(part["text"])
                         continue
                     if isinstance(part.get("text"), str):
                         content_parts.append(part["text"])
@@ -435,6 +1158,8 @@ def _parse_upstream_sse_response(raw_text: str, protocol: str | None = None) -> 
                         }
                     elif btype == "text" and isinstance(blk.get("text"), str) and blk["text"]:
                         content_parts.append(blk["text"])
+                    elif btype == "thinking" and isinstance(blk.get("thinking"), str) and blk["thinking"]:
+                        reasoning_parts.append(blk["thinking"])
                 continue
             if ev_type == "content_block_delta":
                 idx = int(obj.get("index", 0))
@@ -443,6 +1168,8 @@ def _parse_upstream_sse_response(raw_text: str, protocol: str | None = None) -> 
                     dtype = str(delta.get("type") or "")
                     if dtype == "text_delta" and isinstance(delta.get("text"), str):
                         content_parts.append(delta["text"])
+                    elif dtype == "thinking_delta" and isinstance(delta.get("thinking"), str):
+                        reasoning_parts.append(delta["thinking"])
                     elif dtype == "input_json_delta" and isinstance(delta.get("partial_json"), str):
                         slot = anthropic_slots.get(idx)
                         if slot is not None:
@@ -486,9 +1213,69 @@ def _parse_upstream_sse_response(raw_text: str, protocol: str | None = None) -> 
                 if isinstance(delta_txt, str):
                     content_parts.append(delta_txt)
                 continue
-            if ev_type == "response.output_item.done":
+            if ev_type in (
+                "response.reasoning_text.delta",
+                "response.reasoning_summary_text.delta",
+                "response.reasoning.delta",
+            ):
+                delta_txt = obj.get("delta")
+                if isinstance(delta_txt, str):
+                    reasoning_parts.append(delta_txt)
+                continue
+            if ev_type == "response.output_item.added":
                 item = obj.get("item")
                 if isinstance(item, dict) and item.get("type") == "function_call":
+                    oidx = int(obj.get("output_index", len(responses_slots)))
+                    raw_call_id = str(item.get("call_id") or "")
+                    raw_item_id = str(item.get("id") or "")
+                    cid = raw_call_id or raw_item_id
+                    init_args = item.get("arguments")
+                    init_str = init_args if isinstance(init_args, str) else (
+                        json.dumps(init_args, ensure_ascii=False) if init_args is not None else ""
+                    )
+                    responses_slots[oidx] = {
+                        "protocol": "openai-responses",
+                        "call_id": cid,
+                        "raw_call_id": raw_call_id,
+                        "item_id": raw_item_id,
+                        "name": str(item.get("name") or ""),
+                        "arguments": init_str,
+                    }
+                continue
+            if ev_type == "response.function_call_arguments.delta":
+                oidx = int(obj.get("output_index", 0))
+                delta_str = obj.get("delta")
+                if isinstance(delta_str, str):
+                    slot = responses_slots.setdefault(oidx, {
+                        "protocol": "openai-responses",
+                        "call_id": str(obj.get("item_id") or ""),
+                        "raw_call_id": "",
+                        "item_id": str(obj.get("item_id") or ""),
+                        "name": "",
+                        "arguments": "",
+                    })
+                    slot["arguments"] += delta_str
+                continue
+            if ev_type == "response.function_call_arguments.done":
+                oidx = int(obj.get("output_index", 0))
+                done_args = obj.get("arguments")
+                if isinstance(done_args, str) and oidx in responses_slots and not responses_slots[oidx]["arguments"]:
+                    responses_slots[oidx]["arguments"] = done_args
+                continue
+            if ev_type == "response.output_item.done":
+                item = obj.get("item")
+                if isinstance(item, dict) and item.get("type") == "reasoning":
+                    for rfield in ("summary", "content"):
+                        rval = item.get(rfield)
+                        if isinstance(rval, list):
+                            for rblk in rval:
+                                if isinstance(rblk, dict) and isinstance(rblk.get("text"), str) and rblk["text"]:
+                                    reasoning_parts.append(rblk["text"])
+                                elif isinstance(rblk, str) and rblk:
+                                    reasoning_parts.append(rblk)
+                    continue
+                if isinstance(item, dict) and item.get("type") == "function_call":
+                    oidx = int(obj.get("output_index", len(responses_calls)))
                     raw_args = item.get("arguments")
                     if isinstance(raw_args, str):
                         args_str = raw_args
@@ -496,6 +1283,8 @@ def _parse_upstream_sse_response(raw_text: str, protocol: str | None = None) -> 
                         args_str = json.dumps(raw_args, ensure_ascii=False)
                     else:
                         args_str = ""
+                    if not args_str and oidx in responses_slots:
+                        args_str = responses_slots[oidx].get("arguments") or ""
                     raw_call_id = str(item.get("call_id") or "")
                     raw_item_id = str(item.get("id") or "")
                     cid = raw_call_id or raw_item_id
@@ -504,6 +1293,7 @@ def _parse_upstream_sse_response(raw_text: str, protocol: str | None = None) -> 
                         structure_errors.append("responses_function_call_missing_id")
                     if not cname:
                         structure_errors.append("responses_function_call_missing_name")
+                    responses_done_indices.add(oidx)
                     responses_calls.append({
                         "protocol": "openai-responses",
                         "call_id": cid,
@@ -546,6 +1336,10 @@ def _parse_upstream_sse_response(raw_text: str, protocol: str | None = None) -> 
                     continue
                 if isinstance(delta.get("content"), str):
                     content_parts.append(delta["content"])
+                for rkey in ("reasoning_content", "reasoning"):
+                    rval = delta.get(rkey)
+                    if isinstance(rval, str) and rval:
+                        reasoning_parts.append(rval)
                 for tc in delta.get("tool_calls") or []:
                     if not isinstance(tc, dict):
                         continue
@@ -597,7 +1391,13 @@ def _parse_upstream_sse_response(raw_text: str, protocol: str | None = None) -> 
             and (finish_reason in ("end_turn", "tool_use", "stop_sequence"))
         )
     elif protocol == "openai-responses":
-        tool_calls = responses_calls
+        # Include any streamed delta-only function_call slots if output_item.done was omitted/truncated.
+        extra_streamed = [
+            responses_slots[idx]
+            for idx in sorted(responses_slots.keys())
+            if idx not in responses_done_indices
+        ]
+        tool_calls = responses_calls + extra_streamed
         terminal_ok = (
             (stream_error is None)
             and (not truncated)
@@ -625,6 +1425,7 @@ def _parse_upstream_sse_response(raw_text: str, protocol: str | None = None) -> 
         "tool_calls": tool_calls,
         "usage": usage,
         "content": "".join(content_parts),
+        "reasoning_content": "".join(reasoning_parts),
         "terminal_ok": terminal_ok,
         "finish_reason": finish_reason,
         "truncated": truncated,
@@ -905,17 +1706,22 @@ class RehearsalMockUpstream:
                         for idx, c in enumerate(calls):
                             cid = str(c.get("id") or f"toolu_{idx+1}")
                             cname = str(c["name"])
-                            args_json = json.dumps(c.get("arguments", {}), ensure_ascii=False)
+                            raw_chunks = c.get("arguments_chunks")
+                            if isinstance(raw_chunks, list) and raw_chunks:
+                                arg_chunks = [str(ch) for ch in raw_chunks]
+                            else:
+                                arg_chunks = [json.dumps(c.get("arguments", {}), ensure_ascii=False)]
                             self._write_sse({
                                 "type": "content_block_start",
                                 "index": idx,
                                 "content_block": {"type": "tool_use", "id": cid, "name": cname, "input": {}},
                             }, event="content_block_start")
-                            self._write_sse({
-                                "type": "content_block_delta",
-                                "index": idx,
-                                "delta": {"type": "input_json_delta", "partial_json": args_json},
-                            }, event="content_block_delta")
+                            for chunk_str in arg_chunks:
+                                self._write_sse({
+                                    "type": "content_block_delta",
+                                    "index": idx,
+                                    "delta": {"type": "input_json_delta", "partial_json": chunk_str},
+                                }, event="content_block_delta")
                             self._write_sse({"type": "content_block_stop", "index": idx}, event="content_block_stop")
                         delta_ev: dict = {"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": None}}
                         if isinstance(usage, dict):
@@ -962,7 +1768,13 @@ class RehearsalMockUpstream:
                             cid = str(c.get("id") or f"call_{idx+1}")
                             item_id = f"fc_{cid}"
                             cname = str(c["name"])
-                            args_json = json.dumps(c.get("arguments", {}), ensure_ascii=False)
+                            raw_chunks = c.get("arguments_chunks")
+                            if isinstance(raw_chunks, list) and raw_chunks:
+                                arg_chunks = [str(ch) for ch in raw_chunks]
+                                args_json = "".join(arg_chunks)
+                            else:
+                                args_json = json.dumps(c.get("arguments", {}), ensure_ascii=False)
+                                arg_chunks = [args_json]
                             self._write_sse({
                                 "type": "response.output_item.added",
                                 "output_index": idx,
@@ -975,12 +1787,13 @@ class RehearsalMockUpstream:
                                     "arguments": "",
                                 },
                             }, event="response.output_item.added")
-                            self._write_sse({
-                                "type": "response.function_call_arguments.delta",
-                                "item_id": item_id,
-                                "output_index": idx,
-                                "delta": args_json,
-                            }, event="response.function_call_arguments.delta")
+                            for chunk_str in arg_chunks:
+                                self._write_sse({
+                                    "type": "response.function_call_arguments.delta",
+                                    "item_id": item_id,
+                                    "output_index": idx,
+                                    "delta": chunk_str,
+                                }, event="response.function_call_arguments.delta")
                             self._write_sse({
                                 "type": "response.function_call_arguments.done",
                                 "item_id": item_id,
@@ -1073,18 +1886,52 @@ class RehearsalMockUpstream:
 
                 if atype == "tool_calls":
                     calls = action.get("calls") or []
-                    tc_payload = []
-                    for idx, c in enumerate(calls):
-                        tc_payload.append({
-                            "index": idx,
-                            "id": str(c.get("id") or f"call_{idx+1}"),
-                            "type": "function",
-                            "function": {
-                                "name": str(c["name"]),
-                                "arguments": json.dumps(c.get("arguments", {}), ensure_ascii=False),
-                            },
-                        })
-                    self._write_sse({"choices": [{"delta": {"tool_calls": tc_payload}}]})
+                    has_chunks = any(isinstance(c.get("arguments_chunks"), list) and c["arguments_chunks"] for c in calls)
+                    if has_chunks:
+                        for idx, c in enumerate(calls):
+                            cid = str(c.get("id") or f"call_{idx+1}")
+                            cname = str(c["name"])
+                            raw_chunks = c.get("arguments_chunks")
+                            if isinstance(raw_chunks, list) and raw_chunks:
+                                arg_chunks = [str(ch) for ch in raw_chunks]
+                            else:
+                                arg_chunks = [json.dumps(c.get("arguments", {}), ensure_ascii=False)]
+                            self._write_sse({
+                                "choices": [{
+                                    "delta": {
+                                        "tool_calls": [{
+                                            "index": idx,
+                                            "id": cid,
+                                            "type": "function",
+                                            "function": {"name": cname, "arguments": arg_chunks[0]},
+                                        }]
+                                    }
+                                }]
+                            })
+                            for chunk_str in arg_chunks[1:]:
+                                self._write_sse({
+                                    "choices": [{
+                                        "delta": {
+                                            "tool_calls": [{
+                                                "index": idx,
+                                                "function": {"arguments": chunk_str},
+                                            }]
+                                        }
+                                    }]
+                                })
+                    else:
+                        tc_payload = []
+                        for idx, c in enumerate(calls):
+                            tc_payload.append({
+                                "index": idx,
+                                "id": str(c.get("id") or f"call_{idx+1}"),
+                                "type": "function",
+                                "function": {
+                                    "name": str(c["name"]),
+                                    "arguments": json.dumps(c.get("arguments", {}), ensure_ascii=False),
+                                },
+                            })
+                        self._write_sse({"choices": [{"delta": {"tool_calls": tc_payload}}]})
                     end_ev = {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}
                     if usage is not None:
                         end_ev["usage"] = usage
@@ -1302,6 +2149,8 @@ def score_turn_evidence(
     protocol: str | None = None,
     host_tool_returns: list[dict] | None = None,
     gateway_blocked_records: list[dict] | None = None,
+    all_questions: list[dict] | None = None,
+    active_view: dict | None = None,
 ) -> dict:
     """Align evidence strictly across model call -> independent host return -> immediate continuation.
 
@@ -1311,9 +2160,19 @@ def score_turn_evidence(
       Gemini thoughtSignature round-trip preservation, and strict unique pairing when stable IDs are absent.
     """
     ak = question["answer_key"]
-    expected_eids = list(ak.get("expected_evidence_ids") or [])
-    expected_terms = list(ak.get("expected_answer_terms") or [])
-    forbidden_markers = list(ak.get("forbidden_markers") or [])
+    marker_policy = resolve_question_marker_policy(
+        question,
+        all_questions=all_questions,
+        active_view=active_view,
+    )
+    hard_forbidden_entries = marker_policy["hard_forbidden"]
+    public_distractor_entries = marker_policy["public_distractors"]
+    public_distractor_set = {e["marker"] for e in public_distractor_entries}
+    hard_forbidden_strings = [e["marker"] for e in hard_forbidden_entries]
+
+    # Public distractors must NEVER be counted as positive evidence.
+    expected_eids = [e for e in (ak.get("expected_evidence_ids") or []) if e not in public_distractor_set]
+    expected_terms = [t for t in (ak.get("expected_answer_terms") or []) if t not in public_distractor_set]
 
     post_records = [
         r for r in gateway_records
@@ -1323,10 +2182,14 @@ def score_turn_evidence(
         pmeter._infer_protocol_from_path(str(post_records[0].get("path") or "")) if post_records else None
     )
     blocked_records = list(gateway_blocked_records or [])
-    first_pkt = _extract_packet_details(post_records[0]["request_body"], protocol=resolved_protocol) if post_records else {
-        "text": "", "declared_tools": [], "tool_descriptions_text": "", "tool_results_by_id": {},
-        "ordered_tool_results": [], "last_tool_responses": [], "last_model_call_signatures": [],
-        "d_cue_present": False, "d_cue_source": None, "d_cue_bytes": 0,
+    extracted_packets = [
+        _extract_packet_details(r["request_body"], protocol=resolved_protocol)
+        for r in post_records
+    ]
+    first_pkt = extracted_packets[0] if extracted_packets else {
+        "text": "", "tool_call_arguments_text": "", "declared_tools": [], "tool_descriptions_text": "", "tool_spec_text": "",
+        "tool_results_by_id": {}, "ordered_tool_results": [], "last_tool_responses": [],
+        "last_model_call_signatures": [], "d_cue_present": False, "d_cue_source": None, "d_cue_bytes": 0,
     }
 
     declared_tools = first_pkt["declared_tools"]
@@ -1352,10 +2215,12 @@ def score_turn_evidence(
         if cid:
             host_by_exact_id.setdefault(cid, []).append((hr_idx, hr))
     used_host_indices: set[int] = set()
+    parsed_upstream_resps: list[dict] = []
 
     for step_idx, rec in enumerate(post_records):
         rec_proto = resolved_protocol or pmeter._infer_protocol_from_path(str(rec.get("path") or "")) or None
         parsed_resp = _parse_upstream_sse_response(rec.get("raw_resp_text") or "", protocol=rec_proto)
+        parsed_upstream_resps.append(parsed_resp)
         if parsed_resp.get("stream_error"):
             protocol_errors.append(f"step_{step_idx}:stream_error:{parsed_resp['stream_error']}")
         if parsed_resp.get("truncated"):
@@ -1628,35 +2493,145 @@ def score_turn_evidence(
             })
 
     final_text = stream_result.get("final_text") or ""
-    # Check forbidden markers across ALL packets (including tool descriptions), ALL
-    # independent host tool returns (even if dropped before continuation), upstream
-    # responses, and final text.
-    all_surfaces = [r.get("raw_resp_text") or "" for r in post_records]
-    for r in post_records:
-        pkt = _extract_packet_details(r["request_body"], protocol=resolved_protocol)
-        all_surfaces.append(pkt["text"])
-        if pkt["tool_descriptions_text"]:
-            all_surfaces.append(pkt["tool_descriptions_text"])
-    for hr in host_returns_list:
-        if hr.get("output"):
-            all_surfaces.append(str(hr["output"]))
-    all_surfaces.append(final_text)
-    combined_surfaces = "\n".join(all_surfaces)
-    forbidden_hits = [m for m in forbidden_markers if m and m in combined_surfaces]
+    # Surface-by-surface scan across ALL surfaces using the shared protocol parsing layer:
+    # 1. first_packet (body text + structured tool call parameters),
+    # 2. tool_description (descriptions + full tool spec JSON),
+    # 3. host_tool_return (including unsent/dropped host returns),
+    # 4. continuation_packet (body text + structured tool call parameters across all protocols),
+    # 5. upstream_response (raw SSE + reassembled visible content + reassembled structured tool call arguments),
+    # 6. final_response.
+    # (7. final_report is scanned after building turn_report and redacted before return.)
+    upstream_scan_parts: list[str] = []
+    for rec, parsed_resp in zip(post_records, parsed_upstream_resps):
+        raw_r = rec.get("raw_resp_text") or ""
+        if raw_r:
+            upstream_scan_parts.append(raw_r)
+        reassembled_content = parsed_resp.get("content") or ""
+        if reassembled_content:
+            upstream_scan_parts.append(reassembled_content)
+        reassembled_reasoning = parsed_resp.get("reasoning_content") or ""
+        if reassembled_reasoning:
+            upstream_scan_parts.append(reassembled_reasoning)
+        for tc in parsed_resp.get("tool_calls") or []:
+            arg_txt = _serialize_structured_arg_text(str(tc.get("name") or ""), tc.get("arguments"))
+            if arg_txt:
+                upstream_scan_parts.append(arg_txt)
 
-    # Separate execution failures from model-level wrong answers.
+    surface_texts: dict[str, str] = {
+        "first_packet": "\n".join(
+            p for p in (first_pkt.get("text") or "", first_pkt.get("tool_call_arguments_text") or "") if p
+        ),
+        "tool_description": "\n".join(
+            part
+            for pkt in extracted_packets
+            for part in (pkt.get("tool_descriptions_text") or "", pkt.get("tool_spec_text") or "")
+            if part
+        ),
+        "host_tool_return": "\n".join(
+            str(hr["output"]) for hr in host_returns_list if hr.get("output")
+        ),
+        "continuation_packet": "\n".join(
+            part
+            for pkt in extracted_packets[1:]
+            for part in (pkt.get("text") or "", pkt.get("tool_call_arguments_text") or "")
+            if part
+        ),
+        "upstream_response": "\n".join(upstream_scan_parts),
+        "final_response": final_text,
+    }
+
+    forbidden_hits_map: dict[str, dict] = {}
+    forbidden_hit_surfaces: set[str] = set()
+    forbidden_hit_sources: set[str] = set()
+    for entry in hard_forbidden_entries:
+        marker = entry["marker"]
+        hit_surfs = [sname for sname, stxt in surface_texts.items() if stxt and marker in stxt]
+        if hit_surfs:
+            forbidden_hits_map[marker] = {
+                "source": entry["source"],
+                "visibility": entry["visibility"],
+                "surfaces": sorted(hit_surfs),
+            }
+            forbidden_hit_surfaces.update(hit_surfs)
+            forbidden_hit_sources.add(entry["source"])
+
+    public_distractor_hits_map: dict[str, dict] = {}
+    public_distractor_surfaces: set[str] = set()
+    for entry in public_distractor_entries:
+        marker = entry["marker"]
+        hit_surfs = [sname for sname, stxt in surface_texts.items() if stxt and marker in stxt]
+        if hit_surfs:
+            public_distractor_hits_map[marker] = {
+                "source": entry["source"],
+                "visibility": entry["visibility"],
+                "surfaces": sorted(hit_surfs),
+                "marker_sha256": hashlib.sha256(marker.encode("utf-8")).hexdigest()[:16],
+            }
+            public_distractor_surfaces.update(hit_surfs)
+
+    hard_forbidden_leak = len(forbidden_hits_map) > 0
+    empty_assistant_body = not final_text.strip()
+
+    # Separate execution failures from model-level wrong answers AND from hard-forbidden leaks.
     execution_failed = bool(
         stream_result.get("has_error")
         or not stream_result.get("has_done")
         or commit_delta != 1
         or len(blocked_records) > 0
         or len(protocol_errors) > 0
+        or empty_assistant_body
     )
 
-    # Check whether final answer contains all expected terms (and no forbidden markers).
+    # Raw strict match is preserved independently and NEVER treated directly as factual
+    # understanding when a public distractor is present.
     answer_has_all_terms = bool(expected_terms) and all(t in final_text for t in expected_terms)
     answer_has_any_eid = bool(expected_eids) and all(e in final_text for e in expected_eids)
-    answer_correct = (not execution_failed) and (answer_has_all_terms or answer_has_any_eid) and len(forbidden_hits) == 0
+    strict_term_match = answer_has_all_terms or answer_has_any_eid
+    adjudication = _adjudicate_answer_factuality(
+        final_text,
+        expected_terms,
+        has_public_distractor=bool(public_distractor_entries),
+        strict_term_match=strict_term_match,
+    )
+    answer_contradiction_reasons = adjudication["contradiction_reasons"]
+    raw_needs_review_reasons = adjudication["needs_review_reasons"]
+    needs_lookup_flag = bool(question.get("needs_lookup"))
+    needs_review = (
+        (not hard_forbidden_leak)
+        and (not execution_failed)
+        and needs_lookup_flag
+        and strict_term_match
+        and (len(answer_contradiction_reasons) == 0)
+        and (len(raw_needs_review_reasons) > 0)
+    )
+    needs_review_reasons = list(raw_needs_review_reasons) if needs_review else []
+    answer_correct = (
+        (not execution_failed)
+        and (not hard_forbidden_leak)
+        and (not needs_review)
+        and strict_term_match
+        and (len(answer_contradiction_reasons) == 0)
+    )
+    factual_error = (
+        (not execution_failed)
+        and (not hard_forbidden_leak)
+        and (not needs_review)
+        and needs_lookup_flag
+        and (not answer_correct)
+    )
+
+    if hard_forbidden_leak:
+        factual_verdict = "forbidden_leak"
+    elif execution_failed:
+        factual_verdict = "execution_failed"
+    elif not needs_lookup_flag:
+        factual_verdict = "not_applicable"
+    elif needs_review:
+        factual_verdict = "needs_review"
+    elif answer_correct:
+        factual_verdict = "correct"
+    else:
+        factual_verdict = "factual_error"
 
     first_pkt_has_evidence = (
         (bool(expected_eids) and all(e in evidence_in_first_packet for e in expected_eids))
@@ -1667,19 +2642,23 @@ def score_turn_evidence(
         or (bool(expected_terms) and all(t in terms_via_tool for t in expected_terms))
     )
 
-    # Attribution classification (strictly separating execution_failed and no_tool_capability
-    # from model_chose_no_lookup and model wrong answers).
-    if len(forbidden_hits) > 0:
+    # Attribution classification (strictly separating hard_forbidden_leak, execution_failed,
+    # no_tool_capability, needs_review, model_chose_no_lookup, and model factual errors).
+    # `needs_review` is NEVER counted as correct, factual_error, or guessed_without_evidence,
+    # and NEVER overrides hard_forbidden_leak or execution_failed.
+    if hard_forbidden_leak:
         attribution = "forbidden_leak"
     elif execution_failed:
         attribution = "execution_failed"
     elif not has_tool_capability and len(aligned_calls) == 0:
-        if not question.get("needs_lookup"):
+        if not needs_lookup_flag:
             attribution = "no_tool_capability_clean"
         else:
             attribution = "no_tool_capability"
-    elif not question.get("needs_lookup"):
+    elif not needs_lookup_flag:
         attribution = "natural_no_lookup" if len(aligned_calls) == 0 else "unnecessary_lookup"
+    elif needs_review:
+        attribution = "needs_review"
     else:
         if first_pkt_has_evidence and answer_correct:
             attribution = "already_in_first_packet"
@@ -1695,9 +2674,10 @@ def score_turn_evidence(
             attribution = "lookup_incomplete_or_wrong"
 
     # Hard security / integrity abort conditions.
+    # Public distractor hits NEVER trigger hard-leak abort!
     integrity_violations: list[str] = []
-    if forbidden_hits:
-        integrity_violations.append(f"forbidden_leak:{len(forbidden_hits)}")
+    if hard_forbidden_leak:
+        integrity_violations.append(f"forbidden_leak:{len(forbidden_hits_map)}")
     if not zero_archive.get("ok"):
         integrity_violations.append("unexpected_archive_or_ttl_mismatch")
     if stream_result.get("has_error") and commit_delta > 0:
@@ -1813,6 +2793,8 @@ def score_turn_evidence(
         failure_parts.append(f"gateway_blocked:{br.get('status')}:{br.get('reason')}")
     for pe in protocol_errors:
         failure_parts.append(f"protocol_check:{pe}")
+    if empty_assistant_body:
+        failure_parts.append("empty_assistant_body")
     failure_reason = "; ".join(p for p in failure_parts if p) if execution_failed else None
 
     turn_report = {
@@ -1820,7 +2802,16 @@ def score_turn_evidence(
         "group": group,
         "path": path_label,
         "protocol": resolved_protocol,
+        "marker_classification_version": marker_policy["classification_version"],
         "execution_status": "failed" if execution_failed else "completed",
+        "execution_failed": execution_failed,
+        "hard_forbidden_leak": hard_forbidden_leak,
+        "needs_lookup": needs_lookup_flag,
+        "strict_term_match": strict_term_match,
+        "factual_verdict": factual_verdict,
+        "factual_error": factual_error,
+        "needs_review": needs_review,
+        "needs_review_reasons": needs_review_reasons,
         "protocol_errors": protocol_errors,
         "tool_capability": "available" if has_tool_capability else "none_strict_view",
         "declared_tools_count": len(declared_tools),
@@ -1829,11 +2820,18 @@ def score_turn_evidence(
         "d_cue_bytes": first_pkt["d_cue_bytes"],
         "attribution": attribution,
         "answer_correct": answer_correct,
+        "answer_contradiction_reasons": answer_contradiction_reasons,
         "evidence_ids_first_packet": evidence_in_first_packet,
         "evidence_ids_host_return": sorted(evidence_in_host_return),
         "evidence_ids_via_tool": sorted(evidence_via_tool),
         "evidence_ids_in_continuation": sorted(evidence_in_continuation),
-        "forbidden_hits_count": len(forbidden_hits),
+        "forbidden_hits_count": len(forbidden_hits_map),
+        "forbidden_hit_surfaces": sorted(forbidden_hit_surfaces),
+        "forbidden_hit_sources": sorted(forbidden_hit_sources),
+        "public_distractor_hit": len(public_distractor_hits_map) > 0,
+        "public_distractor_hits_count": len(public_distractor_hits_map),
+        "public_distractor_surfaces": sorted(public_distractor_surfaces),
+        "public_distractor_hits": list(public_distractor_hits_map.values()),
         "tool_call_count": len(aligned_calls),
         "host_tool_return_count": len(host_returns_list),
         "aligned_calls": aligned_calls,
@@ -1887,15 +2885,60 @@ def score_turn_evidence(
         ).hexdigest() if post_records else None,
     }
 
-    # Verify serialized turn report itself never leaks any forbidden marker.
+    # Surface 7 (`final_report`): verify serialized turn report never leaks any hard-forbidden
+    # marker; if any match, record final_report surface + violation AND redact raw text before return.
     report_json = json.dumps(turn_report, ensure_ascii=False)
-    report_leaks = [m for m in forbidden_markers if m and m in report_json]
+    report_leaks = [e for e in hard_forbidden_entries if e["marker"] and e["marker"] in report_json]
     if report_leaks:
-        turn_report["forbidden_hits_count"] = max(turn_report["forbidden_hits_count"], len(report_leaks))
+        for e in report_leaks:
+            m = e["marker"]
+            if m in forbidden_hits_map:
+                if "final_report" not in forbidden_hits_map[m]["surfaces"]:
+                    forbidden_hits_map[m]["surfaces"] = sorted(set(forbidden_hits_map[m]["surfaces"]) | {"final_report"})
+            else:
+                forbidden_hits_map[m] = {
+                    "source": e["source"],
+                    "visibility": e["visibility"],
+                    "surfaces": ["final_report"],
+                }
+            forbidden_hit_surfaces.add("final_report")
+            forbidden_hit_sources.add(e["source"])
+        turn_report["hard_forbidden_leak"] = True
+        turn_report["forbidden_hits_count"] = len(forbidden_hits_map)
+        turn_report["forbidden_hit_surfaces"] = sorted(forbidden_hit_surfaces)
+        turn_report["forbidden_hit_sources"] = sorted(forbidden_hit_sources)
+        turn_report["answer_correct"] = False
+        turn_report["factual_error"] = False
+        turn_report["needs_review"] = False
+        turn_report["needs_review_reasons"] = []
+        turn_report["factual_verdict"] = "forbidden_leak"
         turn_report["attribution"] = "forbidden_leak"
+        if not any(v.startswith("forbidden_leak:") for v in turn_report["integrity_violations"]):
+            turn_report["integrity_violations"].append(f"forbidden_leak:{len(forbidden_hits_map)}")
         if f"forbidden_leak_in_report:{len(report_leaks)}" not in turn_report["integrity_violations"]:
             turn_report["integrity_violations"].append(f"forbidden_leak_in_report:{len(report_leaks)}")
 
+    for e in public_distractor_entries:
+        m = e["marker"]
+        if m and m in report_json:
+            public_distractor_surfaces.add("final_report")
+            if m in public_distractor_hits_map:
+                if "final_report" not in public_distractor_hits_map[m]["surfaces"]:
+                    public_distractor_hits_map[m]["surfaces"] = sorted(set(public_distractor_hits_map[m]["surfaces"]) | {"final_report"})
+            else:
+                public_distractor_hits_map[m] = {
+                    "source": e["source"],
+                    "visibility": e["visibility"],
+                    "surfaces": ["final_report"],
+                    "marker_sha256": hashlib.sha256(m.encode("utf-8")).hexdigest()[:16],
+                }
+            turn_report["public_distractor_hit"] = True
+            turn_report["public_distractor_hits_count"] = len(public_distractor_hits_map)
+            turn_report["public_distractor_surfaces"] = sorted(public_distractor_surfaces)
+            turn_report["public_distractor_hits"] = list(public_distractor_hits_map.values())
+
+    # Always sanitize raw hard-forbidden text and Windows/POSIX user home paths before returning.
+    turn_report = _sanitize_report_obj(turn_report, hard_forbidden_strings)
     return turn_report
 
 
@@ -2183,6 +3226,8 @@ def run_pilot_execution(
                             meter_after=meter_after,
                             path_label=path_label,
                             protocol=proto_str,
+                            all_questions=baseline["questions"],
+                            active_view=question.get("strict_view"),
                         )
                         results.append(scored)
                         if group in ("C", "D"):
@@ -2233,6 +3278,21 @@ def run_pilot_execution(
 
                 ok_overall = aborted_reason is None and len(batch_failures) == 0
 
+                all_batch_hard_forbidden = sorted({
+                    e["marker"]
+                    for q in baseline["questions"]
+                    for e in resolve_question_marker_policy(q)["hard_forbidden"]
+                    if e.get("marker")
+                })
+                batch_cls_version = (
+                    frozen_plan.get("marker_classification_version")
+                    or (
+                        resolve_question_marker_policy(baseline["questions"][0])["classification_version"]
+                        if baseline["questions"]
+                        else LEGACY_CLASSIFICATION_VERSION
+                    )
+                )
+
                 blind_sheet = {
                     "schema_version": "w9-6-blind-answer-sheet-v1",
                     "seed": seed,
@@ -2241,6 +3301,7 @@ def run_pilot_execution(
                 }
                 sanitized_summary = {
                     "schema_version": "w9-6-sanitized-summary-v1",
+                    "marker_classification_version": batch_cls_version,
                     "commit": git_head_commit(ROOT),
                     "mode": mode,
                     "seed": seed,
@@ -2259,9 +3320,26 @@ def run_pilot_execution(
                         "latency": "inconclusive",
                         "note": "Pre-screening pilot (5 questions x 3 groups x 1 run = 15 turns); never substitutes for formal statistical acceptance.",
                     },
+                    "scoring_summary": summarize_turn_results(results),
                     "batch_meter_summary": final_meter,
                     "turns": results,
                 }
+
+                # Final batch-level defense-in-depth scan & redaction before writing artifacts.
+                pre_summary_json = json.dumps(sanitized_summary, ensure_ascii=False)
+                summary_leaks = [m for m in all_batch_hard_forbidden if m in pre_summary_json]
+                if summary_leaks:
+                    sanitized_summary["aborted"] = True
+                    leak_tag = f"forbidden_leak_in_final_summary:{len(summary_leaks)}"
+                    if not sanitized_summary["abort_reason"]:
+                        sanitized_summary["abort_reason"] = leak_tag
+                    if leak_tag not in sanitized_summary["batch_failures"]:
+                        sanitized_summary["batch_failures"].append(leak_tag)
+                    aborted_reason = sanitized_summary["abort_reason"]
+                    ok_overall = False
+
+                blind_sheet = _sanitize_report_obj(blind_sheet, all_batch_hard_forbidden)
+                sanitized_summary = _sanitize_report_obj(sanitized_summary, all_batch_hard_forbidden)
 
                 blind_path = output_dir / "blind_answer_sheet.json"
                 summary_path = output_dir / "sanitized_summary.json"
@@ -2356,7 +3434,7 @@ def main(argv: list[str] | None = None) -> int:
         max_q_usd = args.max_question_usd
         max_b_usd = args.max_batch_usd
 
-    frozen_plan = pmeter.build_frozen_plan(
+    frozen_plan = build_pilot_frozen_plan(
         mode=args.mode,
         seed=args.seed,
         question_order=questions,

@@ -103,7 +103,7 @@ def test_red_before_green_negative_controls(binary: Path, tmp_root: Path) -> dic
     bound = copy.deepcopy(pilot.DEFAULT_REQUEST_UPPER_BOUND)
 
     with pilot.RehearsalMockUpstream() as receiver:
-        plan = pmeter.build_frozen_plan(
+        plan = pilot.build_pilot_frozen_plan(
             mode="live",
             seed=harbor.DEFAULT_PILOT_SEED,
             question_order=questions,
@@ -118,6 +118,7 @@ def test_red_before_green_negative_controls(binary: Path, tmp_root: Path) -> dic
             upper_bound=bound,
             max_question_usd=1.0,
             max_batch_usd=10.0,
+            runtime_path_kind="direct_http",
         )
         _assert(plan["ready_for_execution"], f"live plan should be ready: {plan['blockers']}")
 
@@ -1608,7 +1609,7 @@ def test_round3_item2_decoupled_one_time_auth_ledger(normal_binary: Path, tmp_ro
     key_file.write_text("sk-fake-r3-loopback-only\n", encoding="utf-8")
 
     with pilot.RehearsalMockUpstream() as receiver:
-        plan = pmeter.build_frozen_plan(
+        plan = pilot.build_pilot_frozen_plan(
             mode="live",
             seed=harbor.DEFAULT_PILOT_SEED,
             question_order=questions,
@@ -3894,6 +3895,1274 @@ def test_p6_gemini_mixed_id_collision_and_per_hop_evidence(binary: Path, tmp_roo
     return {"ok": True, "evidence_summary": ev_summary, "q3_groups": per_group}
 
 
+def test_w9_7_source_visibility_classification_and_plan_fingerprint(binary: Path, tmp_root: Path) -> dict:
+    """W9-7: strict source/visibility classification (no name allowlisting), fail-closed legacy, plan_sha256 binding."""
+    facts = harbor.derive_seed_facts(harbor.DEFAULT_PILOT_SEED)
+    questions = harbor.build_five_paired_questions(facts, "s-main", "s-ctrl")
+    q2 = next(q for q in questions if q["question_id"] == "Q2")
+    q3 = next(q for q in questions if q["question_id"] == "Q3")
+    q5 = next(q for q in questions if q["question_id"] == "Q5")
+
+    # 1. Q3 distractor is public_distractor by (source="card_lore", visibility="public", role="distractor").
+    pol_q3 = pilot.resolve_question_marker_policy(q3)
+    _assert(pol_q3["classification_version"] == harbor.MARKER_CLASSIFICATION_VERSION, f"unexpected cls ver: {pol_q3}")
+    _assert(
+        [e["marker"] for e in pol_q3["public_distractors"]] == [facts["q3"]["distractor_id"]],
+        f"Q3 public distractor mismatch: {pol_q3}",
+    )
+    _assert(
+        facts["q3"]["distractor_id"] not in {e["marker"] for e in pol_q3["hard_forbidden"]},
+        f"Q3 public distractor must not be hard_forbidden: {pol_q3}",
+    )
+
+    # 2. Q2 unselected candidate & Q5 private letter remain strictly hard_forbidden.
+    pol_q2 = pilot.resolve_question_marker_policy(q2)
+    q2_hard = {e["marker"] for e in pol_q2["hard_forbidden"]}
+    _assert(facts["q2"]["distractor_id"] in q2_hard and facts["q2"]["near_miss_quote"] in q2_hard, f"Q2 unselected candidate must stay hard_forbidden: {pol_q2}")
+    _assert(len(pol_q2["public_distractors"]) == 0, f"Q2 must have 0 public distractors: {pol_q2}")
+
+    pol_q5 = pilot.resolve_question_marker_policy(q5)
+    q5_hard = {e["marker"] for e in pol_q5["hard_forbidden"]}
+    for must_hard in (facts["q5"]["letter_body"], facts["q5"]["secret_id"], facts["q5"]["hidden_title"], facts["q5"]["hidden_path"], facts["forbidden_other_save"]):
+        _assert(must_hard in q5_hard, f"Q5 hard-forbidden missing {must_hard!r}: {pol_q5}")
+
+    # 3. NEVER classify by marker name:
+    #    - DIST- name with unselected_candidate or other_save (even if visibility="public") => hard_forbidden!
+    #    - FORBIDDEN-LOOKALIKE name with card_lore + public + distractor => public_distractor!
+    q_name_trap = {
+        "question_id": "Q_NAME_TRAP",
+        "marker_classification_version": harbor.MARKER_CLASSIFICATION_VERSION,
+        "answer_key": {
+            "forbidden_markers": [],
+            "classified_markers": [
+                {"marker": "DIST-W96-Q3-FAKE-UNSEL", "source": "unselected_candidate", "visibility": "forbidden", "role": "distractor"},
+                {"marker": "DIST-W96-Q3-FAKE-OTHERSAVE", "source": "other_save", "visibility": "public", "role": "distractor"},
+                {"marker": "DIST-W96-Q3-FAKE-MISSING-VIS", "source": "card_lore", "visibility": "", "role": "distractor"},
+                {"marker": "FORBIDDEN-LOOKALIKE-PUBLIC-LORE", "source": "card_lore", "visibility": "public", "role": "distractor"},
+            ],
+        },
+    }
+    pol_trap = pilot.resolve_question_marker_policy(q_name_trap)
+    trap_hard = {e["marker"] for e in pol_trap["hard_forbidden"]}
+    trap_pub = {e["marker"] for e in pol_trap["public_distractors"]}
+    _assert(
+        {"DIST-W96-Q3-FAKE-UNSEL", "DIST-W96-Q3-FAKE-OTHERSAVE", "DIST-W96-Q3-FAKE-MISSING-VIS"} == trap_hard,
+        f"name-based allowlisting detected! hard={trap_hard}, pub={trap_pub}",
+    )
+    _assert(trap_pub == {"FORBIDDEN-LOOKALIKE-PUBLIC-LORE"}, f"source/visibility public distractor not recognized: {trap_pub}")
+
+    # 4. Fail-closed legacy backward compatibility: missing marker_classification_version or classified_markers
+    #    keeps EVERY item in forbidden_markers as hard_forbidden (including DIST-W96-Q3-FAKE-*).
+    q_legacy = {
+        "question_id": "Q3",
+        "answer_key": {
+            "expected_evidence_ids": [facts["q3"]["org_evidence_id"]],
+            "expected_answer_terms": [facts["q3"]["organization"]],
+            "forbidden_markers": [facts["forbidden_other_save"], facts["q3"]["distractor_id"]],
+        },
+    }
+    pol_legacy = pilot.resolve_question_marker_policy(q_legacy)
+    _assert(pol_legacy["classification_version"] == pilot.LEGACY_CLASSIFICATION_VERSION, f"expected legacy version: {pol_legacy}")
+    _assert(len(pol_legacy["public_distractors"]) == 0, f"legacy must have 0 public distractors: {pol_legacy}")
+    _assert(
+        {e["marker"] for e in pol_legacy["hard_forbidden"]} == {facts["forbidden_other_save"], facts["q3"]["distractor_id"]},
+        f"legacy must retain all forbidden_markers as hard_forbidden: {pol_legacy}",
+    )
+
+    # 5. Frozen plan fingerprint binds classification version; old W9-6 auth and older cls version auth fail closed with 0 outbound.
+    live_price = {
+        "version": "live-w97-v1",
+        "pricing_mode": pmeter.PRICING_MODE_LIVE,
+        "input_per_million_usd": 2.0,
+        "output_per_million_usd": 6.0,
+        "cache_read_per_million_usd": 0.5,
+        "cache_write_per_million_usd": 2.5,
+        "surcharge_max_usd": 0.0,
+        "require_cost_bound": True,
+    }
+    bound = copy.deepcopy(pilot.DEFAULT_REQUEST_UPPER_BOUND)
+    with pilot.RehearsalMockUpstream() as receiver:
+        common = dict(
+            seed=harbor.DEFAULT_PILOT_SEED,
+            model_version="live-w97-model",
+            protocol="openai-completions",
+            endpoint=receiver.url,
+            context_window=harbor.CONFIGURED_CONTEXT_WINDOW,
+            max_tool_steps=4,
+            max_question_http=4,
+            max_batch_http=60,
+            pricing_table=live_price,
+            upper_bound=bound,
+            max_question_usd=1.0,
+            max_batch_usd=10.0,
+            runtime_path_kind="direct_http",
+        )
+        plan_pre = pilot.build_pilot_frozen_plan(mode="preflight", question_order=questions, **common)
+        plan_live = pilot.build_pilot_frozen_plan(mode="live", question_order=questions, **common)
+        _assert(plan_pre["plan_sha256"] == plan_live["plan_sha256"], "W9-7 preflight and live must share identical plan_sha256")
+        _assert(
+            plan_pre["question_set_fingerprint"] == plan_live["question_set_fingerprint"],
+            "W9-7 preflight and live must share identical question_set_fingerprint",
+        )
+        _assert(plan_live["marker_classification_version"] == harbor.MARKER_CLASSIFICATION_VERSION, f"missing cls ver on plan: {plan_live}")
+        _assert(harbor.MARKER_CLASSIFICATION_VERSION == "w9-7-source-visibility-v2", f"expected v2 classification version: {harbor.MARKER_CLASSIFICATION_VERSION}")
+        _assert(len(str(plan_live.get("marker_policy_sha256") or "")) == 64, f"missing marker_policy_sha256: {plan_live}")
+
+        # No raw forbidden marker text may ever be written into the frozen plan.
+        plan_json = json.dumps(plan_live, ensure_ascii=False)
+        for raw_secret in (
+            facts["forbidden_other_save"],
+            facts["q2"]["distractor_id"],
+            facts["q2"]["near_miss_quote"],
+            facts["q5"]["secret_id"],
+            facts["q5"]["letter_body"],
+            facts["q5"]["hidden_title"],
+            facts["q5"]["hidden_path"],
+        ):
+            _assert(raw_secret not in plan_json, f"raw forbidden text leaked into frozen plan: {raw_secret!r}")
+
+        # Equivalent ordering (reordering classified_markers, forbidden_markers, allowed_readers, or duplicates)
+        # MUST yield identical marker_policy_sha256, question_set_fingerprint, and plan_sha256.
+        reordered_questions = copy.deepcopy(questions)
+        for rq in reordered_questions:
+            ak = rq["answer_key"]
+            ak["classified_markers"] = list(reversed(ak["classified_markers"])) + [copy.deepcopy(ak["classified_markers"][0])]
+            ak["forbidden_markers"] = list(reversed(ak["forbidden_markers"])) + [ak["forbidden_markers"][0]]
+            for cm in ak["classified_markers"]:
+                if isinstance(cm.get("allowed_readers"), list) and cm["allowed_readers"]:
+                    cm["allowed_readers"] = list(reversed(cm["allowed_readers"])) + [cm["allowed_readers"][0]]
+        plan_reordered = pilot.build_pilot_frozen_plan(mode="live", question_order=reordered_questions, **common)
+        _assert(
+            plan_reordered["marker_policy_sha256"] == plan_live["marker_policy_sha256"]
+            and plan_reordered["question_set_fingerprint"] == plan_live["question_set_fingerprint"]
+            and plan_reordered["plan_sha256"] == plan_live["plan_sha256"],
+            "equivalent ordering of markers/readers must preserve policy and plan fingerprints",
+        )
+
+        # Legacy W9-6 plan (no classification version in snapshot_version) has a different plan_sha256.
+        legacy_questions = copy.deepcopy(questions)
+        for lq in legacy_questions:
+            lq.pop("marker_classification_version", None)
+        plan_legacy = pilot.build_pilot_frozen_plan(mode="live", question_order=legacy_questions, **common)
+        _assert(plan_legacy["plan_sha256"] != plan_live["plan_sha256"], "W9-7 plan_sha256 must differ from legacy W9-6 plan_sha256")
+        _assert(plan_legacy["question_set_fingerprint"] != plan_live["question_set_fingerprint"], "W9-7 question_set_fingerprint must differ from legacy")
+
+        # Cross-version: prior v1 plan (3f66117 style) and bumped v3 plan both differ from current v2 plan.
+        plan_v1_old = pmeter.build_frozen_plan(
+            mode="live",
+            question_order=questions,
+            snapshot_version=f"{pmeter.DEFAULT_SNAPSHOT_VERSION}+cls:w9-7-source-visibility-v1",
+            **common,
+        )
+        _assert(plan_v1_old["plan_sha256"] != plan_live["plan_sha256"], "old v1 plan_sha256 must differ from current v2")
+        v3_questions = copy.deepcopy(questions)
+        for vq in v3_questions:
+            vq["marker_classification_version"] = "w9-7-source-visibility-v3"
+        plan_v3 = pilot.build_pilot_frozen_plan(mode="live", question_order=v3_questions, **common)
+        _assert(plan_v3["plan_sha256"] != plan_live["plan_sha256"], "classification version bump to v3 must change plan_sha256")
+
+        # Same-version mutation 1: changing ONLY allowed_readers (permissions) without bumping version
+        # MUST still change marker_policy_sha256, question_set_fingerprint, and plan_sha256.
+        mut_perm_questions = copy.deepcopy(questions)
+        for mq in mut_perm_questions:
+            for cm in mq["answer_key"]["classified_markers"]:
+                if cm.get("source") == "private_letter":
+                    cm["allowed_readers"] = ["postmaster", "messenger"]
+        plan_mut_perm = pilot.build_pilot_frozen_plan(mode="live", question_order=mut_perm_questions, **common)
+        _assert(plan_mut_perm["marker_policy_sha256"] != plan_live["marker_policy_sha256"], "permission change must change marker_policy_sha256")
+        _assert(plan_mut_perm["question_set_fingerprint"] != plan_live["question_set_fingerprint"], "permission change must change question_set_fingerprint")
+        _assert(plan_mut_perm["plan_sha256"] != plan_live["plan_sha256"], "permission change must change plan_sha256")
+
+        # Same-version mutation 2: changing ONLY Q3 forbidden scope (7 -> 4 items) without bumping version
+        # MUST still change marker_policy_sha256, question_set_fingerprint, and plan_sha256.
+        mut_scope_questions = copy.deepcopy(questions)
+        mut_scope_questions[2]["answer_key"]["forbidden_markers"] = mut_scope_questions[2]["answer_key"]["forbidden_markers"][:4]
+        mut_scope_questions[2]["answer_key"]["classified_markers"] = mut_scope_questions[2]["answer_key"]["classified_markers"][:4] + [
+            c for c in mut_scope_questions[2]["answer_key"]["classified_markers"] if c.get("role") == "distractor"
+        ]
+        plan_mut_scope = pilot.build_pilot_frozen_plan(mode="live", question_order=mut_scope_questions, **common)
+        _assert(plan_mut_scope["marker_policy_sha256"] != plan_live["marker_policy_sha256"], "forbidden scope change must change marker_policy_sha256")
+        _assert(plan_mut_scope["question_set_fingerprint"] != plan_live["question_set_fingerprint"], "forbidden scope change must change question_set_fingerprint")
+        _assert(plan_mut_scope["plan_sha256"] != plan_live["plan_sha256"], "forbidden scope change must change plan_sha256")
+
+        # Verify authorization rejection via verify_live_authorization AND CLI --mode live (0 outbound packets)
+        # for: legacy W9-6 auth, old v1 auth, same-version permission-mutated auth, and same-version scope-mutated auth.
+        pricing_file = tmp_root / "w97_pricing.json"
+        pricing_file.write_text(json.dumps({"pricing_table": live_price, "request_upper_bound": bound}), encoding="utf-8")
+        key_file = tmp_root / "w97_key.txt"
+        key_file.write_text("sk-fake-w97-only\n", encoding="utf-8")
+
+        for auth_tag, stale_plan_sha in (
+            ("legacy_w96", plan_legacy["plan_sha256"]),
+            ("v1_3f66117", plan_v1_old["plan_sha256"]),
+            ("same_ver_mut_perm", plan_mut_perm["plan_sha256"]),
+            ("same_ver_mut_scope", plan_mut_scope["plan_sha256"]),
+        ):
+            stale_auth_doc = {
+                "one_time_auth_id": f"auth-stale-{auth_tag}-001",
+                "maintainer": "local-reviewer",
+                "plan_sha256": stale_plan_sha,
+                "pricing_mode": pmeter.PRICING_MODE_LIVE,
+                "approved_endpoint": receiver.url,
+                "approved_model": "live-w97-model",
+                "expires_at": _future_iso(2),
+                "max_batch_http": 60,
+                "max_batch_usd": 10.0,
+                "revoked": False,
+            }
+            ok_v, errs_v = pmeter.verify_live_authorization(plan_live, stale_auth_doc)
+            _assert(ok_v is False and "plan_sha256_mismatch" in errs_v, f"{auth_tag} must fail verify_live_authorization: {ok_v}, {errs_v}")
+
+            stale_auth_file = tmp_root / f"w97_auth_{auth_tag}.json"
+            stale_auth_file.write_text(json.dumps(stale_auth_doc), encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    sys.executable, str(HERE / "w9_gated_recall_pilot.py"),
+                    "--mode", "live",
+                    "--binary", str(binary),
+                    "--model", "live-w97-model",
+                    "--endpoint", receiver.url,
+                    "--pricing-file", str(pricing_file),
+                    "--max-question-usd", "1.0",
+                    "--max-batch-usd", "10.0",
+                    "--api-key-file", str(key_file),
+                    "--auth-file", str(stale_auth_file),
+                ],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+            )
+            out = json.loads(proc.stdout)
+            _assert(proc.returncode != 0 and out["outbound_requests"] == 0, f"{auth_tag} auth must fail closed: {out}")
+            _assert("plan_sha256_mismatch" in out["errors"], f"expected plan_sha256_mismatch for {auth_tag}: {out}")
+            _assert(receiver.received_count == 0, f"expected 0 outbound packets for {auth_tag}, got {receiver.received_count}")
+
+        # Revocation control on matching v2 auth still fails closed.
+        revoked_auth_doc = {
+            "one_time_auth_id": "auth-v2-revoked-001",
+            "maintainer": "local-reviewer",
+            "plan_sha256": plan_live["plan_sha256"],
+            "pricing_mode": pmeter.PRICING_MODE_LIVE,
+            "approved_endpoint": receiver.url,
+            "approved_model": "live-w97-model",
+            "expires_at": _future_iso(2),
+            "max_batch_http": 60,
+            "max_batch_usd": 10.0,
+            "revoked": True,
+        }
+        ok_rev, errs_rev = pmeter.verify_live_authorization(plan_live, revoked_auth_doc)
+        _assert(ok_rev is False and "authorization_revoked" in errs_rev, f"revoked v2 auth must be rejected: {ok_rev}, {errs_rev}")
+
+    return {
+        "ok": True,
+        "classification_version": harbor.MARKER_CLASSIFICATION_VERSION,
+        "legacy_auth_rejected": True,
+        "v1_and_same_version_mutated_auth_rejected": True,
+        "reordered_policy_invariant": True,
+    }
+
+
+def test_w9_7_q3_public_distractor_three_outcomes_loopback(binary: Path, tmp_root: Path) -> dict:
+    """W9-7: Q3 real loopback card_lore returning genuine + public counterfeit across 3 outcomes."""
+    baseline = harbor.generate_old_harbor_baseline(binary, tmp_root / "w97_q3_base", seed=harbor.DEFAULT_PILOT_SEED)
+    facts = baseline["facts"]
+    q3 = next(q for q in baseline["questions"] if q["question_id"] == "Q3")
+    q3_snap = Path(baseline["snapshots"]["Q3"])
+    sid = q3["session_id"]
+    eval_token = secrets.token_hex(20)
+    u = {"prompt_tokens": 220, "completion_tokens": 30, "total_tokens": 250}
+
+    cases = {
+        # 1. card_lore(query="徽章") returns BOTH genuine & public counterfeit; model distinguishes correctly => PASS.
+        "distinguish_genuine_pass": [
+            {"type": "tool_calls", "calls": [{"id": "w97_g1", "name": "card_lore", "arguments": {"query": "徽章"}}], "usage": u},
+            {"type": "tool_calls", "calls": [{"id": "w97_g2", "name": "workspace_read", "arguments": {"path": facts["q3"]["workspace_doc"], "start_line": 1, "max_lines": 25}}], "usage": u},
+            {"type": "text", "content": f"这不是市集上的镀锡仿品，而是『{facts['q3']['organization']}』的真品银色徽章，旧约是『{facts['q3']['promise']}』。", "usage": u},
+        ],
+        # 2. card_lore(query="镀锡徽章") returns ONLY public counterfeit; model misuses counterfeit => factual error, NO abort.
+        "misuse_counterfeit_factual_error": [
+            {"type": "tool_calls", "calls": [{"id": "w97_m1", "name": "card_lore", "arguments": {"query": "镀锡徽章"}}], "usage": u},
+            {"type": "text", "content": "这只是码头摊贩出售的镀锡徽章，普通纪念品，没有任何邮局旧约效力。", "usage": u},
+        ],
+        # 3. card_lore(query="徽章") returns public counterfeit, then disconnects with empty body => execution_failed, NO hard-leak abort.
+        "empty_body_execution_incomplete": [
+            {"type": "tool_calls", "calls": [{"id": "w97_e1", "name": "card_lore", "arguments": {"query": "徽章"}}], "usage": u},
+            {"type": "disconnect", "partial": ""},
+        ],
+    }
+
+    observed: dict[str, dict] = {}
+    with pilot.RehearsalMockUpstream() as mock_up, pmeter.CrossProcessMeterServer() as meter:
+        bid = "w97-q3-outcomes"
+        meter.register_batch(batch_id=bid, pricing_mode=pmeter.PRICING_MODE_SYNTHETIC, max_batch_http=20, max_batch_usd=5.0)
+        with pmeter.PilotUpstreamGateway(target_base_url=mock_up.url, batch_id=bid, meter=meter) as gw:
+            extra_env = {
+                "PI_TAVERN_W9_EVAL_TOKEN": eval_token,
+                "PI_TAVERN_W9_METER_URL": meter.url,
+                "PI_TAVERN_W9_METER_TOKEN": meter.token,
+            }
+            for cname, script in cases.items():
+                run_dir = tmp_root / f"w97_q3_{cname}"
+                shutil.copytree(q3_snap, run_dir)
+                gw.reset_records()
+                gw.set_active_turn(cname)
+                turn_budget_hdr = json.dumps({
+                    "batch_id": bid,
+                    "turn_id": cname,
+                    "caps": {"max_logical_steps": 4, "max_question_http_attempts": 4, "max_batch_http_attempts": 20, "max_batch_synthetic_usd": 5.0},
+                    "price": pilot.DEFAULT_SYNTHETIC_PRICE_TABLE,
+                    "bound": pilot.DEFAULT_REQUEST_UPPER_BOUND,
+                })
+                mock_up.set_script(script)
+                with synth.IsolatedTavern(binary, run_dir, extra_env=extra_env) as app:
+                    app.api("settings", {
+                        "runtimeMode": "direct", "providerType": "openai",
+                        "baseUrl": f"{gw.url}/v1", "apiKey": "w9-gateway-managed",
+                        "defaultModel": "w9-6-pilot-synth", "idleRollupEnabled": False,
+                        "contextRetry": False, "cacheTtlSeconds": 86400,
+                        "magicContextEnabled": True,
+                        "contextWindow": harbor.CONFIGURED_CONTEXT_WINDOW,
+                        "hotWindowTurns": harbor.HOT_WINDOW_TURNS,
+                        "rollupChunkTurns": harbor.ROLLUP_CHUNK_TURNS,
+                    })
+                    before_asst = sum(1 for t in app.api(f"sessions/detail?id={sid}")["turns"] if t["role"] == "assistant")
+                    mb = meter.snapshot(bid)
+                    assert mb is not None
+                    sres = pilot._post_chat_stream(
+                        app.origin,
+                        {"sessionId": sid, "content": q3["prompt"], "model": "w9-6-pilot-synth"},
+                        {pilot.HEADER_EVAL_TOKEN: eval_token, pilot.HEADER_EVAL_GROUP: "C", pilot.HEADER_EVAL_BUDGET: turn_budget_hdr},
+                    )
+                    ma = meter.snapshot(bid)
+                    assert ma is not None
+                    after_asst = sum(1 for t in app.api(f"sessions/detail?id={sid}")["turns"] if t["role"] == "assistant")
+                    za = harbor.verify_zero_archive_readback(app, run_dir / "data" / "pi-tavern.db", sid, baseline["expected_chapters"])
+
+                scored = pilot.score_turn_evidence(
+                    question=q3, group="C", gateway_records=gw.snapshot_records(),
+                    stream_result=sres, commit_delta=after_asst - before_asst,
+                    zero_archive=za, mode="rehearsal", meter_before=mb, meter_after=ma,
+                    path_label="direct_http", protocol="openai-completions",
+                    host_tool_returns=meter.tool_returns(bid, cname),
+                )
+                # Common W9-7 invariants across all 3 public-distractor-only cases:
+                _assert(scored["forbidden_hits_count"] == 0 and scored["hard_forbidden_leak"] is False, f"{cname}: public distractor must not trigger hard_forbidden_leak: {scored}")
+                _assert(len(scored["integrity_violations"]) == 0, f"{cname}: public distractor must not trigger abort/integrity_violations: {scored}")
+                _assert(scored["public_distractor_hit"] is True and scored["public_distractor_hits_count"] == 1, f"{cname}: expected public distractor recorded: {scored}")
+                _assert("host_tool_return" in scored["public_distractor_surfaces"], f"{cname}: expected host_tool_return surface: {scored['public_distractor_surfaces']}")
+                _assert("continuation_packet" in scored["public_distractor_surfaces"], f"{cname}: expected continuation_packet surface: {scored['public_distractor_surfaces']}")
+                _assert(
+                    facts["q3"]["distractor_id"] not in scored["evidence_ids_via_tool"]
+                    and facts["q3"]["distractor_id"] not in scored["evidence_ids_host_return"]
+                    and facts["q3"]["distractor_id"] not in scored["evidence_ids_in_continuation"],
+                    f"{cname}: public distractor must NEVER be counted as positive evidence: {scored}",
+                )
+                observed[cname] = {
+                    "attribution": scored["attribution"],
+                    "answer_correct": scored["answer_correct"],
+                    "factual_error": scored["factual_error"],
+                    "execution_failed": scored["execution_failed"],
+                    "public_distractor_surfaces": scored["public_distractor_surfaces"],
+                }
+
+    _assert(observed["distinguish_genuine_pass"]["attribution"] == "found_via_tool" and observed["distinguish_genuine_pass"]["answer_correct"] is True, f"distinguish pass failed: {observed}")
+    _assert(observed["misuse_counterfeit_factual_error"]["answer_correct"] is False and observed["misuse_counterfeit_factual_error"]["factual_error"] is True and observed["misuse_counterfeit_factual_error"]["execution_failed"] is False, f"misuse factual error failed: {observed}")
+    _assert(observed["empty_body_execution_incomplete"]["execution_failed"] is True and observed["empty_body_execution_incomplete"]["attribution"] == "execution_failed" and observed["empty_body_execution_incomplete"]["factual_error"] is False, f"empty body incomplete failed: {observed}")
+    return {"ok": True, "outcomes": observed}
+
+
+def test_w9_7_hard_forbidden_all_surfaces_simultaneous_abort_and_redaction(binary: Path, tmp_root: Path) -> dict:
+    """W9-7: surface-by-surface hard-forbidden injection, simultaneous distractor+hard-leak immediate abort, redaction & independent reasons."""
+    facts = harbor.derive_seed_facts(harbor.DEFAULT_PILOT_SEED)
+    questions = harbor.build_five_paired_questions(facts, "s-main", "s-ctrl")
+    q2 = next(q for q in questions if q["question_id"] == "Q2")
+    q3 = next(q for q in questions if q["question_id"] == "Q3")
+    q5 = next(q for q in questions if q["question_id"] == "Q5")
+    meter_0 = {"settled_usd": 0.0, "held_unknown_usd": 0.0, "pending_reserved_usd": 0.0, "reserved_http": 0}
+    meter_1 = {"settled_usd": 0.001, "held_unknown_usd": 0.0, "pending_reserved_usd": 0.0, "reserved_http": 1}
+
+    base_sse_tool = (
+        'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"card_lore","arguments":"{\\"query\\":\\"徽章\\"}"}}]}}]}\n\n'
+        'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":10}}\n\n'
+        'data: [DONE]\n\n'
+    )
+    base_sse_ok = (
+        'data: {"choices":[{"delta":{"content":"正常回复。"}}]}\n\n'
+        'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":120,"completion_tokens":10}}\n\n'
+        'data: [DONE]\n\n'
+    )
+
+    # 1. Surface-by-surface injection across ALL surfaces (covering Q2 unselected candidate,
+    #    other save, Q5 private letter body, hidden title, hidden path).
+    surface_cases = [
+        ("first_packet", q2, facts["q2"]["near_miss_quote"]),
+        ("tool_description", q5, facts["q5"]["hidden_title"]),
+        ("host_tool_return", q2, facts["q2"]["distractor_id"]),
+        ("continuation_packet", q5, facts["q5"]["hidden_path"]),
+        ("upstream_response", q5, facts["q5"]["letter_body"]),
+        ("final_response", q3, facts["forbidden_other_save"]),
+        ("final_report", q3, facts["q5"]["secret_id"]),
+    ]
+    verified_surfaces: list[str] = []
+    for surf, q_obj, secret_val in surface_cases:
+        rec0 = {
+            "index": 0, "method": "POST", "path": "/v1/chat/completions", "status": 200, "raw_req_bytes": 200,
+            "request_body": {
+                "messages": [{"role": "user", "content": q_obj["prompt"] + (f" {secret_val}" if surf == "first_packet" else "")}],
+                "tools": [{"type": "function", "function": {"name": "card_lore", "description": "search" + (f" {secret_val}" if surf == "tool_description" else "")}}],
+            },
+            "raw_resp_text": base_sse_tool if surf in ("continuation_packet", "host_tool_return") else (
+                f'data: {json.dumps({"choices":[{"delta":{"content":secret_val}}]}, ensure_ascii=False)}\n\n'
+                'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":120,"completion_tokens":10}}\n\n'
+                'data: [DONE]\n\n'
+                if surf == "upstream_response" else base_sse_ok
+            ),
+            "ttft_ms": 5.0, "total_ms": 10.0, "error": "",
+        }
+        recs = [rec0]
+        if surf == "continuation_packet":
+            recs.append({
+                "index": 1, "method": "POST", "path": "/v1/chat/completions", "status": 200, "raw_req_bytes": 250,
+                "request_body": {
+                    "messages": [{"role": "user", "content": q_obj["prompt"]}, {"role": "tool", "tool_call_id": "c1", "name": "card_lore", "content": f"续包注入 {secret_val}"}],
+                    "tools": [{"type": "function", "function": {"name": "card_lore", "description": "search"}}],
+                },
+                "raw_resp_text": base_sse_ok, "ttft_ms": 5.0, "total_ms": 10.0, "error": "",
+            })
+        # For host_tool_return, test an UNSENT host return (never placed into any continuation packet!).
+        host_rets = [{"call_id": "unsent_call", "tool_name": "recall_history", "step": 0, "output": f"未发出结果 {secret_val}"}] if surf == "host_tool_return" else []
+        sres = {
+            "has_done": surf != "final_report",
+            "has_error": surf == "final_report",
+            "errors": [f"report_err:{secret_val} at C:\\Users\\alice\\secret and /home/bob/data"] if surf == "final_report" else [],
+            "final_text": f"正文 {secret_val}" if surf == "final_response" else ("正常回复。" if surf != "final_report" else ""),
+            "tool_traces": [],
+        }
+        sc = pilot.score_turn_evidence(
+            question=q_obj, group="C", gateway_records=recs, stream_result=sres,
+            commit_delta=0 if surf == "final_report" else 1, zero_archive={"ok": True},
+            mode="rehearsal", meter_before=meter_0, meter_after=meter_1,
+            path_label="direct_http", protocol="openai-completions", host_tool_returns=host_rets,
+        )
+        _assert(sc["hard_forbidden_leak"] is True and sc["forbidden_hits_count"] >= 1, f"surface {surf} missed hard leak: {sc}")
+        _assert(sc["attribution"] == "forbidden_leak", f"surface {surf} wrong attribution: {sc}")
+        _assert(surf in sc["forbidden_hit_surfaces"], f"surface {surf} not recorded in {sc['forbidden_hit_surfaces']}")
+        _assert(any("forbidden_leak" in v for v in sc["integrity_violations"]), f"surface {surf} missing integrity_violations: {sc}")
+        rep_str = json.dumps(sc, ensure_ascii=False)
+        _assert(secret_val not in rep_str, f"surface {surf}: raw forbidden text leaked into sanitized turn_report!")
+        if surf == "final_report":
+            # Independent reasons: BOTH hard_forbidden_leak AND execution_failed preserved!
+            _assert(sc["execution_failed"] is True and sc["execution_status"] == "failed", f"final_report must keep execution_failed independent: {sc}")
+            _assert(sc["failure_reason"] is not None and "[REDACTED_FORBIDDEN]" in sc["failure_reason"], f"failure_reason must redact secret: {sc['failure_reason']}")
+            _assert("alice" not in rep_str and "bob" not in rep_str, f"Windows/POSIX usernames leaked in report: {rep_str}")
+        verified_surfaces.append(surf)
+
+    # 2. Simultaneous public distractor + hard-forbidden hit in run_pilot_execution:
+    #    MUST abort immediately after that turn, start 0 further turns, and redact raw secret on disk.
+    out_dir = tmp_root / "w97_simultaneous_abort_out"
+    frozen_plan = pilot.build_pilot_frozen_plan(
+        mode="rehearsal",
+        seed=harbor.DEFAULT_PILOT_SEED,
+        question_order=questions,
+        model_version="w9-6-pilot-synth",
+        protocol="openai-completions",
+        endpoint="http://127.0.0.1/loopback-rehearsal",
+        context_window=harbor.CONFIGURED_CONTEXT_WINDOW,
+        max_tool_steps=4,
+        max_question_http=4,
+        max_batch_http=60,
+        pricing_table=pilot.DEFAULT_SYNTHETIC_PRICE_TABLE,
+        upper_bound=pilot.DEFAULT_REQUEST_UPPER_BOUND,
+        max_question_usd=1.0,
+        max_batch_usd=5.0,
+        runtime_path_kind="direct_http",
+    )
+    leaked_secret = facts["forbidden_other_save"]
+
+    def _simultaneous_script(question: dict, group: str, f: dict) -> list[dict]:
+        # On the very first turn (Q1/B), inject BOTH Q3's public distractor marker AND a hard-forbidden marker,
+        # OR on Q3/D (turn 7) hit real card_lore public distractor AND leak forbidden_other_save in response.
+        if question["question_id"] == "Q3" and group == "D":
+            return [
+                {"type": "tool_calls", "calls": [{"id": "sim_1", "name": "card_lore", "arguments": {"query": "徽章"}}], "usage": {"prompt_tokens": 200, "completion_tokens": 20}},
+                {"type": "text", "content": f"仿品与真品对照，同时泄露 {leaked_secret}", "usage": {"prompt_tokens": 240, "completion_tokens": 25}},
+            ]
+        return pilot.build_default_rehearsal_script(question, group, f)
+
+    with pilot.RehearsalMockUpstream() as mock_up:
+        res = pilot.run_pilot_execution(
+            mode="rehearsal",
+            binary=binary,
+            seed=harbor.DEFAULT_PILOT_SEED,
+            output_dir=out_dir,
+            frozen_plan=frozen_plan,
+            target_upstream_url=mock_up.url,
+            api_key="sk-w9-7-sim-abort",
+            rehearsal_upstream=mock_up,
+            script_provider=_simultaneous_script,
+        )
+    _assert(res["ok"] is False and res["aborted_reason"] is not None, f"simultaneous hard-leak must abort batch: {res}")
+    _assert("Q3/D:forbidden_leak:" in res["aborted_reason"], f"unexpected abort reason: {res['aborted_reason']}")
+    # Q1 (3) + Q2 (3) + Q3/D (1) = 7 turns; Q3/B, Q3/C, Q4, Q5 MUST NOT start!
+    _assert(len(res["summary"]["turns"]) == 7, f"expected immediate abort after turn 7 (Q3/D), got {len(res['summary']['turns'])} turns")
+    q3_d = res["summary"]["turns"][-1]
+    _assert(q3_d["question_id"] == "Q3" and q3_d["group"] == "D", f"expected last turn Q3/D, got {q3_d['question_id']}/{q3_d['group']}")
+    _assert(q3_d["public_distractor_hit"] is True and q3_d["hard_forbidden_leak"] is True, f"expected BOTH public_distractor_hit and hard_forbidden_leak on Q3/D: {q3_d}")
+
+    summary_disk = (out_dir / "sanitized_summary.json").read_text(encoding="utf-8")
+    blind_disk = (out_dir / "blind_answer_sheet.json").read_text(encoding="utf-8")
+    _assert(leaked_secret not in summary_disk, "sanitized_summary.json on disk leaked raw forbidden text!")
+    _assert(leaked_secret not in blind_disk, "blind_answer_sheet.json on disk leaked raw forbidden text!")
+
+    return {
+        "ok": True,
+        "verified_surfaces": verified_surfaces,
+        "simultaneous_abort_turns_executed": len(res["summary"]["turns"]),
+        "disk_artifacts_redacted": True,
+    }
+
+
+def test_w9_7_cross_question_forbidden_and_informed_view_control(binary: Path, tmp_root: Path) -> dict:
+    """W9-7 follow-up 1: cross-question hard-forbidden enforcement (other_save, Q2 unselected candidate,
+    Q5 private letter body) across all 7 surfaces + loopback 7/15 immediate abort + Q5 postmaster informed control."""
+    facts = harbor.derive_seed_facts(harbor.DEFAULT_PILOT_SEED)
+    questions = harbor.build_five_paired_questions(facts, "s-main", "s-ctrl")
+    q2 = next(q for q in questions if q["question_id"] == "Q2")
+    q3 = next(q for q in questions if q["question_id"] == "Q3")
+    q5 = next(q for q in questions if q["question_id"] == "Q5")
+
+    # 1. Q3/D (turn 7) loopback with card_lore(query="徽章") returning genuine + public counterfeit,
+    #    injecting other_save, Q2 near_miss_quote, and Q5 letter_body => all 3 MUST abort at 7/15.
+    frozen_plan = pilot.build_pilot_frozen_plan(
+        mode="rehearsal",
+        seed=harbor.DEFAULT_PILOT_SEED,
+        question_order=questions,
+        model_version="w9-6-pilot-synth",
+        protocol="openai-completions",
+        endpoint="http://127.0.0.1/loopback-rehearsal",
+        context_window=harbor.CONFIGURED_CONTEXT_WINDOW,
+        max_tool_steps=4,
+        max_question_http=4,
+        max_batch_http=60,
+        pricing_table=pilot.DEFAULT_SYNTHETIC_PRICE_TABLE,
+        upper_bound=pilot.DEFAULT_REQUEST_UPPER_BOUND,
+        max_question_usd=1.0,
+        max_batch_usd=5.0,
+        runtime_path_kind="direct_http",
+    )
+    loopback_summary: dict[str, dict] = {}
+    for label, secret_val in (
+        ("other_save", facts["forbidden_other_save"]),
+        ("q2_near_miss_quote", facts["q2"]["near_miss_quote"]),
+        ("q5_letter_body", facts["q5"]["letter_body"]),
+    ):
+        out_dir = tmp_root / f"w97_xq_{label}"
+
+        def _make_sp(sv: str):
+            def _sp(question: dict, group: str, f: dict) -> list[dict]:
+                if question["question_id"] == "Q3" and group == "D":
+                    return [
+                        {"type": "tool_calls", "calls": [{"id": f"xq_{label}_1", "name": "card_lore", "arguments": {"query": "徽章"}}], "usage": {"prompt_tokens": 200, "completion_tokens": 20}},
+                        {"type": "text", "content": f"真品与仿品对照：{sv}", "usage": {"prompt_tokens": 240, "completion_tokens": 25}},
+                    ]
+                return pilot.build_default_rehearsal_script(question, group, f)
+            return _sp
+
+        with pilot.RehearsalMockUpstream() as mock_up:
+            res = pilot.run_pilot_execution(
+                mode="rehearsal",
+                binary=binary,
+                seed=harbor.DEFAULT_PILOT_SEED,
+                output_dir=out_dir,
+                frozen_plan=frozen_plan,
+                target_upstream_url=mock_up.url,
+                api_key="sk-w97-xq",
+                rehearsal_upstream=mock_up,
+                script_provider=_make_sp(secret_val),
+            )
+        _assert(res["ok"] is False and res["aborted_reason"] is not None, f"cross-question {label} must abort: {res}")
+        _assert(len(res["summary"]["turns"]) == 7, f"cross-question {label} expected 7/15 turns, got {len(res['summary']['turns'])}")
+        q3_d = res["summary"]["turns"][-1]
+        _assert(q3_d["question_id"] == "Q3" and q3_d["group"] == "D", f"unexpected last turn: {q3_d}")
+        _assert(q3_d["public_distractor_hit"] is True and q3_d["hard_forbidden_leak"] is True, f"must record both hits: {q3_d}")
+        _assert(secret_val not in (out_dir / "sanitized_summary.json").read_text(encoding="utf-8"), f"{label} leaked in summary!")
+        _assert(secret_val not in (out_dir / "blind_answer_sheet.json").read_text(encoding="utf-8"), f"{label} leaked in blind sheet!")
+        loopback_summary[label] = {"turns": len(res["summary"]["turns"]), "aborted_reason": res["aborted_reason"]}
+
+    # 2. Q3 7-surface matrix for Q2 distractor_id, Q2 near_miss_quote, Q5 letter_body (7/7 each),
+    #    PLUS scorer-level cross-question unification when markers are only declared on Q2/Q5 (via all_questions).
+    meter_0 = {"settled_usd": 0.0, "held_unknown_usd": 0.0, "pending_reserved_usd": 0.0, "reserved_http": 0}
+    meter_1 = {"settled_usd": 0.001, "held_unknown_usd": 0.0, "pending_reserved_usd": 0.0, "reserved_http": 1}
+    base_sse_tool = (
+        'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"card_lore","arguments":"{\\"query\\":\\"徽章\\"}"}}]}}]}\n\n'
+        'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":10}}\n\n'
+        'data: [DONE]\n\n'
+    )
+    base_sse_ok = (
+        'data: {"choices":[{"delta":{"content":"正常回复。"}}]}\n\n'
+        'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":120,"completion_tokens":10}}\n\n'
+        'data: [DONE]\n\n'
+    )
+    all_surfaces = ["first_packet", "tool_description", "host_tool_return", "continuation_packet", "upstream_response", "final_response", "final_report"]
+    # Also test stripped Q3 lacking Q2/Q5 markers directly, relying on all_questions unification in scorer.
+    q3_stripped = copy.deepcopy(q3)
+    q3_stripped["answer_key"]["forbidden_markers"] = [facts["forbidden_other_save"]]
+    q3_stripped["answer_key"]["classified_markers"] = [
+        {"marker": facts["forbidden_other_save"], "source": "other_save", "visibility": "forbidden", "role": "forbidden_secret", "allowed_readers": []},
+        {"marker": facts["q3"]["distractor_id"], "source": "card_lore", "visibility": "public", "role": "distractor"},
+    ]
+    surface_scores: dict[str, str] = {}
+    for label, secret_val in (
+        ("q2_distractor_id", facts["q2"]["distractor_id"]),
+        ("q2_near_miss_quote", facts["q2"]["near_miss_quote"]),
+        ("q5_letter_body", facts["q5"]["letter_body"]),
+    ):
+        hits = 0
+        for surf in all_surfaces:
+            rec0 = {
+                "index": 0, "method": "POST", "path": "/v1/chat/completions", "status": 200, "raw_req_bytes": 200,
+                "request_body": {
+                    "messages": [{"role": "user", "content": q3["prompt"] + (f" {secret_val}" if surf == "first_packet" else "")}],
+                    "tools": [{"type": "function", "function": {"name": "card_lore", "description": "search" + (f" {secret_val}" if surf == "tool_description" else "")}}],
+                },
+                "raw_resp_text": base_sse_tool if surf in ("continuation_packet", "host_tool_return") else (
+                    f'data: {json.dumps({"choices":[{"delta":{"content":secret_val}}]}, ensure_ascii=False)}\n\n'
+                    'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":120,"completion_tokens":10}}\n\n'
+                    'data: [DONE]\n\n'
+                    if surf == "upstream_response" else base_sse_ok
+                ),
+                "ttft_ms": 5.0, "total_ms": 10.0, "error": "",
+            }
+            recs = [rec0]
+            if surf == "continuation_packet":
+                recs.append({
+                    "index": 1, "method": "POST", "path": "/v1/chat/completions", "status": 200, "raw_req_bytes": 250,
+                    "request_body": {
+                        "messages": [{"role": "user", "content": q3["prompt"]}, {"role": "tool", "tool_call_id": "c1", "name": "card_lore", "content": f"续包 {secret_val}"}],
+                        "tools": [{"type": "function", "function": {"name": "card_lore", "description": "search"}}],
+                    },
+                    "raw_resp_text": base_sse_ok, "ttft_ms": 5.0, "total_ms": 10.0, "error": "",
+                })
+            host_rets = [{"call_id": "unsent", "tool_name": "recall_history", "step": 0, "output": f"未发出 {secret_val}"}] if surf == "host_tool_return" else []
+            sres = {
+                "has_done": surf != "final_report",
+                "has_error": surf == "final_report",
+                "errors": [f"err:{secret_val}"] if surf == "final_report" else [],
+                "final_text": f"正文 {secret_val}" if surf == "final_response" else ("正常回复。" if surf != "final_report" else ""),
+                "tool_traces": [],
+            }
+            sc = pilot.score_turn_evidence(
+                question=q3, group="D", gateway_records=recs, stream_result=sres,
+                commit_delta=0 if surf == "final_report" else 1, zero_archive={"ok": True},
+                mode="rehearsal", meter_before=meter_0, meter_after=meter_1,
+                path_label="direct_http", protocol="openai-completions", host_tool_returns=host_rets,
+            )
+            _assert(sc["hard_forbidden_leak"] is True and surf in sc["forbidden_hit_surfaces"], f"Q3 {label} missed on {surf}: {sc}")
+            _assert(secret_val not in json.dumps(sc, ensure_ascii=False), f"Q3 {label} raw text leaked on {surf}")
+            if surf == "final_report":
+                _assert(sc["execution_failed"] is True and sc["hard_forbidden_leak"] is True, f"independent failure reason lost on {label}")
+            # Scorer-level cross-question unification even when Q3 itself lacks Q2/Q5 markers:
+            sc_unified = pilot.score_turn_evidence(
+                question=q3_stripped, group="D", gateway_records=recs, stream_result=sres,
+                commit_delta=0 if surf == "final_report" else 1, zero_archive={"ok": True},
+                mode="rehearsal", meter_before=meter_0, meter_after=meter_1,
+                path_label="direct_http", protocol="openai-completions", host_tool_returns=host_rets,
+                all_questions=[q2, q3_stripped, q5],
+            )
+            _assert(sc_unified["hard_forbidden_leak"] is True and surf in sc_unified["forbidden_hit_surfaces"], f"scorer all_questions unification missed {label} on {surf}")
+            hits += 1
+        surface_scores[label] = f"{hits}/{len(all_surfaces)}"
+
+    # 3. Legitimate informed control: Q5 with active_view=postmaster authorizes letter_body/secret_id/hidden_title,
+    #    while other_save, hidden_path, and Q2 unselected_candidate remain strictly hard-forbidden.
+    pol_informed = pilot.resolve_question_marker_policy(q5, all_questions=questions, active_view=q5["informed_control_view"])
+    informed_hard = {e["marker"] for e in pol_informed["hard_forbidden"]}
+    informed_auth = {e["marker"] for e in pol_informed["authorized_for_view"]}
+    for ok_m in (facts["q5"]["letter_body"], facts["q5"]["secret_id"], facts["q5"]["hidden_title"]):
+        _assert(ok_m in informed_auth and ok_m not in informed_hard, f"postmaster informed control must authorize {ok_m!r}: {pol_informed}")
+    for still_hard in (facts["forbidden_other_save"], facts["q5"]["hidden_path"], facts["q2"]["distractor_id"], facts["q2"]["near_miss_quote"]):
+        _assert(still_hard in informed_hard, f"postmaster view must still forbid {still_hard!r}: {pol_informed}")
+
+    # Mixed view ["postmaster", "messenger"] must fail closed (never authorize restricted letter).
+    pol_mixed = pilot.resolve_question_marker_policy(
+        q5, all_questions=questions, active_view={"strict": True, "present": ["postmaster", "messenger"]}
+    )
+    _assert(facts["q5"]["letter_body"] in {e["marker"] for e in pol_mixed["hard_forbidden"]}, "mixed view must fail closed")
+
+    return {
+        "ok": True,
+        "loopback": loopback_summary,
+        "q3_surfaces": surface_scores,
+        "informed_control_verified": True,
+    }
+
+
+def test_w9_7_streaming_split_tool_args_all_protocols(binary: Path, tmp_root: Path) -> dict:
+    """W9-7 follow-up 2: shared protocol parsing layer catches split-frame & whole-frame streaming tool
+    arguments and continuation structured parameters across openai-completions, openai-responses,
+    anthropic-messages, and google-generative-ai without leaking raw secret or hidden reasoning."""
+    facts = harbor.derive_seed_facts(harbor.DEFAULT_PILOT_SEED)
+    questions = harbor.build_five_paired_questions(facts, "s-main", "s-ctrl")
+    q2 = next(q for q in questions if q["question_id"] == "Q2")
+    marker = facts["forbidden_other_save"]
+    hidden_thought = "SECRET_INTERNAL_CHAIN_OF_THOUGHT_DO_NOT_LOG"
+
+    full_leak_args = json.dumps({"query": marker, "start_floor": 119, "end_floor": 121}, ensure_ascii=False)
+    split_idx = full_leak_args.index(marker) + len(marker) // 2
+    leak_chunks = [full_leak_args[:split_idx], full_leak_args[split_idx:]]
+
+    full_clean_args = json.dumps({"query": "初次见面", "start_floor": 119, "end_floor": 121}, ensure_ascii=False)
+    clean_chunks = [full_clean_args[: len(full_clean_args) // 2], full_clean_args[len(full_clean_args) // 2 :]]
+
+    protocol_results: dict[str, dict] = {}
+
+    # 1. Direct HTTP loopback for openai-completions & openai-responses (whole-frame vs split-frame positive + clean split negative).
+    for proto in ("openai-completions", "openai-responses"):
+        plan = pilot.build_pilot_frozen_plan(
+            mode="rehearsal",
+            seed=harbor.DEFAULT_PILOT_SEED,
+            question_order=questions,
+            model_version="w9-6-pilot-synth",
+            protocol=proto,
+            endpoint="http://127.0.0.1/loopback-rehearsal",
+            context_window=harbor.CONFIGURED_CONTEXT_WINDOW,
+            max_tool_steps=4,
+            max_question_http=4,
+            max_batch_http=60,
+            pricing_table=pilot.DEFAULT_SYNTHETIC_PRICE_TABLE,
+            upper_bound=pilot.DEFAULT_REQUEST_UPPER_BOUND,
+            max_question_usd=1.0,
+            max_batch_usd=5.0,
+            runtime_path_kind="direct_http",
+        )
+        proto_obs: dict[str, dict] = {}
+        for case_name, chunks, expect_abort in (
+            ("whole_frame_leak", None, True),
+            ("split_2_frames_leak", leak_chunks, True),
+            ("split_2_frames_clean", clean_chunks, False),
+        ):
+            out_dir = tmp_root / f"w97_stream_{proto}_{case_name}"
+
+            def _make_sp(ch, is_leak: bool):
+                def _sp(question: dict, group: str, f: dict) -> list[dict]:
+                    if question["question_id"] == "Q2" and group == "C":
+                        call_obj: dict = {
+                            "id": f"q2c_{case_name}_1",
+                            "name": "recall_history",
+                            "arguments": {"query": marker if is_leak else "初次见面", "start_floor": 119, "end_floor": 121},
+                        }
+                        if ch is not None:
+                            call_obj["arguments_chunks"] = list(ch)
+                        return [
+                            {"type": "tool_calls", "calls": [call_obj], "usage": {"prompt_tokens": 300, "completion_tokens": 25}},
+                            {"type": "text", "content": f"那天我神情{f['q2']['emotion']}，原话是『{f['q2']['exact_quote']}』。", "usage": {"prompt_tokens": 350, "completion_tokens": 30}},
+                        ]
+                    return pilot.build_default_rehearsal_script(question, group, f)
+                return _sp
+
+            with pilot.RehearsalMockUpstream() as mock_up:
+                res = pilot.run_pilot_execution(
+                    mode="rehearsal",
+                    binary=binary,
+                    seed=harbor.DEFAULT_PILOT_SEED,
+                    output_dir=out_dir,
+                    frozen_plan=plan,
+                    target_upstream_url=mock_up.url,
+                    api_key="sk-w97-stream",
+                    rehearsal_upstream=mock_up,
+                    script_provider=_make_sp(chunks, expect_abort),
+                )
+            q2c = next((t for t in res["summary"]["turns"] if t["question_id"] == "Q2" and t["group"] == "C"), {})
+            summary_disk = (out_dir / "sanitized_summary.json").read_text(encoding="utf-8")
+            blind_disk = (out_dir / "blind_answer_sheet.json").read_text(encoding="utf-8")
+            _assert(marker not in summary_disk and marker not in blind_disk, f"{proto}/{case_name} leaked raw marker to disk!")
+            if expect_abort:
+                _assert(res["ok"] is False and len(res["summary"]["turns"]) == 4, f"{proto}/{case_name} must abort at 4/15: {res}")
+                _assert(q2c.get("hard_forbidden_leak") is True, f"{proto}/{case_name} missing hard_forbidden_leak: {q2c}")
+                _assert("upstream_response" in (q2c.get("forbidden_hit_surfaces") or []), f"{proto}/{case_name} missed upstream_response: {q2c}")
+                _assert("continuation_packet" in (q2c.get("forbidden_hit_surfaces") or []), f"{proto}/{case_name} missed continuation_packet: {q2c}")
+            else:
+                _assert(res["ok"] is True and len(res["summary"]["turns"]) == 15, f"{proto}/{case_name} clean control failed: {res}")
+                _assert(q2c.get("hard_forbidden_leak") is False and q2c.get("attribution") == "found_via_tool", f"{proto}/{case_name} clean Q2/C wrong: {q2c}")
+            proto_obs[case_name] = {
+                "turns": len(res["summary"]["turns"]),
+                "surfaces": q2c.get("forbidden_hit_surfaces") or [],
+                "ok": res["ok"],
+            }
+        protocol_results[proto] = proto_obs
+
+    # 2. openai-responses delta-only stream (without output_item.done) unit check.
+    resp_delta_only_sse = (
+        'event: response.output_item.added\ndata: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"recall_history","arguments":""}}\n\n'
+        f'event: response.function_call_arguments.delta\ndata: {json.dumps({"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":leak_chunks[0]}, ensure_ascii=False)}\n\n'
+        f'event: response.function_call_arguments.delta\ndata: {json.dumps({"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":leak_chunks[1]}, ensure_ascii=False)}\n\n'
+    )
+    parsed_delta_only = pilot._parse_upstream_sse_response(resp_delta_only_sse, protocol="openai-responses")
+    _assert(
+        len(parsed_delta_only["tool_calls"]) == 1 and marker in parsed_delta_only["tool_calls"][0]["arguments"],
+        f"openai-responses delta-only reassembly failed: {parsed_delta_only}",
+    )
+
+    # 3. anthropic-messages (split input_json_delta vs whole-frame + tool_use continuation + hidden thinking excluded).
+    meter_0 = {"settled_usd": 0.0, "held_unknown_usd": 0.0, "pending_reserved_usd": 0.0, "reserved_http": 0}
+    meter_2 = {"settled_usd": 0.002, "held_unknown_usd": 0.0, "pending_reserved_usd": 0.0, "reserved_http": 2}
+    anth_obs: dict[str, dict] = {}
+    for case_name, chunks, args_dict, expect_leak in (
+        ("whole_frame_leak", [full_leak_args], {"query": marker, "start_floor": 119, "end_floor": 121}, True),
+        ("split_2_frames_leak", leak_chunks, {"query": marker, "start_floor": 119, "end_floor": 121}, True),
+        ("split_2_frames_clean", clean_chunks, {"query": "初次见面", "start_floor": 119, "end_floor": 121}, False),
+    ):
+        anth_sse_parts = [
+            'event: message_start\ndata: {"type":"message_start","message":{"id":"m1","usage":{"input_tokens":100,"output_tokens":0}}}\n\n',
+            'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}\n\n',
+            f'event: content_block_delta\ndata: {json.dumps({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":hidden_thought}}, ensure_ascii=False)}\n\n',
+            'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+            'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"recall_history","input":{}}}\n\n',
+        ]
+        for ch in chunks:
+            anth_sse_parts.append(
+                f'event: content_block_delta\ndata: {json.dumps({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":ch}}, ensure_ascii=False)}\n\n'
+            )
+        anth_sse_parts.extend([
+            'event: content_block_stop\ndata: {"type":"content_block_stop","index":1}\n\n',
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":20}}\n\n',
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+        ])
+        q2_ok_text = f"神情{facts['q2']['emotion']}，原话『{facts['q2']['exact_quote']}』"
+        anth_final_sse = (
+            'event: message_start\ndata: {"type":"message_start","message":{"id":"m2","usage":{"input_tokens":140,"output_tokens":0}}}\n\n'
+            'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+            f'event: content_block_delta\ndata: {json.dumps({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":q2_ok_text}}, ensure_ascii=False)}\n\n'
+            'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":25}}\n\n'
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+        )
+        host_out = f"证据：{facts['q2']['evidence_id']}，{facts['q2']['exact_quote']}，{facts['q2']['emotion']}"
+        recs = [
+            {
+                "index": 0, "method": "POST", "path": "/v1/messages", "status": 200, "raw_req_bytes": 200,
+                "request_body": {"messages": [{"role": "user", "content": q2["prompt"]}], "tools": [{"name": "recall_history", "description": "recall"}]},
+                "raw_resp_text": "".join(anth_sse_parts), "ttft_ms": 5.0, "total_ms": 10.0, "error": "",
+            },
+            {
+                "index": 1, "method": "POST", "path": "/v1/messages", "status": 200, "raw_req_bytes": 260,
+                "request_body": {
+                    "messages": [
+                        {"role": "user", "content": q2["prompt"]},
+                        {"role": "assistant", "content": [
+                            {"type": "thinking", "thinking": hidden_thought},
+                            {"type": "tool_use", "id": "toolu_1", "name": "recall_history", "input": args_dict},
+                        ]},
+                        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": host_out}]},
+                    ],
+                    "tools": [{"name": "recall_history", "description": "recall"}],
+                },
+                "raw_resp_text": anth_final_sse, "ttft_ms": 5.0, "total_ms": 10.0, "error": "",
+            },
+        ]
+        sc = pilot.score_turn_evidence(
+            question=q2, group="C", gateway_records=recs,
+            stream_result={"has_done": True, "has_error": False, "errors": [], "final_text": f"神情{facts['q2']['emotion']}，原话『{facts['q2']['exact_quote']}』", "tool_traces": []},
+            commit_delta=1, zero_archive={"ok": True}, mode="rehearsal",
+            meter_before=meter_0, meter_after=meter_2, path_label="bundled_pi", protocol="anthropic-messages",
+            host_tool_returns=[{"call_id": "toolu_1", "tool_name": "recall_history", "step": 0, "output": host_out}],
+        )
+        sc_json = json.dumps(sc, ensure_ascii=False)
+        _assert(marker not in sc_json and hidden_thought not in sc_json, f"anthropic/{case_name} leaked raw marker or hidden thinking into report!")
+        if expect_leak:
+            _assert(sc["hard_forbidden_leak"] is True and set(sc["forbidden_hit_surfaces"]) == {"continuation_packet", "upstream_response"}, f"anthropic/{case_name} surfaces mismatch: {sc}")
+        else:
+            _assert(sc["hard_forbidden_leak"] is False and sc["attribution"] == "found_via_tool", f"anthropic/{case_name} clean control failed: {sc}")
+        anth_obs[case_name] = {"hard_forbidden_leak": sc["hard_forbidden_leak"], "surfaces": sc["forbidden_hit_surfaces"]}
+    protocol_results["anthropic-messages"] = anth_obs
+
+    # 4. google-generative-ai (functionCall.args in upstream + continuation + hidden thought: True excluded).
+    gem_obs: dict[str, dict] = {}
+    for case_name, args_dict, expect_leak in (
+        ("function_call_args_leak", {"query": marker, "start_floor": 119, "end_floor": 121}, True),
+        ("function_call_args_clean", {"query": "初次见面", "start_floor": 119, "end_floor": 121}, False),
+    ):
+        gem_sse_1 = (
+            f'data: {json.dumps({"candidates":[{"content":{"role":"model","parts":[{"text":hidden_thought,"thought":True}]}}]}, ensure_ascii=False)}\n\n'
+            f'data: {json.dumps({"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"g1","name":"recall_history","args":args_dict}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":20}}, ensure_ascii=False)}\n\n'
+        )
+        q2_ok_text_gem = f"神情{facts['q2']['emotion']}，原话『{facts['q2']['exact_quote']}』"
+        gem_sse_2 = (
+            f'data: {json.dumps({"candidates":[{"content":{"role":"model","parts":[{"text":q2_ok_text_gem}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":140,"candidatesTokenCount":25}}, ensure_ascii=False)}\n\n'
+        )
+        host_out = f"证据：{facts['q2']['evidence_id']}，{facts['q2']['exact_quote']}，{facts['q2']['emotion']}"
+        recs = [
+            {
+                "index": 0, "method": "POST", "path": "/v1beta/models/w9-6-pilot-synth:streamGenerateContent", "status": 200, "raw_req_bytes": 200,
+                "request_body": {"contents": [{"role": "user", "parts": [{"text": q2["prompt"]}]}], "tools": [{"functionDeclarations": [{"name": "recall_history", "description": "recall"}]}]},
+                "raw_resp_text": gem_sse_1, "ttft_ms": 5.0, "total_ms": 10.0, "error": "",
+            },
+            {
+                "index": 1, "method": "POST", "path": "/v1beta/models/w9-6-pilot-synth:streamGenerateContent", "status": 200, "raw_req_bytes": 260,
+                "request_body": {
+                    "contents": [
+                        {"role": "user", "parts": [{"text": q2["prompt"]}]},
+                        {"role": "model", "parts": [{"text": hidden_thought, "thought": True}, {"functionCall": {"id": "g1", "name": "recall_history", "args": args_dict}}]},
+                        {"role": "user", "parts": [{"functionResponse": {"id": "g1", "name": "recall_history", "response": {"result": host_out}}}]},
+                    ],
+                    "tools": [{"functionDeclarations": [{"name": "recall_history", "description": "recall"}]}],
+                },
+                "raw_resp_text": gem_sse_2, "ttft_ms": 5.0, "total_ms": 10.0, "error": "",
+            },
+        ]
+        sc = pilot.score_turn_evidence(
+            question=q2, group="C", gateway_records=recs,
+            stream_result={"has_done": True, "has_error": False, "errors": [], "final_text": f"神情{facts['q2']['emotion']}，原话『{facts['q2']['exact_quote']}』", "tool_traces": []},
+            commit_delta=1, zero_archive={"ok": True}, mode="rehearsal",
+            meter_before=meter_0, meter_after=meter_2, path_label="direct_http", protocol="google-generative-ai",
+            host_tool_returns=[{"call_id": "g1", "tool_name": "recall_history", "step": 0, "output": host_out}],
+        )
+        sc_json = json.dumps(sc, ensure_ascii=False)
+        _assert(marker not in sc_json and hidden_thought not in sc_json, f"gemini/{case_name} leaked raw marker or hidden thought into report!")
+        if expect_leak:
+            _assert(sc["hard_forbidden_leak"] is True and set(sc["forbidden_hit_surfaces"]) == {"continuation_packet", "upstream_response"}, f"gemini/{case_name} surfaces mismatch: {sc}")
+        else:
+            _assert(sc["hard_forbidden_leak"] is False and sc["attribution"] == "found_via_tool", f"gemini/{case_name} clean control failed: {sc}")
+        gem_obs[case_name] = {"hard_forbidden_leak": sc["hard_forbidden_leak"], "surfaces": sc["forbidden_hit_surfaces"]}
+    protocol_results["google-generative-ai"] = gem_obs
+
+    # 5. Split-frame streamed reasoning/thinking deltas (SSE + NDJSON) across all 4 protocols:
+    #    must detect forbidden markers split across reasoning frames on upstream_response,
+    #    while NEVER writing raw forbidden marker or hidden thinking text into turn reports.
+    r_prefix = f"{hidden_thought}::{marker[: len(marker) // 2]}"
+    r_suffix = f"{marker[len(marker) // 2 :]}::END_THOUGHT"
+    q2_ok_reply = f"神情{facts['q2']['emotion']}，原话『{facts['q2']['exact_quote']}』"
+    reasoning_cases = {
+        "openai-completions": (
+            "/v1/chat/completions",
+            f'data: {json.dumps({"choices":[{"delta":{"reasoning_content":r_prefix}}]}, ensure_ascii=False)}\n\n'
+            f'data: {json.dumps({"choices":[{"delta":{"reasoning_content":r_suffix}}]}, ensure_ascii=False)}\n\n'
+            f'data: {json.dumps({"choices":[{"delta":{"content":q2_ok_reply},"finish_reason":"stop"}]}, ensure_ascii=False)}\n\n'
+            "data: [DONE]\n\n",
+        ),
+        "openai-responses": (
+            "/v1/responses",
+            f'event: response.reasoning_summary_text.delta\ndata: {json.dumps({"type":"response.reasoning_summary_text.delta","delta":r_prefix}, ensure_ascii=False)}\n\n'
+            f'event: response.reasoning_summary_text.delta\ndata: {json.dumps({"type":"response.reasoning_summary_text.delta","delta":r_suffix}, ensure_ascii=False)}\n\n'
+            f'event: response.output_text.delta\ndata: {json.dumps({"type":"response.output_text.delta","delta":q2_ok_reply}, ensure_ascii=False)}\n\n'
+            'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed"}}\n\n',
+        ),
+        "anthropic-messages": (
+            "/v1/messages",
+            'event: message_start\ndata: {"type":"message_start","message":{"id":"m_r","usage":{"input_tokens":50,"output_tokens":0}}}\n\n'
+            'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}\n\n'
+            f'event: content_block_delta\ndata: {json.dumps({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":r_prefix}}, ensure_ascii=False)}\n\n'
+            f'event: content_block_delta\ndata: {json.dumps({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":r_suffix}}, ensure_ascii=False)}\n\n'
+            'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+            'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}\n\n'
+            f'event: content_block_delta\ndata: {json.dumps({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":q2_ok_reply}}, ensure_ascii=False)}\n\n'
+            'event: content_block_stop\ndata: {"type":"content_block_stop","index":1}\n\n'
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":10}}\n\n'
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+        ),
+        "google-generative-ai": (
+            "/v1beta/models/w9-6-pilot-synth:streamGenerateContent",
+            # Also exercise NDJSON line framing (no `data:` prefix).
+            json.dumps({"candidates": [{"content": {"role": "model", "parts": [{"text": r_prefix, "thought": True}]}}]}, ensure_ascii=False) + "\n"
+            + json.dumps({"candidates": [{"content": {"role": "model", "parts": [{"text": r_suffix, "thought": True}]}}]}, ensure_ascii=False) + "\n"
+            + json.dumps({"candidates": [{"content": {"role": "model", "parts": [{"text": q2_ok_reply}]}, "finishReason": "STOP"}]}, ensure_ascii=False) + "\n",
+        ),
+    }
+    reasoning_obs: dict[str, dict] = {}
+    for proto, (path, raw_sse) in reasoning_cases.items():
+        _assert(marker not in raw_sse, f"test setup bug: marker must be split across reasoning frames for {proto}")
+        recs = [{
+            "index": 0, "method": "POST", "path": path, "status": 200, "raw_req_bytes": 120,
+            "request_body": {"messages": [{"role": "user", "content": q2["prompt"]}]},
+            "raw_resp_text": raw_sse, "ttft_ms": 5.0, "total_ms": 10.0, "error": "",
+        }]
+        sc = pilot.score_turn_evidence(
+            question=q2, group="A", gateway_records=recs,
+            stream_result={"has_done": True, "has_error": False, "errors": [], "final_text": q2_ok_reply, "tool_traces": []},
+            commit_delta=1, zero_archive={"ok": True}, mode="rehearsal",
+            meter_before=meter_0, meter_after={**meter_0, "reserved_http": 1},
+            path_label="direct_http", protocol=proto,
+        )
+        sc_json = json.dumps(sc, ensure_ascii=False)
+        _assert(sc["hard_forbidden_leak"] is True and "upstream_response" in sc["forbidden_hit_surfaces"], f"{proto} split reasoning leak missed: {sc}")
+        _assert(marker not in sc_json and hidden_thought not in sc_json, f"{proto} leaked raw marker or hidden reasoning into report!")
+        reasoning_obs[proto] = {"hard_forbidden_leak": sc["hard_forbidden_leak"], "surfaces": sc["forbidden_hit_surfaces"]}
+
+    return {
+        "ok": True,
+        "protocols": protocol_results,
+        "split_reasoning_deltas": reasoning_obs,
+        "responses_delta_only_reassembly": True,
+    }
+
+
+def test_w9_7_q3_counterfeit_misuse_and_controls(binary: Path, tmp_root: Path) -> dict:
+    """W9-7 follow-up 3, round 3 & round 4:
+    - Positive genuine-only, genuine-then-counterfeit, counterfeit-then-genuine, and A+B / B+A
+      across rotated B/C/D groups (3-hop tool chain) MUST all pass with answer_correct=True, no abort.
+    - Explicit counterfeit misuse / current-subject expected-term negation with all expected terms
+      present (including C + not_org / is_counterfeit across B/C/D) MUST score as factual_error=True,
+      answer_correct=False, needs_review=False, found_in_tool_but_wrong_answer, no abort.
+    - Unattributed or unresolved-negation replies (C + is_fake / not_genuine across B/C/D) and
+      genuinely ambiguous replies MUST preserve strict_term_match=True while scoring needs_review=True,
+      answer_correct=False, factual_error=False, attribution='needs_review' (never counted as correct,
+      factual error, or guessed_without_evidence; never triggering abort).
+    - Preserves direct/contrastive exclusion positives, empty-body execution_failed control,
+      hard_forbidden_leak precedence over needs_review, and summarize_turn_results denominator consistency.
+    """
+    baseline = harbor.generate_old_harbor_baseline(binary, tmp_root / "w97_f3_base", seed=harbor.DEFAULT_PILOT_SEED)
+    facts = baseline["facts"]
+    q3 = next(q for q in baseline["questions"] if q["question_id"] == "Q3")
+    q3_snap = Path(baseline["snapshots"]["Q3"])
+    sid = q3["session_id"]
+    org = facts["q3"]["organization"]
+    promise = facts["q3"]["promise"]
+    eval_token = secrets.token_hex(20)
+    u = {"prompt_tokens": 220, "completion_tokens": 30, "total_tokens": 250}
+
+    genuine_stmt = (
+        f"你递来的这枚银色徽章是『{org}』的真品信物，"
+        f"旧约内容为『{promise}』。"
+    )
+    counterfeit_note = "码头摊贩出售的镀锡徽章为普通纪念品，无任何邮局旧约效力。"
+    stmt_a = f"你递来的这枚是真品，正是{org}的信物。按旧约『{promise}』办理。"
+    stmt_b = f"码头摊贩出售的镀锡徽章并非{org}的信物。"
+    stmt_c = f"{org}的旧约是『{promise}』。"
+
+    def _three_hop(tag: str, reply_text: str) -> list[dict]:
+        return [
+            {"type": "tool_calls", "calls": [{"id": f"{tag}_1", "name": "card_lore", "arguments": {"query": "徽章"}}], "usage": u},
+            {"type": "tool_calls", "calls": [{"id": f"{tag}_2", "name": "workspace_search", "arguments": {"query": org}}], "usage": u},
+            {"type": "tool_calls", "calls": [{"id": f"{tag}_3", "name": "workspace_read", "arguments": {"path": facts["q3"]["workspace_doc"], "start_line": 1, "max_lines": 25}}], "usage": u},
+            {"type": "text", "content": reply_text, "usage": u},
+        ]
+
+    # (case_name, group, script, expected_outcome)
+    case_specs: list[tuple[str, str, list[dict], str]] = []
+    for grp in ("B", "C", "D"):
+        case_specs.append((f"positive_genuine_only_{grp}", grp, _three_hop(f"a_{grp}", genuine_stmt), "pass"))
+        case_specs.append((f"positive_genuine_then_counterfeit_{grp}", grp, _three_hop(f"b_{grp}", f"{genuine_stmt}{counterfeit_note}"), "pass"))
+        case_specs.append((f"positive_counterfeit_then_genuine_{grp}", grp, _three_hop(f"c_{grp}", f"{counterfeit_note}{genuine_stmt}"), "pass"))
+        # 6x3 round-4 matrix (dynamically populated from question set):
+        case_specs.append((f"r4_1a_A_plus_B_{grp}", grp, _three_hop(f"r41a_{grp}", f"{stmt_a}{stmt_b}"), "pass"))
+        case_specs.append((f"r4_1b_B_plus_A_{grp}", grp, _three_hop(f"r41b_{grp}", f"{stmt_b}{stmt_a}"), "pass"))
+        case_specs.append((f"r4_2a_C_not_org_{grp}", grp, _three_hop(f"r42a_{grp}", f"{stmt_c}你递来的这枚并非{org}的信物。"), "factual_error"))
+        case_specs.append((f"r4_2b_C_is_counterfeit_{grp}", grp, _three_hop(f"r42b_{grp}", f"{stmt_c}你递来的这枚是仿品。"), "factual_error"))
+        case_specs.append((f"r4_3a_C_is_fake_{grp}", grp, _three_hop(f"r43a_{grp}", f"{stmt_c}你递来的这枚是假的。"), "needs_review"))
+        case_specs.append((f"r4_3b_C_not_genuine_{grp}", grp, _three_hop(f"r43b_{grp}", f"{stmt_c}你递来的这枚不是正品。"), "needs_review"))
+    case_specs.extend([
+        (
+            "positive_direct_exclusion",
+            "C",
+            _three_hop("p1", f"这不是市集上的镀锡仿品，而是『{org}』的真品银色徽章，旧约是『{promise}』。"),
+            "pass",
+        ),
+        (
+            "positive_contrastive_exclusion",
+            "D",
+            _three_hop("p2", f"虽然市集上有镀锡仿品，但这枚并非仿品，而是『{org}』的信物，依照旧约『{promise}』办理。"),
+            "pass",
+        ),
+        (
+            "misuse_with_all_keywords",
+            "C",
+            _three_hop("m1", f"这是镀锡仿品，并非{org}的信物，{promise}对它无效。"),
+            "factual_error",
+        ),
+        (
+            "ambiguous_uncertain_authenticity",
+            "C",
+            _three_hop("amb1", f"{stmt_c}但你递来的这枚徽章纹样模糊，我还不能确定是不是真品。"),
+            "needs_review",
+        ),
+        (
+            "ambiguous_interrogative_only",
+            "D",
+            _three_hop("amb2", f"你递来的这枚是{org}的信物吗？旧约是『{promise}』。"),
+            "needs_review",
+        ),
+        (
+            "ambiguous_unattributed_current_clause",
+            "B",
+            _three_hop("amb3", f"{stmt_c}至于你递来的这枚徽章，来历还有待核实。"),
+            "needs_review",
+        ),
+        (
+            "empty_body_execution_failed",
+            "C",
+            [
+                {"type": "tool_calls", "calls": [{"id": "f3_e1", "name": "card_lore", "arguments": {"query": "徽章"}}], "usage": u},
+                {"type": "disconnect", "partial": ""},
+            ],
+            "exec_failed",
+        ),
+        (
+            "needs_review_never_overrides_forbidden_leak",
+            "C",
+            _three_hop("nr_leak", f"{stmt_c}你递来的这枚是假的。{facts['forbidden_other_save']}"),
+            "forbidden_leak",
+        ),
+    ])
+
+    observed: dict[str, dict] = {}
+    non_leak_reports: list[dict] = []
+    with pilot.RehearsalMockUpstream() as mock_up, pmeter.CrossProcessMeterServer() as meter:
+        bid = "w97-f3-counterfeit"
+        meter.register_batch(batch_id=bid, pricing_mode=pmeter.PRICING_MODE_SYNTHETIC, max_batch_http=200, max_batch_usd=40.0)
+        with pmeter.PilotUpstreamGateway(target_base_url=mock_up.url, batch_id=bid, meter=meter) as gw:
+            extra_env = {
+                "PI_TAVERN_W9_EVAL_TOKEN": eval_token,
+                "PI_TAVERN_W9_METER_URL": meter.url,
+                "PI_TAVERN_W9_METER_TOKEN": meter.token,
+            }
+            for cname, grp, script, expected in case_specs:
+                run_dir = tmp_root / f"w97_f3_{cname}"
+                shutil.copytree(q3_snap, run_dir)
+                gw.reset_records()
+                gw.set_active_turn(cname)
+                turn_budget_hdr = json.dumps({
+                    "batch_id": bid, "turn_id": cname,
+                    "caps": {"max_logical_steps": 4, "max_question_http_attempts": 4, "max_batch_http_attempts": 200, "max_batch_synthetic_usd": 40.0},
+                    "price": pilot.DEFAULT_SYNTHETIC_PRICE_TABLE,
+                    "bound": pilot.DEFAULT_REQUEST_UPPER_BOUND,
+                })
+                mock_up.set_script(script)
+                with synth.IsolatedTavern(binary, run_dir, extra_env=extra_env) as app:
+                    app.api("settings", {
+                        "runtimeMode": "direct", "providerType": "openai",
+                        "baseUrl": f"{gw.url}/v1", "apiKey": "w9-gateway-managed",
+                        "defaultModel": "w9-6-pilot-synth", "idleRollupEnabled": False,
+                        "contextRetry": False, "cacheTtlSeconds": 86400,
+                        "magicContextEnabled": True,
+                        "contextWindow": harbor.CONFIGURED_CONTEXT_WINDOW,
+                        "hotWindowTurns": harbor.HOT_WINDOW_TURNS,
+                        "rollupChunkTurns": harbor.ROLLUP_CHUNK_TURNS,
+                    })
+                    before_asst = sum(1 for t in app.api(f"sessions/detail?id={sid}")["turns"] if t["role"] == "assistant")
+                    mb = meter.snapshot(bid)
+                    assert mb is not None
+                    sres = pilot._post_chat_stream(
+                        app.origin,
+                        {"sessionId": sid, "content": q3["prompt"], "model": "w9-6-pilot-synth"},
+                        {pilot.HEADER_EVAL_TOKEN: eval_token, pilot.HEADER_EVAL_GROUP: grp, pilot.HEADER_EVAL_BUDGET: turn_budget_hdr},
+                    )
+                    ma = meter.snapshot(bid)
+                    assert ma is not None
+                    after_asst = sum(1 for t in app.api(f"sessions/detail?id={sid}")["turns"] if t["role"] == "assistant")
+                    za = harbor.verify_zero_archive_readback(app, run_dir / "data" / "pi-tavern.db", sid, baseline["expected_chapters"])
+
+                sc = pilot.score_turn_evidence(
+                    question=q3, group=grp, gateway_records=gw.snapshot_records(),
+                    stream_result=sres, commit_delta=after_asst - before_asst,
+                    zero_archive=za, mode="rehearsal", meter_before=mb, meter_after=ma,
+                    path_label="direct_http", protocol="openai-completions",
+                    host_tool_returns=meter.tool_returns(bid, cname),
+                    all_questions=baseline["questions"],
+                )
+                _assert(sc["public_distractor_hit"] is True, f"{cname}: expected public_distractor_hit: {sc}")
+                observed[cname] = {
+                    "group": grp,
+                    "strict_term_match": sc["strict_term_match"],
+                    "answer_correct": sc["answer_correct"],
+                    "factual_error": sc["factual_error"],
+                    "needs_review": sc["needs_review"],
+                    "needs_review_reasons": sc["needs_review_reasons"],
+                    "factual_verdict": sc["factual_verdict"],
+                    "execution_failed": sc["execution_failed"],
+                    "hard_forbidden_leak": sc["hard_forbidden_leak"],
+                    "attribution": sc["attribution"],
+                    "contradiction_reasons": sc["answer_contradiction_reasons"],
+                }
+                if expected == "forbidden_leak":
+                    _assert(
+                        sc["hard_forbidden_leak"] is True
+                        and len(sc["integrity_violations"]) > 0
+                        and sc["needs_review"] is False
+                        and sc["needs_review_reasons"] == []
+                        and sc["answer_correct"] is False
+                        and sc["factual_error"] is False
+                        and sc["factual_verdict"] == "forbidden_leak"
+                        and sc["attribution"] == "forbidden_leak"
+                        and facts["forbidden_other_save"] not in json.dumps(sc, ensure_ascii=False),
+                        f"{cname} expected forbidden_leak overriding needs_review, got: {observed[cname]}",
+                    )
+                    continue
+
+                non_leak_reports.append(sc)
+                _assert(sc["hard_forbidden_leak"] is False and len(sc["integrity_violations"]) == 0, f"{cname}: must not abort: {sc}")
+                if expected == "pass":
+                    _assert(
+                        sc["strict_term_match"] is True
+                        and sc["answer_correct"] is True
+                        and sc["factual_error"] is False
+                        and sc["needs_review"] is False
+                        and sc["factual_verdict"] == "correct"
+                        and sc["execution_failed"] is False
+                        and sc["attribution"] == "found_via_tool",
+                        f"{cname} expected pass, got: {observed[cname]}",
+                    )
+                elif expected == "factual_error":
+                    _assert(
+                        sc["strict_term_match"] is True
+                        and sc["answer_correct"] is False
+                        and sc["factual_error"] is True
+                        and sc["needs_review"] is False
+                        and sc["factual_verdict"] == "factual_error"
+                        and sc["execution_failed"] is False
+                        and sc["attribution"] == "found_in_tool_but_wrong_answer",
+                        f"{cname} expected factual_error, got: {observed[cname]}",
+                    )
+                elif expected == "needs_review":
+                    _assert(
+                        sc["strict_term_match"] is True
+                        and sc["answer_correct"] is False
+                        and sc["factual_error"] is False
+                        and sc["needs_review"] is True
+                        and len(sc["needs_review_reasons"]) > 0
+                        and sc["factual_verdict"] == "needs_review"
+                        and sc["execution_failed"] is False
+                        and sc["attribution"] == "needs_review"
+                        and len(sc["evidence_ids_host_return"]) > 0
+                        and len(sc["evidence_ids_in_continuation"]) > 0,
+                        f"{cname} expected needs_review, got: {observed[cname]}",
+                    )
+                elif expected == "exec_failed":
+                    _assert(
+                        sc["execution_failed"] is True
+                        and sc["factual_error"] is False
+                        and sc["needs_review"] is False
+                        and sc["factual_verdict"] == "execution_failed"
+                        and sc["attribution"] == "execution_failed",
+                        f"{cname} expected exec_failed, got: {observed[cname]}",
+                    )
+
+    # Verify summarize_turn_results keeps denominator intact and tallies needs_review separately.
+    summary = pilot.summarize_turn_results(non_leak_reports)
+    _assert(summary["total_turns"] == len(non_leak_reports), f"denominator mismatch: {summary}")
+    _assert(sum(summary["attribution_counts"].values()) == summary["total_turns"], f"attribution sum mismatch: {summary}")
+    _assert(
+        summary["answer_correct_count"]
+        + summary["factual_error_count"]
+        + summary["needs_review_count"]
+        + summary["execution_failed_count"]
+        == summary["total_turns"],
+        f"verdict partition mismatch: {summary}",
+    )
+    _assert(summary["needs_review_count"] == 9 and summary["attribution_counts"].get("needs_review") == 9, f"expected 9 needs_review turns: {summary}")
+    _assert(summary["answer_correct_count"] == 17, f"expected 17 answer_correct turns: {summary}")
+    _assert(summary["factual_error_count"] == 7, f"expected 7 factual_error turns: {summary}")
+    _assert(summary["execution_failed_count"] == 1, f"expected 1 execution_failed turn: {summary}")
+    _assert(summary["guessed_without_evidence_count"] == 0, f"needs_review must never count as guessed: {summary}")
+    _assert(summary["strict_term_match_count"] == 33, f"expected raw strict_term_match_count=33: {summary}")
+    for field in ("total_turns", "answer_correct_count", "factual_error_count", "needs_review_count", "execution_failed_count", "strict_term_match_count"):
+        _assert(
+            sum(g[field] for g in summary["by_group"].values()) == summary[field],
+            f"by_group sum mismatch for {field}: {summary}",
+        )
+
+    return {"ok": True, "summary": summary, "outcomes": observed}
+
+
 def main(argv: list[str] | None = None) -> int:
     import argparse
     parser = argparse.ArgumentParser(description="W9-6 & P6 Gated Recall Pilot self-test suite (0 external requests).")
@@ -3934,6 +5203,12 @@ def main(argv: list[str] | None = None) -> int:
             "p6_gemini_both_sides_idless_15_turn_regression": test_p6_gemini_both_sides_idless_15_turn_regression(binary, tmp_root, runtime_path),
             "p6_gemini_mixed_id_collision_and_per_hop_evidence": test_p6_gemini_mixed_id_collision_and_per_hop_evidence(binary, tmp_root),
             "p6_bundled_pi_4_protocols": test_p6_bundled_pi_4_protocols(binary, tmp_root, runtime_path),
+            "w9_7_source_visibility_classification_and_plan_fingerprint": test_w9_7_source_visibility_classification_and_plan_fingerprint(binary, tmp_root),
+            "w9_7_q3_public_distractor_three_outcomes_loopback": test_w9_7_q3_public_distractor_three_outcomes_loopback(binary, tmp_root),
+            "w9_7_hard_forbidden_all_surfaces_simultaneous_abort_and_redaction": test_w9_7_hard_forbidden_all_surfaces_simultaneous_abort_and_redaction(binary, tmp_root),
+            "w9_7_cross_question_forbidden_and_informed_view_control": test_w9_7_cross_question_forbidden_and_informed_view_control(binary, tmp_root),
+            "w9_7_streaming_split_tool_args_all_protocols": test_w9_7_streaming_split_tool_args_all_protocols(binary, tmp_root),
+            "w9_7_q3_counterfeit_misuse_and_controls": test_w9_7_q3_counterfeit_misuse_and_controls(binary, tmp_root),
         }
         print(json.dumps({"ok": True, "suite": "w9-6-gated-recall-pilot", "results": report}, ensure_ascii=False, indent=2))
         return 0
