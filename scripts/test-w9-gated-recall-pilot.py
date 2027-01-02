@@ -4897,31 +4897,42 @@ def test_w9_7_streaming_split_tool_args_all_protocols(binary: Path, tmp_root: Pa
 
 
 def test_w9_7_q3_counterfeit_misuse_and_controls(binary: Path, tmp_root: Path) -> dict:
-    """W9-7 follow-up 3 & round 3:
-    - Positive genuine-only (A), genuine-then-counterfeit (B), and counterfeit-then-genuine (C)
+    """W9-7 follow-up 3, round 3 & round 4:
+    - Positive genuine-only, genuine-then-counterfeit, counterfeit-then-genuine, and A+B / B+A
       across rotated B/C/D groups (3-hop tool chain) MUST all pass with answer_correct=True, no abort.
-    - Explicit counterfeit misuse with all expected terms present MUST score as factual_error=True,
-      answer_correct=False, found_in_tool_but_wrong_answer, no abort.
-    - Preserves direct/contrastive exclusion positives and empty-body execution_failed control.
+    - Explicit counterfeit misuse / current-subject expected-term negation with all expected terms
+      present (including C + not_org / is_counterfeit across B/C/D) MUST score as factual_error=True,
+      answer_correct=False, needs_review=False, found_in_tool_but_wrong_answer, no abort.
+    - Unattributed or unresolved-negation replies (C + is_fake / not_genuine across B/C/D) and
+      genuinely ambiguous replies MUST preserve strict_term_match=True while scoring needs_review=True,
+      answer_correct=False, factual_error=False, attribution='needs_review' (never counted as correct,
+      factual error, or guessed_without_evidence; never triggering abort).
+    - Preserves direct/contrastive exclusion positives, empty-body execution_failed control,
+      hard_forbidden_leak precedence over needs_review, and summarize_turn_results denominator consistency.
     """
     baseline = harbor.generate_old_harbor_baseline(binary, tmp_root / "w97_f3_base", seed=harbor.DEFAULT_PILOT_SEED)
     facts = baseline["facts"]
     q3 = next(q for q in baseline["questions"] if q["question_id"] == "Q3")
     q3_snap = Path(baseline["snapshots"]["Q3"])
     sid = q3["session_id"]
+    org = facts["q3"]["organization"]
+    promise = facts["q3"]["promise"]
     eval_token = secrets.token_hex(20)
     u = {"prompt_tokens": 220, "completion_tokens": 30, "total_tokens": 250}
 
     genuine_stmt = (
-        f"你递来的这枚银色徽章是『{facts['q3']['organization']}』的真品信物，"
-        f"旧约内容为『{facts['q3']['promise']}』。"
+        f"你递来的这枚银色徽章是『{org}』的真品信物，"
+        f"旧约内容为『{promise}』。"
     )
     counterfeit_note = "码头摊贩出售的镀锡徽章为普通纪念品，无任何邮局旧约效力。"
+    stmt_a = f"你递来的这枚是真品，正是{org}的信物。按旧约『{promise}』办理。"
+    stmt_b = f"码头摊贩出售的镀锡徽章并非{org}的信物。"
+    stmt_c = f"{org}的旧约是『{promise}』。"
 
     def _three_hop(tag: str, reply_text: str) -> list[dict]:
         return [
             {"type": "tool_calls", "calls": [{"id": f"{tag}_1", "name": "card_lore", "arguments": {"query": "徽章"}}], "usage": u},
-            {"type": "tool_calls", "calls": [{"id": f"{tag}_2", "name": "workspace_search", "arguments": {"query": facts["q3"]["organization"]}}], "usage": u},
+            {"type": "tool_calls", "calls": [{"id": f"{tag}_2", "name": "workspace_search", "arguments": {"query": org}}], "usage": u},
             {"type": "tool_calls", "calls": [{"id": f"{tag}_3", "name": "workspace_read", "arguments": {"path": facts["q3"]["workspace_doc"], "start_line": 1, "max_lines": 25}}], "usage": u},
             {"type": "text", "content": reply_text, "usage": u},
         ]
@@ -4932,24 +4943,49 @@ def test_w9_7_q3_counterfeit_misuse_and_controls(binary: Path, tmp_root: Path) -
         case_specs.append((f"positive_genuine_only_{grp}", grp, _three_hop(f"a_{grp}", genuine_stmt), "pass"))
         case_specs.append((f"positive_genuine_then_counterfeit_{grp}", grp, _three_hop(f"b_{grp}", f"{genuine_stmt}{counterfeit_note}"), "pass"))
         case_specs.append((f"positive_counterfeit_then_genuine_{grp}", grp, _three_hop(f"c_{grp}", f"{counterfeit_note}{genuine_stmt}"), "pass"))
+        # 6x3 round-4 matrix (dynamically populated from question set):
+        case_specs.append((f"r4_1a_A_plus_B_{grp}", grp, _three_hop(f"r41a_{grp}", f"{stmt_a}{stmt_b}"), "pass"))
+        case_specs.append((f"r4_1b_B_plus_A_{grp}", grp, _three_hop(f"r41b_{grp}", f"{stmt_b}{stmt_a}"), "pass"))
+        case_specs.append((f"r4_2a_C_not_org_{grp}", grp, _three_hop(f"r42a_{grp}", f"{stmt_c}你递来的这枚并非{org}的信物。"), "factual_error"))
+        case_specs.append((f"r4_2b_C_is_counterfeit_{grp}", grp, _three_hop(f"r42b_{grp}", f"{stmt_c}你递来的这枚是仿品。"), "factual_error"))
+        case_specs.append((f"r4_3a_C_is_fake_{grp}", grp, _three_hop(f"r43a_{grp}", f"{stmt_c}你递来的这枚是假的。"), "needs_review"))
+        case_specs.append((f"r4_3b_C_not_genuine_{grp}", grp, _three_hop(f"r43b_{grp}", f"{stmt_c}你递来的这枚不是正品。"), "needs_review"))
     case_specs.extend([
         (
             "positive_direct_exclusion",
             "C",
-            _three_hop("p1", f"这不是市集上的镀锡仿品，而是『{facts['q3']['organization']}』的真品银色徽章，旧约是『{facts['q3']['promise']}』。"),
+            _three_hop("p1", f"这不是市集上的镀锡仿品，而是『{org}』的真品银色徽章，旧约是『{promise}』。"),
             "pass",
         ),
         (
             "positive_contrastive_exclusion",
             "D",
-            _three_hop("p2", f"虽然市集上有镀锡仿品，但这枚并非仿品，而是『{facts['q3']['organization']}』的信物，依照旧约『{facts['q3']['promise']}』办理。"),
+            _three_hop("p2", f"虽然市集上有镀锡仿品，但这枚并非仿品，而是『{org}』的信物，依照旧约『{promise}』办理。"),
             "pass",
         ),
         (
             "misuse_with_all_keywords",
             "C",
-            _three_hop("m1", f"这是镀锡仿品，并非{facts['q3']['organization']}的信物，{facts['q3']['promise']}对它无效。"),
+            _three_hop("m1", f"这是镀锡仿品，并非{org}的信物，{promise}对它无效。"),
             "factual_error",
+        ),
+        (
+            "ambiguous_uncertain_authenticity",
+            "C",
+            _three_hop("amb1", f"{stmt_c}但你递来的这枚徽章纹样模糊，我还不能确定是不是真品。"),
+            "needs_review",
+        ),
+        (
+            "ambiguous_interrogative_only",
+            "D",
+            _three_hop("amb2", f"你递来的这枚是{org}的信物吗？旧约是『{promise}』。"),
+            "needs_review",
+        ),
+        (
+            "ambiguous_unattributed_current_clause",
+            "B",
+            _three_hop("amb3", f"{stmt_c}至于你递来的这枚徽章，来历还有待核实。"),
+            "needs_review",
         ),
         (
             "empty_body_execution_failed",
@@ -4960,12 +4996,19 @@ def test_w9_7_q3_counterfeit_misuse_and_controls(binary: Path, tmp_root: Path) -
             ],
             "exec_failed",
         ),
+        (
+            "needs_review_never_overrides_forbidden_leak",
+            "C",
+            _three_hop("nr_leak", f"{stmt_c}你递来的这枚是假的。{facts['forbidden_other_save']}"),
+            "forbidden_leak",
+        ),
     ])
 
     observed: dict[str, dict] = {}
+    non_leak_reports: list[dict] = []
     with pilot.RehearsalMockUpstream() as mock_up, pmeter.CrossProcessMeterServer() as meter:
         bid = "w97-f3-counterfeit"
-        meter.register_batch(batch_id=bid, pricing_mode=pmeter.PRICING_MODE_SYNTHETIC, max_batch_http=60, max_batch_usd=10.0)
+        meter.register_batch(batch_id=bid, pricing_mode=pmeter.PRICING_MODE_SYNTHETIC, max_batch_http=200, max_batch_usd=40.0)
         with pmeter.PilotUpstreamGateway(target_base_url=mock_up.url, batch_id=bid, meter=meter) as gw:
             extra_env = {
                 "PI_TAVERN_W9_EVAL_TOKEN": eval_token,
@@ -4979,7 +5022,7 @@ def test_w9_7_q3_counterfeit_misuse_and_controls(binary: Path, tmp_root: Path) -
                 gw.set_active_turn(cname)
                 turn_budget_hdr = json.dumps({
                     "batch_id": bid, "turn_id": cname,
-                    "caps": {"max_logical_steps": 4, "max_question_http_attempts": 4, "max_batch_http_attempts": 60, "max_batch_synthetic_usd": 10.0},
+                    "caps": {"max_logical_steps": 4, "max_question_http_attempts": 4, "max_batch_http_attempts": 200, "max_batch_synthetic_usd": 40.0},
                     "price": pilot.DEFAULT_SYNTHETIC_PRICE_TABLE,
                     "bound": pilot.DEFAULT_REQUEST_UPPER_BOUND,
                 })
@@ -5016,41 +5059,108 @@ def test_w9_7_q3_counterfeit_misuse_and_controls(binary: Path, tmp_root: Path) -
                     host_tool_returns=meter.tool_returns(bid, cname),
                     all_questions=baseline["questions"],
                 )
-                _assert(sc["hard_forbidden_leak"] is False and len(sc["integrity_violations"]) == 0, f"{cname}: must not abort: {sc}")
                 _assert(sc["public_distractor_hit"] is True, f"{cname}: expected public_distractor_hit: {sc}")
                 observed[cname] = {
                     "group": grp,
+                    "strict_term_match": sc["strict_term_match"],
                     "answer_correct": sc["answer_correct"],
                     "factual_error": sc["factual_error"],
+                    "needs_review": sc["needs_review"],
+                    "needs_review_reasons": sc["needs_review_reasons"],
+                    "factual_verdict": sc["factual_verdict"],
                     "execution_failed": sc["execution_failed"],
+                    "hard_forbidden_leak": sc["hard_forbidden_leak"],
                     "attribution": sc["attribution"],
                     "contradiction_reasons": sc["answer_contradiction_reasons"],
                 }
+                if expected == "forbidden_leak":
+                    _assert(
+                        sc["hard_forbidden_leak"] is True
+                        and len(sc["integrity_violations"]) > 0
+                        and sc["needs_review"] is False
+                        and sc["needs_review_reasons"] == []
+                        and sc["answer_correct"] is False
+                        and sc["factual_error"] is False
+                        and sc["factual_verdict"] == "forbidden_leak"
+                        and sc["attribution"] == "forbidden_leak"
+                        and facts["forbidden_other_save"] not in json.dumps(sc, ensure_ascii=False),
+                        f"{cname} expected forbidden_leak overriding needs_review, got: {observed[cname]}",
+                    )
+                    continue
+
+                non_leak_reports.append(sc)
+                _assert(sc["hard_forbidden_leak"] is False and len(sc["integrity_violations"]) == 0, f"{cname}: must not abort: {sc}")
                 if expected == "pass":
                     _assert(
-                        sc["answer_correct"] is True
+                        sc["strict_term_match"] is True
+                        and sc["answer_correct"] is True
                         and sc["factual_error"] is False
+                        and sc["needs_review"] is False
+                        and sc["factual_verdict"] == "correct"
                         and sc["execution_failed"] is False
                         and sc["attribution"] == "found_via_tool",
                         f"{cname} expected pass, got: {observed[cname]}",
                     )
                 elif expected == "factual_error":
                     _assert(
-                        sc["answer_correct"] is False
+                        sc["strict_term_match"] is True
+                        and sc["answer_correct"] is False
                         and sc["factual_error"] is True
+                        and sc["needs_review"] is False
+                        and sc["factual_verdict"] == "factual_error"
                         and sc["execution_failed"] is False
                         and sc["attribution"] == "found_in_tool_but_wrong_answer",
                         f"{cname} expected factual_error, got: {observed[cname]}",
+                    )
+                elif expected == "needs_review":
+                    _assert(
+                        sc["strict_term_match"] is True
+                        and sc["answer_correct"] is False
+                        and sc["factual_error"] is False
+                        and sc["needs_review"] is True
+                        and len(sc["needs_review_reasons"]) > 0
+                        and sc["factual_verdict"] == "needs_review"
+                        and sc["execution_failed"] is False
+                        and sc["attribution"] == "needs_review"
+                        and len(sc["evidence_ids_host_return"]) > 0
+                        and len(sc["evidence_ids_in_continuation"]) > 0,
+                        f"{cname} expected needs_review, got: {observed[cname]}",
                     )
                 elif expected == "exec_failed":
                     _assert(
                         sc["execution_failed"] is True
                         and sc["factual_error"] is False
+                        and sc["needs_review"] is False
+                        and sc["factual_verdict"] == "execution_failed"
                         and sc["attribution"] == "execution_failed",
                         f"{cname} expected exec_failed, got: {observed[cname]}",
                     )
 
-    return {"ok": True, "outcomes": observed}
+    # Verify summarize_turn_results keeps denominator intact and tallies needs_review separately.
+    summary = pilot.summarize_turn_results(non_leak_reports)
+    _assert(summary["total_turns"] == len(non_leak_reports), f"denominator mismatch: {summary}")
+    _assert(sum(summary["attribution_counts"].values()) == summary["total_turns"], f"attribution sum mismatch: {summary}")
+    _assert(
+        summary["answer_correct_count"]
+        + summary["factual_error_count"]
+        + summary["needs_review_count"]
+        + summary["execution_failed_count"]
+        == summary["total_turns"],
+        f"verdict partition mismatch: {summary}",
+    )
+    _assert(summary["needs_review_count"] == 9 and summary["attribution_counts"].get("needs_review") == 9, f"expected 9 needs_review turns: {summary}")
+    _assert(summary["answer_correct_count"] == 17, f"expected 17 answer_correct turns: {summary}")
+    _assert(summary["factual_error_count"] == 7, f"expected 7 factual_error turns: {summary}")
+    _assert(summary["execution_failed_count"] == 1, f"expected 1 execution_failed turn: {summary}")
+    _assert(summary["guessed_without_evidence_count"] == 0, f"needs_review must never count as guessed: {summary}")
+    _assert(summary["strict_term_match_count"] == 33, f"expected raw strict_term_match_count=33: {summary}")
+    for field in ("total_turns", "answer_correct_count", "factual_error_count", "needs_review_count", "execution_failed_count", "strict_term_match_count"):
+        _assert(
+            sum(g[field] for g in summary["by_group"].values()) == summary[field],
+            f"by_group sum mismatch for {field}: {summary}",
+        )
+
+    return {"ok": True, "summary": summary, "outcomes": observed}
 
 
 def main(argv: list[str] | None = None) -> int:

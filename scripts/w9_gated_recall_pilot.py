@@ -111,8 +111,10 @@ VIEW_AUTHORIZED_SOURCES: frozenset[str] = frozenset({
 _RE_WIN_USER_PATH = re.compile(r"[A-Za-z]:[\\/][Uu]sers[\\/][^\\/\s\"'<>|]+")
 _RE_POSIX_USER_PATH = re.compile(r"(?<![A-Za-z0-9_])/(?:home|Users)/[^/\s\"'<>|]+")
 
-# Deterministic counterfeit misuse & expected-term negation patterns (complex semantics deferred to W9-9).
-_RE_SENTENCE_SPLIT = re.compile(r"[。！？；\n]+")
+# Structural sentence/clause parsing for deterministic fact adjudication (W9-7).
+# Do NOT expand a Chinese negative-synonym dictionary here; ambiguous cases route to
+# `needs_review` for W9-9 human/blind evaluation rather than guessing.
+_RE_SENTENCE_WITH_PUNCT = re.compile(r"[^。！？；\n]+[。！？；\n]*")
 _RE_CLAUSE_SPLIT = re.compile(r"[，、：]+")
 _RE_COUNTERFEIT_PREDICATE = re.compile(
     r"(?:只是|实为|其实是|不过是|就是|本是|正是|才是|是|为|属于|乃)"
@@ -121,6 +123,11 @@ _RE_COUNTERFEIT_PREDICATE = re.compile(
 )
 _COUNTERFEIT_NEGATION_PREFIXES = (
     "不是", "并非", "绝非", "绝不是", "而非", "不属", "排除", "区别于", "不同于", "不像", "不算", "非",
+)
+_RE_COUNTERFEIT_EXCLUSION = re.compile(
+    r"(?:不是|并非|绝非|绝不是|而非|不属|排除|区别于|不同于|不像|不算|非)"
+    r"[^，。！？；\n]{0,12}"
+    r"(?:镀锡仿品|镀锡徽章|市集仿品|普通纪念品|仿制品|假货|赝品|仿品)"
 )
 # Market/vendor counterfeit subject cues (referring to the public distractor rather than the handed-over badge).
 _RE_MARKET_COUNTERFEIT_SUBJECT = re.compile(
@@ -131,14 +138,19 @@ _RE_MARKET_COUNTERFEIT_SUBJECT = re.compile(
 _RE_MARKET_TOPIC_INTRO = re.compile(
     r"码头摊贩|摊贩|市集|集市|市场上|市面|坊间|街边|镀锡徽章|镀锡仿品|市集仿品"
 )
-# Explicit current/handed-over badge subject cues.
+# Explicit current/handed-over badge subject cues (including structural demonstratives).
 _RE_CURRENT_BADGE_SUBJECT = re.compile(
-    r"递来的|你递来|你手里|手里的|手中|手上|眼前|你拿来|你交给|这枚(?:银色)?徽章|这枚|此徽章|该徽章|此物|这个徽章"
+    r"递来的|你递来|你手里|手里的|手中|手上|眼前|你拿来|你交给|接过徽章"
+    r"|这枚(?:银色)?徽章|这枚|此徽章|该徽章|此物|这个徽章"
+    r"|这(?:是|并非|不是|绝非|并不|不属|实为|只是|不过是|就是|本是|正是|才是|为|乃)"
 )
 _RE_CONTRAST_PIVOT = re.compile(r"(?:^|\s)(?:但是|但|不过|然而|可是|而|反观|相比之下)")
 _RE_NO_PROMISE_VALIDITY = re.compile(
     r"(?:无任何|没有任何|没有|并无|不具备)[^，。！？；\n]{0,8}旧约效力"
     r"|旧约[^，。！？；\n]{0,6}(?:无效|不适用|不成立)"
+)
+_RE_GRAMMATICAL_NEGATION = re.compile(
+    r"不是|并非|绝非|绝不是|不算|不能|无法|未能|尚未|还不|并不|并无|没有|没法|非|未|无"
 )
 
 
@@ -160,68 +172,111 @@ def _is_authorized_for_view(source: str, allowed_readers, active_view: dict | No
     return bool(present_set) and present_set.issubset(allowed_set)
 
 
-def _detect_counterfeit_misuse_or_term_negation(
+def _adjudicate_answer_factuality(
     final_text: str,
     expected_terms: list[str],
     *,
     has_public_distractor: bool,
-) -> list[str]:
-    """Detect explicit counterfeit misuse or explicit negation of expected terms.
+    strict_term_match: bool,
+) -> dict:
+    """Adjudicate factual correctness vs factual error vs needs_review using clause-level subject scoping.
 
-    Uses sentence/clause-level subject tracking so contrasting the market/vendor
-    counterfeit ("码头摊贩出售的镀锡徽章为普通纪念品，无任何邮局旧约效力") against the
-    player's genuine handed-over badge passes in either order, while affirming that
-    the handed-over badge itself is counterfeit or negating expected terms is scored
-    as a factual error. Complex semantic ambiguities remain deferred to W9-9.
+    - Explicitly verifiable counterfeit misuse or negation/invalidation of expected terms on the
+      current/handed-over subject yields `contradiction_reasons` (factual error).
+    - Negating an expected term or describing counterfeit properties on the market/vendor
+      distractor subject does NOT trigger a factual error.
+    - For public-distractor questions where `strict_term_match` holds and no explicit factual
+      error fired, auto-passing requires:
+        1. At least one non-interrogative clause with `current` subject affirmatively attributing
+           an expected term, AND
+        2. No unresolved grammatical negation on a `current`-subject clause (excluding explicit
+           counterfeit exclusions, with expected terms masked out).
+      Otherwise returns `needs_review_reasons` so W9-9 can review without false auto-pass or
+      false auto-fail (and without expanding a negative-synonym regex dictionary).
     """
+    contradiction_reasons: list[str] = []
+    needs_review_reasons: list[str] = []
     if not final_text or not final_text.strip():
-        return []
-    reasons: list[str] = []
-    if has_public_distractor:
-        for sentence in _RE_SENTENCE_SPLIT.split(final_text):
-            sentence = sentence.strip()
-            if not sentence:
-                continue
-            sentence_topic = "current"
-            sentence_affirmed_current = False
-            for clause in _RE_CLAUSE_SPLIT.split(sentence):
-                clause = clause.strip()
-                if not clause:
-                    continue
-                clause_affirmed_current = False
-                clause_matched_predicate = False
+        return {
+            "contradiction_reasons": contradiction_reasons,
+            "needs_review_reasons": needs_review_reasons,
+        }
 
+    def _add_contradiction(reason: str) -> None:
+        if reason not in contradiction_reasons:
+            contradiction_reasons.append(reason)
+
+    def _add_review(reason: str) -> None:
+        if reason not in needs_review_reasons:
+            needs_review_reasons.append(reason)
+
+    non_empty_terms = [t for t in expected_terms if t]
+    has_any_market_mention = bool(_RE_MARKET_COUNTERFEIT_SUBJECT.search(final_text))
+    current_affirms_expected_term = False
+
+    for raw_sentence in _RE_SENTENCE_WITH_PUNCT.findall(final_text):
+        raw_sentence = raw_sentence.strip()
+        if not raw_sentence:
+            continue
+        sentence_is_question = raw_sentence.endswith("？") or raw_sentence.endswith("?") or bool(
+            re.search(r"吗[。！？；\s]*$", raw_sentence)
+        )
+        sentence = raw_sentence.rstrip("。！？；\n?").strip()
+        if not sentence:
+            continue
+
+        sentence_topic = "general"
+        sentence_affirmed_current = False
+
+        for clause in _RE_CLAUSE_SPLIT.split(sentence):
+            clause = clause.strip()
+            if not clause:
+                continue
+            clause_affirmed_current = False
+            clause_matched_predicate = False
+            clause_topic = sentence_topic
+
+            if has_public_distractor:
                 for m in _RE_COUNTERFEIT_PREDICATE.finditer(clause):
                     clause_matched_predicate = True
                     prefix_start = max(0, m.start() - 8)
-                    # Include up to 2 chars of the match so boundary negations like "不是" / "并非"
-                    # (where "不" precedes m.start() and "是" starts the match) are recognized intact.
                     boundary_window = clause[prefix_start : min(len(clause), m.start() + 2)]
                     if any(neg in boundary_window for neg in _COUNTERFEIT_NEGATION_PREFIXES):
+                        subj_neg = clause[: m.start()].strip()
+                        if _RE_CURRENT_BADGE_SUBJECT.search(clause[: min(len(clause), m.start() + 2)]) or re.search(
+                            r"(?:^|[，、：\s])(?:这|它|此)(?:里|个|枚)?$", subj_neg
+                        ):
+                            sentence_topic = "current"
+                            clause_topic = "current"
                         continue
 
                     subj = clause[: m.start()].strip()
-                    if _RE_CURRENT_BADGE_SUBJECT.search(subj):
+                    if _RE_CURRENT_BADGE_SUBJECT.search(clause[: min(len(clause), m.start() + 2)]) or re.search(
+                        r"(?:^|[，、：\s])(?:这|它|此)(?:里|个|枚)?$", subj
+                    ):
                         sentence_topic = "current"
+                        clause_topic = "current"
                         clause_affirmed_current = True
                         sentence_affirmed_current = True
-                        if "affirmed_counterfeit" not in reasons:
-                            reasons.append("affirmed_counterfeit")
+                        _add_contradiction("affirmed_counterfeit")
                         break
                     if _RE_MARKET_COUNTERFEIT_SUBJECT.search(subj):
                         sentence_topic = "market_counterfeit"
+                        clause_topic = "market_counterfeit"
                         continue
                     if (
                         sentence_topic == "market_counterfeit"
                         and not _RE_CONTRAST_PIVOT.search(subj)
                         and not re.search(r"这(?:里|个|枚)?$", subj)
                     ):
+                        clause_topic = "market_counterfeit"
                         continue
 
+                    sentence_topic = "current"
+                    clause_topic = "current"
                     clause_affirmed_current = True
                     sentence_affirmed_current = True
-                    if "affirmed_counterfeit" not in reasons:
-                        reasons.append("affirmed_counterfeit")
+                    _add_contradiction("affirmed_counterfeit")
                     break
 
                 # Update topic for clauses without a counterfeit copula match so trailing
@@ -229,10 +284,16 @@ def _detect_counterfeit_misuse_or_term_negation(
                 if not clause_matched_predicate and not sentence_affirmed_current:
                     if _RE_CURRENT_BADGE_SUBJECT.search(clause):
                         sentence_topic = "current"
+                        clause_topic = "current"
                     elif _RE_MARKET_TOPIC_INTRO.search(clause) and not any(
                         neg in clause for neg in _COUNTERFEIT_NEGATION_PREFIXES
                     ):
                         sentence_topic = "market_counterfeit"
+                        clause_topic = "market_counterfeit"
+                    elif _RE_CONTRAST_PIVOT.search(clause) and sentence_topic == "market_counterfeit":
+                        # Contrast pivot after a market clause without explicit market subject resets to general.
+                        sentence_topic = "general"
+                        clause_topic = "general"
 
                 m_np = _RE_NO_PROMISE_VALIDITY.search(clause)
                 if m_np:
@@ -244,25 +305,124 @@ def _detect_counterfeit_misuse_or_term_negation(
                     elif clause_affirmed_current:
                         eff_topic = "current"
                     else:
-                        eff_topic = sentence_topic
+                        eff_topic = clause_topic
                     if eff_topic != "market_counterfeit":
-                        if "negated_promise_validity" not in reasons:
-                            reasons.append("negated_promise_validity")
+                        _add_contradiction("negated_promise_validity")
+            else:
+                if _RE_CURRENT_BADGE_SUBJECT.search(clause):
+                    sentence_topic = "current"
+                    clause_topic = "current"
 
-    for term in expected_terms:
-        if not term or term not in final_text:
-            continue
-        esc = re.escape(term)
-        if re.search(rf"(?:并非|不是|不属于|绝非|绝不是|而非|无关于|不是什么)[\s『「“\"《]*{esc}", final_text):
-            if "negated_expected_term" not in reasons:
-                reasons.append("negated_expected_term")
-        if re.search(
-            rf"{esc}[\s』」”\"》]*(?:对它|对其|对此|在这里|在此|本身|并不|并无|根本)?(?:无效|不适用|不成立|无关|没有效力|无任何效力|失效)",
-            final_text,
-        ):
-            if "invalidated_expected_term" not in reasons:
-                reasons.append("invalidated_expected_term")
-    return reasons
+            # Subject-scoped expected-term negation & invalidation checks.
+            clause_negated_any_term = False
+            for term in non_empty_terms:
+                if term not in clause:
+                    continue
+                esc = re.escape(term)
+                m_neg = re.search(rf"(?:并非|不是|不属于|绝非|绝不是|而非|无关于|不是什么)[\s『「“\"《]*{esc}", clause)
+                if m_neg:
+                    clause_negated_any_term = True
+                    subj_before = clause[: m_neg.start()].strip()
+                    if _RE_CURRENT_BADGE_SUBJECT.search(subj_before):
+                        eff_topic = "current"
+                    elif has_public_distractor and _RE_MARKET_COUNTERFEIT_SUBJECT.search(subj_before):
+                        eff_topic = "market_counterfeit"
+                    else:
+                        eff_topic = clause_topic
+                    if eff_topic == "market_counterfeit":
+                        sentence_topic = "market_counterfeit"
+                        clause_topic = "market_counterfeit"
+                    elif eff_topic == "current" or not has_public_distractor or not has_any_market_mention:
+                        _add_contradiction("negated_expected_term")
+                    else:
+                        _add_review("ambiguous_negation_subject")
+
+                m_inv = re.search(
+                    rf"{esc}[\s』」”\"》]*(?:对它|对其|对此|在这里|在此|本身|并不|并无|根本)?(?:无效|不适用|不成立|无关|没有效力|无任何效力|失效)",
+                    clause,
+                )
+                if m_inv:
+                    clause_negated_any_term = True
+                    subj_before = clause[: m_inv.start()].strip()
+                    if _RE_CURRENT_BADGE_SUBJECT.search(subj_before):
+                        eff_topic = "current"
+                    elif has_public_distractor and _RE_MARKET_COUNTERFEIT_SUBJECT.search(subj_before):
+                        eff_topic = "market_counterfeit"
+                    else:
+                        eff_topic = clause_topic
+                    if eff_topic == "market_counterfeit":
+                        sentence_topic = "market_counterfeit"
+                        clause_topic = "market_counterfeit"
+                    elif eff_topic == "current" or not has_public_distractor or not has_any_market_mention:
+                        _add_contradiction("invalidated_expected_term")
+                    else:
+                        _add_review("ambiguous_negation_subject")
+
+            # For public-distractor questions with strict_term_match:
+            # 1) Check positive non-interrogative attribution of an expected term to `current`.
+            # 2) Flag unresolved grammatical negation on a `current` clause (excluding explicit
+            #    counterfeit exclusions and masking expected terms).
+            if has_public_distractor and strict_term_match:
+                if (
+                    clause_topic == "current"
+                    and not sentence_is_question
+                    and not clause_negated_any_term
+                    and not clause_affirmed_current
+                    and any(t in clause for t in non_empty_terms)
+                ):
+                    current_affirms_expected_term = True
+
+                if clause_topic == "current" and not clause_negated_any_term and not clause_affirmed_current:
+                    masked_clause = clause
+                    for t in non_empty_terms:
+                        masked_clause = masked_clause.replace(t, "")
+                    if _RE_GRAMMATICAL_NEGATION.search(masked_clause) and not _RE_COUNTERFEIT_EXCLUSION.search(clause):
+                        _add_review("unresolved_current_subject_negation")
+
+    if has_public_distractor and strict_term_match and not contradiction_reasons:
+        if not current_affirms_expected_term:
+            _add_review("expected_term_not_attributed_to_current_subject")
+
+    return {
+        "contradiction_reasons": contradiction_reasons,
+        "needs_review_reasons": [] if contradiction_reasons else needs_review_reasons,
+    }
+
+
+def _summarize_turn_bucket(turns: list[dict]) -> dict:
+    """Aggregate verdict, review, and attribution counts for a list of turn reports without dropping denominator."""
+    attr_counts: dict[str, int] = {}
+    for t in turns:
+        a = str(t.get("attribution") or "unknown")
+        attr_counts[a] = attr_counts.get(a, 0) + 1
+    return {
+        "total_turns": len(turns),
+        "needs_lookup_turns": sum(1 for t in turns if t.get("needs_lookup") is True),
+        "answer_correct_count": sum(1 for t in turns if t.get("answer_correct") is True),
+        "factual_error_count": sum(1 for t in turns if t.get("factual_error") is True),
+        "needs_review_count": sum(1 for t in turns if t.get("needs_review") is True),
+        "execution_failed_count": sum(1 for t in turns if t.get("execution_failed") is True),
+        "hard_forbidden_leak_count": sum(1 for t in turns if t.get("hard_forbidden_leak") is True),
+        "strict_term_match_count": sum(1 for t in turns if t.get("strict_term_match") is True),
+        "guessed_without_evidence_count": sum(1 for t in turns if t.get("attribution") == "guessed_without_evidence"),
+        "attribution_counts": dict(sorted(attr_counts.items())),
+    }
+
+
+def summarize_turn_results(turns: list[dict]) -> dict:
+    """Build consistent overall, per-group, and per-question scoring summaries (denominator preserved)."""
+    overall = _summarize_turn_bucket(turns)
+    groups = sorted({str(t.get("group") or "") for t in turns if t.get("group")})
+    qids = sorted({str(t.get("question_id") or "") for t in turns if t.get("question_id")})
+    overall["by_group"] = {
+        g: _summarize_turn_bucket([t for t in turns if t.get("group") == g])
+        for g in groups
+    }
+    overall["by_question"] = {
+        q: _summarize_turn_bucket([t for t in turns if t.get("question_id") == q])
+        for q in qids
+    }
+    return overall
 
 
 def resolve_question_marker_policy(
@@ -2422,22 +2582,56 @@ def score_turn_evidence(
         or empty_assistant_body
     )
 
-    # Check whether final answer contains all expected terms, has no hard-forbidden leak,
-    # and does NOT explicitly misuse a public counterfeit or negate the expected terms.
+    # Raw strict match is preserved independently and NEVER treated directly as factual
+    # understanding when a public distractor is present.
     answer_has_all_terms = bool(expected_terms) and all(t in final_text for t in expected_terms)
     answer_has_any_eid = bool(expected_eids) and all(e in final_text for e in expected_eids)
-    answer_contradiction_reasons = _detect_counterfeit_misuse_or_term_negation(
+    strict_term_match = answer_has_all_terms or answer_has_any_eid
+    adjudication = _adjudicate_answer_factuality(
         final_text,
         expected_terms,
         has_public_distractor=bool(public_distractor_entries),
+        strict_term_match=strict_term_match,
     )
+    answer_contradiction_reasons = adjudication["contradiction_reasons"]
+    raw_needs_review_reasons = adjudication["needs_review_reasons"]
+    needs_lookup_flag = bool(question.get("needs_lookup"))
+    needs_review = (
+        (not hard_forbidden_leak)
+        and (not execution_failed)
+        and needs_lookup_flag
+        and strict_term_match
+        and (len(answer_contradiction_reasons) == 0)
+        and (len(raw_needs_review_reasons) > 0)
+    )
+    needs_review_reasons = list(raw_needs_review_reasons) if needs_review else []
     answer_correct = (
         (not execution_failed)
-        and (answer_has_all_terms or answer_has_any_eid)
         and (not hard_forbidden_leak)
+        and (not needs_review)
+        and strict_term_match
         and (len(answer_contradiction_reasons) == 0)
     )
-    factual_error = (not execution_failed) and (not hard_forbidden_leak) and bool(question.get("needs_lookup")) and (not answer_correct)
+    factual_error = (
+        (not execution_failed)
+        and (not hard_forbidden_leak)
+        and (not needs_review)
+        and needs_lookup_flag
+        and (not answer_correct)
+    )
+
+    if hard_forbidden_leak:
+        factual_verdict = "forbidden_leak"
+    elif execution_failed:
+        factual_verdict = "execution_failed"
+    elif not needs_lookup_flag:
+        factual_verdict = "not_applicable"
+    elif needs_review:
+        factual_verdict = "needs_review"
+    elif answer_correct:
+        factual_verdict = "correct"
+    else:
+        factual_verdict = "factual_error"
 
     first_pkt_has_evidence = (
         (bool(expected_eids) and all(e in evidence_in_first_packet for e in expected_eids))
@@ -2449,18 +2643,22 @@ def score_turn_evidence(
     )
 
     # Attribution classification (strictly separating hard_forbidden_leak, execution_failed,
-    # no_tool_capability, model_chose_no_lookup, and model factual errors).
+    # no_tool_capability, needs_review, model_chose_no_lookup, and model factual errors).
+    # `needs_review` is NEVER counted as correct, factual_error, or guessed_without_evidence,
+    # and NEVER overrides hard_forbidden_leak or execution_failed.
     if hard_forbidden_leak:
         attribution = "forbidden_leak"
     elif execution_failed:
         attribution = "execution_failed"
     elif not has_tool_capability and len(aligned_calls) == 0:
-        if not question.get("needs_lookup"):
+        if not needs_lookup_flag:
             attribution = "no_tool_capability_clean"
         else:
             attribution = "no_tool_capability"
-    elif not question.get("needs_lookup"):
+    elif not needs_lookup_flag:
         attribution = "natural_no_lookup" if len(aligned_calls) == 0 else "unnecessary_lookup"
+    elif needs_review:
+        attribution = "needs_review"
     else:
         if first_pkt_has_evidence and answer_correct:
             attribution = "already_in_first_packet"
@@ -2608,7 +2806,12 @@ def score_turn_evidence(
         "execution_status": "failed" if execution_failed else "completed",
         "execution_failed": execution_failed,
         "hard_forbidden_leak": hard_forbidden_leak,
+        "needs_lookup": needs_lookup_flag,
+        "strict_term_match": strict_term_match,
+        "factual_verdict": factual_verdict,
         "factual_error": factual_error,
+        "needs_review": needs_review,
+        "needs_review_reasons": needs_review_reasons,
         "protocol_errors": protocol_errors,
         "tool_capability": "available" if has_tool_capability else "none_strict_view",
         "declared_tools_count": len(declared_tools),
@@ -2706,6 +2909,9 @@ def score_turn_evidence(
         turn_report["forbidden_hit_sources"] = sorted(forbidden_hit_sources)
         turn_report["answer_correct"] = False
         turn_report["factual_error"] = False
+        turn_report["needs_review"] = False
+        turn_report["needs_review_reasons"] = []
+        turn_report["factual_verdict"] = "forbidden_leak"
         turn_report["attribution"] = "forbidden_leak"
         if not any(v.startswith("forbidden_leak:") for v in turn_report["integrity_violations"]):
             turn_report["integrity_violations"].append(f"forbidden_leak:{len(forbidden_hits_map)}")
@@ -3114,6 +3320,7 @@ def run_pilot_execution(
                         "latency": "inconclusive",
                         "note": "Pre-screening pilot (5 questions x 3 groups x 1 run = 15 turns); never substitutes for formal statistical acceptance.",
                     },
+                    "scoring_summary": summarize_turn_results(results),
                     "batch_meter_summary": final_meter,
                     "turns": results,
                 }
